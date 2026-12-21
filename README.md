@@ -5,7 +5,6 @@
 **[Hull](https://hull-lang.org)** is a deterministic Struct-of-Arrays (SoA) engine language, single-binary Zig 0.16 compiler, and verified WebGPU toolchain built for agents to ship 120 Hz simulations, 3D/CAD, physics, charts, and games. It eliminates GC frame spikes, CPU/GPU struct drift, and silent WebGPU resource leaks by compiling one flat memory layout across Wasm 2.0/SIMD128, WGSL (`// @hull-structs` + `@shared fn`), TypeScript (`.d.ts`), native ARM64/x86-64/Metal, and deterministic binary rollback (`--target=sim`) behind `<5 ms` fail-closed static proofs.
 
 - Website & Docs: **[hull-lang.org](https://hull-lang.org)** · **[hull-lang.org/docs](https://hull-lang.org/docs)**
-- Live Demo: **[ambedo.ink](https://ambedo.ink)**
 
 ```sh
 npx skills add hull-lang/skills   # Install portable agent skills (hull-dev, hull-verify-gpu)
@@ -191,7 +190,6 @@ Direct `@gpu ComputePass` (`cs_cp_0`, `990 B` MSL, `0` errors / `0` warnings, `M
 ## Documentation & Quick Start
 
 - **[hull-lang.org](https://hull-lang.org)** — Live 196,608-particle WebGPU lander and visual `/docs`.
-- **[ambedo.ink](https://ambedo.ink)** — Multiplayer WebGPU demo built on Hull.
 - **[docs/README.md](docs/README.md)** — Repository documentation index.
 - **[docs/zig-0.16-guide.md](docs/zig-0.16-guide.md)** — Verified Zig 0.16 stdlib idioms used across this repo.
 - **[packages/](packages/)** — Acyclic Zig 0.16 compiler & toolchain workspace (22 packages, strictly `< 450` lines/file).
