@@ -2,6 +2,9 @@
 
 # Hull
 
+> [!WARNING]
+> **Early beta — very unstable.** Hull is under active, rapid development. Syntax, memory layouts, CLI flags, and APIs will change or break without notice. This repository is **not accepting external contributors or pull requests** yet.
+
 **[Hull](https://hull-lang.org)** is a deterministic Struct-of-Arrays (SoA) engine language, single-binary Zig 0.16 compiler, and verified WebGPU toolchain built for agents to ship 120 Hz simulations, 3D/CAD, physics, charts, and games. It eliminates GC frame spikes, CPU/GPU struct drift, and silent WebGPU resource leaks by compiling one flat memory layout across Wasm 2.0/SIMD128, WGSL (`// @hull-structs` + `@shared fn`), TypeScript (`.d.ts`), native ARM64/x86-64/Metal, and deterministic binary rollback (`--target=sim`) behind `<5 ms` fail-closed static proofs.
 
 - Website & Docs: **[hull-lang.org](https://hull-lang.org)** · **[hull-lang.org/docs](https://hull-lang.org/docs)**
