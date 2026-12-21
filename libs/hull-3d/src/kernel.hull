@@ -299,6 +299,9 @@ hull BfsScratch[32] {
 // ============================================================================
 
 action imod(a: i32, b: i32) -> i32 effects pure {
+  if b == 0 {
+    return 0
+  }
   return a - (a / b) * b
 }
 

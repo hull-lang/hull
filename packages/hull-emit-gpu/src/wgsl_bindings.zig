@@ -139,13 +139,26 @@ pub fn isReservedWord(word: []const u8) bool {
     return false;
 }
 
+pub fn isWgslKeyword(word: []const u8) bool {
+    const keywords = [_][]const u8{
+        "alias", "break", "case", "const", "const_assert", "continue", "continuing",
+        "default", "diagnostic", "discard", "else", "enable", "false", "fn", "for",
+        "if", "let", "loop", "override", "requires", "return", "struct", "switch",
+        "true", "var", "while",
+    };
+    for (keywords) |kw| if (std.mem.eql(u8, word, kw)) return true;
+    return false;
+}
+
 pub fn checkReservedIdent(
     gpa: std.mem.Allocator,
     tok: Token,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
-    if (tok.kind == .ident and isReservedWord(tok.text)) {
+    if (tok.kind == .ident and isWgslKeyword(tok.text)) {
+        try addDiagFn(gpa, rep, .reserved_word, .err, tok.loc(), "'{s}' is a WGSL §15.2 keyword and cannot be used as an identifier", .{tok.text});
+    } else if (tok.kind == .ident and isReservedWord(tok.text)) {
         try addDiagFn(gpa, rep, .reserved_word, .err, tok.loc(), "'{s}' is a WGSL §15.3 reserved word and cannot be used as an identifier", .{tok.text});
     }
 }

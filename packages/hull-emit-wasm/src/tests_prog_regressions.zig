@@ -324,3 +324,35 @@ test "P1 #10: Math helpers IEEE-754 atan2 signed-zero/(±Inf,±Inf), exp bounds,
         \\}
     );
 }
+
+test "Float modulo (f32/f64 %) and mid-expression unary minus emit valid Wasm with exact results" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\fn rem32(a: f32, b: f32) -> f32 { return a % b }
+        \\fn rem64(a: f64, b: f64) -> f64 { return a % b }
+        \\fn neg_mix(x: f32, a: f32, n: i32) -> f32 {
+        \\  let t1 = x * -a
+        \\  let t2 = -f32(n) * 2.0
+        \\  let t3 = -f32(x) * 2.0
+        \\  let t4 = x - -a
+        \\  let t5 = - -a
+        \\  let t6 = -(x + a) * 2.0
+        \\  let t7 = (-a) % 3.0 + (a % -3.0)
+        \\  return t1 + t2 + t3 + t4 + t5 + t6 + t7
+        \\}
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\const { rem32, rem64, neg_mix } = createProgram().exports;
+        \\assert.equal(rem32(7.5, 2.0), 1.5);
+        \\assert.equal(rem32(-7.5, 2.0), -1.5);
+        \\assert.equal(rem32(7.5, -2.0), 1.5);
+        \\assert.equal(rem32(-7.5, -2.0), -1.5);
+        \\assert.equal(rem64(10.25, 3.0), 1.25);
+        \\assert.equal(rem64(-10.25, 3.0), -1.25);
+        \\// x=3, a=4, n=5: t1=-12, t2=-10, t3=-6, t4=7, t5=4, t6=-14, t7=-1+1=0 => -31
+        \\assert.equal(neg_mix(3.0, 4.0, 5), -31.0);
+    );
+}

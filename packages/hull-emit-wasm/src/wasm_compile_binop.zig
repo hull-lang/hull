@@ -198,6 +198,7 @@ fn emitFloatOp(fc: *FuncCompiler, op: BinOp, is_f64: bool) CompileError!ExprVal 
                 const ta = try fc.allocLocal(.f64);
                 try fc.fb.localSet(tb);
                 try fc.fb.localTee(ta);
+                try fc.fb.localGet(ta);
                 try fc.fb.localGet(tb);
                 try ext.f64Div(&fc.fb);
                 try ext.f64Trunc(&fc.fb);
@@ -225,6 +226,7 @@ fn emitFloatOp(fc: *FuncCompiler, op: BinOp, is_f64: bool) CompileError!ExprVal 
             const ta = try fc.allocLocal(.f32);
             try fc.fb.localSet(tb);
             try fc.fb.localTee(ta);
+            try fc.fb.localGet(ta);
             try fc.fb.localGet(tb);
             try ext.f32Div(&fc.fb);
             try ext.f32Trunc(&fc.fb);

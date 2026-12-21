@@ -273,3 +273,29 @@ test "global slab tables, .len/.cap bounds, and Vec3 field accesses eliminate BC
     try std.testing.expect(r_bad.hasCode("E_PROVER_OOB"));
     try std.testing.expectEqual(@as(i64, 32), r_bad.bce_sites.items[0].capacity);
 }
+
+test "explicit integer casts and float modulo: zero false positives, wrapping casts stay reachable" {
+    const gpa = std.testing.allocator;
+    const ok_src =
+        \\action hash_and_fmod(u: u32, x: f32, y: f32) -> i32 effects pure {
+        \\  let m = x % y
+        \\  let bits = u32(m * 100.0)
+        \\  let h = (i32(u) ^ i32(bits)) & 1023
+        \\  return h
+        \\}
+    ;
+    var r_ok = try root.verifySource(gpa, ok_src);
+    defer r_ok.deinit(gpa);
+    try std.testing.expect(r_ok.isAllSafe());
+
+    // Wrapping cast `u32(-1)` MUST NOT collapse abstract state to BOTTOM and hide a subsequent div-by-zero!
+    const wrap_div0 =
+        \\action wrap_then_div0(d: i32) -> i32 effects pure {
+        \\  let mask = u32(-1)
+        \\  return i32(mask) / d
+        \\}
+    ;
+    var r_wrap = try root.verifySource(gpa, wrap_div0);
+    defer r_wrap.deinit(gpa);
+    try std.testing.expect(r_wrap.hasCode("E_PROVER_DIV_ZERO"));
+}

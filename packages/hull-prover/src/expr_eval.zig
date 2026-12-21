@@ -228,7 +228,7 @@ fn evalMulDiv(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         const rhs = try evalUnary(ctx, env, pos, limit, emit_checks);
         const sp: Span = .{ .start = lhs.span.start, .end = rhs.span.end };
         const is_flt = lhs.is_float or rhs.is_float;
-        const val = if (is_flt and (is_star or is_slash))
+        const val = if (is_flt)
             iv.AbsVal.TOP
         else if (is_star)
             lhs.val.mul(rhs.val)
@@ -397,8 +397,11 @@ fn evalCall(ctx: anytype, env: *const Env, name: []const u8, start_byte: u32, po
     }
     if (aw.isFloatBuiltinCall(name)) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };
     if (argc == 1) if (iv.IntType.fromSlice(name)) |ty| {
-        if (emit_checks and !args[0].val.isBottom()) try ctx.checkOverflow(ty, ty.name(), args[0].val.iv, sp);
-        return .{ .val = args[0].val.meet(iv.AbsVal.fromInterval(ty.range())), .span = sp };
+        if (!args[0].is_float and !args[0].val.isBottom() and args[0].val.iv.isSubsetOf(ty.range())) {
+            if (emit_checks) ctx.proof.overflow_checks_eliminated += 1;
+            return .{ .val = args[0].val, .span = sp };
+        }
+        return .{ .val = iv.AbsVal.fromInterval(ty.range()), .span = sp };
     };
     if (aw.findActionRetType(ctx.source, ctx.act.unit, name)) |rt| {
         if (aw.isFloatTypeName(rt)) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };

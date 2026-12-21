@@ -138,15 +138,15 @@ test "wgsl_check: WGSL §13.3 allows disjoint @group/@binding reuse across disti
 test "wgsl_check: flags WGSL §15.3 reserved words, >8 storage buffers per stage, and read_write rgba storage textures" {
     const gpa = std.testing.allocator;
     const bad_reserved =
-        \\struct PassData { meta: vec4<f32>, filter: f32, target: u32 }
+        \\struct PassData { meta: vec4<f32>, filter: f32, target: u32, loop: f32 }
         \\@group(0) @binding(0) var<uniform> pass: PassData;
-        \\@compute @workgroup_size(1) fn cs_main() { let shared = pass.filter; _ = shared; }
+        \\@compute @workgroup_size(1) fn cs_main() { let shared = pass.filter; let switch = 1u; _ = shared; _ = switch; }
     ;
     var r_res = try wchk.check(gpa, bad_reserved);
     defer r_res.deinit(gpa);
     try std.testing.expect(!r_res.isOk());
     try std.testing.expect(r_res.hasCode(.reserved_word));
-    try std.testing.expect(r_res.diagnostics.items.len >= 5);
+    try std.testing.expect(r_res.diagnostics.items.len >= 7);
 
     const bad_limits =
         \\@group(0) @binding(0) var<storage, read> b0: array<f32>;
