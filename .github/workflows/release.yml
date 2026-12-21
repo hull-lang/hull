@@ -107,6 +107,9 @@ jobs:
     name: Publish @hull-lang/sdk & @hull-lang/vite to npm
     needs: release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -164,8 +167,8 @@ jobs:
           (cd js/hull-sdk && bun pm pack --destination ../../dist-npm --quiet)
           (cd js/hull-vite && bun pm pack --destination ../../dist-npm --quiet)
 
-          SDK_TGZ="dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
-          VITE_TGZ="dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
+          SDK_TGZ="${PWD}/dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
+          VITE_TGZ="${PWD}/dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
           test -f "${SDK_TGZ}"
           test -f "${VITE_TGZ}"
 
@@ -194,8 +197,8 @@ jobs:
         run: |
           set -euo pipefail
           EXPECTED_VERSION="${RELEASE_TAG#v}"
-          SDK_TGZ="dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
-          VITE_TGZ="dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
+          SDK_TGZ="${PWD}/dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
+          VITE_TGZ="${PWD}/dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
 
           if npm view "@hull-lang/sdk@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
             echo "@hull-lang/sdk@${EXPECTED_VERSION} is already published; skipping."
