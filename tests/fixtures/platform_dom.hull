@@ -1,0 +1,36 @@
+// Pure declarative platform capability specs — compile to 0 runtime bytes.
+// Proves exhaustive fallback coverage, linear resource release,
+// scoped microtask lifetimes, and HTTP header preconditions.
+
+spec WebMediaGpu {
+  capability webgl2_fallback
+    when chrome >= 56 or safari >= 15 or firefox >= 51
+
+  capability webgpu_external_video
+    when chrome >= 94
+      or safari >= 26
+      or (firefox >= 141 and not gpu_blocklisted)
+
+  hitch GpuDevice(Frame, ExtTex) {
+    op import_external_texture(frame: borrow Frame) -> ExtTex
+      requires capability(webgpu_external_video)
+      ensures lifetime(result) <= current_microtask
+
+    op release_frame(frame: consume Frame) -> unit
+      ensures released(frame)
+
+    op upload_fallback_texture(frame: borrow Frame) -> ExtTex
+      requires capability(webgl2_fallback)
+  }
+}
+
+spec WebSharedMemory {
+  hitch SharedBuffer(Sab) {
+    op alloc_shared(bytes: Bytes) -> Sab
+      requires response_header("Cross-Origin-Opener-Policy", "same-origin")
+        and response_header("Cross-Origin-Embedder-Policy", "require-corp")
+
+    op release_shared(buf: consume Sab) -> unit
+      ensures released(buf)
+  }
+}

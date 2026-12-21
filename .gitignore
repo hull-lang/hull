@@ -1,0 +1,28 @@
+# OS & editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# Build artifacts
+/target/
+/zig-out/
+/.zig-cache/
+/dist/
+**/dist/
+/build/
+*.wasm
+
+# Content-addressed cache & daemon sockets
+/.hull/
+.hull/
+.hull-qa/
+.hull-worker-dist/
+compiler/out/
+*.sock
+
+# JS / benchmark harness artifacts
+node_modules/
+bun.lockb
+.turbo/
+bench-results/

@@ -1,0 +1,93 @@
+// Minimal golden program: fixed memory, pure actions, accessible view,
+// and inline proof + microbenchmark.
+
+budget {
+  cold_bytes: 4KB
+  max_dirty_ops: 2
+  max_dom_nodes: 8
+  hull_bytes: 64B
+}
+
+theme Base {
+  accent: #6ee7b7
+  bg: #0b0d11
+  gap_md: 12px
+  pad_md: 16px
+  surface: #141821
+}
+
+hull Counter {
+  step: i32
+  value: i32
+}
+
+action increment(counter: mut Counter)
+  requires counter.value < 2_000_000_000
+  ensures counter.value == old(counter.value) + counter.step
+  effects pure
+{
+  if counter.step == 0 {
+    counter.step = 1
+  }
+  counter.value += counter.step
+}
+
+action reset(counter: mut Counter)
+  ensures counter.value == 0
+  effects pure
+{
+  counter.value = 0
+}
+
+view CounterApp(counter: Counter) uses Base {
+  @dom Stack(
+    dir: Row,
+    gap: Base.gap_md,
+    label: "Counter",
+    pad: Base.pad_md,
+    role: Region,
+  ) {
+    Text(
+      label: "Current count",
+      role: Status,
+      value: counter.value,
+    )
+
+    Button(
+      action: increment,
+      label: "Increment",
+    )
+
+    Button(
+      action: reset,
+      label: "Reset",
+    )
+  }
+}
+
+test "increment and reset" {
+  let counter = Counter {
+    step: 2,
+    value: 0,
+  }
+
+  dispatch increment(counter)
+  dispatch increment(counter)
+
+  assert counter.value == 4
+
+  dispatch reset(counter)
+
+  assert counter.value == 0
+}
+
+bench "increment stays under 100ns with zero allocs"
+  budget max_alloc_bytes: 0, max_ns: 100
+{
+  let counter = Counter {
+    step: 1,
+    value: 0,
+  }
+
+  dispatch increment(counter)
+}

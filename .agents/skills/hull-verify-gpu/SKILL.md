@@ -1,0 +1,135 @@
+---
+name: hull-verify-gpu
+description: Fail-closed 3-tier verification, visual QA, Retina 120 Hz benchmarking, GPU resource leak detection, and anti-pattern triage for Hull (https://hull-lang.org), WebGPU, and Wasm simulation apps. Use before shipping or when debugging visual glitches, shader errors, slow frames, or GPU leaks.
+---
+
+# Hull WebGPU & Simulation Verification
+
+Fail-closed 3-tier verification protocol for **[Hull](https://hull-lang.org)** WebGPU and Wasm simulation apps — works for pure WGSL/WebGPU apps (`@hull-lang/sdk` + `@hull-lang/vite`) and full `.hull` SoA engines alike. Run tiers strictly in order (`Tier 0 -> Tier 1 -> Tier 2`): never spend browser cycles on code that fails `<5 ms` static checks, and never ship visual changes without inspecting the rendered contact sheet.
+
+Install portable skills into any agent environment:
+
+```sh
+npx skills add hull-lang/skills
+```
+
+---
+
+## Tier 0 — `<5 ms` Static Verification (Fail-Fast)
+
+Run before launching any browser or build deploy:
+
+```sh
+# 1. Hull syntax, memory budgets, dimensional units, prover & layout checks (when using .hull)
+hull fmt --check src/*.hull
+hull check --budget src/<entry>.hull
+
+# 2. Offline <5 ms WGSL validator + static fragment-cost analyzer
+hull check --wgsl --json src/shaders
+
+# 3. Generated module declarations + strict TypeScript (with @webgpu/types)
+hull-vite types && tsc --noEmit
+```
+
+### What `hull check --wgsl --json` Enforces
+
+- **Hard errors (`ok: false`, exit 1):**
+  - `E_WGSL_RESERVED_WORD` — WGSL §15.3 reserved identifiers (e.g., `filter`, `meta`, `mod`, `pass`, `range`, `ref`, `self`, `type`, `use`).
+  - `E_WGSL_DUPLICATE_BINDING` — WGSL §13.3 per-entry-point `@group(g) @binding(b)` conflicts.
+  - `E_WGSL_STORAGE_BUFFER_LIMIT` (`<= 8` per stage), `E_WGSL_STORAGE_TEXTURE_LIMIT` (`<= 4`), `E_WGSL_UNIFORM_BUFFER_LIMIT` (`<= 12`).
+  - `E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS` — Core WebGPU allows `read_write` ONLY on `r32uint`, `r32sint`, `r32float`.
+  - `E_WGSL_DERIVATIVE_UNIFORMITY` — `dpdx*`, `dpdy*`, `fwidth*`, `textureSample`, `textureSampleCompare`, `textureSampleBias` inside non-uniform control flow.
+  - `E_WGSL_UNIFORM_ARRAY_STRIDE`, `E_WGSL_UNIFORM_RUNTIME_ARRAY`, `E_WGSL_UNIFORM_STRUCT_ALIGN`, `E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION`, `E_WGSL_INVALID_ALIGN_ATTR`, `E_WGSL_MISSING_WORKGROUP_SIZE`, `E_WGSL_UNBALANCED_DELIMITER`.
+- **Static fragment-cost warnings (inspect `frag_costs` in JSON & fix hot shaders):**
+  - `W_WGSL_FRAG_TAP_BUDGET` — `> 16` unconditional texture taps or `> 28` total static taps per `@fragment`.
+  - `W_WGSL_FRAG_LOOP_MAT_MUL` — `mat3`/`mat4` multiplication inside a `@fragment` loop (hoist linear step outside loop).
+  - `W_WGSL_FRAG_LOOP_SAMPLE` — implicit-derivative sample inside a `@fragment` loop (blocks early-out; switch to `textureSampleLevel`/`textureSampleGrad`) or `> 4` unconditional loop taps.
+
+---
+
+## Tier 1 — Pixel, Artifact & Visual Oracles (`hull vqa`)
+
+Capture deterministic rendered PNG frames and verify them with `hull vqa`:
+
+```sh
+hull vqa --json \
+  --expect-motion \
+  --min-ssim=0.85 \
+  --max-frozen-ssim=0.999 \
+  --max-flicker=1.0 \
+  --max-aliasing=2.0 \
+  --max-seam-step=6.0 \
+  --max-tiling=0.85 \
+  --min-region-variance=0,100,320,80:4.0 \
+  --soa=soa-rects.json \
+  --contact-sheet=out/contact-sheet.png \
+  --heatmap=out/diff-heatmap.png \
+  out/frame0.png out/frame1.png out/frame2.png
+```
+
+### Oracles Checked by `hull vqa`
+
+1. **Framebuffer health:** NaN/Inf, all-black, or flat-color stalls.
+2. **Wang SSIM (`--min-ssim`, `--expect-motion`, `--max-frozen-ssim`):** Catches frozen renders (`ssim > max-frozen-ssim` when motion is expected) and severe corruption.
+3. **Temporal flicker (`--max-flicker`):** Detects tile-level luminance oscillation and sudden pops across consecutive frames.
+4. **Spatial aliasing (`--max-aliasing`):** Detects high-frequency checkerboard/stair-step shimmer (`Laplacian-4` + alternating sign runs).
+5. **Region variance (`--min-region-variance=x,y,w,h:min_var`):** Verifies key screen regions (sky, water, hero mesh, HUD) contain expected detail.
+6. **Seam step (`--max-seam-step`):** Detects hard cascade/tile boundary discontinuities.
+7. **Tiling periodicity (`--max-tiling`):** Detects repeating texture/wave autocorrelation artifacts (`lag 16..256`).
+8. **SoA-to-pixel projection (`--soa=rects.json`):** Confirms entities in Wasm SoA tables rendered non-background pixels inside their projected screen rects.
+9. **Compact contact sheet (`--contact-sheet`, `--sheet-max-width`) & diff heatmap (`--heatmap`):** Packs multi-view frames + dirty crops into one inspectable PNG.
+
+### Mandatory Visual Inspection Gate
+
+**Numeric PASS alone is never sufficient.** Before shipping any rendering change:
+- Inspect the generated contact sheet PNG (and diff heatmap when applicable) directly as an image.
+- Confirm geometry continuity, lighting/exposure, horizon seam, silhouettes, HUD legibility, and zero banding, shimmer, or detached geometry.
+
+---
+
+## Tier 2 — Retina 120 Hz Performance & Resource Leak Soak (`hull-vite perf`)
+
+Run against the built app (`dist/public`) or a live URL:
+
+```sh
+hull-vite perf dist/public
+# Custom scenario setup or longer soak:
+hull-vite perf dist/public --warmup-sec 2 --soak-sec 6 --budget-ms 8.33 \
+  --setup-js "window.__app?.setStressMode(true)" --json
+```
+
+### Default Fail-Closed Gate Contract (Exit 1 on Any Breach)
+
+Runs headless Chrome with `--disable-gpu-vsync --disable-frame-rate-limit --run-all-compositor-stages-before-draw` and 2-frame swapchain backpressure at **`1728×1117` @ `DPR=2` (`3456×2234` physical pixels)**:
+
+| Metric | Fail-Closed Gate | Catches |
+| :--- | :--- | :--- |
+| `timing.p95Ms` | `<= 8.33 ms` (120 Hz) | Fragment overdraw, excessive taps, heavy MSAA resolve |
+| `timing.driftRatio` (`lateP50 / earlyP50`) | `<= 1.15×` (with `>= 0.5 ms` delta floor) | Progressive memory/queue/GC FPS leaks over soak |
+| `gpu.liveTexturesDelta` | `=== 0` | Per-frame or resize texture leaks |
+| `gpu.liveBuffersDelta` | `=== 0` | Per-frame staging/uniform buffer leaks |
+| `gpu.bindGroupsPerFrame` | `<= 2` | Per-frame `createBindGroup` churn |
+| `gpu.msaaStoreViolations` | `=== 0` | MSAA `resolveTarget` pass using `storeOp: "store"` |
+| `consoleErrors` / `pageErrors` / `webgpuErrors` | `=== 0` | Runtime JS exceptions, WebGPU validation errors |
+
+### Per-Pass GPU Breakdown (`gpuPassUs`)
+
+When `p95Ms > 8.33 ms`, instrument passes with `createGpuPassTimer(device, passLabels)` (or `graph.timer` from `createGpuGraph`) in `@hull-lang/sdk` and expose `timer.getPassUs()` on the app's perf hook. Optimize the single largest `µs` pass first — never guess.
+
+---
+
+## Anti-Pattern Triage Table
+
+| Symptom | Root Cause | Exact Fix |
+| :--- | :--- | :--- |
+| Simulation runs 2× fast on 120 Hz display | Stepping physics directly per `requestAnimationFrame` | Switch to `prog.createFixedLoop({ hz: 60, targetMs: 1000 / 120, ... })` (or `createFixedStepLoop` from `@hull-lang/sdk`) and gate GPU uploads on `stepsRan > 0` |
+| Flickering / corrupted compute output on Metal | Two dependent compute dispatches in one `GPUComputePassEncoder` (no intra-pass storage barrier) | Dispatch dependent passes via `dispatchChainedCompute(encoder, passes)` (`@hull-lang/sdk`) |
+| `msaaStoreViolations > 0` or high Retina fragment time | MSAA color attachment with `resolveTarget` uses `storeOp: "store"` (flushes 4× MSAA tile to DRAM) | Use `createMsaaTarget(ctx.device, { width, height, format: ctx.hdrFormat, samples: 4 })` (`@hull-lang/sdk`), which enforces `storeOp: "discard"` by construction |
+| `liveTexturesDelta > 0`, `liveBuffersDelta > 0`, or `driftRatio > 1.15` | Creating textures/buffers/bindGroups inside `render()` or forgetting `.destroy()` on resize/unmount | Manage context/targets via `createGpuContext` + `createGpuGraph`, mount via `createHullStage` (`@hull-lang/sdk/solid`) or `useHullStage` (`@hull-lang/sdk/react`), and cache bind groups (`bindGroupsPerFrame <= 2`) |
+| Multiple canvases exhaust WebGPU devices or stall | Spawning a separate `GPUDevice` per preview card | Host all live panels on one fixed canvas and single `GPUDevice` via `createViewportHost(ctx, panels, { signal })` (`@hull-lang/sdk`) |
+| `W_WGSL_FRAG_TAP_BUDGET` / `W_WGSL_FRAG_LOOP_MAT_MUL` / `W_WGSL_FRAG_LOOP_SAMPLE` | Heavy per-pixel taps, `mat4 * vec4` inside raymarch/PCF loop, or `textureSample` blocking early-out | Hoist linear matrix steps outside loops; switch loop/branch samples to `textureSampleLevel`/`textureSampleGrad`; keep unconditional taps `<= 16` |
+| `E_WGSL_DERIVATIVE_UNIFORMITY` on pipeline creation | `textureSample` / `fwidth` inside non-uniform `if`/`for` | Compute derivatives/LOD outside branch and call `textureSampleLevel` or `textureSampleGrad` inside branch |
+| `E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS` | `texture_storage_2d<rgba16float, read_write>` (invalid in WebGPU Core) | Ping-pong two `rgba16float` textures (`texture_2d` read + `texture_storage_2d<rgba16float, write>`), or use `r32*` |
+| `E_WGSL_RESERVED_WORD` only at shader compile | Variable named `filter`, `meta`, `mod`, `pass`, `range`, `ref`, `self`, `type`, or `use` | Rename identifier; run `hull check --wgsl` in Tier 0 before launching browser |
+| Solid 2 UI lags or drops 120 Hz frames | Calling reactive signal setters every rAF frame (60–120 Hz DOM churn) | Throttle HUD signal updates to 10 Hz (`>= 100 ms`) and keep Wasm/GPU reads in plain typed arrays (or `prog.simd`) |
+| Visible grid/stripe artifacts on procedural surface | Repeating tile period or un-blended cascade seam (`hull vqa` `--max-tiling` / `--max-seam-step` fail) | Non-commensurate multi-octave tile scales, smooth distance blend across cascade seams, re-verify with `hull vqa` + contact sheet |

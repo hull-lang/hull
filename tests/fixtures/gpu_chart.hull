@@ -1,0 +1,94 @@
+// Streaming WebGPU / WGSL telemetry chart backed by a 65,536-sample
+// power-of-2 SoA ring buffer, semantic light/dark theme, and composable `@dom` + `@gpu Canvas`.
+
+budget {
+  cold_bytes: 12KB
+  max_dirty_ops: 8
+  max_dom_nodes: 32
+  hull_bytes: 2MB
+}
+
+theme Ui {
+  accent: #0ea5e9
+  bg: #ffffff
+  border: #e4e4e7
+  fg: #09090b
+  gap_sm: 8px
+  muted_fg: #71717a
+  pad_md: 16px
+  primary: #2563eb
+  radius_md: 10px
+  ring: #2563eb
+  shadow_sm: shadow(0px, 4px, 12px, 0px, rgba(0, 0, 0, 0.14))
+  stroke_w: 2px
+  surface: #f4f4f5
+
+  dark {
+    accent: #38bdf8
+    bg: #09090b
+    border: #27272a
+    fg: #fafafa
+    muted_fg: #a1a1aa
+    primary: #3b82f6
+    ring: #38bdf8
+    surface: #141821
+  }
+}
+
+hull Samples[65536, ring] {
+  timestamps: [65536]u32
+  values: [65536]f32
+}
+
+action push_sample(
+  samples: mut Samples,
+  timestamp_ms: u32,
+  value: f32,
+) -> Handle(Samples)
+  effects pure @batch(1r)
+{
+  let row = insert(samples)
+  let slot = row.slot
+  samples.timestamps[slot] = timestamp_ms
+  samples.values[slot] = value
+
+  return row
+}
+
+view TelemetryChart(samples: Samples) uses Ui {
+  @dom Stack(
+    dir: Col,
+    gap: Ui.gap_sm,
+    label: "Telemetry chart",
+    pad: Ui.pad_md,
+    role: Main,
+  ) {
+    Stack(dir: Row, gap: Ui.gap_sm, label: "Chart header", role: Group) {
+      Heading(label: "Live telemetry waveform")
+      Text(label: "Series capacity", role: Status, value: "65,536 samples")
+    }
+
+    @gpu Canvas(
+      bg: Ui.surface,
+      border: Ui.border,
+      label: "Live telemetry waveform",
+      radius: Ui.radius_md,
+      role: Img,
+      shadow: Ui.shadow_sm,
+    ) {
+      Path(
+        data: samples.values,
+        fill_from: Ui.primary,
+        fill_to: Ui.surface,
+        hover: Ui.accent,
+        reduce: minmax(512),
+        stroke: Ui.primary,
+        width: Ui.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, gap: Ui.gap_sm, label: "Y-axis bounds", role: Group) {
+      Text(label: "Axis mode", role: Status, value: "MinMax 512 GPU buckets")
+    }
+  }
+}

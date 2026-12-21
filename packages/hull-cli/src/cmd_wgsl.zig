@@ -1,0 +1,222 @@
+//! Offline `5 ms` Static WGSL Checker CLI (`hull check --wgsl [--json] <file.wgsl|dir>...`).
+//! Invokes pure Layer 1 `slab_emit_gpu.wgsl_check.check` on individual `.wgsl` files
+//! or recursively across directories, emitting structured `E_WGSL_*` diagnostics.
+
+const std = @import("std");
+const Io = std.Io;
+const sys = @import("hull_sys");
+const trace = @import("hull_trace");
+const emit_gpu = @import("hull_emit_gpu");
+const cli = @import("main.zig");
+const json_out = @import("json_out.zig");
+
+const wgsl_check = emit_gpu.wgsl_check;
+
+pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
+    return switch (code) {
+        .unbalanced_delimiter => "E_WGSL_UNBALANCED_DELIMITER",
+        .invalid_entry_point => "E_WGSL_INVALID_ENTRY_POINT",
+        .duplicate_entry_point => "E_WGSL_DUPLICATE_ENTRY_POINT",
+        .missing_workgroup_size => "E_WGSL_MISSING_WORKGROUP_SIZE",
+        .duplicate_binding => "E_WGSL_DUPLICATE_BINDING",
+        .duplicate_struct => "E_WGSL_DUPLICATE_STRUCT",
+        .derivative_uniformity => "E_WGSL_DERIVATIVE_UNIFORMITY",
+        .uniform_array_stride => "E_WGSL_UNIFORM_ARRAY_STRIDE",
+        .uniform_runtime_array => "E_WGSL_UNIFORM_RUNTIME_ARRAY",
+        .storage_runtime_array_position => "E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION",
+        .uniform_struct_align => "E_WGSL_UNIFORM_STRUCT_ALIGN",
+        .invalid_align_attr => "E_WGSL_INVALID_ALIGN_ATTR",
+        .reserved_word => "E_WGSL_RESERVED_WORD",
+        .storage_buffer_limit => "E_WGSL_STORAGE_BUFFER_LIMIT",
+        .storage_texture_limit => "E_WGSL_STORAGE_TEXTURE_LIMIT",
+        .uniform_buffer_limit => "E_WGSL_UNIFORM_BUFFER_LIMIT",
+        .unsupported_storage_texture_access => "E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS",
+        .frag_tap_budget => "W_WGSL_FRAG_TAP_BUDGET",
+        .frag_loop_mat_mul => "W_WGSL_FRAG_LOOP_MAT_MUL",
+        .frag_loop_sample => "W_WGSL_FRAG_LOOP_SAMPLE",
+    };
+}
+
+fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out: *std.ArrayList([]u8)) !void {
+    const cwd = Io.Dir.cwd();
+    const st = cwd.statFile(io, input_path, .{}) catch {
+        // Defer error reporting to per-file read so structured error output matches.
+        try out.append(gpa, try gpa.dupe(u8, input_path));
+        return;
+    };
+    if (st.kind != .directory) {
+        try out.append(gpa, try gpa.dupe(u8, input_path));
+        return;
+    }
+
+    var dir = try cwd.openDir(io, input_path, .{ .iterate = true });
+    defer dir.close(io);
+    const DirEntry = struct { name: []u8, is_dir: bool };
+    var entries: std.ArrayList(DirEntry) = .empty;
+    defer {
+        for (entries.items) |e| gpa.free(e.name);
+        entries.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory or (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".wgsl"))) {
+            try entries.append(gpa, .{ .name = try gpa.dupe(u8, entry.name), .is_dir = entry.kind == .directory });
+        }
+    }
+    std.mem.sort(DirEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: DirEntry, b: DirEntry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+
+    for (entries.items) |e| {
+        const joined = try std.fs.path.join(gpa, &.{ input_path, e.name });
+        defer gpa.free(joined);
+        if (e.is_dir) {
+            try collectWgslPaths(io, gpa, joined, out);
+        } else {
+            try out.append(gpa, try gpa.dupe(u8, joined));
+        }
+    }
+}
+
+pub fn runWgslCheck(
+    io: Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    tracer: ?*trace.Tracer,
+) !u8 {
+    const json_mode = json_out.hasFlag(args, "--json");
+    var inputs: std.ArrayList([]const u8) = .empty;
+    defer inputs.deinit(gpa);
+
+    for (args) |a| {
+        if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json") or std.mem.eql(u8, a, "--wgsl")) continue;
+        if (std.mem.startsWith(u8, a, "--wgsl=")) {
+            const val = a["--wgsl=".len..];
+            if (val.len == 0) {
+                try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--wgsl=` requires a `.wgsl` file or directory path", "Run: `hull check --wgsl shader.wgsl` or `hull check --wgsl shaders/`.");
+                return 1;
+            }
+            try inputs.append(gpa, val);
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull check --wgsl`", "Use `--wgsl`, `--json`, or `--debug`.");
+            return 1;
+        } else {
+            try inputs.append(gpa, a);
+        }
+    }
+    if (inputs.items.len == 0) {
+        try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`hull check --wgsl` requires a `.wgsl` file or directory", "Run: `hull check --wgsl shader.wgsl` or `hull check --wgsl shaders/`.");
+        return 1;
+    }
+
+    var files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (files.items) |f| gpa.free(f);
+        files.deinit(gpa);
+    }
+    for (inputs.items) |inp| try collectWgslPaths(io, gpa, inp, &files);
+    if (files.items.len == 0) {
+        try json_out.writeCliError(stdout, json_mode, "E_WGSL_NO_FILES", inputs.items[0], 1, 1, "no `.wgsl` files found in target directory", "Pass a `.wgsl` file or a directory containing `.wgsl` shaders.");
+        return 1;
+    }
+
+    var any_err = false;
+    const multi_json = json_mode and files.items.len > 1;
+    if (multi_json) try stdout.writeAll("[\n");
+
+    for (files.items, 0..) |path, fi| {
+        const t0 = sys.nowMonotonic(io);
+        const src = sys.readFileAlloc(io, gpa, path) catch |err| {
+            any_err = true;
+            if (json_mode) {
+                if (fi > 0) try stdout.writeAll(",\n");
+                if (multi_json) try stdout.writeAll("  ");
+                try json_out.writeJsonKv(stdout, "{\"ok\":false,\"file\":", path);
+                try json_out.writeJsonKv(stdout, ",\"diagnostics\":[{\"code\":\"E_IO\",\"severity\":\"error\",\"line\":1,\"col\":1,\"message\":", @errorName(err));
+                try stdout.writeAll("}]}");
+                if (!multi_json) try stdout.writeByte('\n');
+            } else {
+                try stdout.print("error[E_IO] {s}:1:1: {s}\n", .{ path, @errorName(err) });
+            }
+            continue;
+        };
+        defer gpa.free(src);
+
+        const tok = if (tracer) |tr| tr.begin("wgsl_check", "gpu") else undefined;
+        var rep = try wgsl_check.check(gpa, src);
+        defer rep.deinit(gpa);
+        if (tracer) |tr| try tr.end(gpa, tok);
+
+        const elapsed_us = sys.elapsedUs(io, t0);
+        const ok = rep.isOk();
+        if (!ok) any_err = true;
+
+        if (json_mode) {
+            if (fi > 0) try stdout.writeAll(",\n");
+            if (multi_json) try stdout.writeAll("  ");
+            try stdout.print("{{\"ok\":{s},\"file\":", .{if (ok) "true" else "false"});
+            try json_out.writeJsonStr(stdout, path);
+            try stdout.print(",\"entry_points\":{d},\"bindings\":{d},\"structs\":{d},\"elapsed_us\":{d},\"entry_point_list\":[", .{
+                rep.entry_points, rep.bindings, rep.structs, elapsed_us,
+            });
+            for (rep.entry_point_list.items, 0..) |ep, ei| {
+                if (ei > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"name\":", ep.name);
+                try json_out.writeJsonKv(stdout, ",\"stage\":", ep.stage);
+                try stdout.writeByte('}');
+            }
+            try stdout.writeAll("],\"binding_list\":[");
+            for (rep.binding_list.items, 0..) |bd, bi| {
+                if (bi > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"name\":", bd.name);
+                try stdout.print(",\"group\":{d},\"binding\":{d}", .{ bd.group, bd.binding });
+                try json_out.writeJsonKv(stdout, ",\"kind\":", bd.kind);
+                try stdout.writeByte('}');
+            }
+            try stdout.writeAll("],\"struct_list\":[");
+            for (rep.struct_list.items, 0..) |st, si| {
+                if (si > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"name\":", st.name);
+                try stdout.print(",\"size\":{d},\"align\":{d}}}", .{ st.size, st.align_bytes });
+            }
+            try stdout.writeAll("],\"frag_costs\":[");
+            for (rep.frag_costs.items, 0..) |fc, fci| {
+                if (fci > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"name\":", fc.name);
+                try stdout.print(",\"unconditional_taps\":{d},\"total_taps\":{d},\"loop_samples\":{d}}}", .{
+                    fc.unconditional_taps, fc.total_taps, fc.loop_samples,
+                });
+            }
+            try stdout.writeAll("],\"diagnostics\":[");
+            for (rep.diagnostics.items, 0..) |d, di| {
+                if (di > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"code\":", wgslCodeName(d.code));
+                try stdout.print(",\"severity\":\"{s}\",\"line\":{d},\"col\":{d},\"message\":", .{
+                    if (d.severity == .err) "error" else "warning", d.line, d.col,
+                });
+                try json_out.writeJsonStr(stdout, d.message);
+                try stdout.writeByte('}');
+            }
+            try stdout.writeAll("]}");
+            if (!multi_json) try stdout.writeByte('\n');
+        } else if (ok) {
+            try stdout.print("ok {s}: wgsl valid (entry_points={d}, bindings={d}, structs={d}, {d} us)\n", .{
+                path, rep.entry_points, rep.bindings, rep.structs, elapsed_us,
+            });
+            for (rep.diagnostics.items) |d| {
+                const sev = if (d.severity == .err) "error" else "warning";
+                try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, wgslCodeName(d.code), path, d.line, d.col, d.message });
+            }
+        } else {
+            for (rep.diagnostics.items) |d| {
+                const sev = if (d.severity == .err) "error" else "warning";
+                try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, wgslCodeName(d.code), path, d.line, d.col, d.message });
+            }
+        }
+    }
+    if (multi_json) try stdout.writeAll("\n]\n");
+    return if (any_err) 1 else 0;
+}

@@ -1,0 +1,304 @@
+// Semantic light/dark theme, exhaustive typed style recipes, and
+// top-layer Button, Dialog, and Popover controls.
+
+budget {
+  cold_bytes: 8KB
+  max_dirty_ops: 6
+  max_dom_nodes: 32
+  hull_bytes: 128B
+}
+
+theme Ui {
+  accent: #f4f4f5
+  accent_fg: #18181b
+  bg: #ffffff
+  border: #e4e4e7
+  danger: #dc2626
+  danger_fg: #fafafa
+  fg: #09090b
+  gap_md: 12px
+  gap_sm: 8px
+  leading_sm: 20px
+  muted: #f4f4f5
+  muted_fg: #71717a
+  pad_md: 16px
+  pad_sm: 8px
+  primary: #18181b
+  primary_fg: #fafafa
+  radius_lg: 10px
+  radius_md: 6px
+  ring: #18181b
+  shadow_sm: shadow(0px, 1px, 2px, 0px, rgba(0, 0, 0, 0.05))
+  text_sm: 14px
+
+  dark {
+    accent: #27272a
+    accent_fg: #fafafa
+    bg: #09090b
+    border: #27272a
+    danger: #7f1d1d
+    fg: #fafafa
+    muted: #27272a
+    muted_fg: #a1a1aa
+    primary: #fafafa
+    primary_fg: #18181b
+    ring: #d4d4d8
+  }
+}
+
+style ButtonStyle(size: ButtonSize, variant: ButtonVariant) uses Ui {
+  align: Center
+  cursor: Pointer
+  display: InlineFlex
+  font_weight: 500
+  gap: Ui.gap_sm
+  justify: Center
+  leading: Ui.leading_sm
+  radius: Ui.radius_md
+  select: None
+  text_size: Ui.text_sm
+  transition: [bg, border_color, color, opacity] 150ms EaseOut
+
+  disabled {
+    opacity: 0.5
+    pointer_events: None
+  }
+
+  focus_visible {
+    outline: None
+    ring: 2px Ui.ring
+    ring_offset: 2px Ui.bg
+  }
+
+  match size {
+    ButtonSize.Lg => {
+      h: 44px
+      pad_x: 32px
+    }
+    ButtonSize.Md => {
+      h: 40px
+      pad_x: 16px
+    }
+    ButtonSize.Sm => {
+      h: 36px
+      pad_x: 12px
+    }
+  }
+
+  match variant {
+    ButtonVariant.Danger => {
+      bg: Ui.danger
+      fg: Ui.danger_fg
+
+      hover {
+        opacity: 0.9
+      }
+    }
+    ButtonVariant.Ghost => {
+      bg: Transparent
+      fg: Ui.fg
+
+      hover {
+        bg: Ui.accent
+        fg: Ui.accent_fg
+      }
+    }
+    ButtonVariant.Outline => {
+      bg: Ui.bg
+      border: 1px Solid Ui.border
+      fg: Ui.fg
+
+      hover {
+        bg: Ui.accent
+        fg: Ui.accent_fg
+      }
+    }
+    ButtonVariant.Primary => {
+      bg: Ui.primary
+      fg: Ui.primary_fg
+      shadow: Ui.shadow_sm
+
+      hover {
+        opacity: 0.9
+      }
+    }
+  }
+}
+
+style OverlayStyle uses Ui {
+  bg: Ui.bg
+  border: 1px Solid Ui.border
+  fg: Ui.fg
+  gap: Ui.gap_md
+  leading: Ui.leading_sm
+  pad: Ui.pad_md
+  radius: Ui.radius_lg
+  shadow: Ui.shadow_sm
+  text_size: Ui.text_sm
+}
+
+enum ButtonSize {
+  Lg
+  Md
+  Sm
+}
+
+enum ButtonVariant {
+  Danger
+  Ghost
+  Outline
+  Primary
+}
+
+hull ControlsState {
+  confirmed_count: u32
+  dialog_open: bool
+  popover_open: bool
+  submit_disabled: bool
+}
+
+action close_dialog(state: mut ControlsState)
+  ensures not state.dialog_open
+  effects pure
+{
+  state.dialog_open = false
+}
+
+action close_popover(state: mut ControlsState)
+  ensures not state.popover_open
+  effects pure
+{
+  state.popover_open = false
+}
+
+action confirm_delete(state: mut ControlsState)
+  requires state.confirmed_count < 4_000_000_000
+  ensures state.confirmed_count == old(state.confirmed_count) + 1
+    and not state.dialog_open
+  effects pure
+{
+  state.confirmed_count += 1
+  state.dialog_open = false
+}
+
+action open_dialog(state: mut ControlsState)
+  ensures state.dialog_open
+  effects pure
+{
+  state.dialog_open = true
+}
+
+action toggle_popover(state: mut ControlsState)
+  ensures state.popover_open != old(state.popover_open)
+  effects pure
+{
+  state.popover_open = not state.popover_open
+}
+
+view ControlsShowcase(state: ControlsState) uses Ui {
+  @dom Stack(
+    dir: Col,
+    gap: Ui.gap_md,
+    label: "Controls showcase",
+    pad: Ui.pad_md,
+    role: Main,
+  ) {
+    Stack(
+      dir: Row,
+      gap: Ui.gap_sm,
+      label: "Primary actions",
+      role: Toolbar,
+    ) {
+      Button(
+        action: open_dialog,
+        label: "Delete item",
+        style: ButtonStyle(ButtonSize.Md, ButtonVariant.Danger),
+      )
+
+      Button(
+        action: toggle_popover,
+        label: "More options",
+        pressed: state.popover_open,
+        style: ButtonStyle(ButtonSize.Md, ButtonVariant.Outline),
+      )
+
+      Button(
+        action: confirm_delete,
+        disabled: state.submit_disabled,
+        label: "Confirm",
+        style: ButtonStyle(ButtonSize.Sm, ButtonVariant.Primary),
+      )
+    }
+
+    Dialog(
+      label: "Confirm deletion",
+      on_close: close_dialog,
+      open: state.dialog_open,
+      role: Dialog,
+      style: OverlayStyle,
+    ) {
+      Text(
+        label: "Confirmation message",
+        role: Status,
+        value: "This action removes the selected item.",
+      )
+
+      Stack(
+        dir: Row,
+        gap: Ui.gap_sm,
+        label: "Dialog actions",
+        role: Group,
+      ) {
+        Button(
+          action: close_dialog,
+          label: "Cancel",
+          style: ButtonStyle(ButtonSize.Sm, ButtonVariant.Ghost),
+        )
+
+        Button(
+          action: confirm_delete,
+          label: "Delete",
+          style: ButtonStyle(ButtonSize.Sm, ButtonVariant.Danger),
+        )
+      }
+    }
+
+    Popover(
+      label: "Quick actions",
+      on_close: close_popover,
+      open: state.popover_open,
+      role: Region,
+      style: OverlayStyle,
+    ) {
+      Text(
+        label: "Confirmed count",
+        role: Status,
+        value: state.confirmed_count,
+      )
+
+      Button(
+        action: close_popover,
+        label: "Dismiss",
+        style: ButtonStyle(ButtonSize.Lg, ButtonVariant.Outline),
+      )
+    }
+  }
+}
+
+test "dialog confirmation updates count and closes overlay" {
+  let state = ControlsState {
+    confirmed_count: 0,
+    dialog_open: false,
+    popover_open: false,
+    submit_disabled: false,
+  }
+
+  dispatch open_dialog(state)
+
+  assert state.dialog_open
+
+  dispatch confirm_delete(state)
+
+  assert not state.dialog_open
+  assert state.confirmed_count == 1
+}

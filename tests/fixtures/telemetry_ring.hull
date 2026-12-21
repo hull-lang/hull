@@ -1,0 +1,149 @@
+// Bounded telemetry slabs: power-of-2 ring buffer, ring byte arena,
+// intrusive LRU thumbnail cache, frame-batched writes, and eviction proofs.
+
+budget {
+  cold_bytes: 8KB
+  max_dirty_ops: 8
+  max_dom_nodes: 48
+  hull_bytes: 5MB
+}
+
+theme Base {
+  bg: #0b0d11
+  gap_md: 12px
+  gap_sm: 8px
+  pad_md: 16px
+  surface: #141821
+}
+
+enum AlertSeverity {
+  Crit
+  Info
+  Warn
+}
+
+hull Alerts[1024, ring] {
+  code: [1024]u16
+  message_len: [1024]u16
+  message_off: [1024]u32
+  messages: Arena(65536, ring)
+  severity: [1024]AlertSeverity
+  timestamp_ms: [1024]Ms
+
+  index critical where severity == AlertSeverity.Crit
+
+  derived critical_count: u16 = count(critical)
+}
+
+hull ThumbCache[256, lru] {
+  bytes_len: [256]u32
+  bytes_off: [256]u32
+  pixels: Arena(4MB, ring)
+}
+
+action cache_thumb(
+  cache: mut ThumbCache,
+  bytes_len: u32,
+) -> Handle(ThumbCache)
+  requires bytes_len > 0
+  effects pure
+{
+  let row = insert(cache)
+  cache.bytes_len[row.slot] = bytes_len
+
+  return row
+}
+
+action push_alert(
+  alerts: mut Alerts,
+  code: u16,
+  severity: AlertSeverity,
+  timestamp_ms: Ms,
+) -> Handle(Alerts)
+  effects pure @batch(1r)
+{
+  let row = insert(alerts)
+  let slot = row.slot
+  alerts.code[slot] = code
+  alerts.severity[slot] = severity
+  alerts.timestamp_ms[slot] = timestamp_ms
+
+  return row
+}
+
+action touch_thumb(cache: mut ThumbCache, entry: Handle(ThumbCache))
+  requires alive(cache, entry)
+  effects pure
+{
+  touch(cache, entry)
+}
+
+view TelemetryFeed(alerts: Alerts) uses Base {
+  @dom Stack(
+    dir: Col,
+    gap: Base.gap_md,
+    label: "Telemetry alerts",
+    pad: Base.pad_md,
+    role: Main,
+  ) {
+    Text(
+      label: "Critical alerts",
+      role: Status,
+      value: alerts.critical_count,
+    )
+
+    each row in alerts @window(
+      overscan: 4,
+      row_height: 32px,
+      slots: 16,
+    ) {
+      let slot = row.slot
+
+      Stack(
+        dir: Row,
+        gap: Base.gap_sm,
+        role: ListItem,
+      ) {
+        Text(
+          label: "Alert code",
+          role: Status,
+          value: alerts.code[slot],
+        )
+
+        Text(
+          label: "Timestamp",
+          role: Status,
+          value: alerts.timestamp_ms[slot],
+        )
+      }
+    }
+  }
+}
+
+test "ring eviction invalidates stale alert handle" {
+  let alerts = Alerts {}
+  let first = insert(alerts)
+
+  assert alive(alerts, first)
+
+  each _ in 0..1024 {
+    let _ = insert(alerts)
+  }
+
+  assert not alive(alerts, first)
+}
+
+test "lru cache keeps recently touched entry alive across eviction" {
+  let cache = ThumbCache {}
+  let pinned = insert(cache)
+  let coldest = insert(cache)
+
+  dispatch touch_thumb(cache, pinned)
+
+  each _ in 0..255 {
+    let _ = insert(cache)
+  }
+
+  assert alive(cache, pinned)
+  assert not alive(cache, coldest)
+}

@@ -1,0 +1,303 @@
+//! CLI subcommands: `test` (inline simulator + optimistic rebasing fuzzer)
+//! and `dev` (zero-dep HTTP/1.1 + WebSocket HMR dev server).
+
+const std = @import("std");
+const Io = std.Io;
+const sys = @import("hull_sys");
+const trace = @import("hull_trace");
+const syntax = @import("hull_syntax");
+const sim_mod = @import("hull_sim");
+const slab_dev = @import("hull_dev");
+const headless = @import("hull_headless");
+const cli = @import("main.zig");
+const module_loader = @import("module_loader.zig");
+const json_out = @import("json_out.zig");
+
+fn loadDevSource(io: Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    const linked = try module_loader.loadLinkedSource(io, gpa, path, null);
+    return linked.source;
+}
+
+fn hasOptimisticAction(unit: *const syntax.ParsedUnit) bool {
+    const kinds = unit.parse.decls.items(.kind);
+    const optimistic = unit.parse.decls.items(.is_optimistic);
+    for (kinds, optimistic) |k, is_opt| {
+        if (k == .action and is_opt) return true;
+    }
+    return false;
+}
+
+pub fn runTest(
+    io: Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    tracer: ?*trace.Tracer,
+) !u8 {
+    const json_mode = json_out.hasFlag(args, "--json");
+    var headless_mode = false;
+    var parallel_mode = false;
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(gpa);
+
+    for (args) |a| {
+        if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
+        if (std.mem.eql(u8, a, "--headless")) {
+            headless_mode = true;
+        } else if (std.mem.eql(u8, a, "--parallel")) {
+            parallel_mode = true;
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "unknown flag for `hull test`", "Use `--headless`, `--parallel`, `--json`, or `--debug`.");
+            return 1;
+        } else {
+            try files.append(gpa, a);
+        }
+    }
+    if (files.items.len == 0) {
+        try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`hull test` requires at least one `.hull` file", "Pass one or more `.hull` paths: `hull test --headless --parallel app.hull`.");
+        return 1;
+    }
+
+    if (headless_mode) {
+        const tok = if (tracer) |tr| tr.begin("headless_suite", "headless") else undefined;
+        var rep = try headless.parallel_runner.runSuite(gpa, io, files.items, .{
+            .parallel = parallel_mode,
+        });
+        defer rep.deinit(gpa);
+        if (tracer) |tr| try tr.end(gpa, tok);
+
+        if (json_mode) {
+            try headless.parallel_runner.writeSuiteJson(&rep, stdout);
+        } else {
+            try headless.parallel_runner.writeSuiteHuman(&rep, stdout);
+        }
+        return if (rep.failed > 0) 1 else 0;
+    }
+
+    var any_fail = false;
+    const multi_json = json_mode and files.items.len > 1;
+    if (multi_json) try stdout.writeAll("[\n");
+    for (files.items, 0..) |path, file_idx| {
+        const t0 = sys.nowMonotonic(io);
+        var load_err: module_loader.LoadErrorInfo = .{};
+        defer load_err.deinit(gpa);
+        var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+            const meta = json_out.resolveLoadError(err, &load_err);
+            if (json_mode) {
+                if (file_idx > 0) try stdout.writeAll(",\n");
+                if (multi_json) try stdout.writeAll("  ");
+                try json_out.writeJsonKv(stdout, "{\"ok\":false,\"file\":", path);
+                try json_out.writeJsonKv(stdout, ",\"passed\":0,\"failed\":1,\"code\":", meta.code);
+                try stdout.print(",\"line\":{d},\"col\":{d},\"error\":", .{ meta.line, meta.col });
+                try json_out.writeJsonStr(stdout, meta.message);
+                try json_out.writeJsonKv(stdout, ",\"tip\":", meta.tip);
+                try stdout.writeByte('}');
+                if (!multi_json) try stdout.writeByte('\n');
+            } else {
+                try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ meta.code, path, meta.line, meta.col, meta.message, meta.tip });
+            }
+            any_fail = true;
+            continue;
+        };
+        defer linked.deinit(gpa);
+        const src = linked.source;
+        var unit = try syntax.parseUnit(gpa, src);
+        defer unit.deinit(gpa);
+
+        const sim_tok = if (tracer) |tr| tr.begin("sim_test", "sim") else undefined;
+        const rep = try sim_mod.sim_soa.runInlineTests(gpa, src, &unit);
+        if (tracer) |tr| try tr.end(gpa, sim_tok);
+        if (rep.failed > 0) any_fail = true;
+
+        var opt_rep: ?sim_mod.net_sim.FuzzReport = null;
+        var opt_err: ?anyerror = null;
+        if (hasOptimisticAction(&unit)) {
+            const net_tok = if (tracer) |tr| tr.begin("net_sim_fuzz", "sim") else undefined;
+            if (sim_mod.net_sim.fuzzOptimisticRebasing(gpa, 0x5eedcafe, 500)) |frep| {
+                opt_rep = frep;
+            } else |err| {
+                opt_err = err;
+                any_fail = true;
+            }
+            if (tracer) |tr| try tr.end(gpa, net_tok);
+        }
+
+        const elapsed_us = sys.elapsedUs(io, t0);
+        if (json_mode) {
+            if (file_idx > 0) try stdout.writeAll(",\n");
+            if (multi_json) try stdout.writeAll("  ");
+            try stdout.print("{{\"ok\":{s},\"file\":", .{if (rep.failed == 0 and opt_err == null) "true" else "false"});
+            try json_out.writeJsonStr(stdout, path);
+            try stdout.print(
+                ",\"passed\":{d},\"failed\":{d},\"first_fail_line\":{d},\"elapsed_us\":{d}",
+                .{ rep.passed, rep.failed, rep.first_fail_line, elapsed_us },
+            );
+            if (opt_rep) |frep| {
+                try stdout.print(
+                    ",\"optimistic_rebasing\":{{\"ok\":true,\"iterations\":{d},\"ops\":{d},\"committed\":{d},\"rolled_back\":{d},\"timed_out\":{d}}}",
+                    .{ frep.iterations, frep.ops_issued, frep.committed, frep.rolled_back, frep.timed_out },
+                );
+            } else if (opt_err) |err| {
+                try json_out.writeJsonKv(stdout, ",\"optimistic_rebasing\":{\"ok\":false,\"error\":", @errorName(err));
+                try stdout.writeByte('}');
+            }
+            try stdout.writeByte('}');
+            if (!multi_json) try stdout.writeByte('\n');
+        } else {
+            try stdout.print(
+                "test {s}: {d} passed, {d} failed (fail_line={d}, lhs={d}, rhs={d}, {d} us)\n",
+                .{ path, rep.passed, rep.failed, rep.first_fail_line, rep.fail_lhs, rep.fail_rhs, elapsed_us },
+            );
+            if (opt_rep) |frep| {
+                try stdout.print(
+                    "  optimistic rebasing verified: {d} permutations ({d} ops, {d} committed, {d} rolled_back, {d} timed_out, 0 drift)\n",
+                    .{ frep.iterations, frep.ops_issued, frep.committed, frep.rolled_back, frep.timed_out },
+                );
+            } else if (opt_err) |err| {
+                try stdout.print("  error[E_OPTIMISTIC_FUZZ]: optimistic rebasing failed: {s}\n", .{@errorName(err)});
+            }
+        }
+    }
+    if (multi_json) try stdout.writeAll("\n]\n");
+    return if (any_fail) 1 else 0;
+}
+
+pub fn runDev(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype) !u8 {
+    var entry_path: ?[]const u8 = null;
+    var port: u16 = 4173;
+    var host: []const u8 = "127.0.0.1";
+
+    for (args) |a| {
+        if (cli.isGlobalFlag(a)) continue;
+        if (std.mem.startsWith(u8, a, "--port=")) {
+            const val = a["--port=".len..];
+            port = std.fmt.parseInt(u16, val, 10) catch {
+                try stdout.print("error[E_CLI_ARGS]: invalid --port=`{s}` (expected 0..65535)\n", .{val});
+                return 1;
+            };
+        } else if (std.mem.startsWith(u8, a, "--host=")) {
+            host = a["--host=".len..];
+        } else {
+            entry_path = a;
+        }
+    }
+
+    const path = entry_path orelse {
+        try stdout.writeAll("error[E_CLI_ARGS]: `hull dev` requires a `.hull` entry file\n");
+        return 1;
+    };
+
+    var load_err: module_loader.LoadErrorInfo = .{};
+    defer load_err.deinit(gpa);
+    var initial = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+        const detail = load_err.message orelse @errorName(err);
+        try stdout.print("error[E_MODULE_LOAD] {s}: {s}\n", .{ path, detail });
+        return 1;
+    };
+    initial.deinit(gpa);
+
+    try stdout.print(
+        "slab dev: serving {s} at http://{s}:{d}/ (HMR ws://{s}:{d}/__hull_hmr)\n",
+        .{ path, host, port, host, port },
+    );
+    try stdout.flush();
+
+    try slab_dev.serve(io, gpa, .{
+        .entry_path = path,
+        .port = port,
+        .host = host,
+        .load_source = &loadDevSource,
+    });
+    return 0;
+}
+
+pub fn runRender(
+    io: Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    tracer: ?*trace.Tracer,
+) !u8 {
+    var entry_path: ?[]const u8 = null;
+    var svg_out: ?[]const u8 = null;
+    var svg_stdout = false;
+    var a11y_json = false;
+    var is_dark = false;
+    var vp: headless.Viewport = .{ .w = 1280, .h = 800 };
+
+    for (args) |a| {
+        if (cli.isGlobalFlag(a)) continue;
+        if (std.mem.eql(u8, a, "--svg")) {
+            svg_stdout = true;
+        } else if (std.mem.startsWith(u8, a, "--svg=")) {
+            svg_out = a["--svg=".len..];
+        } else if (std.mem.eql(u8, a, "--a11y-json") or std.mem.eql(u8, a, "--json")) {
+            a11y_json = true;
+        } else if (std.mem.eql(u8, a, "--dark")) {
+            is_dark = true;
+        } else if (std.mem.startsWith(u8, a, "--width=")) {
+            vp.w = std.fmt.parseFloat(f32, a["--width=".len..]) catch vp.w;
+        } else if (std.mem.startsWith(u8, a, "--height=")) {
+            vp.h = std.fmt.parseFloat(f32, a["--height=".len..]) catch vp.h;
+        } else {
+            entry_path = a;
+        }
+    }
+
+    const path = entry_path orelse {
+        try stdout.writeAll("error[E_CLI_ARGS]: `hull render` requires a `.hull` file\n");
+        return 1;
+    };
+
+    const t0 = sys.nowMonotonic(io);
+    var load_err: module_loader.LoadErrorInfo = .{};
+    defer load_err.deinit(gpa);
+    var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+        const detail = load_err.message orelse @errorName(err);
+        try stdout.print("error[E_MODULE_LOAD] {s}: {s}\n", .{ path, detail });
+        return 1;
+    };
+    defer linked.deinit(gpa);
+
+    var unit = try syntax.parseUnit(gpa, linked.source);
+    defer unit.deinit(gpa);
+    if (unit.parse.diagnostics.items.len > 0) {
+        try stdout.print("error[E_PARSE] {s}: {d} syntax error(s)\n", .{ path, unit.parse.diagnostics.items.len });
+        return 1;
+    }
+
+    const rtok = if (tracer) |tr| tr.begin("headless_render", "headless") else undefined;
+    var res = try headless.renderHeadlessWithOptions(gpa, linked.source, &unit, .{
+        .viewport = vp,
+        .is_dark = is_dark,
+    });
+    defer res.deinit(gpa);
+    if (tracer) |tr| try tr.end(gpa, rtok);
+
+    if (svg_out) |out_path| {
+        const svg = try res.toSvgAlloc(gpa);
+        defer gpa.free(svg);
+        if (std.fs.path.dirname(out_path)) |dir| {
+            if (dir.len > 0) try sys.ensureDir(io, dir);
+        }
+        try sys.writeFile(io, out_path, svg);
+    } else if (svg_stdout or !a11y_json) {
+        const svg = try res.toSvgAlloc(gpa);
+        defer gpa.free(svg);
+        try stdout.writeAll(svg);
+    }
+
+    if (a11y_json) {
+        const json = try res.toA11yJsonAlloc(gpa);
+        defer gpa.free(json);
+        try stdout.writeAll(json);
+        try stdout.writeAll("\n");
+    } else if (svg_out) |out_path| {
+        const elapsed_us = sys.elapsedUs(io, t0);
+        try stdout.print(
+            "rendered {s} -> {s} ({d} nodes, {d} visible, {d} us)\n",
+            .{ path, out_path, res.dom.nodes.items.len, res.audit.visible_nodes, elapsed_us },
+        );
+    }
+    return 0;
+}

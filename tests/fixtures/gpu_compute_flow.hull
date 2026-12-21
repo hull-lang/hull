@@ -1,0 +1,486 @@
+// Live 65,536-Particle GPU-Resident Flow-Field Demo:
+// 1 MiB flat SoA `Particles[65536, ring]` slab + 512 KiB `FieldGrid[32768]` trail grid
+// evolved 100% in GPU storage buffers via `@gpu ComputePass` (`dispatchWorkgroups(1024)`)
+// and rendered in the same `GPUCommandEncoder` via `@gpu ShaderPass` on 1 `GPUDevice`.
+
+budget {
+  cold_bytes: 96KB
+  max_dirty_ops: 32
+  max_dom_nodes: 96
+  hull_bytes: 2MB
+}
+
+theme FlowTheme {
+  accent: #046c4e
+  accent_fg: #ffffff
+  bg: #f4f7fb
+  border: #c5d4e6
+  destructive: #991b1b
+  destructive_fg: #ffffff
+  fg: #0a1628
+  fg_muted: #384f69
+  gap_md: 12px
+  gap_sm: 8px
+  gap_xs: 4px
+  leading_md: 22px
+  leading_sm: 18px
+  pad_lg: 16px
+  pad_md: 12px
+  pad_sm: 8px
+  primary: #0b4f8c
+  primary_fg: #ffffff
+  radius_lg: 12px
+  radius_md: 8px
+  radius_sm: 6px
+  ring: #0b4f8c
+  secondary: #e2ebf5
+  secondary_fg: #0a1628
+  shadow_sm: shadow(0px, 4px, 14px, 0px, rgba(10, 22, 40, 0.14))
+  surface: #ffffff
+  surface_alt: #e9eff7
+  text_md: 15px
+  text_sm: 13px
+  text_xl: 20px
+  text_xs: 12px
+
+  dark {
+    accent: #34d399
+    accent_fg: #041610
+    bg: #040914
+    border: #1e3557
+    destructive: #f87171
+    destructive_fg: #1f0707
+    fg: #eef5fc
+    fg_muted: #9bb1ca
+    primary: #38bdf8
+    primary_fg: #04111f
+    ring: #38bdf8
+    secondary: #152845
+    secondary_fg: #eef5fc
+    surface: #0a1324
+    surface_alt: #101e36
+  }
+}
+
+hull Particles[65536, ring] {
+  vx: [65536]f32 @unit(Knots)
+  vy: [65536]f32 @unit(Knots)
+  x: [65536]f32 @unit(Meters)
+  y: [65536]f32 @unit(Meters)
+}
+
+hull FieldGrid[32768] {
+  density: [32768]f32 @unit(Ratio)
+  energy: [32768]f32 @unit(Ratio)
+  flow_x: [32768]f32 @unit(Knots)
+  flow_y: [32768]f32 @unit(Knots)
+}
+
+hull FlowHud[1] {
+  mode_id: u8
+  paused: bool
+  reset_seq: u32
+  particle_count: u32
+  workgroups: u32
+  turbulence: f32 @unit(Ratio)
+}
+
+machine FlowMode {
+  initial: Laminar
+
+  @never(Paused, TO_SQUALL -> Squall)
+
+  state Laminar {
+    on TO_VORTEX -> Vortex
+    on TO_SQUALL -> Squall
+    on PAUSE -> Paused
+  }
+
+  state Vortex {
+    on TO_LAMINAR -> Laminar
+    on TO_SQUALL -> Squall
+    on PAUSE -> Paused
+    on RESET -> Laminar
+  }
+
+  state Squall {
+    on TO_LAMINAR -> Laminar
+    on TO_VORTEX -> Vortex
+    on PAUSE -> Paused
+    on RESET -> Laminar
+  }
+
+  state Paused {
+    on RESUME -> Laminar
+    on RESET -> Laminar
+  }
+}
+
+action set_laminar(hud: mut FlowHud)
+  effects pure
+{
+  hud.mode_id = 0
+  hud.paused = false
+  hud.turbulence = 0.28
+}
+
+action set_vortex(hud: mut FlowHud)
+  effects pure
+{
+  hud.mode_id = 1
+  hud.paused = false
+  hud.turbulence = 0.72
+}
+
+action set_squall(hud: mut FlowHud)
+  effects pure
+{
+  hud.mode_id = 2
+  hud.paused = false
+  hud.turbulence = 1.0
+}
+
+action reset_particles(hud: mut FlowHud)
+  effects pure
+{
+  hud.reset_seq += 1
+  hud.mode_id = 0
+  hud.paused = false
+  hud.particle_count = 65536
+  hud.workgroups = 1024
+  hud.turbulence = 0.28
+}
+
+action toggle_pause(hud: mut FlowHud)
+  ensures hud.paused != old(hud.paused)
+  effects pure
+{
+  hud.paused = not hud.paused
+}
+
+style FlowShell uses FlowTheme {
+  bg: FlowTheme.bg
+  dir: Col
+  display: Flex
+  fg: FlowTheme.fg
+  gap: FlowTheme.gap_md
+  max_w: 1280px
+  pad: FlowTheme.pad_md
+}
+
+style TopBanner uses FlowTheme {
+  align: Center
+  bg: FlowTheme.surface
+  border: 1px Solid FlowTheme.border
+  dir: Row
+  display: Flex
+  gap: FlowTheme.gap_sm
+  justify: Between
+  pad: FlowTheme.pad_md
+  radius: FlowTheme.radius_md
+  shadow: FlowTheme.shadow_sm
+  wrap: Wrap
+}
+
+style TitleCol uses FlowTheme {
+  dir: Col
+  display: Flex
+  gap: FlowTheme.gap_xs
+}
+
+style MainHeading uses FlowTheme {
+  fg: FlowTheme.fg
+  font_weight: 700
+  leading: FlowTheme.leading_md
+  text_size: FlowTheme.text_xl
+}
+
+style SubHeading uses FlowTheme {
+  fg: FlowTheme.fg
+  font_weight: 600
+  leading: FlowTheme.leading_sm
+  text_size: FlowTheme.text_md
+}
+
+style MutedCopy uses FlowTheme {
+  fg: FlowTheme.fg_muted
+  leading: FlowTheme.leading_sm
+  text_size: FlowTheme.text_sm
+}
+
+style ControlRow uses FlowTheme {
+  align: Center
+  dir: Row
+  display: Flex
+  gap: FlowTheme.gap_sm
+  wrap: Wrap
+}
+
+style FlowViewport uses FlowTheme {
+  bg: FlowTheme.bg
+  border: 1px Solid FlowTheme.border
+  display: Block
+  h: 460px
+  radius: FlowTheme.radius_md
+  shadow: FlowTheme.shadow_sm
+}
+
+style DeckRow uses FlowTheme {
+  align: Stretch
+  dir: Row
+  display: Flex
+  gap: FlowTheme.gap_md
+  wrap: Wrap
+}
+
+style DeckCard uses FlowTheme {
+  bg: FlowTheme.surface
+  border: 1px Solid FlowTheme.border
+  dir: Col
+  display: Flex
+  gap: FlowTheme.gap_sm
+  grow: 1
+  min_w: 280px
+  pad: FlowTheme.pad_md
+  radius: FlowTheme.radius_md
+  shadow: FlowTheme.shadow_sm
+}
+
+style MetricGrid uses FlowTheme {
+  dir: Row
+  display: Flex
+  gap: FlowTheme.gap_sm
+  wrap: Wrap
+}
+
+style MetricTile uses FlowTheme {
+  bg: FlowTheme.surface_alt
+  border: 1px Solid FlowTheme.border
+  dir: Col
+  display: Flex
+  gap: FlowTheme.gap_xs
+  grow: 1
+  min_w: 118px
+  pad: FlowTheme.pad_sm
+  radius: FlowTheme.radius_sm
+}
+
+style MetricLabel uses FlowTheme {
+  fg: FlowTheme.fg_muted
+  text_size: FlowTheme.text_xs
+}
+
+style MetricValue uses FlowTheme {
+  fg: FlowTheme.fg
+  font_weight: 700
+  text_size: FlowTheme.text_md
+}
+
+style ModePill uses FlowTheme {
+  align: Center
+  bg: FlowTheme.accent
+  display: InlineFlex
+  fg: FlowTheme.accent_fg
+  font_weight: 700
+  h: 34px
+  pad_x: 12px
+  radius: FlowTheme.radius_sm
+  text_size: FlowTheme.text_xs
+}
+
+style PrimaryBtn uses FlowTheme {
+  align: Center
+  bg: FlowTheme.primary
+  border: 1px Solid FlowTheme.primary
+  cursor: Pointer
+  display: InlineFlex
+  fg: FlowTheme.primary_fg
+  font_weight: 600
+  h: 36px
+  justify: Center
+  pad_x: 12px
+  radius: FlowTheme.radius_sm
+  text_size: FlowTheme.text_sm
+
+  focus_visible {
+    outline: None
+    ring: 2px FlowTheme.ring
+    ring_offset: 2px FlowTheme.bg
+  }
+}
+
+style SecondaryBtn uses FlowTheme {
+  align: Center
+  bg: FlowTheme.secondary
+  border: 1px Solid FlowTheme.border
+  cursor: Pointer
+  display: InlineFlex
+  fg: FlowTheme.secondary_fg
+  font_weight: 600
+  h: 36px
+  justify: Center
+  pad_x: 12px
+  radius: FlowTheme.radius_sm
+  text_size: FlowTheme.text_sm
+
+  focus_visible {
+    outline: None
+    ring: 2px FlowTheme.ring
+    ring_offset: 2px FlowTheme.bg
+  }
+}
+
+view ComputeFlowApp(
+  particles: Particles,
+  field: FieldGrid,
+  hud: FlowHud,
+) uses FlowTheme {
+  @dom Stack(
+    dir: Col,
+    gap: FlowTheme.gap_md,
+    label: "Hull GPU Compute Flow-Field",
+    role: Main,
+    style: FlowShell,
+  ) {
+    Header(label: "Compute flow header", role: Banner, style: TopBanner) {
+      Stack(dir: Col, style: TitleCol) {
+        Heading(label: "65,536-Particle GPU Compute Flow-Field", level: 1, style: MainHeading)
+        Text(
+          style: MutedCopy,
+          value: "1 MiB flat SoA slab · 1,024 compute workgroups · 0 per-frame CPU-GPU uploads",
+        )
+      }
+
+      Stack(dir: Row, label: "Session controls", role: Toolbar, style: ControlRow) {
+        Text(
+          data_hull_machine: "FlowMode",
+          data_flow_mode: "1",
+          label: "Active flow mode",
+          role: Status,
+          style: ModePill,
+          value: "Laminar",
+        )
+
+        Button(
+          action: toggle_pause,
+          data_flow_pause: "1",
+          label: "Pause / Resume",
+          pressed: hud.paused,
+          style: SecondaryBtn,
+        )
+
+        Button(
+          action: reset_particles,
+          data_hull_send: "FlowMode:RESET",
+          data_flow_reset: "1",
+          label: "Reset 65k",
+          style: PrimaryBtn,
+        )
+
+        Button(
+          data_hull_theme_toggle: "1",
+          label: "Toggle Theme",
+          style: SecondaryBtn,
+        )
+      }
+    }
+
+    @gpu Canvas(
+      bg: FlowTheme.bg,
+      border: FlowTheme.border,
+      label: "Live 65,536-particle GPU-resident curl flow-field canvas",
+      radius: FlowTheme.radius_md,
+      role: Img,
+      shadow: FlowTheme.shadow_sm,
+      style: FlowViewport,
+    ) {
+      @gpu ComputePass(
+        aux: field,
+        count: 65536,
+        mode: "integrate",
+        source: particles,
+        wgsl: "let mode = cp_u.cam_x;\nlet paused = step(2.5, mode);\nif (paused > 0.5) { return; }\nlet vxi = idx;\nlet vyi = cap + idx;\nlet xi = 2u * cap + idx;\nlet yi = 3u * cap + idx;\nvar vx = source[vxi];\nvar vy = source[vyi];\nvar x = source[xi];\nvar y = source[yi];\nlet nx = clamp(x / 1600.0, 0.0, 1.0);\nlet ny = clamp(y / 800.0, 0.0, 1.0);\nlet t = time_s;\nlet h = fract(f32(idx) * 0.6180339887);\nlet pi = 3.14159265;\nvar tvx: f32 = 0.0;\nvar tvy: f32 = 0.0;\nif (mode < 0.5) {\n  let ph = 2.0 * pi * nx - t * 0.42;\n  let gy = sin(ph) * cos(pi * ny);\n  let gx = cos(ph) * sin(pi * ny);\n  let jet = 11.5 + 4.5 * sin(2.0 * pi * ny + sin(ph) * 0.7);\n  tvx = jet + 7.5 * gy + 2.2 * cos(3.0 * pi * ny - t * 0.6);\n  tvy = -8.5 * gx + 2.6 * sin(4.0 * pi * nx + t * 0.8) * sin(pi * ny);\n} else if (mode < 1.5) {\n  let c1x = 0.34 + 0.045 * cos(t * 0.65);\n  let c1y = 0.50 + 0.065 * sin(t * 0.65);\n  let c2x = 0.66 - 0.045 * cos(t * 0.65);\n  let c2y = 0.50 - 0.065 * sin(t * 0.65);\n  let d1x = (nx - c1x) * 2.0;\n  let d1y = ny - c1y;\n  let r1 = d1x * d1x + d1y * d1y + 0.016;\n  let d2x = (nx - c2x) * 2.0;\n  let d2y = ny - c2y;\n  let r2 = d2x * d2x + d2y * d2y + 0.016;\n  let s1 = 4.6 / r1;\n  let s2 = -4.6 / r2;\n  let pull1 = -0.55 / (r1 + 0.04);\n  let pull2 = -0.55 / (r2 + 0.04);\n  tvx = (-d1y * s1 + d1x * pull1) + (-d2y * s2 + d2x * pull2) + 2.2 * sin(pi * ny * 3.0 + t);\n  tvy = (d1x * s1 + d1y * pull1) + (d2x * s2 + d2y * pull2) + 1.8 * cos(pi * nx * 4.0 - t * 0.9);\n  let spm = length(vec2<f32>(tvx, tvy));\n  if (spm > 26.0) { tvx = tvx * (26.0 / spm); tvy = tvy * (26.0 / spm); }\n} else {\n  let a1 = nx * 7.5 + t * 0.85;\n  let b1 = ny * 5.2 - t * 0.65;\n  let a2 = nx * 14.0 - t * 1.35 + sin(b1) * 1.4;\n  let b2 = ny * 10.5 + t * 1.10 + cos(a1) * 1.2;\n  tvx = 13.0 * cos(b1) * sin(a1) + 9.5 * sin(b2) + 6.5 * cos(a2 + b1) + 5.5;\n  tvy = -13.0 * sin(b1) * cos(a1) + 9.5 * cos(a2) - 6.5 * sin(b2 - a1);\n}\nlet jitter = (h - 0.5) * 1.6;\nlet blend = clamp(dt * 4.2, 0.0, 1.0);\nvx = mix(vx, tvx + jitter, blend);\nvy = mix(vy, tvy - jitter * 0.7, blend);\nx = x + vx * dt * 13.5;\ny = y + vy * dt * 13.5;\nx = x - 1600.0 * floor(x / 1600.0);\ny = y - 800.0 * floor(y / 800.0);\nsource[vxi] = vx;\nsource[vyi] = vy;\nsource[xi] = x;\nsource[yi] = y;\nlet gx = min(u32(clamp(x / 1600.0, 0.0, 0.9999) * 256.0), 255u);\nlet gy = min(u32(clamp(y / 800.0, 0.0, 0.9999) * 128.0), 127u);\nlet cell = gy * 256u + gx;\nlet spd = length(vec2<f32>(vx, vy));\nlet nspd = clamp(spd / 24.0, 0.0, 1.0);\naux[cell] = min(aux[cell] + 0.22, 3.6);\naux[32768u + cell] = max(aux[32768u + cell], nspd);\naux[65536u + cell] = mix(aux[65536u + cell], vx, 0.38);\naux[98304u + cell] = mix(aux[98304u + cell], vy, 0.38);\n",
+        workgroup: 64,
+      )
+
+      @gpu ComputePass(
+        count: 32768,
+        mode: "decay",
+        source: field,
+        wgsl: "let paused = step(2.5, cp_u.cam_x);\nif (paused > 0.5) { return; }\nsource[idx] = source[idx] * 0.855;\nsource[cap + idx] = source[cap + idx] * 0.88;\nsource[2u * cap + idx] = source[2u * cap + idx] * 0.91;\nsource[3u * cap + idx] = source[3u * cap + idx] * 0.91;\n",
+        workgroup: 64,
+      )
+
+      ShaderPass(
+        cam_rot: 0,
+        cam_x: 0,
+        cam_y: 0.28,
+        cam_zoom: 1,
+        camera: Camera2D,
+        mode: "procedural",
+        source: particles,
+        trails: field,
+        wgsl: "fn cf_cell(gx:u32,gy:u32)->vec4<f32>{\nlet c=gy*256u+gx;\nreturn vec4<f32>(trails[c],trails[32768u+c],trails[65536u+c],trails[98304u+c]);\n}\nfn cf_sample(uv:vec2<f32>)->vec4<f32>{\nlet p=vec2<f32>(clamp(uv.x,0.0,0.9999)*255.0,clamp(uv.y,0.0,0.9999)*127.0);\nlet x0=min(u32(floor(p.x)),254u);let y0=min(u32(floor(p.y)),126u);\nlet f=fract(p);\nlet a=cf_cell(x0,y0);let b=cf_cell(x0+1u,y0);let c=cf_cell(x0,y0+1u);let d=cf_cell(x0+1u,y0+1u);\nreturn mix(mix(a,b,f.x),mix(c,d,f.x),f.y);\n}\nfn cf_seg(p:vec2<f32>,a:vec2<f32>,b:vec2<f32>)->f32{\nlet q=p-a;let d=b-a;return length(q-d*clamp(dot(q,d)/max(dot(d,d),1e-6),0.0,1.0));\n}\n@fragment fn fs_sp_0(in:SpOut)->@location(0) vec4<f32>{\nlet uv=in.uv;let dk=step(0.5,cam.theme_dark);\nlet f0=cf_sample(uv);\nlet vvec=vec2<f32>(f0.z,f0.w);\nlet vmag=length(vvec);\nlet dir=vvec/max(vmag,0.001);\nlet step_uv=vec2<f32>(dir.x*0.0055,dir.y*0.011);\nlet fm1=cf_sample(uv-step_uv);let fm2=cf_sample(uv-step_uv*2.0);\nlet fp1=cf_sample(uv+step_uv);let fp2=cf_sample(uv+step_uv*2.0);\nlet lic=(f0*0.30+(fm1+fp1)*0.22+(fm2+fp2)*0.13);\nlet dens=clamp(lic.x,0.0,3.2);\nlet detail=clamp(f0.x-lic.x*0.72,0.0,1.6);\nlet spd=clamp(max(lic.y,vmag/24.0),0.0,1.0);\nlet bg_deep=mix(vec3<f32>(0.94,0.96,0.99),vec3<f32>(0.012,0.026,0.062),dk);\nlet bg_mid=mix(vec3<f32>(0.88,0.93,0.98),vec3<f32>(0.026,0.058,0.125),dk);\nlet rad=clamp(length((uv-vec2<f32>(0.5))*vec2<f32>(1.25,1.0)),0.0,1.0);\nvar col=mix(bg_mid,bg_deep,rad);\nlet gx=abs(fract(uv.x*16.0)-0.5);let gy=abs(fract(uv.y*8.0)-0.5);\nlet grid=smoothstep(0.488,0.5,max(gx,gy));\ncol=mix(col,mix(vec3<f32>(0.72,0.81,0.90),vec3<f32>(0.09,0.20,0.36),dk),grid*mix(0.30,0.36,dk));\nlet slow_c=mix(vec3<f32>(0.07,0.34,0.72),vec3<f32>(0.06,0.44,0.90),dk);\nlet mid_c=mix(vec3<f32>(0.02,0.56,0.52),vec3<f32>(0.12,0.86,0.74),dk);\nlet fast_c=mix(vec3<f32>(0.88,0.34,0.08),vec3<f32>(1.00,0.76,0.26),dk);\nlet flow_c=mix(mix(slow_c,mid_c,smoothstep(0.14,0.56,spd)),fast_c,smoothstep(0.52,0.96,spd));\nlet body=smoothstep(0.22,2.15,dens);\nlet fil=smoothstep(0.04,0.52,detail)*smoothstep(0.25,1.4,dens);\ncol=mix(col,flow_c,clamp(body*mix(0.76,0.86,dk)+fil*0.38,0.0,0.96));\nlet core=smoothstep(1.25,2.85,dens)*smoothstep(0.32,0.95,spd)+fil*smoothstep(0.45,0.95,spd)*0.55;\ncol=mix(col,mix(vec3<f32>(0.99,0.99,1.0),vec3<f32>(0.96,0.99,1.0),dk),clamp(core*0.52,0.0,0.65));\nlet wp=vec2<f32>(uv.x*1600.0,uv.y*800.0);\nfor(var i:u32=0u;i<48u;i+=1u){\n  let idx=i*1365u;\n  let pvx=source[idx];let pvy=source[65536u+idx];\n  let px=source[131072u+idx];let py=source[196608u+idx];\n  let ppos=vec2<f32>(px,py);\n  let tail=ppos-vec2<f32>(pvx,pvy)*1.75;\n  let sd=cf_seg(wp,ppos,tail);\n  if(sd<5.2){\n    let head=smoothstep(3.8,0.5,length(wp-ppos));\n    let tr=smoothstep(2.8,0.25,sd)*0.78;\n    let pspd=clamp(length(vec2<f32>(pvx,pvy))/24.0,0.0,1.0);\n    let pc=mix(mix(vec3<f32>(0.05,0.20,0.44),vec3<f32>(0.56,0.94,1.0),dk),vec3<f32>(1.0,0.94,0.72),pspd*dk);\n    col=mix(col,pc,clamp(head+tr*0.55,0.0,0.95));\n  }\n}\nreturn vec4<f32>(col,1.0);\n}\n",
+      )
+    }
+
+    Stack(dir: Row, label: "Flow telemetry and controls", role: Region, style: DeckRow) {
+      Section(label: "GPU residency and dispatch telemetry", style: DeckCard) {
+        Heading(label: "GPU-Resident Compute Telemetry", level: 2, style: SubHeading)
+
+        Stack(dir: Row, label: "Live GPU metrics", role: Group, style: MetricGrid) {
+          Stack(dir: Col, style: MetricTile) {
+            Text(style: MetricLabel, value: "Active Particles")
+            Text(data_flow_count: "1", label: "Active particle count", role: Status, style: MetricValue, value: "65,536")
+          }
+
+          Stack(dir: Col, style: MetricTile) {
+            Text(style: MetricLabel, value: "Workgroups / Frame")
+            Text(data_flow_wg: "1", label: "Workgroups per frame", role: Status, style: MetricValue, value: "1,024 x 64")
+          }
+
+          Stack(dir: Col, style: MetricTile) {
+            Text(style: MetricLabel, value: "Compute Dispatches")
+            Text(data_flow_dispatches: "1", label: "Total GPU compute dispatches", role: Status, style: MetricValue, value: "0")
+          }
+
+          Stack(dir: Col, style: MetricTile) {
+            Text(style: MetricLabel, value: "Storage Uploads")
+            Text(data_flow_uploads: "1", label: "CPU to GPU storage uploads", role: Status, style: MetricValue, value: "0 steady")
+          }
+
+          Stack(dir: Col, style: MetricTile) {
+            Text(style: MetricLabel, value: "GPU Backend / FPS")
+            Text(data_flow_fps: "1", label: "Active GPU backend and frame rate", role: Status, style: MetricValue, value: "webgpu")
+          }
+        }
+      }
+
+      Section(label: "FlowMode state machine and actions", style: DeckCard) {
+        Heading(label: "Verified FlowMode Regimes", level: 2, style: SubHeading)
+        Text(
+          style: MutedCopy,
+          value: "1 GPUDevice · 1 GPUShaderModule · 1 GPUCommandEncoder · @never(Paused, TO_SQUALL -> Squall)",
+        )
+
+        Stack(
+          data_hull_machine: "FlowMode",
+          dir: Row,
+          label: "FlowMode state transitions",
+          role: Toolbar,
+          style: ControlRow,
+        ) {
+          Button(action: set_laminar, data_hull_send: "FlowMode:TO_LAMINAR", data_flow_laminar: "1", label: "Laminar", style: SecondaryBtn)
+          Button(action: set_vortex, data_hull_send: "FlowMode:TO_VORTEX", data_flow_vortex: "1", label: "Vortex", style: PrimaryBtn)
+          Button(action: set_squall, data_hull_send: "FlowMode:TO_SQUALL", data_flow_squall: "1", label: "Squall", style: PrimaryBtn)
+          Button(data_hull_send: "FlowMode:PAUSE", data_flow_m_pause: "1", label: "Pause", style: SecondaryBtn)
+          Button(data_hull_send: "FlowMode:RESUME", data_flow_m_resume: "1", label: "Resume", style: SecondaryBtn)
+        }
+      }
+    }
+  }
+}
+
+route "/" {
+  view: ComputeFlowApp
+}

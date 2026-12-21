@@ -1,0 +1,224 @@
+// General-purpose golden program: keyed SoA table, untrusted arena,
+// maintained indexes, derived scalars, coalesced effects, @window view,
+// and inline test + property fuzzer.
+
+budget {
+  cold_bytes: 6KB
+  max_dirty_ops: 8
+  max_dom_nodes: 64
+  hull_bytes: 96KB
+}
+
+theme Base {
+  accent: #6ee7b7
+  bg: #0b0d11
+  gap_md: 12px
+  gap_sm: 8px
+  pad_md: 16px
+  surface: #141821
+}
+
+enum FilterMode {
+  Active
+  All
+  Done
+}
+
+enum InsertErr {
+  TableFull
+}
+
+enum IoErr {
+  QuotaExceeded
+  Unavailable
+}
+
+hitch Storage {
+  op persist_snapshot(rev: u32) -> Result(unit, IoErr)
+}
+
+hull Tasks[1024] {
+  // Scalars
+  filter: FilterMode
+  last_err: ?IoErr
+  selected: ?Handle(Tasks)
+
+  // Columns (packed in RAM by alignment descending)
+  done_flags: [1024]u8
+  priority: [1024]u8
+  title_len: [1024]u16
+  title_off: [1024]u32
+  titles: Untrusted(Arena(65536))
+
+  // Compile-time maintained indexes
+  index active where done_flags == 0
+  index by_priority on (priority asc, title_off asc)
+
+  // Compile-time O(1) derived scalars
+  derived active_count: u16 = count(active)
+  derived total_title_bytes: u32 = sum(title_len)
+}
+
+action add_task(
+  tasks: mut Tasks,
+  title_len: u16,
+) -> Result(Handle(Tasks), InsertErr)
+  requires title_len > 0
+  effects pure
+{
+  match insert(tasks) {
+    some(row) => {
+      tasks.title_len[row.slot] = title_len
+
+      return ok(row)
+    }
+    none => {
+      return err(InsertErr.TableFull)
+    }
+  }
+}
+
+action mark_save_failed(tasks: mut Tasks, save_err: IoErr)
+  ensures tasks.last_err == some(save_err)
+  effects pure
+{
+  tasks.last_err = some(save_err)
+}
+
+action select_row(tasks: mut Tasks, row: Handle(Tasks))
+  requires alive(tasks, row)
+  ensures tasks.selected == some(row)
+  effects pure
+{
+  tasks.selected = some(row)
+}
+
+action set_filter(tasks: mut Tasks, mode: FilterMode)
+  ensures tasks.filter == mode
+  effects pure
+{
+  tasks.filter = mode
+}
+
+action swap_rows(tasks: mut Tasks, a: u16, b: u16)
+  requires a < tasks.count and b < tasks.count
+  ensures tasks.order[a] == old(tasks.order[b])
+    and tasks.order[b] == old(tasks.order[a])
+  effects pure
+{
+  let tmp = tasks.order[a]
+  tasks.order[a] = tasks.order[b]
+  tasks.order[b] = tmp
+}
+
+action toggle_done(tasks: mut Tasks, row: Handle(Tasks))
+  requires alive(tasks, row)
+  ensures tasks.done_flags[row.slot] != old(tasks.done_flags[row.slot])
+  effects Storage.persist_snapshot @after(1r) @latest on_err: mark_save_failed
+{
+  let slot = row.slot
+  tasks.done_flags[slot] ^= 1
+
+  emit Storage.persist_snapshot(tasks.state_rev)
+}
+
+view TaskBoard(tasks: Tasks) uses Base {
+  @dom Stack(
+    dir: Col,
+    gap: Base.gap_md,
+    label: "Task board",
+    pad: Base.pad_md,
+    role: Main,
+  ) {
+    Stack(
+      dir: Row,
+      gap: Base.gap_sm,
+      label: "Filters",
+      role: Toolbar,
+    ) {
+      Button(
+        action: set_filter(FilterMode.All),
+        label: "All",
+        pressed: tasks.filter == FilterMode.All,
+      )
+
+      Button(
+        action: set_filter(FilterMode.Active),
+        label: "Active",
+        pressed: tasks.filter == FilterMode.Active,
+      )
+
+      Button(
+        action: set_filter(FilterMode.Done),
+        label: "Done",
+        pressed: tasks.filter == FilterMode.Done,
+      )
+
+      Text(
+        label: "Active tasks",
+        role: Status,
+        value: tasks.active_count,
+      )
+    }
+
+    each row in tasks.by_priority @window(
+      overscan: 4,
+      row_height: 40px,
+      slots: 24,
+    ) {
+      let slot = row.slot
+      let is_done = tasks.done_flags[slot] == 1
+      let off = tasks.title_off[slot]
+      let len = tasks.title_len[slot]
+
+      let toggle_label = match is_done {
+        true => "Mark active"
+        false => "Mark done"
+      }
+
+      Stack(
+        dir: Row,
+        gap: Base.gap_sm,
+        role: ListItem,
+        selected: tasks.selected == some(row),
+      ) {
+        Button(
+          action: toggle_done(row),
+          label: toggle_label,
+          pressed: is_done,
+        )
+
+        Button(
+          action: select_row(row),
+          label: tasks.titles[off..len],
+        )
+      }
+    }
+  }
+}
+
+test "swap preserves row identity without shifting column data" {
+  let tasks = seed_tasks(2)
+  let h0 = handle_at(tasks, 0)
+  let h1 = handle_at(tasks, 1)
+
+  dispatch select_row(tasks, h0)
+  dispatch swap_rows(tasks, 0, 1)
+
+  assert tasks.selected == some(h0)
+  assert handle_at(tasks, 1) == h0
+  assert handle_at(tasks, 0) == h1
+}
+
+fuzz "actions never violate table or index invariants" (
+  ops: [64]TaskAction,
+) {
+  let tasks = seed_tasks(8)
+
+  each op in ops {
+    dispatch op(tasks)
+
+    assert tasks.count <= 1024
+    assert tasks.active_count <= tasks.count
+  }
+}

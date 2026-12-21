@@ -1,0 +1,247 @@
+---
+name: hull-dev
+description: Author, build, and integrate Hull (https://hull-lang.org) deterministic SoA Wasm 2.0/SIMD128, WebGPU/Metal, and --target=sim modules (.hull) with Solid 2 + Vite 8 (@hull-lang/vite, @hull-lang/sdk) or React/native hosts. Use when writing Hull (.hull) kernels, WGSL shaders with @hull-structs, or WebGPU/Wasm apps.
+---
+
+# Hull Development
+
+Authoring and integration guide for **[Hull](https://hull-lang.org)** — deterministic Struct-of-Arrays (SoA) engines (`.hull`), `@hull-lang/vite` (Vite 8 plugin + CLI), and `@hull-lang/sdk` (zero-dep WebGPU & host runtime) inside Solid 2, React, Workers, or native hosts.
+
+Install portable skills into any agent environment:
+
+```sh
+npx skills add hull-lang/skills
+```
+
+**Two-Layer Model:**
+- **Pure GPU shader / visual apps** can adopt `@hull-lang/sdk` + `@hull-lang/vite` + offline `<5 ms` `hull check --wgsl` + `hull vqa` + `hull-vite perf` (120 Hz Retina leak gate) directly without writing `.hull` kernels.
+- **Simulations, 3D/CAD, physics, charts, and multiplayer games** author `.hull` kernels for flat SoA Wasm 2.0/SIMD128 (`0 B/frame` GC, built-in zero-copy `prog.simd`), one layout shared across Wasm SIMD + WGSL (`// @hull-structs`) + zero-`any` TypeScript (`.d.ts`) + deterministic binary rollback (`--target=sim`), and `<5 ms` static proofs (`preventer`, `hull-prover`, `@budget`, `@unit`).
+- Keep domain packages (`hull-3d`, `hull-physics`, `hull-charts`) in 100% pure `.hull` user-space — never push domain logic into the compiler or bolt on sidecar JS/CSS.
+
+---
+
+## 1. Locked `.hull` Syntax & SoA Memory Laws
+
+Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or TypeScript:
+
+- **No `<...>` generics:** Use `Handle(T)`, `[N]T`, `?T`.
+- **Boolean operators:** `and`, `or`, `not` (never `&&`, `||`, `!`).
+- **Blocks & punctuation:** Explicit `{ ... }` braces, zero semicolons `;`, zero ternaries, zero exceptions, zero barrel files.
+- **Canonical formatting:** Run `hull fmt --write <files>` (zero style knobs; alphabetizes unordered sets, 80-column breathing room).
+- **Multi-file modules:** `use "./math"` (relative) or `use "pkg-name/module"` (resolved via nearest `.config.hull`).
+- **Flat SoA tables:**
+  ```hull
+  @budget(hull_kb: 64, tables: 2)
+
+  hull Particles[1024] {
+    pos: [1024]Vec3
+    vel: [1024]Vec3
+    mass: [1024]f32
+  }
+
+  hull Events[256, ring] {
+    tick: [256]u32
+  }
+  ```
+  Supported eviction policies: `reject` (default), `ring` (power-of-2), `lru`, `drop_newest`.
+- **Exports, `@shared fn`, dimensional units & proofs:**
+  - Export Wasm entry points with `pub action step(dt: f32) effects pure { ... }` (or `pub fn`).
+  - Write pure CPU + GPU math once with `@shared fn` — compiles into BOTH `program.wasm` (Wasm32) and `structs.wgsl` (WGSL) for zero-drift `// @hull-structs` shader injection (verified fail-closed for purity & WGSL types):
+    ```hull
+    @shared
+    fn wave_mode(x: f32, z: f32, t: f32) -> f32 {
+      let mut acc: f32 = 0.0
+      for i in 0..4 { acc += sin(x * f32(i + 1) + t) / f32(i + 1) }
+      return clamp(acc, -1.0, 1.0)
+    }
+    ```
+  - Tag physical quantities with zero-cost `@unit(Meters)`, `@unit(Seconds)`, `@unit(Rad)`, `@unit(Ratio)`.
+  - State invariants with `requires(...)` / `ensures(...)` (checked in `<5 ms` by `preventer` + `hull-prover`) and `@budget(hull_kb: ..., hull_bytes: ..., tables: ..., machines: ...)`.
+- **Static verification:** Run `hull check --budget <entry.hull>` and `hull test <file.hull>` before compiling.
+
+---
+
+## 2. Scaffolding & Vite 8 Integration (`@hull-lang/vite` & `@hull-lang/sdk`)
+
+### Scaffold a New App
+
+```sh
+hull-vite init my-hull-app
+cd my-hull-app && bun install && bun run dev
+```
+
+Wire Solid 2 + Hull compilation in `vite.config.ts`:
+
+```ts
+import solid from "@solidjs/vite-plugin";
+import { defineConfig } from "vite";
+import { hull } from "@hull-lang/vite";
+
+export default defineConfig({
+  plugins: [solid(), hull({ check: true })],
+  build: { outDir: "dist/public", emptyOutDir: true, target: "es2022" },
+});
+```
+
+### Direct Query Imports & Generated Types
+
+| Import Query | Compiles To | Key Exports |
+| :--- | :--- | :--- |
+| `./sim.hull?wasm` | `--target=wasm --format=esm` | `createProgram`, `createProgramFromBytes`, `createProgramStreaming`, `HULL_LAYOUT`, `WASM_BYTES`, `SIMD_WASM_BYTES`, `wasmUrl`, `wgslStructs` |
+| `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
+| `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
+| `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
+| `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` |
+
+- **Built-in zero-copy `prog.simd`:** Every `HullProgram` returned by `createProgram` / `createProgramFromBytes` / `createProgramStreaming` exposes `prog.simd` (`HullSimdKernels`), lazily instantiated over the exact same `prog.memory` `WebAssembly.Memory` (zero-alloc on the hot path, nulled on `prog.dispose()`). Never alias `soa_simd.js` in `vite.config.ts` — call `prog.simd.simd_integrate_pos_f32(...)`, `prog.simd.simd_radius_mask_f32(...)`, `prog.simd.simd_count_zero_u8(...)`, `prog.simd.simd_minmax_f32(...)`, `prog.simd.simd_filter_u16_le(...)`, `prog.simd.simd_filter_u8_eq(...)`, or `prog.simd.simd_sum_minmax_f32(...)` directly with offsets from `HULL_LAYOUT`.
+- **Zero-drift CPU ↔ GPU struct layout:** Place `// @hull-structs "./sim.hull"` inside `.wgsl` files. `@hull-lang/vite` injects the compiler-emitted `structs.wgsl` and validates the combined WGSL with `hull check --wgsl --json` during dev, HMR, and build.
+- **Strict TypeScript:** Run `hull-vite types` (also automatic on `vite dev` / `vite build`) to generate `.hull-types/hull-modules.d.ts`, include `"types": ["@webgpu/types"]` in `tsconfig.json`, and avoid `as any`, `as unknown`, `as never`, `!`, or `@ts-ignore`.
+
+---
+
+## 3. `@hull-lang/sdk` Primitives & Host Lifecycle
+
+`@hull-lang/sdk` provides zero-dependency WebGPU and host runtime primitives while keeping shaders and render/compute passes explicit:
+
+| Entrypoint | Primitive | Role |
+| :--- | :--- | :--- |
+| `@hull-lang/sdk` | `createGpuContext(canvas, { signal })` | Requests adapter/device, configures canvas swapchain, picks `ctx.hdrFormat` (`rg11b10ufloat` when renderable), handles DPR-safe resize & device loss, exposes idempotent `ctx.dispose()`. |
+| `@hull-lang/sdk` | `createGpuGraph(ctx, spec)` | Compiles WGSL `shaders`, builds pipelines and resize-managed targets (`createMsaaTarget`, `createMipPyramid`), pairs with `createTableBuffers(device, HULL_LAYOUT, tables)`, wires `graph.timer`. |
+| `@hull-lang/sdk` | `createViewportHost(ctx, panels, { signal })` | Renders multiple DOM-anchored live viewports onto one fixed canvas and single `GPUDevice` via `host.update()` + `host.applyToPass(pass, panel)` (`applyPanelViewport`). |
+| `@hull-lang/sdk` | `dispatchChainedCompute`, `createFixedStepLoop`, `createGpuPassTimer`, `installGpuLeakGuard` | Metal-safe compute pass barriers, fixed-timestep 60/120 Hz pacing, double-buffered `timestamp-query` profiling, and GPU resource leak assertions. |
+| `@hull-lang/sdk/solid` | `createHullStage(() => canvas, mount, opts)` | Solid 2 `onSettled` lifecycle hook with automatic `AbortController` teardown on unmount/route change, reactive `status()` (`"loading" \| "live" \| "fallback"`), and `retry()`. |
+| `@hull-lang/sdk/react` | `useHullStage(canvasRef, mount, deps, opts)` | React 18+ `useEffect` equivalent returning `{ status, retry }` with automatic `AbortController` teardown and fallback handling. |
+
+### Solid 2 Host Idioms (`@hull-lang/sdk/solid`)
+
+- **Mount with `createHullStage` (backed by `onSettled`, not `onMount` in Solid 2):** Always pass the provided `AbortSignal` into `createGpuContext` / `createGpuGraph` / `createViewportHost` and return a cleanup function calling idempotent `loop.dispose()`, `graph.dispose()`, `ctx.dispose()`, and `prog.dispose()`.
+- **Use `flush()` sparingly:** Only when coordinating synchronous imperative DOM reads immediately after signal updates.
+- **Throttle HUD signal updates to ~10 Hz:** Never call reactive signal setters at 60–120 Hz inside the WebGPU/Wasm `render` callback; sample telemetry every `>= 100 ms` so DOM updates stay off the frame critical path.
+- **Mount `@gpu` chart canvases directly:** Use `createHullHost(canvas, { dark: true })` rather than imperative sidecar wrappers.
+
+```tsx
+import { createSignal } from "solid-js";
+import {
+  createGpuContext,
+  createGpuGraph,
+  createMsaaTarget,
+  createTableBuffers,
+} from "@hull-lang/sdk";
+import { createHullStage } from "@hull-lang/sdk/solid";
+import { createProgramStreaming, HULL_LAYOUT } from "./sim.hull?wasm";
+import renderWgsl from "./shaders/render.wgsl";
+
+export function Stage() {
+  let canvasEl: HTMLCanvasElement | undefined;
+  const [tick, setTick] = createSignal(0);
+
+  const { status } = createHullStage(
+    () => canvasEl,
+    async (canvas, { signal }) => {
+      const [ctx, prog] = await Promise.all([
+        createGpuContext(canvas, { signal }),
+        createProgramStreaming(),
+      ]);
+      if (signal.aborted) {
+        prog.dispose();
+        ctx.dispose();
+        return;
+      }
+
+      const tables = createTableBuffers(ctx.device, HULL_LAYOUT, ["SimState", "Particles"] as const);
+      const graph = await createGpuGraph(ctx, {
+        shaders: { render: renderWgsl },
+        passes: ["render"],
+        signal,
+        createPipelines: async (modules) => ({
+          module: modules.render,
+          destroy: () => tables.destroy(),
+        }),
+        createTargets: (width, height) => {
+          const msaa = createMsaaTarget(ctx.device, {
+            width,
+            height,
+            format: ctx.hdrFormat,
+            samples: 4,
+          });
+          return { msaa, destroy: () => msaa.destroy() };
+        },
+      });
+
+      let lastHud = 0;
+      const loop = prog.createFixedLoop({
+        hz: 60,
+        maxSubsteps: 4,
+        targetMs: 1000 / 120,
+        step: (dt) => {
+          prog.actions.step(dt);
+          tables.uploadAll(prog);
+        },
+        render: ({ stepsRan }) => {
+          if (signal.aborted || stepsRan === 0) return;
+          const now = performance.now();
+          if (now - lastHud >= 100) {
+            lastHud = now;
+            setTick(prog.tables.SimState.tick[0] ?? 0);
+          }
+        },
+      });
+      loop.start();
+
+      return () => {
+        loop.dispose();
+        graph.dispose();
+        ctx.dispose();
+        prog.dispose();
+      };
+    },
+  );
+
+  return <canvas ref={canvasEl} data-status={status()} aria-label="Hull WebGPU Stage" />;
+}
+```
+
+---
+
+## 4. WebGPU + Wasm Engine Laws
+
+1. **Drive simulations with `prog.createFixedLoop` (or `createFixedStepLoop` from `@hull-lang/sdk`):**
+   - Guarantees 1.00× wall-clock simulation speed on 30 / 60 / 120 Hz displays (prevents 2× speed bugs on high-refresh monitors) and caps `maxSubsteps` (default `4`).
+   - `idleFps` defaults to `0` (visible unfocused windows stay at full rate; hidden tabs pause automatically via `document.hidden`).
+   - Zero-alloc ring buffer: `loop.getPerfStats()` returns `p50Ms`, `p95Ms`, `p99Ms`, `maxMs`, `wasmP50Ms`, `droppedFrames`, `substepClamps`, `earlyP50Ms`, `driftRatio`, and `targetMs`, with optional `onBudgetViolation` hook.
+2. **Gate GPU uploads on `stepsRan > 0` and upload zero-copy straight from `prog.memory.buffer`:**
+   ```ts
+   const col = HULL_LAYOUT.tables.Waves.columns.data;
+   device.queue.writeBuffer(waveBuf, 0, prog.memory.buffer, col.offset, col.bytes);
+   ```
+   Or upload entire SoA tables via `createTableBuffers(ctx.device, HULL_LAYOUT, ["Waves"] as const)`. Never allocate `new Float32Array(...)` or copy through JS arrays inside the frame loop. Use `prog.simd` for bulk SIMD128 passes straight over `prog.memory`.
+3. **Separate dependent compute dispatches with `dispatchChainedCompute`:**
+   ```ts
+   import { dispatchChainedCompute } from "@hull-lang/sdk";
+   dispatchChainedCompute(encoder, [
+     { label: "sim-pass", pipeline: simPipe, bindGroups: [simBg], workgroups: [gx, gy] },
+     { label: "reduce-pass", pipeline: redPipe, bindGroups: [redBg], workgroups: [rgx] },
+   ]);
+   ```
+   WebGPU on Metal does not insert storage-buffer barriers between dispatches inside a single compute pass; `dispatchChainedCompute` enforces explicit `beginComputePass() -> end()` boundaries with zero per-frame allocations.
+4. **HDR MSAA & Tile-Based GPU (TBDR) Hygiene:**
+   - Prefer `ctx.hdrFormat` (`rg11b10ufloat` when `adapter.features.has("rg11b10ufloat-renderable")` and HDR alpha is unused — halves MSAA tile SRAM & bandwidth).
+   - Every MSAA color attachment with a `resolveTarget` MUST use `storeOp: "discard"` so TBDR GPUs never flush 4× MSAA samples to DRAM. `createMsaaTarget(...).colorAttachment(...)` enforces `storeOp: "discard"` by construction.
+   - Pre-create textures, buffers, and bind groups once at init/resize (`liveTexturesDelta === 0`, `liveBuffersDelta === 0`, `bindGroupsPerFrame <= 2`).
+5. **Single-device multi-panel rendering:** Use `createViewportHost(ctx, panels, { signal })` instead of spinning up multiple `GPUDevice` instances or per-card WebGPU contexts.
+6. **Distance-culled instancing:** Compact visible/in-range instance indices into a small `stepMode: "instance"` vertex buffer (`uint32`) rather than blindly slicing `0..N` or drawing off-frustum meshes into shadow/refraction passes.
+7. **Runtime GPU instrumentation (`@hull-lang/sdk`):**
+   - `createGpuPassTimer(device, passLabels)` (also exposed on `createGpuGraph` as `graph.timer`) — zero-alloc double-buffered `timestamp-query` profiler (`passWrites(i)`, `resolve(enc)`, `poll()`, `getPassUs()`, `dispose()`); no-ops cleanly when `timestamp-query` is unavailable.
+   - `installGpuLeakGuard(device)` — tracks live textures/buffers, bind group churn, and MSAA `storeOp: "store"` violations.
+
+---
+
+## 5. Build, Verification & Deployment
+
+```sh
+bun run build                # hull-vite types && tsc --noEmit && vite build
+hull-vite perf dist/public   # Fail-closed Retina 120 Hz + GPU leak soak gate
+```
+
+- Production output in `dist/public` is standard static HTML/JS/Wasm deployable to any CDN or edge host (or optional `hullCf()` + `hull-vite deploy` for Cloudflare Workers).
+- Before shipping any WebGPU or simulation change, run the full 3-tier verification protocol in [hull-verify-gpu](../hull-verify-gpu/SKILL.md).

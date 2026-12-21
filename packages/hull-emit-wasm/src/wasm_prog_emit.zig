@@ -1,0 +1,302 @@
+//! Top-level orchestrator for the General-Purpose `.hull` `action`/`fn` -> WebAssembly 2.0
+//! binary compiler (`compileProgramWasm`).
+//! Performs function validation (duplicate/reserved/builtin collision checks), `pub`-only export
+//! gating with call-graph DCE, math-helper tree shaking, and type-section interning.
+//! Pure Layer 1: ZERO external deps, ZERO `slab_sys`.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
+const enc = @import("wasm_enc.zig");
+const math_helpers = @import("wasm_math_helpers.zig");
+const pir = @import("wasm_prog_ir.zig");
+const ctx_mod = @import("wasm_compile_ctx.zig");
+const stmt = @import("wasm_compile_stmt.zig");
+const bridge = @import("wasm_prog_bridge.zig");
+const dts_mod = @import("wasm_prog_dts.zig");
+const wgsl_structs_mod = @import("wgsl_structs.zig");
+
+const lexer = syntax.lexer;
+
+pub const ProgramWasmBundle = struct {
+    wasm_bytes: []u8,
+    bridge_js: []u8,
+    dts: []u8,
+    wgsl_structs: []u8,
+    func_count: u32,
+    table_count: u32,
+    total_hull_bytes: u32,
+    min_pages: u32,
+
+    pub fn deinit(self: *ProgramWasmBundle, gpa: std.mem.Allocator) void {
+        gpa.free(self.wasm_bytes);
+        gpa.free(self.bridge_js);
+        gpa.free(self.dts);
+        gpa.free(self.wgsl_structs);
+    }
+};
+
+const MathUsage = struct {
+    uses_sin: bool = false,
+    uses_cos: bool = false,
+    uses_exp: bool = false,
+    uses_atan2: bool = false,
+};
+
+fn validateFunctionNames(funcs: []const pir.ProgFunc) ctx_mod.CompileError!void {
+    for (funcs, 0..) |*f, i| {
+        if (std.mem.eql(u8, f.name, "memory")) return error.ReservedFunctionName;
+        if (pir.isBuiltinName(f.name)) return error.BuiltinShadowing;
+        for (funcs[0..i]) |*prev| {
+            if (std.mem.eql(u8, prev.name, f.name)) return error.DuplicateFunction;
+        }
+    }
+}
+
+/// Applies `pub`-only exports (when at least one function is marked `pub`) and prunes
+/// unreachable private functions via call-graph BFS. Reassigns contiguous `wasm_func_idx`.
+fn pruneDeadFunctions(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    funcs: *std.ArrayList(pir.ProgFunc),
+) !void {
+    var has_pub = false;
+    for (funcs.items) |*f| {
+        if (f.is_pub) {
+            has_pub = true;
+            break;
+        }
+    }
+
+    const n = funcs.items.len;
+    if (n == 0) return;
+    if (!has_pub) {
+        for (funcs.items, 0..) |*f, idx| {
+            f.is_exported = true;
+            f.wasm_func_idx = @intCast(idx);
+        }
+        return;
+    }
+
+    const reachable = try gpa.alloc(bool, n);
+    defer gpa.free(reachable);
+    @memset(reachable, false);
+
+    var queue: std.ArrayList(usize) = .empty;
+    defer queue.deinit(gpa);
+
+    for (funcs.items, 0..) |*f, idx| {
+        f.is_exported = f.is_pub;
+        if (f.is_pub) {
+            reachable[idx] = true;
+            try queue.append(gpa, idx);
+        }
+    }
+
+    const tokens = &unit.tokens;
+    const tags = tokens.items(.tag);
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const f = &funcs.items[queue.items[head]];
+        var ti: usize = f.body_start_tok + 1;
+        const limit: usize = f.end_tok -| 1;
+        while (ti < limit) : (ti += 1) {
+            if (tags[ti] != .ident) continue;
+            const nxt = pir.skipComments(tags, ti + 1, limit);
+            if (nxt >= limit or tags[nxt] != .l_paren) continue;
+            const callee_name = lexer.sliceOf(source, tokens, ti);
+            for (funcs.items, 0..) |*cand, ci| {
+                if (!reachable[ci] and std.mem.eql(u8, cand.name, callee_name)) {
+                    reachable[ci] = true;
+                    try queue.append(gpa, ci);
+                }
+            }
+        }
+    }
+
+    var write_i: usize = 0;
+    for (funcs.items, 0..) |*f, idx| {
+        if (reachable[idx]) {
+            f.wasm_func_idx = @intCast(write_i);
+            funcs.items[write_i] = f.*;
+            write_i += 1;
+        } else {
+            f.deinit(gpa);
+        }
+    }
+    funcs.shrinkRetainingCapacity(write_i);
+}
+
+fn scanMathUsage(source: []const u8, unit: *const syntax.ParsedUnit, funcs: []const pir.ProgFunc) MathUsage {
+    const tokens = &unit.tokens;
+    const tags = tokens.items(.tag);
+    var u: MathUsage = .{};
+    for (funcs) |*f| {
+        var i: usize = f.body_start_tok + 1;
+        const limit: usize = f.end_tok -| 1;
+        while (i < limit) : (i += 1) {
+            if (tags[i] != .ident) continue;
+            const nxt = pir.skipComments(tags, i + 1, limit);
+            if (nxt >= limit or tags[nxt] != .l_paren) continue;
+            const w = lexer.sliceOf(source, tokens, i);
+            if (std.mem.eql(u8, w, "sin")) {
+                u.uses_sin = true;
+            } else if (std.mem.eql(u8, w, "cos")) {
+                u.uses_sin = true;
+                u.uses_cos = true;
+            } else if (std.mem.eql(u8, w, "exp")) {
+                u.uses_exp = true;
+            } else if (std.mem.eql(u8, w, "atan2")) {
+                u.uses_atan2 = true;
+            }
+        }
+    }
+    return u;
+}
+
+/// Compiles all top-level `.hull` `action` and `fn` declarations + SoA `slab` tables
+/// directly to a spec-valid WebAssembly 2.0 binary module + zero-dep ESM JS bridge.
+pub fn compileProgramWasm(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    ir_mod: *const ir.IrModule,
+) !ProgramWasmBundle {
+    var funcs = try pir.collectFunctions(gpa, source, unit, ir_mod);
+    defer {
+        for (funcs.items) |*f| f.deinit(gpa);
+        funcs.deinit(gpa);
+    }
+
+    try validateFunctionNames(funcs.items);
+    // Filter out vector/matrix-signature `@shared fn`s (e.g. `Vec3`/`Mat4`) from scalar Wasm32
+    // codegen; they are still emitted into `structs.wgsl` directly from `unit`.
+    {
+        var wi: usize = 0;
+        for (funcs.items) |*f| {
+            if (f.is_shared and f.has_vec_sig) {
+                f.deinit(gpa);
+            } else {
+                f.wasm_func_idx = @intCast(wi);
+                funcs.items[wi] = f.*;
+                wi += 1;
+            }
+        }
+        funcs.shrinkRetainingCapacity(wi);
+    }
+    try pruneDeadFunctions(gpa, source, unit, &funcs);
+
+    var layout = try pir.buildSlabLayout(gpa, source, unit, ir_mod, funcs.items);
+    defer layout.deinit(gpa);
+
+    const math_usage = scanMathUsage(source, unit, funcs.items);
+    var helper_ids: ctx_mod.MathHelperIndices = .{};
+    var next_helper_idx: u32 = @intCast(funcs.items.len);
+    if (math_usage.uses_sin) {
+        helper_ids.sin = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_cos) {
+        helper_ids.cos = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_exp) {
+        helper_ids.exp = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_atan2) {
+        helper_ids.atan2 = next_helper_idx;
+        next_helper_idx += 1;
+    }
+
+    var mod = enc.ModuleBuilder.init(gpa);
+    defer mod.deinit();
+
+    // Shared / caller-overridable linear memory imported as `env.memory` and re-exported as `memory`
+    try mod.importMemory("env", "memory", layout.min_pages, null);
+    try mod.addExport("memory", .memory, 0);
+
+    var param_types: std.ArrayList(enc.ValType) = .empty;
+    defer param_types.deinit(gpa);
+
+    for (funcs.items) |*f| {
+        param_types.clearRetainingCapacity();
+        for (f.params.items) |p| {
+            if (p.table_idx == null) {
+                try param_types.append(gpa, p.scalar_type.toWasm() orelse return error.TypeMismatch);
+            }
+        }
+        const ret_arr: [1]enc.ValType = .{f.ret_type.toWasm() orelse .i32};
+        const results: []const enc.ValType = if (f.ret_type == .void_t) &.{} else &ret_arr;
+        const type_idx = try mod.addType(.{ .params = param_types.items, .results = results });
+
+        var fc = try ctx_mod.FuncCompiler.init(
+            gpa,
+            source,
+            unit,
+            ir_mod,
+            &layout,
+            funcs.items,
+            f,
+            helper_ids,
+        );
+        defer fc.deinit();
+
+        const body = try stmt.compileFuncBody(&fc);
+        const fn_idx = try mod.addFunction(type_idx, body);
+        std.debug.assert(fn_idx == f.wasm_func_idx);
+        if (f.is_exported) {
+            try mod.addExport(f.name, .func, fn_idx);
+        }
+    }
+
+    // Tree-shaken pure deterministic internal math helpers (ZERO JS Math imports!)
+    if (math_usage.uses_sin or math_usage.uses_cos or math_usage.uses_exp) {
+        const t_f32_f32 = try mod.addType(.{ .params = &.{.f32}, .results = &.{.f32} });
+        if (math_usage.uses_sin) {
+            const sin_body = try math_helpers.emitDetSinBody(gpa);
+            const actual_sin = try mod.addFunction(t_f32_f32, sin_body);
+            std.debug.assert(actual_sin == helper_ids.sin.?);
+        }
+        if (math_usage.uses_cos) {
+            const cos_body = try math_helpers.emitDetCosBody(gpa, helper_ids.sin.?);
+            const actual_cos = try mod.addFunction(t_f32_f32, cos_body);
+            std.debug.assert(actual_cos == helper_ids.cos.?);
+        }
+        if (math_usage.uses_exp) {
+            const exp_body = try math_helpers.emitDetExpBody(gpa);
+            const actual_exp = try mod.addFunction(t_f32_f32, exp_body);
+            std.debug.assert(actual_exp == helper_ids.exp.?);
+        }
+    }
+    if (math_usage.uses_atan2) {
+        const t_f32_f32_f32 = try mod.addType(.{ .params = &.{ .f32, .f32 }, .results = &.{.f32} });
+        const atan2_body = try math_helpers.emitDetAtan2Body(gpa);
+        const actual_atan2 = try mod.addFunction(t_f32_f32_f32, atan2_body);
+        std.debug.assert(actual_atan2 == helper_ids.atan2.?);
+    }
+
+    const wasm_bytes = try mod.finish();
+    errdefer gpa.free(wasm_bytes);
+
+    const bridge_js = try bridge.emitProgramBridgeJs(gpa, wasm_bytes, &layout, funcs.items);
+    errdefer gpa.free(bridge_js);
+
+    const dts = try dts_mod.emitProgramDts(gpa, &layout, funcs.items);
+    errdefer gpa.free(dts);
+
+    const wgsl_structs = try wgsl_structs_mod.emitWgslStructsWithShared(gpa, &layout, source, unit);
+    errdefer gpa.free(wgsl_structs);
+
+    return .{
+        .wasm_bytes = wasm_bytes,
+        .bridge_js = bridge_js,
+        .dts = dts,
+        .wgsl_structs = wgsl_structs,
+        .func_count = @intCast(funcs.items.len),
+        .table_count = @intCast(layout.tables.items.len),
+        .total_hull_bytes = layout.total_bytes,
+        .min_pages = layout.min_pages,
+    };
+}

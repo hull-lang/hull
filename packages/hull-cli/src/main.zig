@@ -1,0 +1,165 @@
+//! Thin unified `hull` CLI binary wiring Hull's modular packages:
+//! `fmt`, `check`, `audit`, `test`, `build`, `dev`, `verify`, `vqa`, `lsp`, `trace diff`.
+//! Universal flags: `--json`, `--debug` (pass waterfall, TracingAllocator stats,
+//! automated perf_tips), `--trace=<file.json>` (Chrome Trace / Perfetto export).
+
+const std = @import("std");
+const Io = std.Io;
+const sys = @import("hull_sys");
+const trace = @import("hull_trace");
+const verify_mod = @import("hull_verify");
+const lsp = @import("hull_lsp");
+
+const cmd_fmt_check = @import("cmd_fmt_check.zig");
+const cmd_audit = @import("cmd_audit.zig");
+const cmd_build = @import("cmd_build.zig");
+const cmd_test_dev = @import("cmd_test_dev.zig");
+const cmd_lock = @import("cmd_lock.zig");
+const cmd_vqa = @import("cmd_vqa.zig");
+const config_loader = @import("config_loader.zig");
+
+const LspConfigCtx = struct { io: Io };
+
+fn loadLspVerifyOptions(ctx_ptr: ?*anyopaque, gpa: std.mem.Allocator, doc_uri: []const u8) verify_mod.VerifyOptions {
+    const ctx: *const LspConfigCtx = @ptrCast(@alignCast(ctx_ptr orelse return .{}));
+    const path = if (std.mem.startsWith(u8, doc_uri, "file://")) doc_uri["file://".len..] else doc_uri;
+    var cfg = config_loader.loadNearestConfig(ctx.io, gpa, path) catch return .{};
+    defer cfg.deinit(gpa);
+    return cfg.toVerifyOptions();
+}
+
+pub fn main(init: std.process.Init) !void {
+    const base_gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+
+    var out_buf: [16384]u8 = undefined;
+    var out_writer: Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+    const stdout = &out_writer.interface;
+
+    if (args.len < 2) {
+        try printUsage(stdout);
+        try stdout.flush();
+        return;
+    }
+
+    var debug_mode = false;
+    var json_mode = false;
+    var trace_path: ?[]const u8 = null;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--debug")) debug_mode = true;
+        if (std.mem.eql(u8, a, "--json") or std.mem.eql(u8, a, "--a11y-json")) json_mode = true;
+        if (std.mem.startsWith(u8, a, "--trace=")) trace_path = a["--trace=".len..];
+    }
+
+    const tracing_on = debug_mode or trace_path != null;
+    var ta = trace.TracingAllocator.init(base_gpa);
+    const gpa = if (tracing_on) ta.allocator() else base_gpa;
+    var tracer = trace.Tracer.init(io, tracing_on, if (tracing_on) &ta else null);
+    defer tracer.deinit(base_gpa);
+    const tr_ptr: ?*trace.Tracer = if (tracing_on) &tracer else null;
+
+    const cmd = args[1];
+    const rest = args[2..];
+
+    var exit_code: u8 = 0;
+    if (std.mem.eql(u8, cmd, "fmt")) {
+        exit_code = try cmd_fmt_check.runFmt(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "check")) {
+        exit_code = try cmd_fmt_check.runCheck(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "audit")) {
+        exit_code = try cmd_audit.runAudit(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "test")) {
+        exit_code = try cmd_test_dev.runTest(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "build")) {
+        exit_code = try cmd_build.runBuild(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "dev")) {
+        exit_code = try cmd_test_dev.runDev(io, gpa, rest, stdout);
+    } else if (std.mem.eql(u8, cmd, "render")) {
+        exit_code = try cmd_test_dev.runRender(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "verify")) {
+        exit_code = try cmd_fmt_check.runVerify(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "lock")) {
+        exit_code = try cmd_lock.runLock(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "vqa")) {
+        exit_code = try cmd_vqa.runVqa(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "lsp")) {
+        var lsp_ctx: LspConfigCtx = .{ .io = io };
+        try lsp.runWithOptions(io, gpa, &loadLspVerifyOptions, @ptrCast(&lsp_ctx));
+    } else if (std.mem.eql(u8, cmd, "trace")) {
+        exit_code = try cmd_fmt_check.runTrace(io, gpa, rest, stdout);
+    } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
+        try stdout.writeAll("hull 0.1.0\n");
+    } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        try printUsage(stdout);
+    } else {
+        try stdout.print("error[E_CLI_UNKNOWN]: unknown subcommand `{s}`\n", .{cmd});
+        try printUsage(stdout);
+        exit_code = 1;
+    }
+
+    if (tracing_on) {
+        try tracer.analyze(base_gpa);
+        if (debug_mode) {
+            if (json_mode or std.mem.eql(u8, cmd, "lsp")) {
+                var err_buf: [8192]u8 = undefined;
+                var err_writer: Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
+                try tracer.writeHumanReport(&err_writer.interface);
+                try err_writer.interface.flush();
+            } else {
+                try tracer.writeHumanReport(stdout);
+            }
+        }
+        if (trace_path) |tp| {
+            const json_bytes = try tracer.toChromeTraceJsonAlloc(base_gpa);
+            defer base_gpa.free(json_bytes);
+            try sys.writeFile(io, tp, json_bytes);
+        }
+    }
+
+    try stdout.flush();
+    if (exit_code != 0) std.process.exit(exit_code);
+}
+
+pub fn printUsage(w: anytype) !void {
+    try w.writeAll(
+        \\hull 0.1.0 — deterministic SoA, Wasm 2.0/SIMD128, WebGPU/Metal & simulation engine compiler
+        \\
+        \\Usage:
+        \\  hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>
+        \\  hull check [--budget] [--layout] [--wgsl] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
+        \\  hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
+        \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
+        \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
+        \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim] [--debug] [--trace=f.json]
+        \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
+        \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
+        \\  hull verify [--debug] <file.hull...>
+        \\  hull vqa [--json] [--expect-motion] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--sheet-max-width=<px>] [--raw=<w>x<h>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
+        \\  hull lsp
+        \\  hull trace diff <baseline.json> <current.json>
+        \\
+    );
+}
+
+pub fn isGlobalFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--debug") or std.mem.startsWith(u8, arg, "--trace=");
+}
+
+test {
+    _ = @import("config_loader.zig");
+    _ = @import("module_loader.zig");
+    _ = @import("cmd_fmt_check.zig");
+    _ = @import("check_fix.zig");
+    _ = @import("tests_check_fix_perf.zig");
+    _ = @import("cmd_budget.zig");
+    _ = @import("cmd_audit.zig");
+    _ = @import("tests_audit_fix.zig");
+    _ = @import("cmd_build.zig");
+    _ = @import("tests_agent_dx.zig");
+    _ = @import("cmd_vqa.zig");
+    _ = @import("tests_vqa.zig");
+    _ = @import("tests_wave1e.zig");
+    _ = @import("tests_shared_fn_cli.zig");
+}

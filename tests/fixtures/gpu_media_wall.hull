@@ -1,0 +1,145 @@
+// Zero-copy WebGPU multi-tile media compositor backed by a bounded
+// 25-stream SoA table, semantic dark/light theme, `@dom` toolbar, and `@gpu Canvas`.
+
+budget {
+  cold_bytes: 12KB
+  max_dirty_ops: 8
+  max_dom_nodes: 32
+  hull_bytes: 64KB
+}
+
+theme Studio {
+  accent: #10b981
+  bg: #ffffff
+  border: #e4e4e7
+  fg: #09090b
+  gap_sm: 8px
+  muted_fg: #71717a
+  pad_md: 12px
+  pad_sm: 8px
+  primary: #2563eb
+  radius_md: 12px
+  radius_sm: 6px
+  ring: #10b981
+  surface: #f4f4f5
+
+  dark {
+    accent: #10b981
+    bg: #09090b
+    border: #27272a
+    fg: #fafafa
+    muted_fg: #a1a1aa
+    primary: #3b82f6
+    ring: #10b981
+    surface: #141821
+  }
+}
+
+style ToolbarStyle uses Studio {
+  align: Center
+  bg: Studio.surface
+  border: 1px Solid Studio.border
+  display: Flex
+  gap: Studio.gap_sm
+  pad: Studio.pad_sm
+  radius: Studio.radius_md
+  wrap: Wrap
+}
+
+style ToolbarBtn uses Studio {
+  bg: Transparent
+  border: 1px Solid Studio.border
+  cursor: Pointer
+  fg: Studio.fg
+  font_weight: 600
+  pad: Studio.pad_sm
+  radius: Studio.radius_sm
+}
+
+hull Streams[25, reject] {
+  active_speaker: u8
+  playing: u8
+  spotlight_idx: u8
+  tile_count: u8
+
+  fps: [25]u16
+  muted: [25]u8
+  speaking: [25]u8
+}
+
+action set_tiles(streams: mut Streams, count: u8)
+  requires count <= 25
+  effects pure
+{
+  streams.tile_count = count
+}
+
+action toggle_spotlight(streams: mut Streams)
+  effects pure
+{
+  streams.spotlight_idx ^= 1
+}
+
+action set_speaker(streams: mut Streams, slot: u8)
+  requires slot < 25
+  effects pure
+{
+  streams.active_speaker = slot
+  streams.speaking[slot] = 1
+}
+
+action toggle_play(streams: mut Streams)
+  effects pure
+{
+  streams.playing ^= 1
+}
+
+action toggle_mute(streams: mut Streams, slot: u8)
+  requires slot < 25
+  effects pure
+{
+  streams.muted[slot] ^= 1
+}
+
+view MediaWall(streams: Streams) uses Studio {
+  @dom Stack(
+    dir: Col,
+    gap: Studio.gap_sm,
+    label: "Media wall",
+    pad: Studio.pad_md,
+    role: Main,
+  ) {
+    Stack(
+      dir: Row,
+      gap: Studio.gap_sm,
+      label: "Media wall controls",
+      role: Toolbar,
+      style: ToolbarStyle,
+    ) {
+      Button(action: set_tiles(4), label: "4", style: ToolbarBtn)
+      Button(action: set_tiles(9), label: "9", style: ToolbarBtn)
+      Button(action: set_tiles(16), label: "16", style: ToolbarBtn)
+      Button(action: set_tiles(25), label: "25", style: ToolbarBtn)
+      Button(action: toggle_spotlight, label: "Spotlight", style: ToolbarBtn)
+      Button(action: set_speaker(0), label: "Cycle Speaker", style: ToolbarBtn)
+      Button(action: toggle_play, label: "Play", style: ToolbarBtn)
+      Button(action: toggle_mute(0), label: "Mute", style: ToolbarBtn)
+    }
+
+    @gpu Canvas(
+      bg: Studio.bg,
+      border: Studio.border,
+      label: "Live media wall",
+      radius: Studio.radius_md,
+      role: Region,
+    ) {
+      MediaQuad(
+        border: Studio.border,
+        fit: cover,
+        glow_color: Studio.accent,
+        radius: Studio.radius_md,
+        table: Streams,
+      )
+    }
+  }
+}
