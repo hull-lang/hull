@@ -1,0 +1,54 @@
+// Stacked Area chart composed from a ring SoA table, filled WebGPU `Path`, baseline `Segment`, and threshold reference marker.
+
+use "./tokens"
+
+hull StackedAreaSeries[1024, ring] {
+  baseline: [1024]f32
+  primary: [1024]f32
+  secondary: [1024]f32
+  timestamps: [1024]u32
+}
+
+view AreaChart(title: Str, subtitle: Str, badge: Str, data: StackedAreaSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "area",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+      Segment(stroke: ChartTheme.bear, width: ChartTheme.stroke_w)
+
+      Path(
+        data: data.primary,
+        fill_from: ChartTheme.series_1,
+        fill_to: ChartTheme.surface_alt,
+        hover: ChartTheme.accent,
+        reduce: minmax(512),
+        stroke: ChartTheme.series_1,
+        width: ChartTheme.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Filled Area Path")
+      Text(value: "Baseline + Threshold")
+      Text(value: "MinMax(512)")
+    }
+  }
+}

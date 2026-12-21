@@ -1,0 +1,61 @@
+{
+  "name": "@hull-lang/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency WebGPU and host runtime primitives for Hull simulations.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://hull-lang.org/docs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hull-lang/hull.git",
+    "directory": "js/hull-sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/hull-lang/hull/issues"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./solid": {
+      "types": "./dist/solid.d.ts",
+      "import": "./dist/solid.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    }
+  },
+  "peerDependencies": {
+    "solid-js": ">=2.0.0",
+    "react": ">=18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "solid-js": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.15",
+    "@types/react": "^19.1.0",
+    "@webgpu/types": "^0.1.60",
+    "react": "^19.1.0",
+    "solid-js": "^2.0.5",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && bun build src/index.ts --outdir dist --target browser --format esm --minify && bun build src/solid.ts --outdir dist --target browser --format esm --minify --external solid-js && bun build src/react.ts --outdir dist --target browser --format esm --minify --external react && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  }
+}

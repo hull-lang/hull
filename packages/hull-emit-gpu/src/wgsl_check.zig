@@ -32,6 +32,7 @@ pub const Code = enum {
 
 pub const EntryPointMeta = struct { name: []const u8, stage: []const u8 };
 pub const BindingMeta = struct { name: []const u8, group: u32, binding: u32, kind: []const u8 };
+pub const EntryPointBindingMeta = bnd_chk.EntryPointBindingMeta;
 pub const StructMeta = struct { name: []const u8, size: u32, align_bytes: u32 };
 pub const FragCostMeta = perf_chk.FragCostMeta;
 
@@ -48,6 +49,7 @@ pub const CheckReport = struct {
     diagnostics: std.ArrayList(Diagnostic) = .empty,
     entry_point_list: std.ArrayList(EntryPointMeta) = .empty,
     binding_list: std.ArrayList(BindingMeta) = .empty,
+    entry_point_bindings: std.ArrayList(EntryPointBindingMeta) = .empty,
     struct_list: std.ArrayList(StructMeta) = .empty,
     frag_costs: std.ArrayList(FragCostMeta) = .empty,
     owned_strings: std.ArrayList([]u8) = .empty,
@@ -65,6 +67,7 @@ pub const CheckReport = struct {
         self.owned_strings.deinit(gpa);
         self.entry_point_list.deinit(gpa);
         self.binding_list.deinit(gpa);
+        self.entry_point_bindings.deinit(gpa);
         self.struct_list.deinit(gpa);
         self.frag_costs.deinit(gpa);
     }
@@ -87,25 +90,10 @@ pub const CheckReport = struct {
     }
 };
 
-fn addDiag(
-    gpa: std.mem.Allocator,
-    rep: *CheckReport,
-    code: Code,
-    sev: Severity,
-    loc: layout.Loc,
-    comptime fmt: []const u8,
-    args: anytype,
-) !void {
+fn addDiag(gpa: std.mem.Allocator, rep: *CheckReport, code: Code, sev: Severity, loc: layout.Loc, comptime fmt: []const u8, args: anytype) !void {
     const msg = try std.fmt.allocPrint(gpa, fmt, args);
     errdefer gpa.free(msg);
-    try rep.diagnostics.append(gpa, .{
-        .code = code,
-        .severity = sev,
-        .line = loc.line,
-        .col = loc.col,
-        .byte_offset = loc.offset,
-        .message = msg,
-    });
+    try rep.diagnostics.append(gpa, .{ .code = code, .severity = sev, .line = loc.line, .col = loc.col, .byte_offset = loc.offset, .message = msg });
 }
 
 fn checkDelimiters(gpa: std.mem.Allocator, toks: []const Token, rep: *CheckReport) !void {

@@ -31,6 +31,7 @@ pub const MathHelperIndices = struct {
     cos: ?u32 = null,
     exp: ?u32 = null,
     atan2: ?u32 = null,
+    pow: ?u32 = null,
 };
 
 pub const CompileError = error{

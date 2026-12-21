@@ -1,0 +1,9 @@
+.hull/
+.DS_Store
+out/
+*.glb
+*.stl
+*.png
+!docs/assets/banner.png
+*.svg
+*.json

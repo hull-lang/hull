@@ -1,0 +1,6 @@
+config {
+  packages {
+    "hull-3d": "./src"
+  }
+  strict: true
+}

@@ -1,0 +1,85 @@
+// Hierarchical Treemap chart composed from flat SoA `TreemapTiles[128]`, theme-indexed SDF `Rect` tiles, and accessible ARIA summary.
+
+use "./tokens"
+
+hull TreemapTiles[128] {
+  color_idx: [128]u8
+  depth: [128]u8
+  h: [128]f32
+  value: [128]f32
+  w: [128]f32
+  x: [128]f32
+  y: [128]f32
+}
+
+view TreemapChart(
+  title: Str,
+  subtitle: Str,
+  badge: Str,
+  summary: Str,
+  data: TreemapTiles,
+) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "treemap",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Rect(
+        fill: ChartTheme.series_1,
+        h: data.h,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+        w: data.w,
+        x: data.x,
+        y: data.y,
+      )
+
+      Rect(
+        fill: ChartTheme.series_2,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+
+      Rect(
+        fill: ChartTheme.series_3,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+
+      Rect(
+        fill: ChartTheme.series_4,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartHeader) {
+      Text(label: title, role: Status, style: ChartSubtitle, value: summary)
+
+      Stack(dir: Row, role: Group, style: ChartLegend) {
+        Text(value: "128 flat SoA tiles")
+        Text(value: "Theme-indexed Rect fills")
+      }
+    }
+  }
+}

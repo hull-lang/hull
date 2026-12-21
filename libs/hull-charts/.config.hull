@@ -1,0 +1,15 @@
+config {
+  packages {
+    "hull-charts": "."
+  }
+  a11y {
+    contrast: "aa"
+    min_font_px: 12
+    min_tap_px: 24
+    focus_ring: "error"
+  }
+  motion {
+    gpu_only: true
+  }
+  strict: true
+}

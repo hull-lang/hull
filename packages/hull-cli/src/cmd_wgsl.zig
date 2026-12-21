@@ -176,6 +176,15 @@ pub fn runWgslCheck(
                 try json_out.writeJsonKv(stdout, ",\"kind\":", bd.kind);
                 try stdout.writeByte('}');
             }
+            try stdout.writeAll("],\"entry_point_bindings\":[");
+            for (rep.entry_point_bindings.items, 0..) |epb, ebi| {
+                if (ebi > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"entry_point\":", epb.entry_point);
+                try json_out.writeJsonKv(stdout, ",\"name\":", epb.name);
+                try stdout.print(",\"group\":{d},\"binding\":{d}", .{ epb.group, epb.binding });
+                try json_out.writeJsonKv(stdout, ",\"kind\":", epb.kind);
+                try stdout.writeByte('}');
+            }
             try stdout.writeAll("],\"struct_list\":[");
             for (rep.struct_list.items, 0..) |st, si| {
                 if (si > 0) try stdout.writeByte(',');

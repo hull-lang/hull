@@ -1,0 +1,76 @@
+// Radial Donut and Throughput Gauge charts composed from instanced SDF `Arc` (+ `Segment`/`Circle`).
+
+use "./tokens"
+
+hull RadialSlices[32] {
+  values: [32]f32
+}
+
+view DonutChart(title: Str, subtitle: Str, badge: Str, data: RadialSlices) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "donut",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Arc(fill: ChartTheme.series_1, table: data)
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "GPU 36%")
+      Text(value: "Compute 24%")
+      Text(value: "Storage 18%")
+      Text(value: "Net 14%")
+      Text(value: "Idle 8%")
+    }
+  }
+}
+
+view RadialGauge(title: Str, subtitle: Str, badge: Str, data: RadialSlices) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "gauge",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Arc(fill: ChartTheme.series_2, table: data)
+      Segment(stroke: ChartTheme.fg, width: ChartTheme.stroke_w)
+      Circle(fill: ChartTheme.accent, stroke: ChartTheme.surface)
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "270-deg SDF Arc sweep")
+      Text(value: "Live throughput needle")
+    }
+  }
+}

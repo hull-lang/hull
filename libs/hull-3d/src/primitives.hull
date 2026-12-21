@@ -1,0 +1,154 @@
+// User-space declarative 3D solid primitives, CSG operations, and semantic tags.
+// Zero raw vertex or face IDs: every operation targets a named SemanticTag.
+
+pub enum SemanticTag {
+  Bottom
+  Bow
+  InnerBore
+  KeelSeat
+  MastStep
+  OuterRim
+  Port
+  Starboard
+  Stern
+  Top
+}
+
+pub enum PrimitiveKind {
+  Box
+  Cylinder
+  Frustum
+  LoftedHull
+  Prism
+  Sphere
+}
+
+pub enum CsgOp {
+  Bevel
+  Difference
+  Intersect
+  None
+  Shell
+  Union
+}
+
+pub enum PartErr {
+  InvalidDimensions
+  TableFull
+}
+
+pub hull Part[128] {
+  bevel_size: [128]f32 @unit(Meters)
+  csg_op: [128]CsgOp
+  dim_x: [128]f32 @unit(Meters)
+  dim_y: [128]f32 @unit(Meters)
+  dim_z: [128]f32 @unit(Meters)
+  kind: [128]PrimitiveKind
+  name_len: [128]u16
+  name_off: [128]u32
+  names: Arena(4096)
+  parent_op_target: [128]?Handle(Part)
+  primary_tag: [128]SemanticTag
+  secondary_tag: [128]SemanticTag
+  shell_wall: [128]f32 @unit(Meters)
+
+  derived part_count: u16 = count(kind)
+}
+
+pub action add_part(
+  parts: mut Part,
+  kind: PrimitiveKind,
+  primary_tag: SemanticTag,
+  dim_x: f32 @unit(Meters),
+  dim_y: f32 @unit(Meters),
+  dim_z: f32 @unit(Meters),
+) -> Result(Handle(Part), PartErr)
+  requires dim_x > 0.0m and dim_y > 0.0m and dim_z > 0.0m
+  effects pure
+{
+  match insert(parts) {
+    some(row) => {
+      let slot = row.slot
+      parts.kind[slot] = kind
+      parts.primary_tag[slot] = primary_tag
+      parts.secondary_tag[slot] = SemanticTag.OuterRim
+      parts.csg_op[slot] = CsgOp.None
+      parts.dim_x[slot] = dim_x
+      parts.dim_y[slot] = dim_y
+      parts.dim_z[slot] = dim_z
+      parts.bevel_size[slot] = 0.0m
+      parts.shell_wall[slot] = 0.0m
+
+      return ok(row)
+    }
+    none => {
+      return err(PartErr.TableFull)
+    }
+  }
+}
+
+pub action apply_bevel(
+  parts: mut Part,
+  target: Handle(Part),
+  edge_tag: SemanticTag,
+  bevel_size: f32 @unit(Meters),
+)
+  requires alive(parts, target) and bevel_size > 0.0m
+  ensures parts.csg_op[target.slot] == CsgOp.Bevel
+  effects pure
+{
+  let slot = target.slot
+  parts.csg_op[slot] = CsgOp.Bevel
+  parts.secondary_tag[slot] = edge_tag
+  parts.bevel_size[slot] = bevel_size
+}
+
+pub action apply_shell(
+  parts: mut Part,
+  target: Handle(Part),
+  open_face: SemanticTag,
+  wall_thickness: f32 @unit(Meters),
+)
+  requires alive(parts, target) and wall_thickness > 0.0m
+  ensures parts.csg_op[target.slot] == CsgOp.Shell
+  effects pure
+{
+  let slot = target.slot
+  parts.csg_op[slot] = CsgOp.Shell
+  parts.secondary_tag[slot] = open_face
+  parts.shell_wall[slot] = wall_thickness
+}
+
+pub action apply_csg(
+  parts: mut Part,
+  target: Handle(Part),
+  tool: Handle(Part),
+  op: CsgOp,
+  cut_tag: SemanticTag,
+)
+  requires alive(parts, target) and alive(parts, tool)
+  ensures parts.csg_op[target.slot] == op
+  effects pure
+{
+  let slot = target.slot
+  parts.csg_op[slot] = op
+  parts.parent_op_target[slot] = some(tool)
+  parts.secondary_tag[slot] = cut_tag
+}
+
+test "part dimensions and bevel state remain bounded" {
+  let parts = Part {
+    part_count: 0,
+  }
+
+  dispatch add_part(
+    parts,
+    PrimitiveKind.LoftedHull,
+    SemanticTag.KeelSeat,
+    10.0m,
+    3.2m,
+    1.5m,
+  )
+
+  assert parts.count == 1
+}

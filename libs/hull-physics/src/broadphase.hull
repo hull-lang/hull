@@ -1,0 +1,58 @@
+// hull-physics: User-space zero-alloc 3D uniform spatial hash & contact manifold schemas.
+
+@budget(hull_bytes: 196608, tables: 2)
+
+hull SpatialHashGrid[4096] {
+  bucket_head: [4096]u16
+  bucket_stamp: [4096]u32
+  dirty_buckets: [4096]u16
+  entry_body: [4096]u16
+  entry_next: [4096]u16
+  entry_cx: [4096]i32
+  entry_cy: [4096]i32
+  entry_cz: [4096]i32
+}
+
+hull ContactPairs[1024] {
+  body_a: [1024]u16
+  body_b: [1024]u16
+  nx: [1024]f32
+  ny: [1024]f32
+  nz: [1024]f32
+  penetration: [1024]f32 @unit(Meters)
+  cp_x: [1024]f32 @unit(Meters)
+  cp_y: [1024]f32 @unit(Meters)
+  cp_z: [1024]f32 @unit(Meters)
+  normal_lambda: [1024]f32
+  tangent_lambda: [1024]f32
+}
+
+pub action record_contact(
+  contacts: mut ContactPairs,
+  body_a: u16,
+  body_b: u16,
+  nx: f32,
+  ny: f32,
+  nz: f32,
+  penetration: f32 @unit(Meters),
+  cp_x: f32 @unit(Meters),
+  cp_y: f32 @unit(Meters),
+  cp_z: f32 @unit(Meters),
+) -> Handle(ContactPairs)
+  requires body_a < body_b
+  effects pure
+{
+  let row = insert(contacts)
+  let slot = row.slot
+  contacts.body_a[slot] = body_a
+  contacts.body_b[slot] = body_b
+  contacts.nx[slot] = nx
+  contacts.ny[slot] = ny
+  contacts.nz[slot] = nz
+  contacts.penetration[slot] = penetration
+  contacts.cp_x[slot] = cp_x
+  contacts.cp_y[slot] = cp_y
+  contacts.cp_z[slot] = cp_z
+
+  return row
+}

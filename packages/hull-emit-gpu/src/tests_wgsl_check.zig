@@ -336,3 +336,52 @@ test "P1 #19 & Invariant 10 #2: non-pow2 cap-100 Path slab rounds up cleanly, st
     defer gpa.free(combined);
     try tutil.runNodeModule(&.{ "node", "--input-type=module" }, combined);
 }
+
+test "wgsl_check: per-entry-point entry_point_bindings reflects direct & transitive helper usage in deterministic order" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read> scene: array<vec4<f32>>;
+        \\@group(0) @binding(1) var<storage, read> destination: array<vec4<f32>>;
+        \\@group(0) @binding(2) var<storage, read_write> particles: array<vec4<f32>>;
+        \\@group(0) @binding(3) var<storage, read> points: array<vec4<f32>>;
+        \\
+        \\fn write_particle(i: u32, v: vec4<f32>) {
+        \\  particles[i] = v;
+        \\}
+        \\
+        \\@compute @workgroup_size(64)
+        \\fn advect(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  write_particle(i, scene[0] + destination[i]);
+        \\}
+        \\
+        \\struct VOut { @builtin(position) pos: vec4<f32> }
+        \\@vertex fn stroke(@builtin(vertex_index) vi: u32) -> VOut {
+        \\  return VOut(scene[0] + points[vi]);
+        \\}
+        \\
+        \\@fragment fn photon(in: VOut) -> @location(0) vec4<f32> {
+        \\  return vec4<f32>(in.pos.xy, 0.0, 1.0);
+        \\}
+    ;
+
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 5), rep.entry_point_bindings.items.len);
+
+    const expected = [_]wchk.EntryPointBindingMeta{
+        .{ .entry_point = "advect", .name = "scene", .group = 0, .binding = 0, .kind = "storage" },
+        .{ .entry_point = "advect", .name = "destination", .group = 0, .binding = 1, .kind = "storage" },
+        .{ .entry_point = "advect", .name = "particles", .group = 0, .binding = 2, .kind = "storage" },
+        .{ .entry_point = "stroke", .name = "scene", .group = 0, .binding = 0, .kind = "storage" },
+        .{ .entry_point = "stroke", .name = "points", .group = 0, .binding = 3, .kind = "storage" },
+    };
+    for (expected, rep.entry_point_bindings.items) |want, got| {
+        try std.testing.expectEqualStrings(want.entry_point, got.entry_point);
+        try std.testing.expectEqualStrings(want.name, got.name);
+        try std.testing.expectEqual(want.group, got.group);
+        try std.testing.expectEqual(want.binding, got.binding);
+        try std.testing.expectEqualStrings(want.kind, got.kind);
+    }
+}

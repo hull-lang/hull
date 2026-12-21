@@ -1,0 +1,44 @@
+// 2D Density / Latency Heatmap composed from an instanced SDF `Rect` grid.
+
+use "./tokens"
+
+hull HeatCells[512] {
+  intensities: [512]f32
+}
+
+view HeatmapChart(title: Str, subtitle: Str, badge: Str, data: HeatCells) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "heatmap",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Rect(
+        fill: ChartTheme.heat_hi,
+        hover_fill: ChartTheme.heat_lo,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "24h x 12 latency buckets")
+      Text(value: "288 SDF Rect cells")
+    }
+  }
+}

@@ -1,0 +1,49 @@
+// Financial OHLC Candlestick chart composed from `Segment` wicks + `Rect` bull/bear bodies.
+
+use "./tokens"
+
+hull OhlcBars[256] {
+  closes: [256]f32
+  highs: [256]f32
+  lows: [256]f32
+  opens: [256]f32
+}
+
+view CandlestickChart(title: Str, subtitle: Str, badge: Str, data: OhlcBars) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "candlestick",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.muted_fg, table: data, width: ChartTheme.stroke_w)
+
+      Rect(
+        fill: ChartTheme.bull,
+        hover_fill: ChartTheme.bear,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Bull / Bear OHLC")
+      Text(value: "Segment wicks + SDF Rect bodies")
+    }
+  }
+}

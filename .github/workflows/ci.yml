@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test-and-build:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.16.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Zig test suite
+        run: zig build test --summary all
+
+      - name: Build ReleaseFast binary
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Install JS workspace dependencies
+        run: bun install
+
+      - name: Build JS packages
+        run: bun run build:js
+
+      - name: Typecheck JS packages
+        run: bun run typecheck:js
+
+      - name: Test JS packages
+        run: bun run test:js
+
+      - name: Test pure Hull libraries
+        run: bun run test:libs

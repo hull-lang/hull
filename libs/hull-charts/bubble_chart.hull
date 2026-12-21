@@ -1,0 +1,51 @@
+// Bubble chart composed from `BubblePoints[512]` SoA columns, instanced SDF `Circle` marks, and quadrant crosshair `Segment`s.
+
+use "./tokens"
+
+hull BubblePoints[512] {
+  cohort: [512]u8
+  radius: [512]f32
+  x: [512]f32
+  y: [512]f32
+}
+
+view BubbleChart(title: Str, subtitle: Str, badge: Str, data: BubblePoints) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "bubble",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+      Segment(stroke: ChartTheme.muted_fg, width: ChartTheme.stroke_w)
+
+      Circle(
+        fill: ChartTheme.series_5,
+        hover_fill: ChartTheme.accent,
+        stroke: ChartTheme.surface,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "512 SDF Circle bubbles")
+      Text(value: "Radius encodes volume")
+      Text(value: "Quadrant crosshairs")
+    }
+  }
+}

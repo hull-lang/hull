@@ -198,3 +198,50 @@ test "pub @shared fn without tables emits both Wasm32 export and structs.wgsl" {
         \\assert.ok(Math.abs(prog.exports.lerp_clamped(10.0, 20.0, 2.0) - 20.0) < 1e-5);
     );
 }
+
+test "@shared fn math parity: exp, floor, sqrt, sin, cos, abs, min, max, clamp, smoothstep, mix, pow, unary neg + vector dot/length/distance" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub @shared fn gaussian_kernel(r: f32, p: f32) -> f32 {
+        \\  let g = exp(-0.23 * r * r)
+        \\  let f = floor(abs(r) * 2.5) * 0.1
+        \\  let s = sqrt(max(0.0, min(r * r + 1.0, 16.0)))
+        \\  let w = sin(r) * cos(p) + pow(max(0.01, abs(p)), 1.45)
+        \\  let t = smoothstep(0.0, 4.0, clamp(r, 0.0, 4.0))
+        \\  return mix(g + f, s + w, t)
+        \\}
+        \\
+        \\@shared fn vec_metric(a: Vec3, b: Vec3) -> f32 {
+        \\  let d = distance(a, b)
+        \\  return dot(a, b) + length(a) * exp(-0.23 * d * d)
+        \\}
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    const wgsl = prog.wgsl_structs;
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "let g = exp(-0.23 * r * r);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "pow(max(0.01, abs(p)), 1.45)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn vec_metric(a: vec3<f32>, b: vec3<f32>) -> f32 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "dot(a, b) + length(a) * exp(-0.23 * d * d)") != null);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const prog = createProgram();
+        \\function jsKernel(r, p) {
+        \\  const g = Math.exp(-0.23 * r * r);
+        \\  const f = Math.floor(Math.abs(r) * 2.5) * 0.1;
+        \\  const s = Math.sqrt(Math.max(0, Math.min(r * r + 1, 16)));
+        \\  const w = Math.sin(r) * Math.cos(p) + Math.pow(Math.max(0.01, Math.abs(p)), 1.45);
+        \\  const c = Math.min(4, Math.max(0, r));
+        \\  const u = Math.min(1, Math.max(0, c / 4));
+        \\  const t = u * u * (3 - 2 * u);
+        \\  return (g + f) + ((s + w) - (g + f)) * t;
+        \\}
+        \\for (const [r, p] of [[0.0, 1.0], [1.5, 2.25], [3.2, -0.75], [-2.0, 0.5]]) {
+        \\  const got = prog.exports.gaussian_kernel(Math.fround(r), Math.fround(p));
+        \\  const want = jsKernel(r, p);
+        \\  assert.ok(Math.abs(got - want) < 1e-4, `gaussian_kernel(${r}, ${p}) got=${got} want=${want}`);
+        \\}
+    );
+}

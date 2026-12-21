@@ -10,16 +10,17 @@
 - Website & Docs: **[hull-lang.org](https://hull-lang.org)** · **[hull-lang.org/docs](https://hull-lang.org/docs)**
 
 ```sh
-npx skills add hull-lang/skills   # Install portable agent skills (hull-dev, hull-verify-gpu)
-hull-vite init my-app             # Scaffold a Solid 2 + Vite 8 + WebGPU/Hull app
-zig build -Doptimize=ReleaseFast  # Build the single-binary `hull` CLI from source (Zig 0.16)
+curl -fsSL https://hull-lang.org/install.sh | sh   # Install the single-binary `hull` CLI (or let @hull-lang/vite auto-fetch it)
+npx skills add hull-lang/skills                    # Install portable agent skills (hull-dev, hull-verify-gpu)
+hull-vite init my-app                              # Scaffold a Solid 2 + Vite 8 + WebGPU/Hull app
+zig build -Doptimize=ReleaseFast                   # Or build `hull` from source (Zig 0.16)
 ```
 
 ## Two Ways to Use Hull
 
 Hull is split into two honest layers so you adopt only what your workload needs:
 
-1. **Verified WebGPU Toolchain (no `.hull` code required):** Pure shader and visual WebGPU apps get immediate value from **`@hull-lang/sdk`** (zero-dep WebGPU graph, single-device multi-panel viewport host, Metal compute pass barriers, timestamp profiler, leak guard, Solid 2 / React hooks), **`@hull-lang/vite`** (Vite 8 plugin + `hull-vite perf` 120 Hz Retina leak soak gate), offline **`<5 ms` `hull check --wgsl`** (WebGPU Core limits, uniformity, fragment tap budgets), and **`hull vqa`** (framebuffer SSIM, flicker, aliasing, seam, and tiling oracles).
+1. **Verified WebGPU Toolchain (no `.hull` code required):** Pure shader and visual WebGPU apps get immediate value from **`@hull-lang/sdk`** (zero-dep WebGPU graph, single-device multi-panel viewport host, `createShaderBindGroup` / `createRenderBindGroup` zero-drift bind-group builders, Metal compute pass barriers, timestamp profiler, leak guard, Solid 2 / React hooks), **`@hull-lang/vite`** (Vite 8 plugin + `ENTRY_BINDINGS` reflection + SHA-256-verified auto-fetch of `hull` + `hull-vite perf` 120 Hz Retina leak soak gate), offline **`<5 ms` `hull check --wgsl`** (WebGPU Core limits, uniformity, per-entry-point bindings, fragment tap budgets), and **`hull vqa`** (framebuffer SSIM, flicker, aliasing, seam, and tiling oracles).
 2. **The `.hull` SoA Engine Language:** Simulations, 3D/CAD, physics, charts, and multiplayer games use `.hull` directly for flat SoA Wasm 2.0/SIMD128 (`0 B/frame` GC), one compiler-owned layout shared across Wasm SIMD (`prog.simd`) + WGSL (`// @hull-structs`) + strict zero-`any` TypeScript (`.d.ts`) + deterministic binary rollback (`--target=sim`), verified in `<5 ms` by `preventer`, `hull-prover`, `@budget`, and `@unit`.
 
 ## 5-Line Host Mounting (Solid 2 / React / Native)
@@ -38,18 +39,15 @@ onSettled(() => {
 });
 ```
 
-## Hull Ecosystem (8 Repositories)
+## Hull Ecosystem (3 Repositories)
 
-| Repository | Package / Surface | Role |
+Hull is organized as one core monorepo plus portable agent skills and the documentation site:
+
+| Repository | Paths / Surface | Role |
 | :--- | :--- | :--- |
-| **[`hull-lang/hull`](https://github.com/hull-lang/hull)** | `hull` CLI (Zig 0.16) | Single-binary compiler, `preventer` + `hull-prover`, `<5 ms` offline WGSL checker, `hull vqa`, LSP, dev server, 8 build targets |
+| **[`hull-lang/hull`](https://github.com/hull-lang/hull)** | `packages/` (`hull` CLI, Zig 0.16)<br>`js/hull-sdk` (`@hull-lang/sdk`)<br>`js/hull-vite` (`@hull-lang/vite` & `hull-vite` CLI)<br>`libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts` | Single-binary compiler (`preventer` + `hull-prover`, `<5 ms` offline WGSL checker, `hull vqa`, LSP, dev server, 8 build targets), zero-dep WebGPU & host SDK (`createShaderBindGroup` / `createRenderBindGroup`, Solid 2 & React hooks), Vite 8 plugin & CLI (with automatic SHA-256-verified `hull` binary fetch and `ENTRY_BINDINGS`), and 100% pure `.hull` user-space 3D/CAD, XPBD physics, and WebGPU chart libraries |
 | **[`hull-lang/skills`](https://github.com/hull-lang/skills)** | `npx skills add hull-lang/skills` | Portable agent skills (`hull-dev`, `hull-verify-gpu`) for authoring and 3-tier verification |
-| **[`hull-lang/hull-sdk`](https://github.com/hull-lang/hull-sdk)** | `@hull-lang/sdk` (+ `/solid`, `/react`) | Zero-dep browser WebGPU graph, multi-panel viewport host, Metal compute barriers, pass timer, leak guard, Solid 2 & React hooks |
-| **[`hull-lang/hull-vite`](https://github.com/hull-lang/hull-vite)** | `@hull-lang/vite` & `hull-vite` CLI | Vite 8 plugin, `.hull?wasm\|gpu\|sim\|structs`, `// @hull-structs`, `hull-vite init\|types\|perf\|deploy` |
-| **[`hull-lang/hull-site`](https://github.com/hull-lang/hull-site)** | [`hull-lang.org`](https://hull-lang.org) | Live WebGPU landing page, interactive demos, and visual `/docs` |
-| **[`hull-lang/hull-3d`](https://github.com/hull-lang/hull-3d)** | Pure `.hull` 3D kernel | Parametric 3D solid modeling (45 KB Wasm, watertight CSG, rigid mates, fail-closed GLB/STL gates, zero Blender) |
-| **[`hull-lang/hull-physics`](https://github.com/hull-lang/hull-physics)** | Pure `.hull` physics kernel | 6-DOF XPBD rigid-body & cloth physics (31 KB Wasm, 0.16 ms/tick, 0 B/frame GC, bit-exact 16-tick SHA-256 rollback) |
-| **[`hull-lang/hull-charts`](https://github.com/hull-lang/hull-charts)** | Pure `.hull` chart library | SDF anti-aliased WebGPU charts (16 modules sharing 1 `GPUDevice`, zero DOM layout, `--seal=charts`) |
+| **[`hull-lang/hull-site`](https://github.com/hull-lang/hull-site)** | [`hull-lang.org`](https://hull-lang.org) | Live WebGPU landing page, interactive demos, installer (`install.sh`), and visual `/docs` |
 
 ## What the Compiler Enforces
 

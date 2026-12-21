@@ -1,0 +1,176 @@
+// Line, Area, Multi-Series, and Streaming Waveform charts composed from WebGPU `Path` + `Segment`.
+
+use "./tokens"
+
+hull WaveformSamples[65536, ring] {
+  timestamps: [65536]u32
+  values: [65536]f32
+}
+
+hull LineSeries[1024, ring] {
+  timestamps: [1024]u32
+  values: [1024]f32
+}
+
+view LineChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "line",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Path(
+        data: data.values,
+        hover: ChartTheme.accent,
+        reduce: minmax(512),
+        stroke: ChartTheme.series_1,
+        width: ChartTheme.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "GPU MinMax(512) Path")
+      Text(value: "Hover to scrub")
+    }
+  }
+}
+
+view AreaChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "area",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Path(
+        data: data.values,
+        fill_from: ChartTheme.series_1,
+        fill_to: ChartTheme.surface_alt,
+        hover: ChartTheme.accent,
+        reduce: minmax(512),
+        stroke: ChartTheme.series_1,
+        width: ChartTheme.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Gradient Area Path")
+      Text(value: "Hover to scrub")
+    }
+  }
+}
+
+view MultiSeriesChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "multi_area",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.series_2, width: ChartTheme.stroke_w)
+
+      Path(
+        data: data.values,
+        fill_from: ChartTheme.series_1,
+        fill_to: ChartTheme.surface_alt,
+        hover: ChartTheme.accent,
+        reduce: minmax(512),
+        stroke: ChartTheme.series_1,
+        width: ChartTheme.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Primary Area")
+      Text(value: "Overlay Series B/C")
+      Text(value: "MinMax(512)")
+    }
+  }
+}
+
+view StreamingWaveformChart(title: Str, subtitle: Str, badge: Str, data: WaveformSamples) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "waveform",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      shadow: ChartTheme.shadow_sm,
+      style: ChartCanvasTall,
+    ) {
+      Path(
+        data: data.values,
+        fill_from: ChartTheme.primary,
+        fill_to: ChartTheme.surface_alt,
+        hover: ChartTheme.accent,
+        reduce: minmax(512),
+        stroke: ChartTheme.primary,
+        width: ChartTheme.stroke_w,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "65,536-sample SoA ring")
+      Text(value: "GPU compute decimate_minmax")
+      Text(value: "Zero-GC dirty slice uploads")
+    }
+  }
+}

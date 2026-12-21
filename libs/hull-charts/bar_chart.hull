@@ -1,0 +1,165 @@
+// Vertical, Stacked, Grouped, and Horizontal bar charts using instanced SDF `Rect` + `Segment`.
+
+use "./tokens"
+
+hull BarSeries[128] {
+  groups: [128]u8
+  values: [128]f32
+}
+
+view BarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "bar",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Rect(
+        fill: ChartTheme.series_1,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Instanced SDF Rect")
+      Text(value: "12 monthly buckets")
+    }
+  }
+}
+
+view StackedBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "stacked_bar",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Rect(
+        fill: ChartTheme.series_2,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Compute")
+      Text(value: "Memory")
+      Text(value: "Network")
+    }
+  }
+}
+
+view GroupedBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "grouped_bar",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Rect(
+        fill: ChartTheme.series_3,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Cluster A vs B vs C")
+      Text(value: "Instanced SDF Rect")
+    }
+  }
+}
+
+view HorizontalBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "horizontal_bar",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Rect(
+        fill: ChartTheme.series_4,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Ranked p95 endpoints")
+      Text(value: "Instanced SDF Rect")
+    }
+  }
+}

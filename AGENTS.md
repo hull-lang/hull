@@ -2,7 +2,18 @@
 
 **[Hull](https://hull-lang.org)** is a deterministic Struct-of-Arrays (SoA) engine language, single-binary Zig 0.16 compiler, and verified WebGPU toolchain (`hull`) targeting Wasm 2.0/SIMD128 (`program.wasm`/`program.js`/`program.d.ts`/`structs.wgsl` with built-in zero-copy `prog.simd`), WebGPU/Metal (`gpu.js`/`gpu.d.ts`/`mountHullGpu`/`createHullHost`), direct ARM64 Mach-O & Linux x86-64 ELF64, and deterministic multiplayer simulations (`--target=sim`). Keep this repository self-contained.
 
-Install portable skills via `npx skills add hull-lang/skills`.
+Install `hull` via `curl -fsSL https://hull-lang.org/install.sh | sh` (or let `@hull-lang/vite` auto-fetch the SHA-256-verified release binary into `~/.cache/hull/bin/<version>/hull`), and install portable skills via `npx skills add hull-lang/skills`.
+
+## Monorepo & 3-Repo Ecosystem
+
+- **`hull-lang/hull` (this monorepo):**
+  - `packages/` — Zig 0.16 compiler & toolchain (22 packages).
+  - `js/hull-sdk` (`@hull-lang/sdk`) — Zero-dep WebGPU & host runtime (`createGpuContext`, `createGpuGraph`, `createViewportHost`, `createShaderBindGroup`, `createRenderBindGroup`, Solid 2 `/solid`, React `/react`).
+  - `js/hull-vite` (`@hull-lang/vite` & `hull-vite` CLI) — Node-compatible CLI, Vite 8 plugin, `.hull?wasm|gpu|sim|structs`, `.wgsl` `ENTRY_BINDINGS` reflection, automatic SHA-256-verified `hull` binary fetch, and 120 Hz Retina perf gate.
+  - `libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts` — 100% pure `.hull` user-space libraries.
+- **`hull-lang/skills`** — Portable agent skills (`npx skills add hull-lang/skills`).
+- **`hull-lang/hull-site`** — `hull-lang.org` landing page, interactive demos, installer, and visual `/docs`.
+- Run the full monorepo check with `bun run test:all` (`test:zig`, `build:js`, `typecheck:js`, `test:js`, `test:libs`).
 
 ## Stage-0 Toolchain (Zig 0.16, Zero External Dependencies)
 
@@ -10,7 +21,7 @@ Install portable skills via `npx skills add hull-lang/skills`.
 - Strict multi-package DAG under `packages/`: all 15 pure Layer 1 compiler packages (`hull-syntax`, `hull-ir`, `hull-fmt`, `hull-verify`, `hull-prover`, `hull-vqa`, `hull-sim`, `hull-emit-web`, `hull-emit-gpu`, `hull-emit-native`, `hull-emit-wasm`, `hull-emit-arm64`, `hull-emit-x64`, `hull-emit-sim`, `hull-lock`) CANNOT import `hull-sys` (enforced at compile time by `build.zig`). Layer 2 shells (`hull-dev`, `hull-lsp`, `hull-headless`, `hull-cli`) route all OS/filesystem/network I/O through `packages/hull-sys/src/root.zig`.
 - Read [docs/zig-0.16-guide.md](docs/zig-0.16-guide.md) before writing Zig code. Route all OS/filesystem I/O through `packages/hull-sys/src/root.zig`.
 - Verification commands: `zig build test` (all tested packages, zero leaks under `std.testing.allocator`) or per-package `zig build test-syntax`, `zig build test-ir`, `zig build test-verify`, `zig build test-prover`, `zig build test-vqa`, `zig build test-emit-wasm`, `zig build test-emit-gpu`, `zig build test-emit-sim`, `zig build test-cli`. Rebuild the binary with `zig build -Doptimize=ReleaseFast` after edits.
-- **Layer-1 Static WGSL Verifier & Fragment Perf Analyzer (`hull-emit-gpu`):** `wgsl_check.zig`, `wgsl_bindings.zig`, `wgsl_layout.zig`, and `wgsl_perf.zig` run offline in `<5 ms` via `hull check --wgsl --json <file.wgsl|dir>`. They enforce balanced delimiters, entry points, §15.3 reserved words, §13.3 per-entry-point duplicate bindings, Core resource limits (`<= 8` storage buffers, `<= 4` storage textures, `<= 12` uniforms), `read_write` storage texture formats (`r32uint`/`r32sint`/`r32float` only), `derivative_uniformity`, `var<uniform>` alignment, and fragment perf budgets (`W_WGSL_FRAG_TAP_BUDGET` `<= 16` unconditional / `<= 28` total taps, `W_WGSL_FRAG_LOOP_MAT_MUL`, `W_WGSL_FRAG_LOOP_SAMPLE` `<= 4` unconditional loop taps or implicit-derivative samples in loops), plus emit `entry_point_list`, `binding_list`, `struct_list`, and `frag_costs` JSON reflection.
+- **Layer-1 Static WGSL Verifier & Fragment Perf Analyzer (`hull-emit-gpu`):** `wgsl_check.zig`, `wgsl_bindings.zig`, `wgsl_layout.zig`, and `wgsl_perf.zig` run offline in `<5 ms` via `hull check --wgsl --json <file.wgsl|dir>`. They enforce balanced delimiters, entry points, §15.3 reserved words, §13.3 per-entry-point duplicate bindings, Core resource limits (`<= 8` storage buffers, `<= 4` storage textures, `<= 12` uniforms), `read_write` storage texture formats (`r32uint`/`r32sint`/`r32float` only), `derivative_uniformity`, `var<uniform>` alignment, and fragment perf budgets (`W_WGSL_FRAG_TAP_BUDGET` `<= 16` unconditional / `<= 28` total taps, `W_WGSL_FRAG_LOOP_MAT_MUL`, `W_WGSL_FRAG_LOOP_SAMPLE` `<= 4` unconditional loop taps or implicit-derivative samples in loops), plus emit `entry_point_list`, `binding_list`, `entry_point_bindings` (consumed by `@hull-lang/vite` as `ENTRY_BINDINGS` for `createShaderBindGroup` / `createRenderBindGroup`), `struct_list`, and `frag_costs` JSON reflection.
 - **Wasm Program Bridge, Built-in `prog.simd` & Telemetry (`hull-emit-wasm`):** `wasm_prog_bridge.zig` + `wasm_prog_dts.zig` emit `HULL_LAYOUT`, `SIMD_WASM_BYTES`, zero-copy `prog.simd` (`HullSimdKernels` bound to `prog.memory`, lazily instantiated and nulled on `prog.dispose()`), and `prog.createFixedLoop({ hz, maxSubsteps, idleFps, targetMs, targetFps, step, render, onBudgetViolation })` with zero-allocation rolling 120-frame timing buffers, `getPerfStats()`, and `resetPerfStats()`.
 
 ## Core Project Invariants
@@ -41,6 +52,6 @@ Install portable skills via `npx skills add hull-lang/skills`.
 
 - [docs/README.md](docs/README.md) — Repository documentation index.
 - [docs/zig-0.16-guide.md](docs/zig-0.16-guide.md) — Verified Zig 0.16 stdlib idioms.
-- [README.md](README.md) — Project overview, 8-repo ecosystem, CLI surface, and benchmarks.
+- [README.md](README.md) — Project overview, 3-repo ecosystem, CLI surface, and benchmarks.
 - [.agents/skills/hull-dev/SKILL.md](.agents/skills/hull-dev/SKILL.md) — Portable Hull + Solid 2 + Vite 8 (`@hull-lang/vite`, `@hull-lang/sdk`, `prog.simd`, `@shared fn`) authoring skill.
 - [.agents/skills/hull-verify-gpu/SKILL.md](.agents/skills/hull-verify-gpu/SKILL.md) — Portable 3-tier verification, `hull vqa`, and Retina 120 Hz perf gate skill.

@@ -1,8 +1,8 @@
 config {
   packages {
-    "hull-charts": "../hull-charts"
-    "hull-3d": "../hull-3d"
-    "hull-physics": "../hull-physics"
+    "hull-charts": "./libs/hull-charts"
+    "hull-3d": "./libs/hull-3d"
+    "hull-physics": "./libs/hull-physics"
   }
   a11y {
     contrast: "aa"

@@ -35,6 +35,14 @@ pub const BindingDecl = struct {
     loc: layout.Loc,
 };
 
+pub const EntryPointBindingMeta = struct {
+    entry_point: []const u8,
+    name: []const u8,
+    group: u32,
+    binding: u32,
+    kind: []const u8,
+};
+
 pub const FuncSpan = struct {
     name: []const u8,
     is_entry: bool,
@@ -226,6 +234,21 @@ pub fn checkBindingsAndLimits(
                     }
                 }
             }
+        }
+    }
+
+    // 0. Per-entry-point binding reflection in deterministic declaration order (funcs then decls).
+    for (funcs, 0..) |f, fi| {
+        if (!f.is_entry) continue;
+        for (decls, 0..) |bd, bi| {
+            if ((refs[fi * words + (bi / 64)] & (@as(u64, 1) << @intCast(bi % 64))) == 0) continue;
+            try rep.entry_point_bindings.append(gpa, .{
+                .entry_point = try rep.dupeOwned(gpa, f.name),
+                .name = try rep.dupeOwned(gpa, bd.name),
+                .group = bd.group,
+                .binding = bd.binding,
+                .kind = bd.kind.label(),
+            });
         }
     }
 

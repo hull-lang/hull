@@ -1,0 +1,118 @@
+// hull-physics: World configuration, rollback snapshot metadata, verification gates & step FSM.
+
+@budget(hull_bytes: 4096, tables: 3, machines: 1)
+
+enum GateStatus {
+  FailEnergy
+  FailFinite
+  FailPenetration
+  FailRollback
+  Pass
+}
+
+hull PhysicsConfig[1] {
+  dt: f32 @unit(Seconds)
+  substeps: u8
+  solver_iters: u8
+  gravity_y: f32
+  cell_size: f32 @unit(Meters)
+  linear_damping: f32 @unit(Ratio)
+  angular_damping: f32 @unit(Ratio)
+  max_penetration_eps: f32 @unit(Meters)
+  max_energy_bound: f32
+  rollback_depth: u8
+}
+
+hull RollbackRing[16, ring] {
+  tick: [16]u32
+  hash_lo: [16]u64
+  hash_hi: [16]u64
+  body_count: [16]u16
+  particle_count: [16]u16
+}
+
+hull WorldMetrics[1] {
+  tick: u32
+  active_bodies: u16
+  active_particles: u16
+  active_contacts: u16
+  max_penetration: f32 @unit(Meters)
+  kinetic_energy: f32
+  gate_status: GateStatus
+}
+
+machine PhysicsStepPhase {
+  initial: Idle
+
+  @never(Faulted, STEP -> Committed)
+
+  state Idle {
+    on BEGIN_STEP -> Predicting
+    on BEGIN_ROLLBACK -> Replaying
+  }
+
+  state Predicting {
+    on BROADPHASE -> Solving
+    on GATE_FAIL -> Faulted
+  }
+
+  state Solving {
+    on VERIFY_GATES -> Committed
+    on GATE_FAIL -> Faulted
+  }
+
+  state Committed {
+    on NEXT_TICK -> Idle
+    on BEGIN_ROLLBACK -> Replaying
+  }
+
+  state Replaying {
+    on REPLAY_OK -> Committed
+    on GATE_FAIL -> Faulted
+  }
+
+  state Faulted {
+    on RESET -> Idle
+  }
+}
+
+pub action configure_world(
+  cfg: mut PhysicsConfig,
+  dt: f32 @unit(Seconds),
+  cell_size: f32 @unit(Meters),
+  max_penetration_eps: f32 @unit(Meters),
+  linear_damping: f32 @unit(Ratio),
+  angular_damping: f32 @unit(Ratio),
+)
+  effects pure
+{
+  cfg.dt = dt
+  cfg.substeps = 2
+  cfg.solver_iters = 4
+  cfg.cell_size = cell_size
+  cfg.max_penetration_eps = max_penetration_eps
+  cfg.linear_damping = linear_damping
+  cfg.angular_damping = angular_damping
+  cfg.rollback_depth = 16
+}
+
+pub action commit_snapshot_meta(
+  ring: mut RollbackRing,
+  tick: u32,
+  hash_lo: u64,
+  hash_hi: u64,
+  body_count: u16,
+  particle_count: u16,
+) -> Handle(RollbackRing)
+  effects pure
+{
+  let row = insert(ring)
+  let slot = row.slot
+  ring.tick[slot] = tick
+  ring.hash_lo[slot] = hash_lo
+  ring.hash_hi[slot] = hash_hi
+  ring.body_count[slot] = body_count
+  ring.particle_count[slot] = particle_count
+
+  return row
+}

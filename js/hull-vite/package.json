@@ -1,0 +1,59 @@
+{
+  "name": "@hull-lang/vite",
+  "version": "0.1.0",
+  "description": "Vite plugin, Solid 2 scaffolder, WGSL validator/reflection emitter, Retina 120 Hz perf gate, and Cloudflare prebuilt deployer for Hull (.hull?wasm, .hull?gpu, .hull?sim)",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://hull-lang.org/docs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hull-lang/hull.git",
+    "directory": "js/hull-vite"
+  },
+  "bugs": {
+    "url": "https://github.com/hull-lang/hull/issues"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cf": {
+      "types": "./dist/cf.d.ts",
+      "default": "./dist/cf.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "bin": {
+    "hull-vite": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "rm -rf dist && bun build src/index.ts src/cf.ts src/runtime.ts --target=node --outdir=dist --external=vite --external=@hull-lang/sdk && bun build src/bin.ts --target=node --outfile=dist/cli.js --external=vite --external=@hull-lang/sdk --banner='#!/usr/bin/env node' && chmod +x dist/cli.js && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "prove:gates": "bun scripts/prove-gates.ts"
+  },
+  "dependencies": {
+    "@hull-lang/sdk": "workspace:*"
+  },
+  "peerDependencies": {
+    "vite": ">=6.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "@types/node": "^22.0.0",
+    "@webgpu/types": "^0.1.60",
+    "typescript": "^5.8.0",
+    "vite": "^8.4.4"
+  }
+}

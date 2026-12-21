@@ -184,14 +184,14 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         return .{ .ty = .f32_t };
     }
 
-    // 2-arg deterministic float intrinsic
-    if (std.mem.eql(u8, name, "atan2")) {
+    // 2-arg deterministic float intrinsics (`atan2`, `pow`)
+    if (std.mem.eql(u8, name, "atan2") or std.mem.eql(u8, name, "pow")) {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         try expr.compileExprAs(fc, .f32_t);
         try expectComma(fc);
         try expr.compileExprAs(fc, .f32_t);
         try expectCloseParen(fc);
-        try ext.call(&fc.fb, fc.math_helpers.atan2.?);
+        try ext.call(&fc.fb, if (name[0] == 'a') fc.math_helpers.atan2.? else fc.math_helpers.pow.?);
         return .{ .ty = .f32_t };
     }
 

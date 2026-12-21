@@ -1,0 +1,86 @@
+// hull-physics: User-space graph-colored XPBD cloth, sail, rope & soft-body SoA schemas.
+
+@budget(hull_bytes: 65536, tables: 3)
+
+hull ClothParticles[256] {
+  px: [256]f32 @unit(Meters)
+  py: [256]f32 @unit(Meters)
+  pz: [256]f32 @unit(Meters)
+  pred_x: [256]f32 @unit(Meters)
+  pred_y: [256]f32 @unit(Meters)
+  pred_z: [256]f32 @unit(Meters)
+  vx: [256]f32
+  vy: [256]f32
+  vz: [256]f32
+  inv_mass: [256]f32
+  drag_coeff: [256]f32 @unit(Ratio)
+  lift_coeff: [256]f32 @unit(Ratio)
+}
+
+hull DistanceConstraints[1024] {
+  p0: [1024]u16
+  p1: [1024]u16
+  rest_len: [1024]f32 @unit(Meters)
+  compliance: [1024]f32
+  color_group: [1024]u8
+}
+
+hull BendingConstraints[512] {
+  p0: [512]u16
+  p1: [512]u16
+  p2: [512]u16
+  p3: [512]u16
+  rest_angle: [512]f32 @unit(Rad)
+  compliance: [512]f32
+  color_group: [512]u8
+}
+
+pub action add_particle(
+  particles: mut ClothParticles,
+  x: f32 @unit(Meters),
+  y: f32 @unit(Meters),
+  z: f32 @unit(Meters),
+  inv_mass: f32,
+  drag: f32 @unit(Ratio),
+  lift: f32 @unit(Ratio),
+) -> Handle(ClothParticles)
+  requires inv_mass >= 0
+  effects pure
+{
+  let row = insert(particles)
+  let slot = row.slot
+  particles.px[slot] = x
+  particles.py[slot] = y
+  particles.pz[slot] = z
+  particles.pred_x[slot] = x
+  particles.pred_y[slot] = y
+  particles.pred_z[slot] = z
+  particles.inv_mass[slot] = inv_mass
+  particles.drag_coeff[slot] = drag
+  particles.lift_coeff[slot] = lift
+
+  return row
+}
+
+pub action add_distance_constraint(
+  constraints: mut DistanceConstraints,
+  p0: u16,
+  p1: u16,
+  rest_len: f32 @unit(Meters),
+  compliance: f32,
+  color_group: u8,
+) -> Handle(DistanceConstraints)
+  requires p0 != p1
+  requires compliance >= 0
+  effects pure
+{
+  let row = insert(constraints)
+  let slot = row.slot
+  constraints.p0[slot] = p0
+  constraints.p1[slot] = p1
+  constraints.rest_len[slot] = rest_len
+  constraints.compliance[slot] = compliance
+  constraints.color_group[slot] = color_group
+
+  return row
+}

@@ -1,0 +1,3444 @@
+// hull-3d: 100% pure .hull parametric 3D geometry kernel, rigid mate solver,
+// and fail-closed verification gates compiled directly to WebAssembly 2.0.
+// Zero Zig kernels. Zero JS Math imports. Zero heap allocations. Fixed-budget SoA memory.
+
+@budget(hull_bytes: 2097152, tables: 18)
+
+// ============================================================================
+// Fixed-Budget Zero-Copy SoA Tables
+// ============================================================================
+
+hull KernelState[1] {
+  scene_id: u32
+  part_count: u32
+  mate_count: u32
+  bore_check_count: u32
+  frame_count: u32
+  vert_count: u32
+  tri_count: u32
+  receipt_count: u32
+  pos_tol: f32
+  ang_tol_rad: f32
+  overlap_tol: f32
+  contact_tol: f32
+  manifold_passed: u32
+  open_edges: u32
+  non_manifold_edges: u32
+  non_manifold_verts: u32
+  degenerate_tris: u32
+  euler_characteristic: i32
+  total_volume: f32
+  total_surface_area: f32
+  total_mass_kg: f32
+  mate_clearance_passed: u32
+  max_mate_pos_err: f32
+  max_mate_ang_err: f32
+  max_penetration: f32
+  min_bore_clearance: f32
+  connectivity_passed: u32
+  connected_components: u32
+  export_allowed: u32
+  gate_mask: u32
+  aabb_min_x: f32
+  aabb_min_y: f32
+  aabb_min_z: f32
+  aabb_max_x: f32
+  aabb_max_y: f32
+  aabb_max_z: f32
+  centroid_x: f32
+  centroid_y: f32
+  centroid_z: f32
+  hash_lo: u32
+  hash_hi: u32
+}
+
+// Zero-copy SoA vertex buffer (world space after solve_mates).
+hull Vertices[8192] {
+  px: [8192]f32
+  py: [8192]f32
+  pz: [8192]f32
+  nx: [8192]f32
+  ny: [8192]f32
+  nz: [8192]f32
+}
+
+// Zero-copy SoA indexed triangle buffer with semantic provenance.
+// face_tag: 0=Top/Deck, 1=Bottom, 2=Port, 3=Starboard, 4=Bow, 5=Stern,
+//           6=OuterRim/Rim, 7=InnerBore, 8=KeelSeat/Keel, 9=MastStep
+// face_role: 0=surface, 1=outer_rim, 2=inner_bore, 3=keel_seat,
+//            4=mast_step, 5=bevel, 6=shell_inner, 7=recess
+// mat_id: 0=hull_white, 1=hull_navy, 2=deck_teak, 3=cabin_white, 4=glazing,
+//         5=keel_lead, 6=mast_alloy, 7=hardware_bronze, 8=cast_steel,
+//         9=bronze_bushing, 10=steel_pin
+hull Triangles[16384] {
+  v0: [16384]u32
+  v1: [16384]u32
+  v2: [16384]u32
+  face_tag: [16384]u32
+  face_role: [16384]u32
+  mat_id: [16384]u32
+  part_id: [16384]u32
+}
+
+// Per-part slices, world 3x4 rigid transform, AABB, and per-part manifold stats.
+hull Parts[32] {
+  v_start: [32]u32
+  v_count: [32]u32
+  t_start: [32]u32
+  t_count: [32]u32
+  f_start: [32]u32
+  f_count: [32]u32
+  grounded: [32]u32
+  solved: [32]u32
+  name_id: [32]u32
+  m00: [32]f32
+  m01: [32]f32
+  m02: [32]f32
+  m03: [32]f32
+  m10: [32]f32
+  m11: [32]f32
+  m12: [32]f32
+  m13: [32]f32
+  m20: [32]f32
+  m21: [32]f32
+  m22: [32]f32
+  m23: [32]f32
+  min_x: [32]f32
+  min_y: [32]f32
+  min_z: [32]f32
+  max_x: [32]f32
+  max_y: [32]f32
+  max_z: [32]f32
+  open_edges: [32]u32
+  non_manifold_edges: [32]u32
+  euler: [32]i32
+  volume: [32]f32
+}
+
+// Right-handed orthonormal MateFrames attached to semantic topological features.
+// +Z is outward surface normal, +X is reference tangent, +Y = +Z x +X.
+hull Frames[256] {
+  part_id: [256]u32
+  tag: [256]u32
+  ox: [256]f32
+  oy: [256]f32
+  oz: [256]f32
+  xx: [256]f32
+  xy: [256]f32
+  xz: [256]f32
+  yx: [256]f32
+  yy: [256]f32
+  yz: [256]f32
+  zx: [256]f32
+  zy: [256]f32
+  zz: [256]f32
+}
+
+// Typed semantic mate constraints (0=Flush, 1=Concentric, 2=RigidOffset).
+hull Mates[64] {
+  parent_part: [64]u32
+  parent_tag: [64]u32
+  child_part: [64]u32
+  child_tag: [64]u32
+  kind: [64]u32
+  off_x: [64]f32
+  off_y: [64]f32
+  off_z: [64]f32
+  rot_x: [64]f32
+  rot_y: [64]f32
+  rot_z: [64]f32
+  solved: [64]u32
+  pos_err: [64]f32
+  normal_err_rad: [64]f32
+}
+
+// Precision concentric bore/shaft radial clearance checks.
+hull BoreChecks[16] {
+  outer_part: [16]u32
+  inner_part: [16]u32
+  outer_tag: [16]u32
+  inner_tag: [16]u32
+  bore_radius: [16]f32
+  shaft_radius: [16]f32
+  min_clearance: [16]f32
+  tess_segs: [16]u32
+  measured_clearance: [16]f32
+  passed: [16]u32
+}
+
+// Structured fail-closed error receipts.
+// gate_id: 1=GATE_MANIFOLD, 2=GATE_MATE_CLEARANCE, 3=GATE_CONNECTIVITY
+// code_id: 1=E_NON_MANIFOLD_MESH, 2=E_MATE_RESIDUAL, 3=E_BORE_CLEARANCE_VIOLATION,
+//          4=E_INTERPENETRATION, 5=E_DETACHED_COMPONENT
+hull Receipts[64] {
+  gate_id: [64]u32
+  code_id: [64]u32
+  part_a: [64]u32
+  part_b: [64]u32
+  metric: [64]f32
+  aux_a: [64]f32
+  aux_b: [64]f32
+  gap_x: [64]f32
+  gap_y: [64]f32
+  gap_z: [64]f32
+}
+
+// O(1) epoch-cleared open-addressing hash map for directed half-edges & seam dedup.
+hull HalfEdgeMap[32768] {
+  key_u: [32768]u32
+  key_v: [32768]u32
+  edge_cnt: [32768]u32
+  opp_val: [32768]u32
+  stamp: [32768]u32
+}
+
+// Dense active-slot list for O(E) half-edge verification passes.
+hull UsedHalfEdges[16384] {
+  slot: [16384]u32
+}
+
+// Per-vertex outgoing degree & first neighbor for S^1 vertex-link manifold check.
+hull VertLink[8192] {
+  out_deg: [8192]u32
+  first_nb: [8192]u32
+}
+
+// Zero-alloc scratch registers for matrix algebra, SDF queries, and hull sampling.
+hull Scratch[1] {
+  he_epoch: u32
+  used_he_count: u32
+  a00: f32
+  a01: f32
+  a02: f32
+  a03: f32
+  a10: f32
+  a11: f32
+  a12: f32
+  a13: f32
+  a20: f32
+  a21: f32
+  a22: f32
+  a23: f32
+  b00: f32
+  b01: f32
+  b02: f32
+  b03: f32
+  b10: f32
+  b11: f32
+  b12: f32
+  b13: f32
+  b20: f32
+  b21: f32
+  b22: f32
+  b23: f32
+  c00: f32
+  c01: f32
+  c02: f32
+  c03: f32
+  c10: f32
+  c11: f32
+  c12: f32
+  c13: f32
+  c20: f32
+  c21: f32
+  c22: f32
+  c23: f32
+  w_dist: f32
+  w_ax: f32
+  w_ay: f32
+  w_az: f32
+  w_bx: f32
+  w_by: f32
+  w_bz: f32
+  cp_d: f32
+  cp_qx: f32
+  cp_qy: f32
+  cp_qz: f32
+  st_x: f32
+  st_deck_hb: f32
+  st_wl_hb: f32
+  st_deck_z: f32
+  st_bot_z: f32
+}
+
+// Scratch ring vertex index storage (up to 10 rings x 256 verts).
+hull RingBuf[2560] {
+  idx: [2560]u32
+}
+
+// 11-station performance yacht hull naval lines.
+hull HullStations[16] {
+  x_norm: [16]f32
+  deck_hb: [16]f32
+  wl_hb: [16]f32
+  deck_z: [16]f32
+  bot_z: [16]f32
+}
+
+// Longitudinal hull sampling schedule (with sharp cockpit bulkhead pairs).
+hull HullSchedule[64] {
+  x_norm: [64]f32
+  cp_fac: [64]f32
+}
+
+// 32 x 32 part connectivity adjacency matrix.
+hull AdjMatrix[1024] {
+  edge: [1024]u32
+}
+
+// BFS traversal scratch for mate solver & connectivity gate.
+hull BfsScratch[32] {
+  visited: [32]u32
+  grounded_mask: [32]u32
+  queue: [32]u32
+  comp_q: [32]u32
+}
+
+// ============================================================================
+// 1. Deterministic Math & Canonical IEEE-754 Bit Helpers
+// ============================================================================
+
+action imod(a: i32, b: i32) -> i32 effects pure {
+  return a - (a / b) * b
+}
+
+action is_finite_f32(x: f32) -> bool effects pure {
+  let d = x - x
+  return d == 0.0
+}
+
+action canon_f32(x: f32) -> f32 effects pure {
+  if x == 0.0 {
+    return 0.0
+  }
+  return x
+}
+
+action det_sqrt(x: f32) -> f32 effects pure {
+  if x <= 0.0 {
+    return 0.0
+  }
+  return sqrt(x)
+}
+
+action fast_ln(x: f32) -> f32 effects pure {
+  let mut v = max(x, 0.000001)
+  let mut k = 0
+  while v >= 2.0 {
+    v *= 0.5
+    k += 1
+  }
+  while v < 1.0 {
+    v *= 2.0
+    k -= 1
+  }
+  let y = (v - 1.0) / (v + 1.0)
+  let y2 = y * y
+  let lnv = 2.0 * y * (1.0 + y2 * (0.33333334 + y2 * (0.2 + y2 * 0.14285715)))
+  return lnv + f32(k) * 0.69314718
+}
+
+action det_pow(base: f32, e: f32) -> f32 effects pure {
+  if base <= 0.000001 {
+    return 0.0
+  }
+  return exp(e * fast_ln(base))
+}
+
+action f32_to_canon_bits(x: f32) -> u32 effects pure {
+  if not (x >= 0.0 or x < 0.0) {
+    return u32(2143289344)
+  }
+  if x == 0.0 {
+    return u32(0)
+  }
+  let mut sign: u32 = u32(0)
+  let mut v = x
+  if v < 0.0 {
+    sign = u32(2147483648)
+    v = -v
+  }
+  if v - v != 0.0 {
+    return sign | u32(2139095040)
+  }
+  let mut exp_i: i32 = 127
+  while v >= 65536.0 {
+    v *= 0.0000152587890625
+    exp_i += 16
+  }
+  while v >= 256.0 {
+    v *= 0.00390625
+    exp_i += 8
+  }
+  while v >= 16.0 {
+    v *= 0.0625
+    exp_i += 4
+  }
+  while v >= 2.0 {
+    v *= 0.5
+    exp_i += 1
+  }
+  while v < 0.0000152587890625 and exp_i >= 16 {
+    v *= 65536.0
+    exp_i -= 16
+  }
+  while v < 0.00390625 and exp_i >= 8 {
+    v *= 256.0
+    exp_i -= 8
+  }
+  while v < 0.0625 and exp_i >= 4 {
+    v *= 16.0
+    exp_i -= 4
+  }
+  while v < 1.0 and exp_i > 0 {
+    v *= 2.0
+    exp_i -= 1
+  }
+  if exp_i == 0 {
+    let sub_mant = u32(v * 4194304.0)
+    return sign | sub_mant
+  }
+  let mant = u32((v - 1.0) * 8388608.0)
+  return sign | (u32(exp_i) << 23) | mant
+}
+
+action fnv_mix(h: u32, word: u32) -> u32 effects pure {
+  let mut x = h
+  x = (x ^ (word & u32(255))) * u32(16777619)
+  x = (x ^ ((word >> 8) & u32(255))) * u32(16777619)
+  x = (x ^ ((word >> 16) & u32(255))) * u32(16777619)
+  x = (x ^ ((word >> 24) & u32(255))) * u32(16777619)
+  return x
+}
+
+action material_density(mat_id: u32) -> f32 effects pure {
+  if mat_id == u32(0) or mat_id == u32(1) or mat_id == u32(3) {
+    return 1650.0
+  }
+  if mat_id == u32(2) {
+    return 680.0
+  }
+  if mat_id == u32(4) {
+    return 1200.0
+  }
+  if mat_id == u32(5) {
+    return 11340.0
+  }
+  if mat_id == u32(6) {
+    return 2700.0
+  }
+  if mat_id == u32(7) or mat_id == u32(9) {
+    return 8800.0
+  }
+  return 7850.0
+}
+
+// ============================================================================
+// 2. Half-Edge / Key-Dedup Epoch Hash Map (O(1) Clear)
+// ============================================================================
+
+action he_reset() effects pure {
+  Scratch.he_epoch += u32(1)
+  if Scratch.he_epoch == u32(0) {
+    for i in 0..32768 {
+      HalfEdgeMap.stamp[i] = u32(0)
+    }
+    Scratch.he_epoch = u32(1)
+  }
+  Scratch.used_he_count = u32(0)
+}
+
+action he_hash(u: u32, v: u32) -> i32 effects pure {
+  let h = ((i32(u) * 73856093) ^ (i32(v) * 19349663)) & 32767
+  return h
+}
+
+action he_insert(u: u32, v: u32, opp: u32) effects pure {
+  let ep = Scratch.he_epoch
+  let mut slot = he_hash(u, v)
+  for probe in 0..32768 {
+    if HalfEdgeMap.stamp[slot] != ep {
+      HalfEdgeMap.stamp[slot] = ep
+      HalfEdgeMap.key_u[slot] = u
+      HalfEdgeMap.key_v[slot] = v
+      HalfEdgeMap.edge_cnt[slot] = u32(1)
+      HalfEdgeMap.opp_val[slot] = opp
+      let uc = i32(Scratch.used_he_count)
+      if uc < 16384 {
+        UsedHalfEdges.slot[uc] = u32(slot)
+        Scratch.used_he_count = u32(uc + 1)
+      }
+      return
+    }
+    if HalfEdgeMap.key_u[slot] == u and HalfEdgeMap.key_v[slot] == v {
+      HalfEdgeMap.edge_cnt[slot] += u32(1)
+      HalfEdgeMap.opp_val[slot] = opp
+      return
+    }
+    slot = (slot + 1) & 32767
+  }
+}
+
+action he_find_count(u: u32, v: u32) -> u32 effects pure {
+  let ep = Scratch.he_epoch
+  let mut slot = he_hash(u, v)
+  for probe in 0..32768 {
+    if HalfEdgeMap.stamp[slot] != ep {
+      return u32(0)
+    }
+    if HalfEdgeMap.key_u[slot] == u and HalfEdgeMap.key_v[slot] == v {
+      return HalfEdgeMap.edge_cnt[slot]
+    }
+    slot = (slot + 1) & 32767
+  }
+  return u32(0)
+}
+
+action he_find_opp(u: u32, v: u32) -> u32 effects pure {
+  let ep = Scratch.he_epoch
+  let mut slot = he_hash(u, v)
+  for probe in 0..32768 {
+    if HalfEdgeMap.stamp[slot] != ep {
+      return u32(4294967295)
+    }
+    if HalfEdgeMap.key_u[slot] == u and HalfEdgeMap.key_v[slot] == v {
+      return HalfEdgeMap.opp_val[slot]
+    }
+    slot = (slot + 1) & 32767
+  }
+  return u32(4294967295)
+}
+
+// ============================================================================
+// 3. Kernel Reset & Core SoA Builders
+// ============================================================================
+
+action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, contact_tol: f32) effects pure {
+  KernelState.scene_id = scene_id
+  KernelState.part_count = u32(0)
+  KernelState.mate_count = u32(0)
+  KernelState.bore_check_count = u32(0)
+  KernelState.frame_count = u32(0)
+  KernelState.vert_count = u32(0)
+  KernelState.tri_count = u32(0)
+  KernelState.receipt_count = u32(0)
+  KernelState.pos_tol = pos_tol
+  KernelState.ang_tol_rad = ang_tol
+  KernelState.overlap_tol = overlap_tol
+  KernelState.contact_tol = contact_tol
+  KernelState.manifold_passed = u32(0)
+  KernelState.open_edges = u32(0)
+  KernelState.non_manifold_edges = u32(0)
+  KernelState.non_manifold_verts = u32(0)
+  KernelState.degenerate_tris = u32(0)
+  KernelState.euler_characteristic = 0
+  KernelState.total_volume = 0.0
+  KernelState.total_surface_area = 0.0
+  KernelState.total_mass_kg = 0.0
+  KernelState.mate_clearance_passed = u32(0)
+  KernelState.max_mate_pos_err = 0.0
+  KernelState.max_mate_ang_err = 0.0
+  KernelState.max_penetration = 0.0
+  KernelState.min_bore_clearance = -1.0
+  KernelState.connectivity_passed = u32(0)
+  KernelState.connected_components = u32(0)
+  KernelState.export_allowed = u32(0)
+  KernelState.gate_mask = u32(0)
+  KernelState.aabb_min_x = 0.0
+  KernelState.aabb_min_y = 0.0
+  KernelState.aabb_min_z = 0.0
+  KernelState.aabb_max_x = 0.0
+  KernelState.aabb_max_y = 0.0
+  KernelState.aabb_max_z = 0.0
+  KernelState.centroid_x = 0.0
+  KernelState.centroid_y = 0.0
+  KernelState.centroid_z = 0.0
+  KernelState.hash_lo = u32(0)
+  KernelState.hash_hi = u32(0)
+  KernelState.len = 1
+
+  Vertices.len = 0
+  Triangles.len = 0
+  Parts.len = 0
+  Frames.len = 0
+  Mates.len = 0
+  BoreChecks.len = 0
+  Receipts.len = 0
+}
+
+action begin_part(name_id: u32, grounded: u32) -> u32 effects pure {
+  let pid = i32(KernelState.part_count)
+  if pid >= 32 {
+    return u32(31)
+  }
+  Parts.v_start[pid] = KernelState.vert_count
+  Parts.v_count[pid] = u32(0)
+  Parts.t_start[pid] = KernelState.tri_count
+  Parts.t_count[pid] = u32(0)
+  Parts.f_start[pid] = KernelState.frame_count
+  Parts.f_count[pid] = u32(0)
+  Parts.grounded[pid] = grounded
+  Parts.solved[pid] = u32(0)
+  Parts.name_id[pid] = name_id
+  Parts.m00[pid] = 1.0
+  Parts.m01[pid] = 0.0
+  Parts.m02[pid] = 0.0
+  Parts.m03[pid] = 0.0
+  Parts.m10[pid] = 0.0
+  Parts.m11[pid] = 1.0
+  Parts.m12[pid] = 0.0
+  Parts.m13[pid] = 0.0
+  Parts.m20[pid] = 0.0
+  Parts.m21[pid] = 0.0
+  Parts.m22[pid] = 1.0
+  Parts.m23[pid] = 0.0
+  Parts.open_edges[pid] = u32(0)
+  Parts.non_manifold_edges[pid] = u32(0)
+  Parts.euler[pid] = 0
+  Parts.volume[pid] = 0.0
+  KernelState.part_count = u32(pid + 1)
+  Parts.len = pid + 1
+  return u32(pid)
+}
+
+action finish_part(pid: u32) effects pure {
+  let p = i32(pid)
+  Parts.v_count[p] = KernelState.vert_count - Parts.v_start[p]
+  Parts.t_count[p] = KernelState.tri_count - Parts.t_start[p]
+  Parts.f_count[p] = KernelState.frame_count - Parts.f_start[p]
+  Vertices.len = i32(KernelState.vert_count)
+  Triangles.len = i32(KernelState.tri_count)
+  Frames.len = i32(KernelState.frame_count)
+}
+
+action add_vert(x: f32, y: f32, z: f32) -> u32 effects pure {
+  let idx = i32(KernelState.vert_count)
+  if idx >= 8192 {
+    return u32(8191)
+  }
+  Vertices.px[idx] = canon_f32(x)
+  Vertices.py[idx] = canon_f32(y)
+  Vertices.pz[idx] = canon_f32(z)
+  Vertices.nx[idx] = 0.0
+  Vertices.ny[idx] = 0.0
+  Vertices.nz[idx] = 1.0
+  KernelState.vert_count = u32(idx + 1)
+  return u32(idx)
+}
+
+action add_tri(pid: u32, a: u32, b: u32, c: u32, tag: u32, role: u32, mat_id: u32) effects pure {
+  if a == b or b == c or c == a {
+    return
+  }
+  let idx = i32(KernelState.tri_count)
+  if idx >= 16384 {
+    return
+  }
+  Triangles.v0[idx] = a
+  Triangles.v1[idx] = b
+  Triangles.v2[idx] = c
+  Triangles.face_tag[idx] = tag
+  Triangles.face_role[idx] = role
+  Triangles.mat_id[idx] = mat_id
+  Triangles.part_id[idx] = pid
+  KernelState.tri_count = u32(idx + 1)
+}
+
+action add_quad(pid: u32, a: u32, b: u32, c: u32, d: u32, tag: u32, role: u32, mat_id: u32) effects pure {
+  add_tri(pid, a, b, c, tag, role, mat_id)
+  add_tri(pid, a, c, d, tag, role, mat_id)
+}
+
+action stitch_rings(pid: u32, off_a: i32, off_b: i32, n: i32, tag: u32, role: u32, mat_id: u32, flip: i32) effects pure {
+  for i in 0..n {
+    let mut j = i + 1
+    if j >= n {
+      j = 0
+    }
+    let a0 = RingBuf.idx[off_a + i]
+    let a1 = RingBuf.idx[off_a + j]
+    let b0 = RingBuf.idx[off_b + i]
+    let b1 = RingBuf.idx[off_b + j]
+    if flip == 0 {
+      add_tri(pid, a0, a1, b1, tag, role, mat_id)
+      add_tri(pid, a0, b1, b0, tag, role, mat_id)
+    } else {
+      add_tri(pid, a0, b1, a1, tag, role, mat_id)
+      add_tri(pid, a0, b0, b1, tag, role, mat_id)
+    }
+  }
+}
+
+action cap_fan(pid: u32, center_v: u32, off_r: i32, n: i32, tag: u32, role: u32, mat_id: u32, flip: i32) effects pure {
+  for i in 0..n {
+    let mut j = i + 1
+    if j >= n {
+      j = 0
+    }
+    let ri = RingBuf.idx[off_r + i]
+    let rj = RingBuf.idx[off_r + j]
+    if flip == 0 {
+      add_tri(pid, center_v, ri, rj, tag, role, mat_id)
+    } else {
+      add_tri(pid, center_v, rj, ri, tag, role, mat_id)
+    }
+  }
+}
+
+action add_frame(
+  pid: u32,
+  tag: u32,
+  ox: f32,
+  oy: f32,
+  oz: f32,
+  nx: f32,
+  ny: f32,
+  nz: f32,
+  tx: f32,
+  ty: f32,
+  tz: f32,
+) effects pure {
+  let nl = det_sqrt(nx * nx + ny * ny + nz * nz)
+  let mut zx = 0.0
+  let mut zy = 0.0
+  let mut zz = 1.0
+  if nl > 0.000001 {
+    let inv = 1.0 / nl
+    zx = nx * inv
+    zy = ny * inv
+    zz = nz * inv
+  }
+  let td = tx * zx + ty * zy + tz * zz
+  let mut xx = tx - zx * td
+  let mut xy = ty - zy * td
+  let mut xz = tz - zz * td
+  let mut xl = det_sqrt(xx * xx + xy * xy + xz * xz)
+  if xl < 0.00001 {
+    let mut ax = 1.0
+    let mut ay = 0.0
+    if abs(zx) >= 0.9 {
+      ax = 0.0
+      ay = 1.0
+    }
+    let ad = ax * zx + ay * zy
+    xx = ax - zx * ad
+    xy = ay - zy * ad
+    xz = 0.0 - zz * ad
+    xl = det_sqrt(xx * xx + xy * xy + xz * xz)
+  }
+  let invx = 1.0 / max(xl, 0.000001)
+  xx *= invx
+  xy *= invx
+  xz *= invx
+  let yx = zy * xz - zz * xy
+  let yy = zz * xx - zx * xz
+  let yz = zx * xy - zy * xx
+
+  // Overwrite if same (pid, tag) already exists
+  let p = i32(pid)
+  let fs = i32(Parts.f_start[p])
+  let fc = i32(KernelState.frame_count)
+  for k in fs..fc {
+    if Frames.part_id[k] == pid and Frames.tag[k] == tag {
+      Frames.ox[k] = ox
+      Frames.oy[k] = oy
+      Frames.oz[k] = oz
+      Frames.xx[k] = xx
+      Frames.xy[k] = xy
+      Frames.xz[k] = xz
+      Frames.yx[k] = yx
+      Frames.yy[k] = yy
+      Frames.yz[k] = yz
+      Frames.zx[k] = zx
+      Frames.zy[k] = zy
+      Frames.zz[k] = zz
+      return
+    }
+  }
+  if fc >= 256 {
+    return
+  }
+  Frames.part_id[fc] = pid
+  Frames.tag[fc] = tag
+  Frames.ox[fc] = ox
+  Frames.oy[fc] = oy
+  Frames.oz[fc] = oz
+  Frames.xx[fc] = xx
+  Frames.xy[fc] = xy
+  Frames.xz[fc] = xz
+  Frames.yx[fc] = yx
+  Frames.yy[fc] = yy
+  Frames.yz[fc] = yz
+  Frames.zx[fc] = zx
+  Frames.zy[fc] = zy
+  Frames.zz[fc] = zz
+  KernelState.frame_count = u32(fc + 1)
+}
+
+action find_frame(pid: u32, tag: u32) -> i32 effects pure {
+  let p = i32(pid)
+  let fs = i32(Parts.f_start[p])
+  let fe = fs + i32(Parts.f_count[p])
+  for k in fs..fe {
+    if Frames.tag[k] == tag {
+      return k
+    }
+  }
+  return -1
+}
+
+action add_mate_constraint(
+  parent_part: u32,
+  parent_tag: u32,
+  child_part: u32,
+  child_tag: u32,
+  kind: u32,
+  off_x: f32,
+  off_y: f32,
+  off_z: f32,
+  rot_x: f32,
+  rot_y: f32,
+  rot_z: f32,
+) effects pure {
+  let idx = i32(KernelState.mate_count)
+  if idx >= 64 {
+    return
+  }
+  Mates.parent_part[idx] = parent_part
+  Mates.parent_tag[idx] = parent_tag
+  Mates.child_part[idx] = child_part
+  Mates.child_tag[idx] = child_tag
+  Mates.kind[idx] = kind
+  Mates.off_x[idx] = off_x
+  Mates.off_y[idx] = off_y
+  Mates.off_z[idx] = off_z
+  Mates.rot_x[idx] = rot_x
+  Mates.rot_y[idx] = rot_y
+  Mates.rot_z[idx] = rot_z
+  Mates.solved[idx] = u32(0)
+  Mates.pos_err[idx] = 0.0
+  Mates.normal_err_rad[idx] = 0.0
+  KernelState.mate_count = u32(idx + 1)
+  Mates.len = idx + 1
+}
+
+action add_bore_check(
+  outer_part: u32,
+  inner_part: u32,
+  outer_tag: u32,
+  inner_tag: u32,
+  bore_radius: f32,
+  shaft_radius: f32,
+  min_clearance: f32,
+  tess_segs: u32,
+) effects pure {
+  let idx = i32(KernelState.bore_check_count)
+  if idx >= 16 {
+    return
+  }
+  BoreChecks.outer_part[idx] = outer_part
+  BoreChecks.inner_part[idx] = inner_part
+  BoreChecks.outer_tag[idx] = outer_tag
+  BoreChecks.inner_tag[idx] = inner_tag
+  BoreChecks.bore_radius[idx] = bore_radius
+  BoreChecks.shaft_radius[idx] = shaft_radius
+  BoreChecks.min_clearance[idx] = min_clearance
+  BoreChecks.tess_segs[idx] = tess_segs
+  BoreChecks.measured_clearance[idx] = 0.0
+  BoreChecks.passed[idx] = u32(0)
+  KernelState.bore_check_count = u32(idx + 1)
+  BoreChecks.len = idx + 1
+}
+
+action push_receipt(
+  gate_id: u32,
+  code_id: u32,
+  part_a: u32,
+  part_b: u32,
+  metric: f32,
+  aux_a: f32,
+  aux_b: f32,
+  gx: f32,
+  gy: f32,
+  gz: f32,
+) effects pure {
+  let idx = i32(KernelState.receipt_count)
+  if idx >= 64 {
+    return
+  }
+  Receipts.gate_id[idx] = gate_id
+  Receipts.code_id[idx] = code_id
+  Receipts.part_a[idx] = part_a
+  Receipts.part_b[idx] = part_b
+  Receipts.metric[idx] = metric
+  Receipts.aux_a[idx] = aux_a
+  Receipts.aux_b[idx] = aux_b
+  Receipts.gap_x[idx] = gx
+  Receipts.gap_y[idx] = gy
+  Receipts.gap_z[idx] = gz
+  KernelState.receipt_count = u32(idx + 1)
+  Receipts.len = idx + 1
+}
+
+// ============================================================================
+// 4. Watertight Parametric Primitives & CSG Operations (Semantic Tags Only)
+// ============================================================================
+
+action add_box_frames(pid: u32, hx: f32, hy: f32, hz: f32) effects pure {
+  add_frame(pid, u32(0), 0.0, 0.0, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(4), hx, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(5), -hx, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(3), 0.0, hy, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(2), 0.0, -hy, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+}
+
+action make_box_part(name_id: u32, grounded: u32, dx: f32, dy: f32, dz: f32, mat_id: u32) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let v0 = add_vert(-hx, -hy, -hz)
+  let v1 = add_vert(hx, -hy, -hz)
+  let v2 = add_vert(hx, hy, -hz)
+  let v3 = add_vert(-hx, hy, -hz)
+  let v4 = add_vert(-hx, -hy, hz)
+  let v5 = add_vert(hx, -hy, hz)
+  let v6 = add_vert(hx, hy, hz)
+  let v7 = add_vert(-hx, hy, hz)
+  add_quad(pid, v0, v3, v2, v1, u32(1), u32(0), mat_id)
+  add_quad(pid, v4, v5, v6, v7, u32(0), u32(0), mat_id)
+  add_quad(pid, v1, v2, v6, v5, u32(4), u32(0), mat_id)
+  add_quad(pid, v3, v0, v4, v7, u32(5), u32(0), mat_id)
+  add_quad(pid, v2, v3, v7, v6, u32(3), u32(0), mat_id)
+  add_quad(pid, v0, v1, v5, v4, u32(2), u32(0), mat_id)
+  add_box_frames(pid, hx, hy, hz)
+  finish_part(pid)
+  return pid
+}
+
+action add_rect_ring_to_buf(off: i32, hx: f32, hy: f32, z: f32) effects pure {
+  RingBuf.idx[off + 0] = add_vert(-hx, -hy, z)
+  RingBuf.idx[off + 1] = add_vert(hx, -hy, z)
+  RingBuf.idx[off + 2] = add_vert(hx, hy, z)
+  RingBuf.idx[off + 3] = add_vert(-hx, hy, z)
+}
+
+action make_beveled_box_part(name_id: u32, grounded: u32, dx: f32, dy: f32, dz: f32, bevel: f32, mat_id: u32) -> u32 effects pure {
+  let b = min(bevel, min(dx, min(dy, dz)) * 0.25)
+  if b <= 0.000001 {
+    return make_box_part(name_id, grounded, dx, dy, dz, mat_id)
+  }
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  add_rect_ring_to_buf(0, hx - b, hy - b, -hz)
+  add_rect_ring_to_buf(4, hx, hy, -hz + b)
+  add_rect_ring_to_buf(8, hx, hy, hz - b)
+  add_rect_ring_to_buf(12, hx - b, hy - b, hz)
+
+  add_quad(pid, RingBuf.idx[0], RingBuf.idx[3], RingBuf.idx[2], RingBuf.idx[1], u32(1), u32(0), mat_id)
+  stitch_rings(pid, 0, 4, 4, u32(6), u32(5), mat_id, 0)
+  add_quad(pid, RingBuf.idx[4], RingBuf.idx[5], RingBuf.idx[9], RingBuf.idx[8], u32(2), u32(0), mat_id)
+  add_quad(pid, RingBuf.idx[5], RingBuf.idx[6], RingBuf.idx[10], RingBuf.idx[9], u32(4), u32(0), mat_id)
+  add_quad(pid, RingBuf.idx[6], RingBuf.idx[7], RingBuf.idx[11], RingBuf.idx[10], u32(3), u32(0), mat_id)
+  add_quad(pid, RingBuf.idx[7], RingBuf.idx[4], RingBuf.idx[8], RingBuf.idx[11], u32(5), u32(0), mat_id)
+  stitch_rings(pid, 8, 12, 4, u32(6), u32(5), mat_id, 0)
+  add_quad(pid, RingBuf.idx[12], RingBuf.idx[13], RingBuf.idx[14], RingBuf.idx[15], u32(0), u32(0), mat_id)
+
+  add_box_frames(pid, hx, hy, hz)
+  finish_part(pid)
+  return pid
+}
+
+// Manifold CSG Shell along Top face (genus-0 hollow cavity with OuterRim lip + InnerBore walls).
+action make_shelled_box_part(name_id: u32, grounded: u32, dx: f32, dy: f32, dz: f32, wall: f32, mat_id: u32) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let w = min(wall, min(hx * 0.6, min(hy * 0.6, dz * 0.6)))
+  add_rect_ring_to_buf(0, hx, hy, -hz)
+  add_rect_ring_to_buf(4, hx, hy, hz)
+  add_rect_ring_to_buf(8, hx - w, hy - w, hz)
+  add_rect_ring_to_buf(12, hx - w, hy - w, -hz + w)
+
+  add_quad(pid, RingBuf.idx[0], RingBuf.idx[3], RingBuf.idx[2], RingBuf.idx[1], u32(1), u32(0), mat_id)
+  stitch_rings(pid, 0, 4, 4, u32(6), u32(0), mat_id, 0)
+  stitch_rings(pid, 4, 8, 4, u32(0), u32(1), mat_id, 0)
+  stitch_rings(pid, 8, 12, 4, u32(7), u32(6), mat_id, 0)
+  add_quad(pid, RingBuf.idx[12], RingBuf.idx[13], RingBuf.idx[14], RingBuf.idx[15], u32(0), u32(6), mat_id)
+
+  add_box_frames(pid, hx, hy, hz)
+  finish_part(pid)
+  return pid
+}
+
+action make_frustum_part(
+  name_id: u32,
+  grounded: u32,
+  rx0: f32,
+  ry0: f32,
+  rx1: f32,
+  ry1: f32,
+  height: f32,
+  segs: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = clamp(segs, 8, 200)
+  let hz = height * 0.5
+  let two_pi = 6.28318530
+  for i in 0..n {
+    let th = two_pi * f32(i) / f32(n)
+    let c = cos(th)
+    let s = sin(th)
+    RingBuf.idx[i] = add_vert(rx0 * c, ry0 * s, -hz)
+    RingBuf.idx[256 + i] = add_vert(rx1 * c, ry1 * s, hz)
+  }
+  let c_bot = add_vert(0.0, 0.0, -hz)
+  let c_top = add_vert(0.0, 0.0, hz)
+  cap_fan(pid, c_bot, 0, n, u32(1), u32(0), mat_id, 1)
+  stitch_rings(pid, 0, 256, n, u32(6), u32(1), mat_id, 0)
+  cap_fan(pid, c_top, 256, n, u32(0), u32(0), mat_id, 0)
+
+  add_frame(pid, u32(0), 0.0, 0.0, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(6), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_ellipsoid_part(
+  name_id: u32,
+  grounded: u32,
+  rx: f32,
+  ry: f32,
+  rz: f32,
+  segs: i32,
+  stacks: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = clamp(segs, 8, 64)
+  let st = clamp(stacks, 4, 10)
+  let pi = 3.14159265
+  let two_pi = 6.28318530
+  let south = add_vert(0.0, 0.0, -rz)
+  let mut k = 0
+  while k < st - 1 {
+    let phi = -0.5 * pi + pi * f32(k + 1) / f32(st)
+    let cp = cos(phi)
+    let sp = sin(phi)
+    let base = k * 256
+    for i in 0..n {
+      let th = two_pi * f32(i) / f32(n)
+      RingBuf.idx[base + i] = add_vert(rx * cp * cos(th), ry * cp * sin(th), rz * sp)
+    }
+    k += 1
+  }
+  let north = add_vert(0.0, 0.0, rz)
+  cap_fan(pid, south, 0, n, u32(1), u32(0), mat_id, 1)
+  k = 0
+  while k < st - 2 {
+    stitch_rings(pid, k * 256, (k + 1) * 256, n, u32(6), u32(0), mat_id, 0)
+    k += 1
+  }
+  cap_fan(pid, north, (st - 2) * 256, n, u32(0), u32(0), mat_id, 0)
+
+  add_frame(pid, u32(0), 0.0, 0.0, rz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), 0.0, 0.0, -rz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action naca_half_thick(u: f32, tau: f32) -> f32 effects pure {
+  let uc = clamp(u, 0.0, 1.0)
+  let u2 = uc * uc
+  let u3 = u2 * uc
+  let u4 = u2 * u2
+  return 5.0 * tau * (0.2969 * det_sqrt(uc) - 0.1260 * uc - 0.3516 * u2 + 0.2843 * u3 - 0.1036 * u4)
+}
+
+action make_foil_loft_part(
+  name_id: u32,
+  grounded: u32,
+  root_chord: f32,
+  tip_chord: f32,
+  tau: f32,
+  height: f32,
+  sweep_x: f32,
+  half_samples: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hs = clamp(half_samples, 8, 32)
+  let n = 2 * hs
+  let pi = 3.14159265
+  for lv in 0..5 {
+    let f = f32(lv) * 0.25
+    let z = -height + f * height
+    let chord = tip_chord + f * (root_chord - tip_chord)
+    let cx = sweep_x * (1.0 - f)
+    let base = lv * 256
+    for i in 0..n {
+      let mut u = 0.0
+      let mut side = 0.0
+      if i == 0 {
+        u = 0.0
+        side = 0.0
+      } else if i < hs {
+        let t = f32(i) / f32(hs)
+        u = 0.5 * (1.0 - cos(pi * t))
+        side = 1.0
+      } else if i == hs {
+        u = 1.0
+        side = 0.0
+      } else {
+        let t = f32(n - i) / f32(hs)
+        u = 0.5 * (1.0 - cos(pi * t))
+        side = -1.0
+      }
+      let x = cx + (0.5 - u) * chord
+      let y = side * naca_half_thick(u, tau) * chord
+      RingBuf.idx[base + i] = add_vert(x, y, z)
+    }
+  }
+  let c_bot = add_vert(sweep_x, 0.0, -height)
+  let c_top = add_vert(0.0, 0.0, 0.0)
+  cap_fan(pid, c_bot, 0, n, u32(1), u32(0), mat_id, 1)
+  for lv in 0..4 {
+    stitch_rings(pid, lv * 256, (lv + 1) * 256, n, u32(6), u32(0), mat_id, 0)
+  }
+  cap_fan(pid, c_top, 4 * 256, n, u32(0), u32(0), mat_id, 0)
+
+  add_frame(pid, u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), sweep_x, 0.0, -height, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_gusset_part(
+  name_id: u32,
+  grounded: u32,
+  y0: f32,
+  y1: f32,
+  z1: f32,
+  thick_x: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = thick_x * 0.5
+  RingBuf.idx[0] = add_vert(-hx, y0, 0.0)
+  RingBuf.idx[1] = add_vert(-hx, y1, 0.0)
+  RingBuf.idx[2] = add_vert(-hx, y1, z1)
+  RingBuf.idx[4] = add_vert(hx, y0, 0.0)
+  RingBuf.idx[5] = add_vert(hx, y1, 0.0)
+  RingBuf.idx[6] = add_vert(hx, y1, z1)
+  let cy = (y0 + y1 + y1) * 0.33333334
+  let cz = z1 * 0.33333334
+  let c_neg = add_vert(-hx, cy, cz)
+  let c_pos = add_vert(hx, cy, cz)
+  cap_fan(pid, c_neg, 0, 3, u32(2), u32(0), mat_id, 1)
+  stitch_rings(pid, 0, 4, 3, u32(6), u32(5), mat_id, 0)
+  cap_fan(pid, c_pos, 4, 3, u32(3), u32(0), mat_id, 0)
+  add_frame(pid, u32(1), 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action add_revolve_ring(off: i32, r: f32, t: f32, segs: i32, axis: i32) effects pure {
+  let two_pi = 6.28318530
+  for i in 0..segs {
+    let th = two_pi * f32(i) / f32(segs)
+    let c = cos(th)
+    let s = sin(th)
+    if axis == 2 {
+      RingBuf.idx[off + i] = add_vert(r * c, r * s, t)
+    } else if axis == 1 {
+      RingBuf.idx[off + i] = add_vert(r * c, t, r * s)
+    } else {
+      RingBuf.idx[off + i] = add_vert(t, r * c, r * s)
+    }
+  }
+}
+
+action make_winch_part(name_id: u32, grounded: u32) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = 20
+  let mat_id = u32(7)
+  add_revolve_ring(0, 0.130, 0.000, n, 2)
+  add_revolve_ring(256, 0.130, 0.030, n, 2)
+  add_revolve_ring(512, 0.095, 0.055, n, 2)
+  add_revolve_ring(768, 0.088, 0.145, n, 2)
+  add_revolve_ring(1024, 0.118, 0.175, n, 2)
+  add_revolve_ring(1280, 0.118, 0.210, n, 2)
+  let c0 = add_vert(0.0, 0.0, 0.0)
+  let c1 = add_vert(0.0, 0.0, 0.210)
+  cap_fan(pid, c0, 0, n, u32(1), u32(0), mat_id, 1)
+  stitch_rings(pid, 0, 256, n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 256, 512, n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 512, 768, n, u32(6), u32(0), mat_id, 0)
+  stitch_rings(pid, 768, 1024, n, u32(6), u32(0), mat_id, 0)
+  stitch_rings(pid, 1024, 1280, n, u32(6), u32(5), mat_id, 0)
+  cap_fan(pid, c1, 1280, n, u32(0), u32(0), mat_id, 0)
+  add_frame(pid, u32(1), 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action add_coachroof_ring(off: i32, x_aft: f32, x_fwd: f32, y_a: f32, y_f: f32, z: f32) effects pure {
+  let xm = 0.5 * (x_aft + x_fwd)
+  let ym = 0.5 * (y_a + y_f)
+  RingBuf.idx[off + 0] = add_vert(x_aft, -y_a * 0.96, z)
+  RingBuf.idx[off + 1] = add_vert(xm, -ym, z)
+  RingBuf.idx[off + 2] = add_vert(x_fwd - 0.35, -y_f, z)
+  RingBuf.idx[off + 3] = add_vert(x_fwd, -y_f * 0.45, z)
+  RingBuf.idx[off + 4] = add_vert(x_fwd, y_f * 0.45, z)
+  RingBuf.idx[off + 5] = add_vert(x_fwd - 0.35, y_f, z)
+  RingBuf.idx[off + 6] = add_vert(xm, ym, z)
+  RingBuf.idx[off + 7] = add_vert(x_aft, y_a * 0.96, z)
+}
+
+action make_coachroof_part(name_id: u32, grounded: u32, len: f32, width_aft: f32, height: f32, bevel: f32) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hl = len * 0.5
+  let wa = width_aft * 0.5
+  let wf = wa * 0.70
+  let b = min(bevel, height * 0.3)
+
+  add_coachroof_ring(0, -hl, hl, wa, wf, 0.0)
+  add_coachroof_ring(8, -hl + 0.04, hl - 0.08, wa - 0.03, wf - 0.03, height * 0.28)
+  add_coachroof_ring(16, -hl + 0.09, hl - 0.24, wa - 0.09, wf - 0.08, height - b)
+  add_coachroof_ring(24, -hl + 0.18, hl - 0.38, wa - 0.19, wf - 0.16, height)
+
+  let c_bot = add_vert(0.0, 0.0, 0.0)
+  let c_top = add_vert(0.0, 0.0, height)
+  cap_fan(pid, c_bot, 0, 8, u32(1), u32(0), u32(3), 1)
+  stitch_rings(pid, 0, 8, 8, u32(6), u32(0), u32(3), 0)
+
+  for i in 0..8 {
+    let mut j = i + 1
+    if j >= 8 {
+      j = 0
+    }
+    let mut mat_id = u32(3)
+    if i == 0 or i == 1 or i == 5 or i == 6 {
+      mat_id = u32(4)
+    }
+    let mut tag = u32(4)
+    if i <= 2 {
+      tag = u32(2)
+    } else if i >= 5 {
+      tag = u32(3)
+    }
+    add_tri(pid, RingBuf.idx[8 + i], RingBuf.idx[8 + j], RingBuf.idx[16 + j], tag, u32(0), mat_id)
+    add_tri(pid, RingBuf.idx[8 + i], RingBuf.idx[16 + j], RingBuf.idx[16 + i], tag, u32(0), mat_id)
+  }
+
+  stitch_rings(pid, 16, 24, 8, u32(6), u32(5), u32(3), 0)
+  cap_fan(pid, c_top, 24, 8, u32(0), u32(0), u32(3), 0)
+
+  add_frame(pid, u32(1), 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(9), 0.20, 0.0, height, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+// ============================================================================
+// 5. Parametric Lofted Yacht Hull (11-Station Catmull-Rom Hermite Lines)
+// ============================================================================
+
+action set_hull_station(idx: i32, xn: f32, dhb: f32, whb: f32, dz: f32, bz: f32) effects pure {
+  HullStations.x_norm[idx] = xn
+  HullStations.deck_hb[idx] = dhb
+  HullStations.wl_hb[idx] = whb
+  HullStations.deck_z[idx] = dz
+  HullStations.bot_z[idx] = bz
+}
+
+action init_hull_stations() effects pure {
+  set_hull_station(0, -0.500, 0.700, 0.400, 1.055, 0.140)
+  set_hull_station(1, -0.455, 0.812, 0.638, 1.033, -0.222)
+  set_hull_station(2, -0.350, 0.919, 0.806, 1.011, -0.556)
+  set_hull_station(3, -0.200, 0.988, 0.906, 0.989, -0.852)
+  set_hull_station(4, -0.050, 1.000, 0.925, 0.989, -1.000)
+  set_hull_station(5, 0.050, 0.975, 0.894, 1.011, -0.981)
+  set_hull_station(6, 0.175, 0.875, 0.781, 1.055, -0.833)
+  set_hull_station(7, 0.300, 0.669, 0.556, 1.121, -0.593)
+  set_hull_station(8, 0.400, 0.394, 0.269, 1.209, -0.333)
+  set_hull_station(9, 0.475, 0.125, 0.060, 1.308, -0.040)
+  set_hull_station(10, 0.500, 0.015, 0.008, 1.352, 0.480)
+  HullStations.len = 11
+}
+
+action catmull_val(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 effects pure {
+  let t2 = t * t
+  let t3 = t2 * t
+  let m1 = 0.5 * (p2 - p0)
+  let m2 = 0.5 * (p3 - p1)
+  let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+  let h10 = t3 - 2.0 * t2 + t
+  let h01 = -2.0 * t3 + 3.0 * t2
+  let h11 = t3 - t2
+  return h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
+}
+
+action sample_hull_station(length: f32, beam_max: f32, draft: f32, freeboard_mid: f32, x_norm: f32) effects pure {
+  let xn = clamp(x_norm, -0.5, 0.5)
+  let mut seg = 0
+  while seg + 1 < 10 and HullStations.x_norm[seg + 1] < xn {
+    seg += 1
+  }
+  let mut idx0 = seg - 1
+  if idx0 < 0 {
+    idx0 = 0
+  }
+  let idx1 = seg
+  let idx2 = min(seg + 1, 10)
+  let idx3 = min(seg + 2, 10)
+  let span = HullStations.x_norm[idx2] - HullStations.x_norm[idx1]
+  let mut t = 0.0
+  if span > 0.000001 {
+    t = clamp((xn - HullStations.x_norm[idx1]) / span, 0.0, 1.0)
+  }
+  let hb_scale = beam_max * 0.5
+  let d_hb = max(0.012, catmull_val(HullStations.deck_hb[idx0], HullStations.deck_hb[idx1], HullStations.deck_hb[idx2], HullStations.deck_hb[idx3], t)) * hb_scale
+  let w_hb = max(0.008, catmull_val(HullStations.wl_hb[idx0], HullStations.wl_hb[idx1], HullStations.wl_hb[idx2], HullStations.wl_hb[idx3], t)) * hb_scale
+  let d_z = catmull_val(HullStations.deck_z[idx0], HullStations.deck_z[idx1], HullStations.deck_z[idx2], HullStations.deck_z[idx3], t) * freeboard_mid
+  let mut b_z = catmull_val(HullStations.bot_z[idx0], HullStations.bot_z[idx1], HullStations.bot_z[idx2], HullStations.bot_z[idx3], t) * draft
+  let x_m = xn * length
+  let sc_l = length * 0.1
+  b_z = max(b_z, -draft)
+  if x_m >= -0.95 * sc_l and x_m <= 0.45 * sc_l {
+    b_z = -draft
+  } else if x_m >= -4.40 * sc_l and x_m <= -3.65 * sc_l {
+    b_z = -0.52 * draft
+  }
+  Scratch.st_x = x_m
+  Scratch.st_deck_hb = d_hb
+  Scratch.st_wl_hb = min(w_hb, d_hb * 0.96)
+  Scratch.st_deck_z = d_z
+  Scratch.st_bot_z = min(b_z, d_z - 0.14)
+}
+
+action add_hull_section_ring(
+  off: i32,
+  length: f32,
+  beam_max: f32,
+  freeboard_mid: f32,
+  cockpit_width: f32,
+  cockpit_depth: f32,
+  cockpit_factor: f32,
+) effects pure {
+  let x = Scratch.st_x
+  let d_hb = Scratch.st_deck_hb
+  let w_hb = Scratch.st_wl_hb
+  let d_z = Scratch.st_deck_z
+  let b_z = Scratch.st_bot_z
+  let pi = 3.14159265
+
+  let mut keel_flat_w = 0.015
+  if x >= -0.95 and x <= 0.45 {
+    keel_flat_w = 0.11
+  }
+  RingBuf.idx[off + 0] = add_vert(x, 0.0, b_z)
+
+  for i in 1..=10 {
+    let u = f32(i) * 0.1
+    let mut y = 0.0
+    let mut z = 0.0
+    if u <= 0.6001 {
+      let t = (u / 0.6) * (pi * 0.5)
+      y = max(keel_flat_w * (u * 5.0), w_hb * det_pow(sin(t), 0.82))
+      let sub_h = max(0.06, -b_z + 0.08)
+      z = b_z + sub_h * (1.0 - det_pow(cos(t), 1.35))
+      if i == 1 and keel_flat_w > 0.05 {
+        z = b_z
+      }
+    } else {
+      let s = (u - 0.6) / 0.4
+      y = w_hb + (d_hb - w_hb) * (3.0 * s * s - 2.0 * s * s * s)
+      let wl_z = b_z + max(0.06, -b_z + 0.08)
+      z = wl_z + (d_z - wl_z) * s
+    }
+    RingBuf.idx[off + i] = add_vert(x, min(y, d_hb), min(z, d_z))
+  }
+
+  let scale_l = length * 0.1
+  let cabin_pad_z = 1.13 * freeboard_mid
+  let crown = 0.03 * (d_hb / max(0.1, beam_max * 0.5))
+  let cp_hw = min(cockpit_width * 0.5, d_hb * 0.68)
+  let coam_hw = min(cp_hw + 0.14, d_hb * 0.84)
+  let coam_h = 0.10 * cockpit_factor
+  let rec_d = cockpit_depth * cockpit_factor
+
+  if x >= -1.50 * scale_l and x <= 2.40 * scale_l {
+    let pad_hw = min(1.12 * (beam_max / 3.20), d_hb * 0.85)
+    RingBuf.idx[off + 11] = add_vert(x, pad_hw, cabin_pad_z)
+    RingBuf.idx[off + 12] = add_vert(x, pad_hw * 0.65, cabin_pad_z)
+    RingBuf.idx[off + 13] = add_vert(x, pad_hw * 0.30, cabin_pad_z)
+    RingBuf.idx[off + 14] = add_vert(x, 0.0, cabin_pad_z)
+  } else if cockpit_factor > 0.5 {
+    let coam_z = 1.02 * freeboard_mid + coam_h
+    RingBuf.idx[off + 11] = add_vert(x, coam_hw, coam_z)
+    RingBuf.idx[off + 12] = add_vert(x, cp_hw, coam_z)
+    RingBuf.idx[off + 13] = add_vert(x, cp_hw * 0.90, d_z - rec_d)
+    RingBuf.idx[off + 14] = add_vert(x, 0.0, d_z - rec_d)
+  } else {
+    RingBuf.idx[off + 11] = add_vert(x, coam_hw, d_z + crown * 0.5)
+    RingBuf.idx[off + 12] = add_vert(x, cp_hw, d_z + crown * 0.7)
+    RingBuf.idx[off + 13] = add_vert(x, cp_hw * 0.5, d_z + crown * 0.9)
+    RingBuf.idx[off + 14] = add_vert(x, 0.0, d_z + crown)
+  }
+
+  for k in 1..=13 {
+    let src_v = i32(RingBuf.idx[off + (14 - k)])
+    RingBuf.idx[off + 14 + k] = add_vert(Vertices.px[src_v], -Vertices.py[src_v], Vertices.pz[src_v])
+  }
+}
+
+action make_vessel_hull_part(
+  name_id: u32,
+  grounded: u32,
+  length: f32,
+  beam_max: f32,
+  draft: f32,
+  freeboard_mid: f32,
+  cockpit_length: f32,
+  cockpit_width: f32,
+  cockpit_depth: f32,
+) -> u32 effects pure {
+  init_hull_stations()
+  let pid = begin_part(name_id, grounded)
+
+  let cp_aft = -0.435
+  let cp_fwd = (-4.35 + cockpit_length) * 0.1
+  let mut count = 0
+  for i in 0..=40 {
+    let xn = -0.5 + f32(i) * 0.025
+    if abs(xn - cp_aft) < 0.008 or abs(xn - cp_fwd) < 0.008 {
+      continue
+    }
+    HullSchedule.x_norm[count] = xn
+    if xn > cp_aft and xn < cp_fwd {
+      HullSchedule.cp_fac[count] = 1.0
+    } else {
+      HullSchedule.cp_fac[count] = 0.0
+    }
+    count += 1
+  }
+  HullSchedule.x_norm[count] = cp_aft - 0.004
+  HullSchedule.cp_fac[count] = 0.0
+  count += 1
+  HullSchedule.x_norm[count] = cp_aft + 0.004
+  HullSchedule.cp_fac[count] = 1.0
+  count += 1
+  HullSchedule.x_norm[count] = cp_fwd - 0.004
+  HullSchedule.cp_fac[count] = 1.0
+  count += 1
+  HullSchedule.x_norm[count] = cp_fwd + 0.004
+  HullSchedule.cp_fac[count] = 0.0
+  count += 1
+
+  // Insertion sort schedule by x_norm
+  for i in 1..count {
+    let kx = HullSchedule.x_norm[i]
+    let kc = HullSchedule.cp_fac[i]
+    let mut j = i
+    while j > 0 and HullSchedule.x_norm[j - 1] > kx {
+      HullSchedule.x_norm[j] = HullSchedule.x_norm[j - 1]
+      HullSchedule.cp_fac[j] = HullSchedule.cp_fac[j - 1]
+      j -= 1
+    }
+    HullSchedule.x_norm[j] = kx
+    HullSchedule.cp_fac[j] = kc
+  }
+  HullSchedule.len = count
+
+  // Generate 28-vertex section rings and stitch consecutive pairs cleanly
+  for k in 0..count {
+    sample_hull_station(length, beam_max, draft, freeboard_mid, HullSchedule.x_norm[k])
+    let cur_off = (k & 1) * 32
+    add_hull_section_ring(cur_off, length, beam_max, freeboard_mid, cockpit_width, cockpit_depth, HullSchedule.cp_fac[k])
+    if k == 0 {
+      // Save stern ring in RingBuf[64..92] for transom cap
+      for i in 0..28 {
+        RingBuf.idx[64 + i] = RingBuf.idx[cur_off + i]
+      }
+    } else {
+      let prev_off = ((k - 1) & 1) * 32
+      let mid_x = 0.5 * (HullSchedule.x_norm[k - 1] + HullSchedule.x_norm[k]) * length
+      let in_cp = HullSchedule.cp_fac[k - 1] > 0.5 and HullSchedule.cp_fac[k] > 0.5
+      for i in 0..28 {
+        let mut j = i + 1
+        if j >= 28 {
+          j = 0
+        }
+        let a0 = RingBuf.idx[prev_off + i]
+        let a1 = RingBuf.idx[prev_off + j]
+        let b0 = RingBuf.idx[cur_off + i]
+        let b1 = RingBuf.idx[cur_off + j]
+
+        let mut tag = u32(3)
+        let mut role = u32(0)
+        let mut mat_id = u32(0)
+        if i == 0 or i == 27 {
+          if mid_x >= -0.95 and mid_x <= 0.45 {
+            tag = u32(8)
+            role = u32(3)
+          } else {
+            tag = u32(1)
+            role = u32(0)
+          }
+          mat_id = u32(1)
+        } else if i >= 1 and i <= 5 {
+          tag = u32(3)
+          mat_id = u32(1)
+        } else if i >= 6 and i <= 9 {
+          tag = u32(3)
+          mat_id = u32(0)
+        } else if i >= 10 and i <= 17 {
+          tag = u32(0)
+          if in_cp and i >= 12 and i <= 15 {
+            role = u32(7)
+          }
+          if i == 10 or i == 11 or i == 16 or i == 17 {
+            mat_id = u32(3)
+          } else {
+            mat_id = u32(2)
+          }
+        } else if i >= 18 and i <= 21 {
+          tag = u32(2)
+          mat_id = u32(0)
+        } else {
+          tag = u32(2)
+          mat_id = u32(1)
+        }
+        add_tri(pid, a0, a1, b1, tag, role, mat_id)
+        add_tri(pid, a0, b1, b0, tag, role, mat_id)
+      }
+    }
+  }
+
+  // Stern transom cap (k = 0, outward -X)
+  sample_hull_station(length, beam_max, draft, freeboard_mid, HullSchedule.x_norm[0])
+  let c_stern = add_vert(Scratch.st_x, 0.0, 0.5 * (Scratch.st_bot_z + Scratch.st_deck_z))
+  cap_fan(pid, c_stern, 64, 28, u32(5), u32(0), u32(0), 1)
+
+  // Bow stem cap (k = count - 1, outward +X)
+  sample_hull_station(length, beam_max, draft, freeboard_mid, HullSchedule.x_norm[count - 1])
+  let c_bow = add_vert(Scratch.st_x, 0.0, 0.5 * (Scratch.st_bot_z + Scratch.st_deck_z))
+  let last_off = ((count - 1) & 1) * 32
+  cap_fan(pid, c_bow, last_off, 28, u32(4), u32(0), u32(0), 0)
+
+  // Semantic MateFrames attached to hull
+  let keel_x = -0.025 * length
+  add_frame(pid, u32(8), keel_x, 0.0, -draft, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  let rudder_x = -0.405 * length
+  add_frame(pid, u32(5), rudder_x, 0.0, -0.52 * draft, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  let cabin_x = 0.045 * length
+  let cabin_pad_z = 1.13 * freeboard_mid
+  add_frame(pid, u32(0), cabin_x, 0.0, cabin_pad_z, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+
+  let winch_x = -0.205 * length
+  sample_hull_station(length, beam_max, draft, freeboard_mid, winch_x / length)
+  let cp_hw = min(cockpit_width * 0.5, Scratch.st_deck_hb * 0.68)
+  let coam_hw = min(cp_hw + 0.14, Scratch.st_deck_hb * 0.84)
+  let winch_y = 0.5 * (cp_hw + coam_hw)
+  let coam_z = 1.02 * freeboard_mid + 0.10
+  add_frame(pid, u32(2), winch_x, -winch_y, coam_z, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(3), winch_x, winch_y, coam_z, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+
+  finish_part(pid)
+  return pid
+}
+
+// ============================================================================
+// 6. Mechanical CSG Solids (4-Bolt Flange Plate & Bored Integral Boss Web)
+// ============================================================================
+
+action get_or_add_seam_vert(layer: u32, x: f32, y: f32, z: f32) -> u32 effects pure {
+  let qx = i32(floor(x * 1000000.0 + 0.5)) + 1000000
+  let qy = i32(floor(y * 1000000.0 + 0.5)) + 1000000
+  let ku = (layer << 28) | u32(qx & 268435455)
+  let kv = u32(qy & 268435455)
+  let existing = he_find_opp(ku, kv)
+  if existing != u32(4294967295) {
+    return existing
+  }
+  let v = add_vert(x, y, z)
+  he_insert(ku, kv, v)
+  return v
+}
+
+// Exact manifold DIFFERENCE: rectangular beveled plate minus 4 bolt holes (genus 4, Euler chi = -6).
+action make_plate_four_holes_part(
+  name_id: u32,
+  grounded: u32,
+  w: f32,
+  d: f32,
+  h: f32,
+  bevel: f32,
+  hx_off: f32,
+  hy_off: f32,
+  hole_r: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  he_reset()
+  let pid = begin_part(name_id, grounded)
+  let hw = w * 0.5
+  let hd = d * 0.5
+  let b = min(bevel, h * 0.25)
+  let seg_edge = 8
+  let ring_n = 4 * seg_edge
+
+  // RingBuf layout: q_top=0, q_bot=64, h_top=128, h_bot=192
+  for qi in 0..4 {
+    let mut x0 = 0.0
+    let mut x1 = hw
+    let mut y0 = 0.0
+    let mut y1 = hd
+    let mut cx = hx_off
+    let mut cy = hy_off
+    if qi == 1 {
+      x0 = -hw
+      x1 = 0.0
+      y0 = 0.0
+      y1 = hd
+      cx = -hx_off
+      cy = hy_off
+    } else if qi == 2 {
+      x0 = -hw
+      x1 = 0.0
+      y0 = -hd
+      y1 = 0.0
+      cx = -hx_off
+      cy = -hy_off
+    } else if qi == 3 {
+      x0 = 0.0
+      x1 = hw
+      y0 = -hd
+      y1 = 0.0
+      cx = hx_off
+      cy = -hy_off
+    }
+
+    for i in 0..ring_n {
+      let side = i / seg_edge
+      let t = f32(imod(i, seg_edge)) / f32(seg_edge)
+      let mut px = 0.0
+      let mut py = 0.0
+      if side == 0 {
+        px = x0 + (x1 - x0) * t
+        py = y0
+      } else if side == 1 {
+        px = x1
+        py = y0 + (y1 - y0) * t
+      } else if side == 2 {
+        px = x1 - (x1 - x0) * t
+        py = y1
+      } else {
+        px = x0
+        py = y1 - (y1 - y0) * t
+      }
+      let mut ix = px
+      let mut iy = py
+      if abs(abs(px) - hw) < 0.00001 {
+        if px >= 0.0 {
+          ix = hw - b
+        } else {
+          ix = -(hw - b)
+        }
+      }
+      if abs(abs(py) - hd) < 0.00001 {
+        if py >= 0.0 {
+          iy = hd - b
+        } else {
+          iy = -(hd - b)
+        }
+      }
+      RingBuf.idx[i] = get_or_add_seam_vert(u32(1), ix, iy, h)
+      RingBuf.idx[64 + i] = get_or_add_seam_vert(u32(0), ix, iy, 0.0)
+
+      let ang = atan2(py - cy, px - cx)
+      let hpx = cx + hole_r * cos(ang)
+      let hpy = cy + hole_r * sin(ang)
+      RingBuf.idx[128 + i] = add_vert(hpx, hpy, h)
+      RingBuf.idx[192 + i] = add_vert(hpx, hpy, 0.0)
+    }
+
+    stitch_rings(pid, 0, 128, ring_n, u32(0), u32(0), mat_id, 0)
+    stitch_rings(pid, 64, 192, ring_n, u32(1), u32(0), mat_id, 1)
+    stitch_rings(pid, 192, 128, ring_n, u32(7), u32(2), mat_id, 1)
+  }
+
+  // Outer perimeter rings (perim_n = 8 * seg_edge = 64): bot_in=256, bot_out=384, top_out=512, top_in=640
+  let perim_n = 8 * seg_edge
+  let perim_side = 2 * seg_edge
+  for i in 0..perim_n {
+    let side = i / perim_side
+    let t = f32(imod(i, perim_side)) / f32(perim_side)
+    let mut px = 0.0
+    let mut py = 0.0
+    if side == 0 {
+      px = -hw + 2.0 * hw * t
+      py = -hd
+    } else if side == 1 {
+      px = hw
+      py = -hd + 2.0 * hd * t
+    } else if side == 2 {
+      px = hw - 2.0 * hw * t
+      py = hd
+    } else {
+      px = -hw
+      py = hd - 2.0 * hd * t
+    }
+    let mut ix = px
+    let mut iy = py
+    if abs(abs(px) - hw) < 0.00001 {
+      if px >= 0.0 {
+        ix = hw - b
+      } else {
+        ix = -(hw - b)
+      }
+    }
+    if abs(abs(py) - hd) < 0.00001 {
+      if py >= 0.0 {
+        iy = hd - b
+      } else {
+        iy = -(hd - b)
+      }
+    }
+    RingBuf.idx[256 + i] = get_or_add_seam_vert(u32(0), ix, iy, 0.0)
+    RingBuf.idx[640 + i] = get_or_add_seam_vert(u32(1), ix, iy, h)
+    RingBuf.idx[384 + i] = add_vert(px, py, b)
+    RingBuf.idx[512 + i] = add_vert(px, py, h - b)
+  }
+
+  stitch_rings(pid, 256, 384, perim_n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 384, 512, perim_n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 512, 640, perim_n, u32(6), u32(5), mat_id, 0)
+
+  add_frame(pid, u32(0), 0.0, 0.0, h, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+// Exact manifold DIFFERENCE + INTEGRAL BOSS: vertical web with chamfered upper corners,
+// protruding cylindrical boss, and central through-bore along Y (genus 1, Euler chi = 0).
+action make_bored_boss_web_part(
+  name_id: u32,
+  grounded: u32,
+  w: f32,
+  z0: f32,
+  z1: f32,
+  y_front: f32,
+  y_back: f32,
+  corner_chamfer: f32,
+  bore_z: f32,
+  boss_r: f32,
+  boss_y0: f32,
+  boss_y1: f32,
+  bore_r: f32,
+  segs: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = clamp(segs, 48, 200)
+  let hw = w * 0.5
+  let ch = corner_chamfer
+  let boss_bevel = min(0.002, (boss_r - bore_r) * 0.2)
+  let two_pi = 6.28318530
+
+  // 10 rings x 256 stride in RingBuf:
+  // 0: web_f, 1: web_b, 2: boss_base_f, 3: boss_base_b, 4: boss_tip_f,
+  // 5: boss_tip_b, 6: boss_face_f, 7: boss_face_b, 8: bore_f, 9: bore_b
+  for i in 0..n {
+    let th = two_pi * f32(i) / f32(n)
+    let dx = cos(th)
+    let dz = sin(th)
+    let mut t_max = 1000000.0
+    if dx > 0.000001 {
+      t_max = min(t_max, hw / dx)
+    }
+    if dx < -0.000001 {
+      t_max = min(t_max, -hw / dx)
+    }
+    if dz > 0.000001 {
+      t_max = min(t_max, (z1 - bore_z) / dz)
+    }
+    if dz < -0.000001 {
+      t_max = min(t_max, (z0 - bore_z) / dz)
+    }
+    let c_r = dx + dz
+    if c_r > 0.000001 {
+      t_max = min(t_max, (hw - ch + z1 - bore_z) / c_r)
+    }
+    let c_l = -dx + dz
+    if c_l > 0.000001 {
+      t_max = min(t_max, (hw - ch + z1 - bore_z) / c_l)
+    }
+    let ox = dx * t_max
+    let oz = bore_z + dz * t_max
+    let bx = dx * boss_r
+    let bz = bore_z + dz * boss_r
+    let bfx = dx * (boss_r - boss_bevel)
+    let bfz = bore_z + dz * (boss_r - boss_bevel)
+    let ix = dx * bore_r
+    let iz = bore_z + dz * bore_r
+
+    RingBuf.idx[0 * 256 + i] = add_vert(ox, y_front, oz)
+    RingBuf.idx[1 * 256 + i] = add_vert(ox, y_back, oz)
+    RingBuf.idx[2 * 256 + i] = add_vert(bx, y_front, bz)
+    RingBuf.idx[3 * 256 + i] = add_vert(bx, y_back, bz)
+    RingBuf.idx[4 * 256 + i] = add_vert(bx, boss_y0 + boss_bevel, bz)
+    RingBuf.idx[5 * 256 + i] = add_vert(bx, boss_y1 - boss_bevel, bz)
+    RingBuf.idx[6 * 256 + i] = add_vert(bfx, boss_y0, bfz)
+    RingBuf.idx[7 * 256 + i] = add_vert(bfx, boss_y1, bfz)
+    RingBuf.idx[8 * 256 + i] = add_vert(ix, boss_y0, iz)
+    RingBuf.idx[9 * 256 + i] = add_vert(ix, boss_y1, iz)
+  }
+
+  stitch_rings(pid, 8 * 256, 9 * 256, n, u32(7), u32(2), mat_id, 0)
+  stitch_rings(pid, 9 * 256, 7 * 256, n, u32(3), u32(0), mat_id, 0)
+  stitch_rings(pid, 7 * 256, 5 * 256, n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 5 * 256, 3 * 256, n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 3 * 256, 1 * 256, n, u32(3), u32(0), mat_id, 0)
+  stitch_rings(pid, 1 * 256, 0 * 256, n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 0 * 256, 2 * 256, n, u32(2), u32(0), mat_id, 0)
+  stitch_rings(pid, 2 * 256, 4 * 256, n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 4 * 256, 6 * 256, n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 6 * 256, 8 * 256, n, u32(2), u32(0), mat_id, 0)
+
+  let y_mid = 0.5 * (y_front + y_back)
+  add_frame(pid, u32(1), 0.0, y_mid, z0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(7), 0.0, boss_y0, bore_z, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(2), 0.0, y_front, z0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_bushing_part(
+  name_id: u32,
+  grounded: u32,
+  r_in: f32,
+  r_out: f32,
+  r_flange: f32,
+  boss_len: f32,
+  flange_thick: f32,
+  segs: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = clamp(segs, 12, 200)
+  add_revolve_ring(0 * 256, r_out, 0.0, n, 1)
+  add_revolve_ring(1 * 256, r_out, boss_len, n, 1)
+  add_revolve_ring(2 * 256, r_in, boss_len, n, 1)
+  add_revolve_ring(3 * 256, r_in, -flange_thick, n, 1)
+  add_revolve_ring(4 * 256, r_flange, -flange_thick, n, 1)
+  add_revolve_ring(5 * 256, r_flange, 0.0, n, 1)
+
+  stitch_rings(pid, 0 * 256, 1 * 256, n, u32(6), u32(1), mat_id, 1)
+  stitch_rings(pid, 1 * 256, 2 * 256, n, u32(3), u32(0), mat_id, 1)
+  stitch_rings(pid, 2 * 256, 3 * 256, n, u32(7), u32(2), mat_id, 1)
+  stitch_rings(pid, 3 * 256, 4 * 256, n, u32(2), u32(0), mat_id, 1)
+  stitch_rings(pid, 4 * 256, 5 * 256, n, u32(6), u32(1), mat_id, 1)
+  stitch_rings(pid, 5 * 256, 0 * 256, n, u32(6), u32(0), mat_id, 1)
+
+  add_frame(pid, u32(6), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(7), 0.0, -flange_thick, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_pin_part(
+  name_id: u32,
+  grounded: u32,
+  r_shank: f32,
+  r_head: f32,
+  head_thick: f32,
+  pin_len: f32,
+  segs: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let n = clamp(segs, 12, 200)
+  add_revolve_ring(0 * 256, r_head - 0.001, -head_thick, n, 1)
+  add_revolve_ring(1 * 256, r_head, -head_thick + 0.001, n, 1)
+  add_revolve_ring(2 * 256, r_head, 0.0, n, 1)
+  add_revolve_ring(3 * 256, r_shank, 0.0, n, 1)
+  add_revolve_ring(4 * 256, r_shank, pin_len - 0.001, n, 1)
+  add_revolve_ring(5 * 256, r_shank - 0.001, pin_len, n, 1)
+
+  let c0 = add_vert(0.0, -head_thick, 0.0)
+  let c1 = add_vert(0.0, pin_len, 0.0)
+  cap_fan(pid, c0, 0 * 256, n, u32(1), u32(0), mat_id, 0)
+  stitch_rings(pid, 0 * 256, 1 * 256, n, u32(6), u32(5), mat_id, 1)
+  stitch_rings(pid, 1 * 256, 2 * 256, n, u32(6), u32(1), mat_id, 1)
+  stitch_rings(pid, 2 * 256, 3 * 256, n, u32(6), u32(0), mat_id, 1)
+  stitch_rings(pid, 3 * 256, 4 * 256, n, u32(6), u32(1), mat_id, 1)
+  stitch_rings(pid, 4 * 256, 5 * 256, n, u32(6), u32(5), mat_id, 1)
+  cap_fan(pid, c1, 5 * 256, n, u32(0), u32(0), mat_id, 1)
+
+  add_frame(pid, u32(6), 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+// ============================================================================
+// 7. Rigid 3x4 Transform Algebra & Mate Frame Solver (solve_mates)
+// ============================================================================
+
+action mat_mul_ab_to_c() effects pure {
+  Scratch.c00 = Scratch.a00 * Scratch.b00 + Scratch.a01 * Scratch.b10 + Scratch.a02 * Scratch.b20
+  Scratch.c01 = Scratch.a00 * Scratch.b01 + Scratch.a01 * Scratch.b11 + Scratch.a02 * Scratch.b21
+  Scratch.c02 = Scratch.a00 * Scratch.b02 + Scratch.a01 * Scratch.b12 + Scratch.a02 * Scratch.b22
+  Scratch.c03 = Scratch.a00 * Scratch.b03 + Scratch.a01 * Scratch.b13 + Scratch.a02 * Scratch.b23 + Scratch.a03
+
+  Scratch.c10 = Scratch.a10 * Scratch.b00 + Scratch.a11 * Scratch.b10 + Scratch.a12 * Scratch.b20
+  Scratch.c11 = Scratch.a10 * Scratch.b01 + Scratch.a11 * Scratch.b11 + Scratch.a12 * Scratch.b21
+  Scratch.c12 = Scratch.a10 * Scratch.b02 + Scratch.a11 * Scratch.b12 + Scratch.a12 * Scratch.b22
+  Scratch.c13 = Scratch.a10 * Scratch.b03 + Scratch.a11 * Scratch.b13 + Scratch.a12 * Scratch.b23 + Scratch.a13
+
+  Scratch.c20 = Scratch.a20 * Scratch.b00 + Scratch.a21 * Scratch.b10 + Scratch.a22 * Scratch.b20
+  Scratch.c21 = Scratch.a20 * Scratch.b01 + Scratch.a21 * Scratch.b11 + Scratch.a22 * Scratch.b21
+  Scratch.c22 = Scratch.a20 * Scratch.b02 + Scratch.a21 * Scratch.b12 + Scratch.a22 * Scratch.b22
+  Scratch.c23 = Scratch.a20 * Scratch.b03 + Scratch.a21 * Scratch.b13 + Scratch.a22 * Scratch.b23 + Scratch.a23
+}
+
+action mat_copy_c_to_a() effects pure {
+  Scratch.a00 = Scratch.c00
+  Scratch.a01 = Scratch.c01
+  Scratch.a02 = Scratch.c02
+  Scratch.a03 = Scratch.c03
+  Scratch.a10 = Scratch.c10
+  Scratch.a11 = Scratch.c11
+  Scratch.a12 = Scratch.c12
+  Scratch.a13 = Scratch.c13
+  Scratch.a20 = Scratch.c20
+  Scratch.a21 = Scratch.c21
+  Scratch.a22 = Scratch.c22
+  Scratch.a23 = Scratch.c23
+}
+
+action mat_load_part_to_a(p: i32) effects pure {
+  Scratch.a00 = Parts.m00[p]
+  Scratch.a01 = Parts.m01[p]
+  Scratch.a02 = Parts.m02[p]
+  Scratch.a03 = Parts.m03[p]
+  Scratch.a10 = Parts.m10[p]
+  Scratch.a11 = Parts.m11[p]
+  Scratch.a12 = Parts.m12[p]
+  Scratch.a13 = Parts.m13[p]
+  Scratch.a20 = Parts.m20[p]
+  Scratch.a21 = Parts.m21[p]
+  Scratch.a22 = Parts.m22[p]
+  Scratch.a23 = Parts.m23[p]
+}
+
+action mat_store_a_to_part(p: i32) effects pure {
+  Parts.m00[p] = Scratch.a00
+  Parts.m01[p] = Scratch.a01
+  Parts.m02[p] = Scratch.a02
+  Parts.m03[p] = Scratch.a03
+  Parts.m10[p] = Scratch.a10
+  Parts.m11[p] = Scratch.a11
+  Parts.m12[p] = Scratch.a12
+  Parts.m13[p] = Scratch.a13
+  Parts.m20[p] = Scratch.a20
+  Parts.m21[p] = Scratch.a21
+  Parts.m22[p] = Scratch.a22
+  Parts.m23[p] = Scratch.a23
+}
+
+action mat_load_frame_to_b(fi: i32) effects pure {
+  Scratch.b00 = Frames.xx[fi]
+  Scratch.b01 = Frames.yx[fi]
+  Scratch.b02 = Frames.zx[fi]
+  Scratch.b03 = Frames.ox[fi]
+  Scratch.b10 = Frames.xy[fi]
+  Scratch.b11 = Frames.yy[fi]
+  Scratch.b12 = Frames.zy[fi]
+  Scratch.b13 = Frames.oy[fi]
+  Scratch.b20 = Frames.xz[fi]
+  Scratch.b21 = Frames.yz[fi]
+  Scratch.b22 = Frames.zz[fi]
+  Scratch.b23 = Frames.oz[fi]
+}
+
+action mat_load_frame_inv_to_b(fi: i32) effects pure {
+  let ox = Frames.ox[fi]
+  let oy = Frames.oy[fi]
+  let oz = Frames.oz[fi]
+  let xx = Frames.xx[fi]
+  let xy = Frames.xy[fi]
+  let xz = Frames.xz[fi]
+  let yx = Frames.yx[fi]
+  let yy = Frames.yy[fi]
+  let yz = Frames.yz[fi]
+  let zx = Frames.zx[fi]
+  let zy = Frames.zy[fi]
+  let zz = Frames.zz[fi]
+  Scratch.b00 = xx
+  Scratch.b01 = xy
+  Scratch.b02 = xz
+  Scratch.b03 = -(xx * ox + xy * oy + xz * oz)
+  Scratch.b10 = yx
+  Scratch.b11 = yy
+  Scratch.b12 = yz
+  Scratch.b13 = -(yx * ox + yy * oy + yz * oz)
+  Scratch.b20 = zx
+  Scratch.b21 = zy
+  Scratch.b22 = zz
+  Scratch.b23 = -(zx * ox + zy * oy + zz * oz)
+}
+
+action mat_load_offset_euler_to_b(dx: f32, dy: f32, dz: f32, rx_deg: f32, ry_deg: f32, rz_deg: f32) effects pure {
+  let d2r = 0.0174532925
+  let cx = cos(rx_deg * d2r)
+  let sx = sin(rx_deg * d2r)
+  let cy = cos(ry_deg * d2r)
+  let sy = sin(ry_deg * d2r)
+  let cz = cos(rz_deg * d2r)
+  let sz = sin(rz_deg * d2r)
+  // R = Rz * Ry * Rx
+  Scratch.b00 = cz * cy
+  Scratch.b01 = cz * sy * sx - sz * cx
+  Scratch.b02 = cz * sy * cx + sz * sx
+  Scratch.b03 = dx
+  Scratch.b10 = sz * cy
+  Scratch.b11 = sz * sy * sx + cz * cx
+  Scratch.b12 = sz * sy * cx - cz * sx
+  Scratch.b13 = dy
+  Scratch.b20 = -sy
+  Scratch.b21 = cy * sx
+  Scratch.b22 = cy * cx
+  Scratch.b23 = dz
+}
+
+// H = R_x(pi) = diag(1, -1, -1, 1), det = +1 (opposes outward mate normals)
+action mat_load_flush_flip_to_b() effects pure {
+  Scratch.b00 = 1.0
+  Scratch.b01 = 0.0
+  Scratch.b02 = 0.0
+  Scratch.b03 = 0.0
+  Scratch.b10 = 0.0
+  Scratch.b11 = -1.0
+  Scratch.b12 = 0.0
+  Scratch.b13 = 0.0
+  Scratch.b20 = 0.0
+  Scratch.b21 = 0.0
+  Scratch.b22 = -1.0
+  Scratch.b23 = 0.0
+}
+
+action angle_between(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 effects pure {
+  let cx = ay * bz - az * by
+  let cy = az * bx - ax * bz
+  let cz = ax * by - ay * bx
+  let cl = det_sqrt(cx * cx + cy * cy + cz * cz)
+  let dp = ax * bx + ay * by + az * bz
+  return atan2(cl, dp)
+}
+
+action transform_part_to_world(p: i32) effects pure {
+  let m00 = Parts.m00[p]
+  let m01 = Parts.m01[p]
+  let m02 = Parts.m02[p]
+  let m03 = Parts.m03[p]
+  let m10 = Parts.m10[p]
+  let m11 = Parts.m11[p]
+  let m12 = Parts.m12[p]
+  let m13 = Parts.m13[p]
+  let m20 = Parts.m20[p]
+  let m21 = Parts.m21[p]
+  let m22 = Parts.m22[p]
+  let m23 = Parts.m23[p]
+
+  let vs = i32(Parts.v_start[p])
+  let ve = vs + i32(Parts.v_count[p])
+  for i in vs..ve {
+    let x = Vertices.px[i]
+    let y = Vertices.py[i]
+    let z = Vertices.pz[i]
+    Vertices.px[i] = canon_f32(m00 * x + m01 * y + m02 * z + m03)
+    Vertices.py[i] = canon_f32(m10 * x + m11 * y + m12 * z + m13)
+    Vertices.pz[i] = canon_f32(m20 * x + m21 * y + m22 * z + m23)
+  }
+
+  let fs = i32(Parts.f_start[p])
+  let fe = fs + i32(Parts.f_count[p])
+  for k in fs..fe {
+    let ox = Frames.ox[k]
+    let oy = Frames.oy[k]
+    let oz = Frames.oz[k]
+    Frames.ox[k] = canon_f32(m00 * ox + m01 * oy + m02 * oz + m03)
+    Frames.oy[k] = canon_f32(m10 * ox + m11 * oy + m12 * oz + m13)
+    Frames.oz[k] = canon_f32(m20 * ox + m21 * oy + m22 * oz + m23)
+
+    let xx = Frames.xx[k]
+    let xy = Frames.xy[k]
+    let xz = Frames.xz[k]
+    let nxx = m00 * xx + m01 * xy + m02 * xz
+    let nxy = m10 * xx + m11 * xy + m12 * xz
+    let nxz = m20 * xx + m21 * xy + m22 * xz
+    let xl = max(det_sqrt(nxx * nxx + nxy * nxy + nxz * nxz), 0.000001)
+    Frames.xx[k] = canon_f32(nxx / xl)
+    Frames.xy[k] = canon_f32(nxy / xl)
+    Frames.xz[k] = canon_f32(nxz / xl)
+
+    let yx = Frames.yx[k]
+    let yy = Frames.yy[k]
+    let yz = Frames.yz[k]
+    let nyx = m00 * yx + m01 * yy + m02 * yz
+    let nyy = m10 * yx + m11 * yy + m12 * yz
+    let nyz = m20 * yx + m21 * yy + m22 * yz
+    let yl = max(det_sqrt(nyx * nyx + nyy * nyy + nyz * nyz), 0.000001)
+    Frames.yx[k] = canon_f32(nyx / yl)
+    Frames.yy[k] = canon_f32(nyy / yl)
+    Frames.yz[k] = canon_f32(nyz / yl)
+
+    let zx = Frames.zx[k]
+    let zy = Frames.zy[k]
+    let zz = Frames.zz[k]
+    let nzx = m00 * zx + m01 * zy + m02 * zz
+    let nzy = m10 * zx + m11 * zy + m12 * zz
+    let nzz = m20 * zx + m21 * zy + m22 * zz
+    let zl = max(det_sqrt(nzx * nzx + nzy * nzy + nzz * nzz), 0.000001)
+    Frames.zx[k] = canon_f32(nzx / zl)
+    Frames.zy[k] = canon_f32(nzy / zl)
+    Frames.zz[k] = canon_f32(nzz / zl)
+  }
+}
+
+action compute_vertex_normals_and_aabbs() effects pure {
+  let vc = i32(KernelState.vert_count)
+  for i in 0..vc {
+    Vertices.nx[i] = 0.0
+    Vertices.ny[i] = 0.0
+    Vertices.nz[i] = 0.0
+  }
+  let tc = i32(KernelState.tri_count)
+  for ti in 0..tc {
+    let a = i32(Triangles.v0[ti])
+    let b = i32(Triangles.v1[ti])
+    let c = i32(Triangles.v2[ti])
+    let abx = Vertices.px[b] - Vertices.px[a]
+    let aby = Vertices.py[b] - Vertices.py[a]
+    let abz = Vertices.pz[b] - Vertices.pz[a]
+    let acx = Vertices.px[c] - Vertices.px[a]
+    let acy = Vertices.py[c] - Vertices.py[a]
+    let acz = Vertices.pz[c] - Vertices.pz[a]
+    let fnx = aby * acz - abz * acy
+    let fny = abz * acx - abx * acz
+    let fnz = abx * acy - aby * acx
+    Vertices.nx[a] += fnx
+    Vertices.ny[a] += fny
+    Vertices.nz[a] += fnz
+    Vertices.nx[b] += fnx
+    Vertices.ny[b] += fny
+    Vertices.nz[b] += fnz
+    Vertices.nx[c] += fnx
+    Vertices.ny[c] += fny
+    Vertices.nz[c] += fnz
+  }
+  for i in 0..vc {
+    let l = det_sqrt(Vertices.nx[i] * Vertices.nx[i] + Vertices.ny[i] * Vertices.ny[i] + Vertices.nz[i] * Vertices.nz[i])
+    if l > 0.0000001 {
+      let inv = 1.0 / l
+      Vertices.nx[i] = canon_f32(Vertices.nx[i] * inv)
+      Vertices.ny[i] = canon_f32(Vertices.ny[i] * inv)
+      Vertices.nz[i] = canon_f32(Vertices.nz[i] * inv)
+    } else {
+      Vertices.nx[i] = 0.0
+      Vertices.ny[i] = 0.0
+      Vertices.nz[i] = 1.0
+    }
+  }
+
+  let mut gmin_x = 1000000.0
+  let mut gmin_y = 1000000.0
+  let mut gmin_z = 1000000.0
+  let mut gmax_x = -1000000.0
+  let mut gmax_y = -1000000.0
+  let mut gmax_z = -1000000.0
+
+  let np = i32(KernelState.part_count)
+  for p in 0..np {
+    let mut bmin_x = 1000000.0
+    let mut bmin_y = 1000000.0
+    let mut bmin_z = 1000000.0
+    let mut bmax_x = -1000000.0
+    let mut bmax_y = -1000000.0
+    let mut bmax_z = -1000000.0
+    let vs = i32(Parts.v_start[p])
+    let ve = vs + i32(Parts.v_count[p])
+    for i in vs..ve {
+      let x = Vertices.px[i]
+      let y = Vertices.py[i]
+      let z = Vertices.pz[i]
+      bmin_x = min(bmin_x, x)
+      bmin_y = min(bmin_y, y)
+      bmin_z = min(bmin_z, z)
+      bmax_x = max(bmax_x, x)
+      bmax_y = max(bmax_y, y)
+      bmax_z = max(bmax_z, z)
+    }
+    Parts.min_x[p] = bmin_x
+    Parts.min_y[p] = bmin_y
+    Parts.min_z[p] = bmin_z
+    Parts.max_x[p] = bmax_x
+    Parts.max_y[p] = bmax_y
+    Parts.max_z[p] = bmax_z
+    gmin_x = min(gmin_x, bmin_x)
+    gmin_y = min(gmin_y, bmin_y)
+    gmin_z = min(gmin_z, bmin_z)
+    gmax_x = max(gmax_x, bmax_x)
+    gmax_y = max(gmax_y, bmax_y)
+    gmax_z = max(gmax_z, bmax_z)
+  }
+  if vc > 0 {
+    KernelState.aabb_min_x = gmin_x
+    KernelState.aabb_min_y = gmin_y
+    KernelState.aabb_min_z = gmin_z
+    KernelState.aabb_max_x = gmax_x
+    KernelState.aabb_max_y = gmax_y
+    KernelState.aabb_max_z = gmax_z
+  }
+}
+
+// Solves exact 4x4 world rigid transforms from typed semantic mates via BFS:
+//   M_c = M_p * F_p * O * H * F_c^{-1}  where H = R_x(pi) = diag(1, -1, -1, 1).
+action solve_mates() effects pure {
+  let np = i32(KernelState.part_count)
+  let nm = i32(KernelState.mate_count)
+  let mut q_len = 0
+  for p in 0..np {
+    Parts.solved[p] = u32(0)
+    if Parts.grounded[p] != u32(0) {
+      Parts.m00[p] = 1.0
+      Parts.m01[p] = 0.0
+      Parts.m02[p] = 0.0
+      Parts.m03[p] = 0.0
+      Parts.m10[p] = 0.0
+      Parts.m11[p] = 1.0
+      Parts.m12[p] = 0.0
+      Parts.m13[p] = 0.0
+      Parts.m20[p] = 0.0
+      Parts.m21[p] = 0.0
+      Parts.m22[p] = 1.0
+      Parts.m23[p] = 0.0
+      Parts.solved[p] = u32(1)
+      BfsScratch.queue[q_len] = u32(p)
+      q_len += 1
+    }
+  }
+
+  let mut head = 0
+  while head < q_len {
+    let u = BfsScratch.queue[head]
+    head += 1
+    for m in 0..nm {
+      if Mates.parent_part[m] == u {
+        let cid = i32(Mates.child_part[m])
+        if Parts.solved[cid] == u32(0) {
+          let fp = find_frame(u, Mates.parent_tag[m])
+          let fc = find_frame(Mates.child_part[m], Mates.child_tag[m])
+          if fp >= 0 and fc >= 0 {
+            mat_load_part_to_a(i32(u))
+            mat_load_frame_to_b(fp)
+            mat_mul_ab_to_c()
+            mat_copy_c_to_a()
+
+            mat_load_offset_euler_to_b(
+              Mates.off_x[m],
+              Mates.off_y[m],
+              Mates.off_z[m],
+              Mates.rot_x[m],
+              Mates.rot_y[m],
+              Mates.rot_z[m],
+            )
+            mat_mul_ab_to_c()
+            mat_copy_c_to_a()
+
+            mat_load_flush_flip_to_b()
+            mat_mul_ab_to_c()
+            mat_copy_c_to_a()
+
+            mat_load_frame_inv_to_b(fc)
+            mat_mul_ab_to_c()
+            mat_copy_c_to_a()
+
+            mat_store_a_to_part(cid)
+            Parts.solved[cid] = u32(1)
+            BfsScratch.queue[q_len] = u32(cid)
+            q_len += 1
+          }
+        }
+      }
+    }
+  }
+
+  // Transform all local vertices & semantic frames to world space
+  for p in 0..np {
+    transform_part_to_world(p)
+  }
+
+  // Evaluate exact position & normal alignment residuals on every mate constraint
+  for m in 0..nm {
+    let pp = Mates.parent_part[m]
+    let cp = Mates.child_part[m]
+    let fp = find_frame(pp, Mates.parent_tag[m])
+    let fc = find_frame(cp, Mates.child_tag[m])
+    if fp >= 0 and fc >= 0 and Parts.solved[i32(pp)] != u32(0) and Parts.solved[i32(cp)] != u32(0) {
+      // Now frames are already in world space! Desired child frame = F_p_world * O * H.
+      mat_load_frame_to_b(fp)
+      Scratch.a00 = Scratch.b00
+      Scratch.a01 = Scratch.b01
+      Scratch.a02 = Scratch.b02
+      Scratch.a03 = Scratch.b03
+      Scratch.a10 = Scratch.b10
+      Scratch.a11 = Scratch.b11
+      Scratch.a12 = Scratch.b12
+      Scratch.a13 = Scratch.b13
+      Scratch.a20 = Scratch.b20
+      Scratch.a21 = Scratch.b21
+      Scratch.a22 = Scratch.b22
+      Scratch.a23 = Scratch.b23
+
+      mat_load_offset_euler_to_b(
+        Mates.off_x[m],
+        Mates.off_y[m],
+        Mates.off_z[m],
+        Mates.rot_x[m],
+        Mates.rot_y[m],
+        Mates.rot_z[m],
+      )
+      mat_mul_ab_to_c()
+      mat_copy_c_to_a()
+      mat_load_flush_flip_to_b()
+      mat_mul_ab_to_c()
+
+      let dx = Frames.ox[fc] - Scratch.c03
+      let dy = Frames.oy[fc] - Scratch.c13
+      let dz = Frames.oz[fc] - Scratch.c23
+      Mates.pos_err[m] = det_sqrt(dx * dx + dy * dy + dz * dz)
+      Mates.normal_err_rad[m] = angle_between(
+        Frames.zx[fc],
+        Frames.zy[fc],
+        Frames.zz[fc],
+        Scratch.c02,
+        Scratch.c12,
+        Scratch.c22,
+      )
+      Mates.solved[m] = u32(1)
+    } else {
+      Mates.solved[m] = u32(0)
+      Mates.pos_err[m] = 999.0
+      Mates.normal_err_rad[m] = 3.14159265
+    }
+  }
+
+  compute_vertex_normals_and_aabbs()
+}
+
+// ============================================================================
+// 8. Exact Van Oosterom & Strackee Solid-Angle Polyhedral SDF & Distances
+// ============================================================================
+
+action tri_solid_angle(
+  px: f32, py: f32, pz: f32,
+  ax: f32, ay: f32, az: f32,
+  bx: f32, by: f32, bz: f32,
+  cx: f32, cy: f32, cz: f32,
+) -> f32 effects pure {
+  let ux = ax - px
+  let uy = ay - py
+  let uz = az - pz
+  let vx = bx - px
+  let vy = by - py
+  let vz = bz - pz
+  let wx = cx - px
+  let wy = cy - py
+  let wz = cz - pz
+  let ul = det_sqrt(ux * ux + uy * uy + uz * uz)
+  let vl = det_sqrt(vx * vx + vy * vy + vz * vz)
+  let wl = det_sqrt(wx * wx + wy * wy + wz * wz)
+  if ul < 0.0000001 or vl < 0.0000001 or wl < 0.0000001 {
+    return 0.0
+  }
+  let vwx = vy * wz - vz * wy
+  let vwy = vz * wx - vx * wz
+  let vwz = vx * wy - vy * wx
+  let num = ux * vwx + uy * vwy + uz * vwz
+  let uv = ux * vx + uy * vy + uz * vz
+  let vw = vx * wx + vy * wy + vz * wz
+  let wu = wx * ux + wy * uy + wz * uz
+  let den = ul * vl * wl + uv * wl + vw * ul + wu * vl
+  return 2.0 * atan2(num, den)
+}
+
+action point_tri_dist_sq(
+  px: f32, py: f32, pz: f32,
+  ax: f32, ay: f32, az: f32,
+  bx: f32, by: f32, bz: f32,
+  cx: f32, cy: f32, cz: f32,
+) -> f32 effects pure {
+  let abx = bx - ax
+  let aby = by - ay
+  let abz = bz - az
+  let acx = cx - ax
+  let acy = cy - ay
+  let acz = cz - az
+  let apx = px - ax
+  let apy = py - ay
+  let apz = pz - az
+  let d1 = abx * apx + aby * apy + abz * apz
+  let d2 = acx * apx + acy * apy + acz * apz
+  if d1 <= 0.0 and d2 <= 0.0 {
+    return apx * apx + apy * apy + apz * apz
+  }
+
+  let bpx = px - bx
+  let bpy = py - by
+  let bpz = pz - bz
+  let d3 = abx * bpx + aby * bpy + abz * bpz
+  let d4 = acx * bpx + acy * bpy + acz * bpz
+  if d3 >= 0.0 and d4 <= d3 {
+    return bpx * bpx + bpy * bpy + bpz * bpz
+  }
+
+  let vc = d1 * d4 - d3 * d2
+  if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 {
+    let v = d1 / (d1 - d3)
+    let dx = px - (ax + abx * v)
+    let dy = py - (ay + aby * v)
+    let dz = pz - (az + abz * v)
+    return dx * dx + dy * dy + dz * dz
+  }
+
+  let cpx = px - cx
+  let cpy = py - cy
+  let cpz = pz - cz
+  let d5 = abx * cpx + aby * cpy + abz * cpz
+  let d6 = acx * cpx + acy * cpy + acz * cpz
+  if d6 >= 0.0 and d5 <= d6 {
+    return cpx * cpx + cpy * cpy + cpz * cpz
+  }
+
+  let vb = d5 * d2 - d1 * d6
+  if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 {
+    let w = d2 / (d2 - d6)
+    let dx = px - (ax + acx * w)
+    let dy = py - (ay + acy * w)
+    let dz = pz - (az + acz * w)
+    return dx * dx + dy * dy + dz * dz
+  }
+
+  let va = d3 * d6 - d5 * d4
+  if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0 {
+    let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    let dx = px - (bx + (cx - bx) * w)
+    let dy = py - (by + (cy - by) * w)
+    let dz = pz - (bz + (cz - bz) * w)
+    return dx * dx + dy * dy + dz * dz
+  }
+
+  let denom = 1.0 / (va + vb + vc)
+  let v = vb * denom
+  let w = vc * denom
+  let dx = px - (ax + abx * v + acx * w)
+  let dy = py - (ay + aby * v + acy * w)
+  let dz = pz - (az + abz * v + acz * w)
+  return dx * dx + dy * dy + dz * dz
+}
+
+action part_signed_distance(part_idx: i32, px: f32, py: f32, pz: f32) -> f32 effects pure {
+  let ts = i32(Parts.t_start[part_idx])
+  let te = ts + i32(Parts.t_count[part_idx])
+  let mut min_d2 = 1000000000.0
+  let mut omega = 0.0
+  for ti in ts..te {
+    let a = i32(Triangles.v0[ti])
+    let b = i32(Triangles.v1[ti])
+    let c = i32(Triangles.v2[ti])
+    let ax = Vertices.px[a]
+    let ay = Vertices.py[a]
+    let az = Vertices.pz[a]
+    let bx = Vertices.px[b]
+    let by = Vertices.py[b]
+    let bz = Vertices.pz[b]
+    let cx = Vertices.px[c]
+    let cy = Vertices.py[c]
+    let cz = Vertices.pz[c]
+    let d2 = point_tri_dist_sq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
+    if d2 < min_d2 {
+      min_d2 = d2
+    }
+    omega += tri_solid_angle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
+  }
+  let dist = det_sqrt(min_d2)
+  if dist <= 0.000001 {
+    return 0.0
+  }
+  let wn = omega * 0.07957747
+  if wn > 0.5 {
+    return -dist
+  }
+  return dist
+}
+
+action point_to_part_closest(part_idx: i32, px: f32, py: f32, pz: f32) effects pure {
+  let ts = i32(Parts.t_start[part_idx])
+  let te = ts + i32(Parts.t_count[part_idx])
+  let mut d2_min = 1000000000.0
+  let mut qx = 0.0
+  let mut qy = 0.0
+  let mut qz = 0.0
+  for ti in ts..te {
+    let a = i32(Triangles.v0[ti])
+    let b = i32(Triangles.v1[ti])
+    let c = i32(Triangles.v2[ti])
+    let d2 = point_tri_dist_sq(
+      px, py, pz,
+      Vertices.px[a], Vertices.py[a], Vertices.pz[a],
+      Vertices.px[b], Vertices.py[b], Vertices.pz[b],
+      Vertices.px[c], Vertices.py[c], Vertices.pz[c],
+    )
+    if d2 < d2_min {
+      d2_min = d2
+      qx = (Vertices.px[a] + Vertices.px[b] + Vertices.px[c]) * 0.33333334
+      qy = (Vertices.py[a] + Vertices.py[b] + Vertices.py[c]) * 0.33333334
+      qz = (Vertices.pz[a] + Vertices.pz[b] + Vertices.pz[c]) * 0.33333334
+      if d2_min < 0.000000000001 {
+        break
+      }
+    }
+  }
+  Scratch.cp_d = det_sqrt(d2_min)
+  Scratch.cp_qx = qx
+  Scratch.cp_qy = qy
+  Scratch.cp_qz = qz
+}
+
+action test_part_into(src_p: i32, dst_p: i32, bx0: f32, by0: f32, bz0: f32, bx1: f32, by1: f32, bz1: f32, best_in: f32) -> f32 effects pure {
+  let mut best = best_in
+  let vs = i32(Parts.v_start[src_p])
+  let vc = i32(Parts.v_count[src_p])
+  let mut sv = 1
+  if vc > 96 {
+    sv = vc / 64
+  }
+  let mut i = 0
+  while i < vc {
+    let vi = vs + i
+    let px = Vertices.px[vi]
+    let py = Vertices.py[vi]
+    let pz = Vertices.pz[vi]
+    if px >= bx0 and px <= bx1 and py >= by0 and py <= by1 and pz >= bz0 and pz <= bz1 {
+      let sd = part_signed_distance(dst_p, px, py, pz)
+      if -sd > best {
+        best = -sd
+      }
+    }
+    i += sv
+  }
+  let ts = i32(Parts.t_start[src_p])
+  let tc = i32(Parts.t_count[src_p])
+  let mut st = 1
+  if tc > 96 {
+    st = tc / 64
+  }
+  let mut ti = 0
+  while ti < tc {
+    let k = ts + ti
+    let a = i32(Triangles.v0[k])
+    let b = i32(Triangles.v1[k])
+    let c = i32(Triangles.v2[k])
+    let cx = (Vertices.px[a] + Vertices.px[b] + Vertices.px[c]) * 0.33333334
+    let cy = (Vertices.py[a] + Vertices.py[b] + Vertices.py[c]) * 0.33333334
+    let cz = (Vertices.pz[a] + Vertices.pz[b] + Vertices.pz[c]) * 0.33333334
+    if cx >= bx0 and cx <= bx1 and cy >= by0 and cy <= by1 and cz >= bz0 and cz <= bz1 {
+      let sd = part_signed_distance(dst_p, cx, cy, cz)
+      if -sd > best {
+        best = -sd
+      }
+    }
+    ti += st
+  }
+  return best
+}
+
+action measure_overlap_depth(pa: i32, pb: i32, tol: f32) -> f32 effects pure {
+  let ix0 = max(Parts.min_x[pa], Parts.min_x[pb])
+  let iy0 = max(Parts.min_y[pa], Parts.min_y[pb])
+  let iz0 = max(Parts.min_z[pa], Parts.min_z[pb])
+  let ix1 = min(Parts.max_x[pa], Parts.max_x[pb])
+  let iy1 = min(Parts.max_y[pa], Parts.max_y[pb])
+  let iz1 = min(Parts.max_z[pa], Parts.max_z[pb])
+  let sx = ix1 - ix0
+  let sy = iy1 - iy0
+  let sz = iz1 - iz0
+  if sx <= tol or sy <= tol or sz <= tol {
+    return 0.0
+  }
+  let pad = tol * 0.5
+  let mut max_pen = 0.0
+  max_pen = test_part_into(pa, pb, ix0 - pad, iy0 - pad, iz0 - pad, ix1 + pad, iy1 + pad, iz1 + pad, max_pen)
+  max_pen = test_part_into(pb, pa, ix0 - pad, iy0 - pad, iz0 - pad, ix1 + pad, iy1 + pad, iz1 + pad, max_pen)
+
+  if max_pen <= tol {
+    for gx in 0..3 {
+      for gy in 0..3 {
+        for gz in 0..3 {
+          let px = ix0 + sx * (f32(gx) + 0.5) * 0.33333334
+          let py = iy0 + sy * (f32(gy) + 0.5) * 0.33333334
+          let pz = iz0 + sz * (f32(gz) + 0.5) * 0.33333334
+          let f = max(part_signed_distance(pa, px, py, pz), part_signed_distance(pb, px, py, pz))
+          if f < 0.0 {
+            let pen = -2.0 * f
+            if pen > max_pen {
+              max_pen = pen
+            }
+          }
+        }
+      }
+    }
+  }
+  return max_pen
+}
+
+action min_surface_distance(pa: i32, pb: i32) effects pure {
+  Scratch.w_dist = 1000000.0
+  Scratch.w_ax = 0.0
+  Scratch.w_ay = 0.0
+  Scratch.w_az = 0.0
+  Scratch.w_bx = 0.0
+  Scratch.w_by = 0.0
+  Scratch.w_bz = 0.0
+
+  // Check surface-anchored semantic frames first
+  let fas = i32(Parts.f_start[pa])
+  let fae = fas + i32(Parts.f_count[pa])
+  for k in fas..fae {
+    let ox = Frames.ox[k]
+    let oy = Frames.oy[k]
+    let oz = Frames.oz[k]
+    point_to_part_closest(pa, ox, oy, oz)
+    if Scratch.cp_d <= 0.0002 {
+      point_to_part_closest(pb, ox, oy, oz)
+      if Scratch.cp_d < Scratch.w_dist {
+        Scratch.w_dist = Scratch.cp_d
+        Scratch.w_ax = ox
+        Scratch.w_ay = oy
+        Scratch.w_az = oz
+        Scratch.w_bx = Scratch.cp_qx
+        Scratch.w_by = Scratch.cp_qy
+        Scratch.w_bz = Scratch.cp_qz
+        if Scratch.w_dist < 0.000001 {
+          return
+        }
+      }
+    }
+  }
+  let fbs = i32(Parts.f_start[pb])
+  let fbe = fbs + i32(Parts.f_count[pb])
+  for k in fbs..fbe {
+    let ox = Frames.ox[k]
+    let oy = Frames.oy[k]
+    let oz = Frames.oz[k]
+    point_to_part_closest(pb, ox, oy, oz)
+    if Scratch.cp_d <= 0.0002 {
+      point_to_part_closest(pa, ox, oy, oz)
+      if Scratch.cp_d < Scratch.w_dist {
+        Scratch.w_dist = Scratch.cp_d
+        Scratch.w_ax = Scratch.cp_qx
+        Scratch.w_ay = Scratch.cp_qy
+        Scratch.w_az = Scratch.cp_qz
+        Scratch.w_bx = ox
+        Scratch.w_by = oy
+        Scratch.w_bz = oz
+        if Scratch.w_dist < 0.000001 {
+          return
+        }
+      }
+    }
+  }
+
+  // Sample vertices of pa against pb and pb against pa
+  let vsa = i32(Parts.v_start[pa])
+  let vca = i32(Parts.v_count[pa])
+  let mut sa = 1
+  if vca > 120 {
+    sa = vca / 96
+  }
+  let mut i = 0
+  while i < vca {
+    let vi = vsa + i
+    let px = Vertices.px[vi]
+    let py = Vertices.py[vi]
+    let pz = Vertices.pz[vi]
+    point_to_part_closest(pb, px, py, pz)
+    if Scratch.cp_d < Scratch.w_dist {
+      Scratch.w_dist = Scratch.cp_d
+      Scratch.w_ax = px
+      Scratch.w_ay = py
+      Scratch.w_az = pz
+      Scratch.w_bx = Scratch.cp_qx
+      Scratch.w_by = Scratch.cp_qy
+      Scratch.w_bz = Scratch.cp_qz
+      if Scratch.w_dist < 0.000001 {
+        return
+      }
+    }
+    i += sa
+  }
+
+  let vsb = i32(Parts.v_start[pb])
+  let vcb = i32(Parts.v_count[pb])
+  let mut sb = 1
+  if vcb > 120 {
+    sb = vcb / 96
+  }
+  let mut j = 0
+  while j < vcb {
+    let vi = vsb + j
+    let px = Vertices.px[vi]
+    let py = Vertices.py[vi]
+    let pz = Vertices.pz[vi]
+    point_to_part_closest(pa, px, py, pz)
+    if Scratch.cp_d < Scratch.w_dist {
+      Scratch.w_dist = Scratch.cp_d
+      Scratch.w_ax = Scratch.cp_qx
+      Scratch.w_ay = Scratch.cp_qy
+      Scratch.w_az = Scratch.cp_qz
+      Scratch.w_bx = px
+      Scratch.w_by = py
+      Scratch.w_bz = pz
+      if Scratch.w_dist < 0.000001 {
+        return
+      }
+    }
+    j += sb
+  }
+}
+
+// ============================================================================
+// 9. Three Fail-Closed Verification Gates in Pure .hull
+// ============================================================================
+
+// GATE 1: Every directed half-edge has an opposite twin with count == 1,
+// vertex-link S^1 check, positive triangle area, positive signed volume, Euler chi.
+action verify_manifold() -> u32 effects pure {
+  let np = i32(KernelState.part_count)
+  let mut all_ok: u32 = u32(1)
+  if np == 0 {
+    all_ok = u32(0)
+  }
+  let mut tot_open: u32 = u32(0)
+  let mut tot_nm_edge: u32 = u32(0)
+  let mut tot_nm_vert: u32 = u32(0)
+  let mut tot_degen: u32 = u32(0)
+  let mut tot_euler: i32 = 0
+  let mut tot_vol = 0.0
+  let mut tot_area = 0.0
+  let mut tot_mass = 0.0
+  let mut cent_x = 0.0
+  let mut cent_y = 0.0
+  let mut cent_z = 0.0
+  let mut vol6_total = 0.0
+
+  for p in 0..np {
+    let vs = i32(Parts.v_start[p])
+    let vc = i32(Parts.v_count[p])
+    let ts = i32(Parts.t_start[p])
+    let tc = i32(Parts.t_count[p])
+    let mut part_ok: u32 = u32(1)
+    if vc == 0 or tc == 0 {
+      part_ok = u32(0)
+    }
+
+    for i in 0..vc {
+      let vi = vs + i
+      if not is_finite_f32(Vertices.px[vi]) or not is_finite_f32(Vertices.py[vi]) or not is_finite_f32(Vertices.pz[vi]) {
+        part_ok = u32(0)
+      }
+      VertLink.out_deg[i] = u32(0)
+      VertLink.first_nb[i] = u32(4294967295)
+    }
+
+    he_reset()
+    let mut p_degen: u32 = u32(0)
+    let mut p_vol6 = 0.0
+    let mut p_area = 0.0
+    let mut p_mass = 0.0
+
+    for k in 0..tc {
+      let ti = ts + k
+      let ga = i32(Triangles.v0[ti])
+      let gb = i32(Triangles.v1[ti])
+      let gc = i32(Triangles.v2[ti])
+      let a = u32(ga - vs)
+      let b = u32(gb - vs)
+      let c = u32(gc - vs)
+
+      let ax = Vertices.px[ga]
+      let ay = Vertices.py[ga]
+      let az = Vertices.pz[ga]
+      let bx = Vertices.px[gb]
+      let by = Vertices.py[gb]
+      let bz = Vertices.pz[gb]
+      let cx = Vertices.px[gc]
+      let cy = Vertices.py[gc]
+      let cz = Vertices.pz[gc]
+
+      let abx = bx - ax
+      let aby = by - ay
+      let abz = bz - az
+      let acx = cx - ax
+      let acy = cy - ay
+      let acz = cz - az
+      let crx = aby * acz - abz * acy
+      let cry = abz * acx - abx * acz
+      let crz = abx * acy - aby * acx
+      let area2 = det_sqrt(crx * crx + cry * cry + crz * crz)
+      if not (area2 > 0.000000000001) {
+        p_degen += u32(1)
+      }
+      p_area += 0.5 * area2
+
+      let bcx = by * cz - bz * cy
+      let bcy = bz * cx - bx * cz
+      let bcz = bx * cy - by * cx
+      let dv6 = ax * bcx + ay * bcy + az * bcz
+      p_vol6 += dv6
+      p_mass += (dv6 * 0.16666667) * material_density(Triangles.mat_id[ti])
+      cent_x += (ax + bx + cx) * dv6 * 0.25
+      cent_y += (ay + by + cy) * dv6 * 0.25
+      cent_z += (az + bz + cz) * dv6 * 0.25
+
+      he_insert(a, b, c)
+      he_insert(b, c, a)
+      he_insert(c, a, b)
+
+      let ia = i32(a)
+      let ib = i32(b)
+      let ic = i32(c)
+      VertLink.out_deg[ia] += u32(1)
+      if VertLink.first_nb[ia] == u32(4294967295) {
+        VertLink.first_nb[ia] = b
+      }
+      VertLink.out_deg[ib] += u32(1)
+      if VertLink.first_nb[ib] == u32(4294967295) {
+        VertLink.first_nb[ib] = c
+      }
+      VertLink.out_deg[ic] += u32(1)
+      if VertLink.first_nb[ic] == u32(4294967295) {
+        VertLink.first_nb[ic] = a
+      }
+    }
+
+    let mut p_open: u32 = u32(0)
+    let mut p_nm_e: u32 = u32(0)
+    let mut unique_undir: i32 = 0
+    let uc = i32(Scratch.used_he_count)
+    for ui in 0..uc {
+      let slot = i32(UsedHalfEdges.slot[ui])
+      let u = HalfEdgeMap.key_u[slot]
+      let v = HalfEdgeMap.key_v[slot]
+      let cnt = HalfEdgeMap.edge_cnt[slot]
+      if cnt > u32(1) {
+        p_nm_e += u32(1)
+      }
+      let twin = he_find_count(v, u)
+      if twin == u32(0) {
+        p_open += u32(1)
+      }
+      if u < v {
+        unique_undir += 1
+      }
+    }
+
+    let mut p_nm_v: u32 = u32(0)
+    if p_open == u32(0) and p_nm_e == u32(0) {
+      for vi in 0..vc {
+        let deg = VertLink.out_deg[vi]
+        if deg == u32(0) {
+          continue
+        }
+        let start_nb = VertLink.first_nb[vi]
+        let mut cur = start_nb
+        let mut steps: u32 = u32(0)
+        while steps < deg {
+          let nxt = he_find_opp(u32(vi), cur)
+          if nxt == u32(4294967295) {
+            break
+          }
+          cur = nxt
+          steps += u32(1)
+          if cur == start_nb {
+            break
+          }
+        }
+        if steps != deg or cur != start_nb {
+          p_nm_v += u32(1)
+        }
+      }
+    }
+
+    let p_vol = p_vol6 * 0.16666667
+    let p_euler = vc - unique_undir + tc
+    Parts.open_edges[p] = p_open
+    Parts.non_manifold_edges[p] = p_nm_e
+    Parts.euler[p] = p_euler
+    Parts.volume[p] = p_vol
+
+    tot_open += p_open
+    tot_nm_edge += p_nm_e
+    tot_nm_vert += p_nm_v
+    tot_degen += p_degen
+    tot_euler += p_euler
+    tot_vol += p_vol
+    tot_area += p_area
+    tot_mass += max(0.0, p_mass)
+    vol6_total += p_vol6
+
+    if p_open > u32(0) or p_nm_e > u32(0) or p_nm_v > u32(0) or p_degen > u32(0) or not (p_vol > 0.0000000001) {
+      part_ok = u32(0)
+    }
+    if part_ok == u32(0) {
+      all_ok = u32(0)
+      push_receipt(
+        u32(1),
+        u32(1),
+        u32(p),
+        u32(4294967295),
+        f32(p_open + p_nm_e),
+        f32(p_open),
+        f32(p_nm_e),
+        0.0,
+        0.0,
+        0.0,
+      )
+    }
+  }
+
+  KernelState.manifold_passed = all_ok
+  KernelState.open_edges = tot_open
+  KernelState.non_manifold_edges = tot_nm_edge
+  KernelState.non_manifold_verts = tot_nm_vert
+  KernelState.degenerate_tris = tot_degen
+  KernelState.euler_characteristic = tot_euler
+  KernelState.total_volume = tot_vol
+  KernelState.total_surface_area = tot_area
+  KernelState.total_mass_kg = tot_mass
+  if abs(vol6_total) > 0.0000000001 {
+    KernelState.centroid_x = cent_x / vol6_total
+    KernelState.centroid_y = cent_y / vol6_total
+    KernelState.centroid_z = cent_z / vol6_total
+  } else {
+    KernelState.centroid_x = 0.5 * (KernelState.aabb_min_x + KernelState.aabb_max_x)
+    KernelState.centroid_y = 0.5 * (KernelState.aabb_min_y + KernelState.aabb_max_y)
+    KernelState.centroid_z = 0.5 * (KernelState.aabb_min_z + KernelState.aabb_max_z)
+  }
+  return all_ok
+}
+
+// GATE 2: Mate registration residuals <= tolerance, precision bore clearance,
+// and zero unwanted interpenetration across parts (solid-angle SDF).
+action verify_mates() -> u32 effects pure {
+  let np = i32(KernelState.part_count)
+  let nm = i32(KernelState.mate_count)
+  let nb = i32(KernelState.bore_check_count)
+  let pos_tol = KernelState.pos_tol
+  let ang_tol = KernelState.ang_tol_rad
+  let ov_tol = KernelState.overlap_tol
+  let pi = 3.14159265
+
+  let mut ok: u32 = u32(1)
+  let mut max_pe = 0.0
+  let mut max_ae = 0.0
+  let mut max_pen = 0.0
+  let mut min_bc = 1000000.0
+  let mut has_bc = 0
+
+  for m in 0..nm {
+    let pe = Mates.pos_err[m]
+    let ae = Mates.normal_err_rad[m]
+    max_pe = max(max_pe, pe)
+    max_ae = max(max_ae, ae)
+    if Mates.solved[m] == u32(0) or pe > pos_tol or ae > ang_tol {
+      ok = u32(0)
+      push_receipt(u32(2), u32(2), Mates.parent_part[m], Mates.child_part[m], pe, ae, pos_tol, 0.0, 0.0, 0.0)
+    }
+  }
+
+  for b in 0..nb {
+    let fo = find_frame(BoreChecks.outer_part[b], BoreChecks.outer_tag[b])
+    let fi = find_frame(BoreChecks.inner_part[b], BoreChecks.inner_tag[b])
+    if fo >= 0 and fi >= 0 {
+      let ax = Frames.zx[fo]
+      let ay = Frames.zy[fo]
+      let az = Frames.zz[fo]
+      let dx = Frames.ox[fi] - Frames.ox[fo]
+      let dy = Frames.oy[fi] - Frames.oy[fo]
+      let dz = Frames.oz[fi] - Frames.oz[fo]
+      let proj = dx * ax + dy * ay + dz * az
+      let ex = dx - ax * proj
+      let ey = dy - ay * proj
+      let ez = dz - az * proj
+      let ecc = det_sqrt(ex * ex + ey * ey + ez * ez)
+      // 1 - cos(pi/N) = 2 * sin^2(pi/(2*N)) avoids f32 cancellation
+      let half_ang = 0.5 * pi / f32(BoreChecks.tess_segs[b])
+      let sh = sin(half_ang)
+      let r_eff = BoreChecks.bore_radius[b] * (1.0 - 2.0 * sh * sh)
+      let c_tess = r_eff - BoreChecks.shaft_radius[b] - ecc
+      BoreChecks.measured_clearance[b] = c_tess
+      has_bc = 1
+      min_bc = min(min_bc, c_tess)
+      if c_tess >= BoreChecks.min_clearance[b] {
+        BoreChecks.passed[b] = u32(1)
+      } else {
+        BoreChecks.passed[b] = u32(0)
+        ok = u32(0)
+        push_receipt(
+          u32(2),
+          u32(3),
+          BoreChecks.outer_part[b],
+          BoreChecks.inner_part[b],
+          c_tess,
+          BoreChecks.min_clearance[b],
+          ecc,
+          0.0,
+          0.0,
+          0.0,
+        )
+      }
+    }
+  }
+
+  for i in 0..np {
+    for j in (i + 1)..np {
+      let pen = measure_overlap_depth(i, j, ov_tol)
+      if pen > max_pen {
+        max_pen = pen
+      }
+      if pen > ov_tol {
+        ok = u32(0)
+        push_receipt(u32(2), u32(4), u32(i), u32(j), pen, ov_tol, 0.0, 0.0, 0.0, 0.0)
+      }
+    }
+  }
+
+  KernelState.mate_clearance_passed = ok
+  KernelState.max_mate_pos_err = max_pe
+  KernelState.max_mate_ang_err = max_ae
+  KernelState.max_penetration = max_pen
+  if has_bc == 1 {
+    KernelState.min_bore_clearance = min_bc
+  } else {
+    KernelState.min_bore_clearance = -1.0
+  }
+  return ok
+}
+
+// GATE 3: BFS flood-fill connected components == 1 (rejects detached/floating parts).
+action verify_connectivity() -> u32 effects pure {
+  let np = i32(KernelState.part_count)
+  let nm = i32(KernelState.mate_count)
+  let pos_tol = KernelState.pos_tol
+  let ang_tol = KernelState.ang_tol_rad
+  let c_tol = KernelState.contact_tol
+
+  for idx in 0..1024 {
+    AdjMatrix.edge[idx] = u32(0)
+  }
+  for p in 0..np {
+    BfsScratch.visited[p] = u32(0)
+    BfsScratch.grounded_mask[p] = u32(0)
+  }
+
+  for m in 0..nm {
+    if Mates.solved[m] != u32(0) and Mates.pos_err[m] <= pos_tol and Mates.normal_err_rad[m] <= ang_tol {
+      let pp = i32(Mates.parent_part[m])
+      let cp = i32(Mates.child_part[m])
+      min_surface_distance(pp, cp)
+      if Scratch.w_dist <= c_tol {
+        AdjMatrix.edge[pp * 32 + cp] = u32(1)
+        AdjMatrix.edge[cp * 32 + pp] = u32(1)
+      }
+    }
+  }
+
+  let mut root = 0
+  for p in 0..np {
+    if Parts.grounded[p] != u32(0) {
+      root = p
+      break
+    }
+  }
+
+  let mut components: u32 = u32(0)
+  if np > 0 {
+    components = u32(1)
+    BfsScratch.visited[root] = u32(1)
+    BfsScratch.queue[0] = u32(root)
+    let mut q_len = 1
+    let mut h = 0
+    while h < q_len {
+      let u = i32(BfsScratch.queue[h])
+      h += 1
+      for v in 0..np {
+        if BfsScratch.visited[v] == u32(0) and AdjMatrix.edge[u * 32 + v] != u32(0) {
+          BfsScratch.visited[v] = u32(1)
+          BfsScratch.queue[q_len] = u32(v)
+          q_len += 1
+        }
+      }
+    }
+  }
+
+  for p in 0..np {
+    BfsScratch.grounded_mask[p] = BfsScratch.visited[p]
+  }
+
+  for start in 0..np {
+    if BfsScratch.visited[start] != u32(0) {
+      continue
+    }
+    components += u32(1)
+    BfsScratch.visited[start] = u32(1)
+    BfsScratch.comp_q[0] = u32(start)
+    let mut cq_len = 1
+    let mut ch = 0
+    while ch < cq_len {
+      let u = i32(BfsScratch.comp_q[ch])
+      ch += 1
+      for v in 0..np {
+        if BfsScratch.visited[v] == u32(0) and AdjMatrix.edge[u * 32 + v] != u32(0) {
+          BfsScratch.visited[v] = u32(1)
+          BfsScratch.comp_q[cq_len] = u32(v)
+          cq_len += 1
+        }
+      }
+    }
+
+    let mut best_dist = 1000000.0
+    let mut best_u = start
+    let mut best_g = root
+    let mut gx = 0.0
+    let mut gy = 0.0
+    let mut gz = 0.0
+    for ci in 0..cq_len {
+      let ui = i32(BfsScratch.comp_q[ci])
+      for gi in 0..np {
+        if BfsScratch.grounded_mask[gi] == u32(0) {
+          continue
+        }
+        min_surface_distance(gi, ui)
+        if Scratch.w_dist < best_dist {
+          best_dist = Scratch.w_dist
+          best_u = ui
+          best_g = gi
+          gx = Scratch.w_ax - Scratch.w_bx
+          gy = Scratch.w_ay - Scratch.w_by
+          gz = Scratch.w_az - Scratch.w_bz
+        }
+      }
+    }
+    push_receipt(u32(3), u32(5), u32(best_u), u32(best_g), best_dist, c_tol, f32(components), gx, gy, gz)
+  }
+
+  KernelState.connected_components = components
+  if components == u32(1) {
+    KernelState.connectivity_passed = u32(1)
+    return u32(1)
+  }
+  KernelState.connectivity_passed = u32(0)
+  return u32(0)
+}
+
+action compute_mesh_hash() -> u32 effects pure {
+  let mut h1: u32 = u32(2166136261)
+  let mut h2: u32 = u32(3735928559)
+  let vc = i32(KernelState.vert_count)
+  let tc = i32(KernelState.tri_count)
+  h1 = fnv_mix(h1, u32(vc))
+  h1 = fnv_mix(h1, u32(tc))
+  h2 = fnv_mix(h2, KernelState.gate_mask)
+  for i in 0..vc {
+    let bx = f32_to_canon_bits(Vertices.px[i])
+    let by = f32_to_canon_bits(Vertices.py[i])
+    let bz = f32_to_canon_bits(Vertices.pz[i])
+    h1 = fnv_mix(h1, bx)
+    h1 = fnv_mix(h1, by)
+    h1 = fnv_mix(h1, bz)
+    h2 = fnv_mix(h2, bx ^ (by << 1) ^ (bz << 2))
+  }
+  for k in 0..tc {
+    h1 = fnv_mix(h1, Triangles.v0[k])
+    h1 = fnv_mix(h1, Triangles.v1[k])
+    h1 = fnv_mix(h1, Triangles.v2[k])
+    h2 = fnv_mix(h2, Triangles.face_tag[k] | (Triangles.mat_id[k] << 8) | (Triangles.part_id[k] << 16))
+  }
+  KernelState.hash_lo = h1
+  KernelState.hash_hi = h2
+  return h1
+}
+
+action verify_all_gates() -> u32 effects pure {
+  KernelState.receipt_count = u32(0)
+  Receipts.len = 0
+  let g1 = verify_manifold()
+  let g2 = verify_mates()
+  let g3 = verify_connectivity()
+  let mask = g1 | (g2 << 1) | (g3 << 2)
+  KernelState.gate_mask = mask
+  if mask == u32(7) {
+    KernelState.export_allowed = u32(1)
+  } else {
+    KernelState.export_allowed = u32(0)
+  }
+  compute_mesh_hash()
+  return KernelState.export_allowed
+}
+
+// ============================================================================
+// 10. Deterministic Parametric Assembly Presets & Fault-Injection Scenarios
+// ============================================================================
+
+// defect_mode: 0=clean, 1=floating_mast, 2=overlapping_parts, 3=open_face
+action build_vessel_scene(scene_id: u32, defect_mode: i32) -> u32 effects pure {
+  init_kernel(scene_id, 0.001, 0.001, 0.002, 0.005)
+
+  // 1. Lofted 10.0m yacht hull with recessed cockpit, KeelSeat, Stern rudder seat, deck pads
+  let hull_id = make_vessel_hull_part(u32(1), u32(1), 10.00, 3.20, 0.54, 0.91, 2.80, 1.72, 0.42)
+  if defect_mode == 3 and Parts.t_count[i32(hull_id)] > u32(2) {
+    Parts.t_count[i32(hull_id)] -= u32(1)
+    KernelState.tri_count -= u32(1)
+    Triangles.len = i32(KernelState.tri_count)
+  }
+
+  // 2. NACA0012 swept fin keel mated flush to hull.KeelSeat
+  let keel_id = make_foil_loft_part(u32(2), u32(0), 1.30, 0.68, 0.12, 1.12, -0.20, 12, u32(5))
+  add_mate_constraint(hull_id, u32(8), keel_id, u32(0), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 3. Hydrodynamic ballast bulb mated flush to fin_keel.Bottom
+  let bulb_id = make_ellipsoid_part(u32(3), u32(0), 0.825, 0.17, 0.16, 20, 10, u32(5))
+  add_mate_constraint(keel_id, u32(1), bulb_id, u32(0), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 4. NACA0012 spade rudder mated flush to hull.Stern downward bearing pad
+  let rud_id = make_foil_loft_part(u32(4), u32(0), 0.64, 0.3392, 0.12, 1.15, -0.06, 10, u32(5))
+  add_mate_constraint(hull_id, u32(5), rud_id, u32(0), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 5. Beveled cabin coachroof with side glazing mated flush to hull.Top
+  let cabin_id = make_coachroof_part(u32(5), u32(0), 3.70, 2.20, 0.46, 0.095)
+  let mut cabin_dz = 0.0
+  if defect_mode == 2 {
+    cabin_dz = -0.18
+  }
+  add_mate_constraint(hull_id, u32(0), cabin_id, u32(1), u32(0), 0.0, 0.0, cabin_dz, 0.0, 0.0, 0.0)
+
+  // 6. Tapered elliptical mast mated flush to cabin.MastStep
+  let mast_h = 12.60
+  let hm = mast_h * 0.5
+  let mast_id = make_frustum_part(u32(6), u32(0), 0.095, 0.0625, 0.0525, 0.0375, mast_h, 20, u32(6))
+  let rx_boom = 0.095 + (0.0525 - 0.095) * (1.25 / mast_h)
+  add_frame(mast_id, u32(5), -rx_boom, 0.0, -hm + 1.25, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  let ry_sp1 = 0.0625 + (0.0375 - 0.0625) * (4.30 / mast_h)
+  add_frame(mast_id, u32(2), 0.0, -ry_sp1, -hm + 4.30, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(mast_id, u32(3), 0.0, ry_sp1, -hm + 4.30, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  let ry_sp2 = 0.0625 + (0.0375 - 0.0625) * (8.35 / mast_h)
+  add_frame(mast_id, u32(6), 0.0, -ry_sp2, -hm + 8.35, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(mast_id, u32(7), 0.0, ry_sp2, -hm + 8.35, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  Parts.f_count[i32(mast_id)] = KernelState.frame_count - Parts.f_start[i32(mast_id)]
+  Frames.len = i32(KernelState.frame_count)
+
+  let mut mast_gap = 0.0
+  if defect_mode == 1 {
+    mast_gap = 0.45
+  }
+  add_mate_constraint(cabin_id, u32(9), mast_id, u32(1), u32(0), 0.0, 0.0, mast_gap, 0.0, 0.0, 0.0)
+
+  // 7. Boom mated flush to mast.Stern gooseneck
+  let boom_id = make_beveled_box_part(u32(7), u32(0), 4.15, 0.14, 0.20, 0.025, u32(6))
+  add_mate_constraint(mast_id, u32(5), boom_id, u32(4), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 8. Two tiers of port & starboard spreaders mated flush to mast
+  let sp1_id = make_beveled_box_part(u32(8), u32(0), 0.09, 1.55, 0.045, 0.008, u32(6))
+  add_frame(sp1_id, u32(3), 0.0, 0.775, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  Parts.f_count[i32(sp1_id)] = KernelState.frame_count - Parts.f_start[i32(sp1_id)]
+  add_mate_constraint(mast_id, u32(2), sp1_id, u32(3), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  let sp2_id = make_beveled_box_part(u32(9), u32(0), 0.09, 1.55, 0.045, 0.008, u32(6))
+  add_frame(sp2_id, u32(2), 0.0, -0.775, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+  Parts.f_count[i32(sp2_id)] = KernelState.frame_count - Parts.f_start[i32(sp2_id)]
+  add_mate_constraint(mast_id, u32(3), sp2_id, u32(2), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  let sp3_id = make_beveled_box_part(u32(10), u32(0), 0.09, 1.15, 0.045, 0.008, u32(6))
+  add_frame(sp3_id, u32(3), 0.0, 0.575, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  Parts.f_count[i32(sp3_id)] = KernelState.frame_count - Parts.f_start[i32(sp3_id)]
+  add_mate_constraint(mast_id, u32(6), sp3_id, u32(3), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  let sp4_id = make_beveled_box_part(u32(11), u32(0), 0.09, 1.15, 0.045, 0.008, u32(6))
+  add_frame(sp4_id, u32(2), 0.0, -0.575, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+  Parts.f_count[i32(sp4_id)] = KernelState.frame_count - Parts.f_start[i32(sp4_id)]
+  add_mate_constraint(mast_id, u32(7), sp4_id, u32(2), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 9. Twin cockpit deck winches mated flush to hull.Port & hull.Starboard
+  let wp_id = make_winch_part(u32(12), u32(0))
+  add_mate_constraint(hull_id, u32(2), wp_id, u32(1), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  let ws_id = make_winch_part(u32(13), u32(0))
+  add_mate_constraint(hull_id, u32(3), ws_id, u32(1), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  solve_mates()
+  return verify_all_gates()
+}
+
+// defect_mode: 0=clean, 1=floating_bushing, 2=overlapping_parts, 3=open_face
+action build_bracket_scene(scene_id: u32, defect_mode: i32) -> u32 effects pure {
+  init_kernel(scene_id, 0.00001, 0.001, 0.00001, 0.00005)
+  let segs = 200
+
+  // 1. Base flange: 160 x 110 x 14 mm with 4x dia 13 mm bolt holes & 1.5 mm bevel
+  let base_id = make_plate_four_holes_part(u32(21), u32(1), 0.160, 0.110, 0.014, 0.0015, 0.062, 0.037, 0.0065, u32(8))
+  if defect_mode == 3 and Parts.t_count[i32(base_id)] > u32(2) {
+    Parts.t_count[i32(base_id)] -= u32(1)
+    KernelState.tri_count -= u32(1)
+    Triangles.len = i32(KernelState.tri_count)
+  }
+  add_frame(base_id, u32(0), 0.0, 0.027, 0.014, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(base_id, u32(2), -0.041, 0.0, 0.014, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(base_id, u32(3), 0.041, 0.0, 0.014, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  Parts.f_count[i32(base_id)] = KernelState.frame_count - Parts.f_start[i32(base_id)]
+  Frames.len = i32(KernelState.frame_count)
+
+  // 2. Vertical web + integral OD 64 mm boss + central dia 30.000 mm InnerBore
+  let web_id = make_bored_boss_web_part(
+    u32(22), u32(0),
+    0.104, 0.014, 0.116,
+    0.019, 0.035, 0.014,
+    0.076, 0.032, 0.001, 0.039, 0.015,
+    segs, u32(8),
+  )
+  let mut web_dz = 0.0
+  if defect_mode == 2 {
+    web_dz = -0.006
+  }
+  add_mate_constraint(base_id, u32(0), web_id, u32(1), u32(0), 0.0, 0.0, web_dz, 0.0, 0.0, 0.0)
+
+  // 3. Twin triangular stiffening gusset ribs (X = +-41 mm, thick 10 mm)
+  let gp_id = make_gusset_part(u32(23), u32(0), -0.036, 0.019, 0.050, 0.010, u32(8))
+  add_mate_constraint(base_id, u32(2), gp_id, u32(1), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  let gs_id = make_gusset_part(u32(24), u32(0), -0.036, 0.019, 0.050, 0.010, u32(8))
+  add_mate_constraint(base_id, u32(3), gs_id, u32(1), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 4. Bronze flanged bushing (OD 29.960 mm, ID 20.000 mm, flange OD 42 x 4 mm)
+  let bush_id = make_bushing_part(u32(25), u32(0), 0.010, 0.01498, 0.021, 0.038, 0.004, segs, u32(9))
+  let mut bush_gap = 0.0
+  if defect_mode == 1 {
+    bush_gap = 0.025
+  }
+  add_mate_constraint(web_id, u32(7), bush_id, u32(6), u32(1), 0.0, 0.0, bush_gap, 0.0, 0.0, 0.0)
+  add_bore_check(web_id, bush_id, u32(7), u32(6), 0.015, 0.01498, 0.000018, u32(segs))
+
+  // 5. Steel precision dowel pin (shank OD 19.960 mm x 52 mm, head OD 28 x 6 mm)
+  let pin_id = make_pin_part(u32(26), u32(0), 0.00998, 0.014, 0.006, 0.052, segs, u32(10))
+  add_mate_constraint(bush_id, u32(7), pin_id, u32(6), u32(1), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  add_bore_check(bush_id, pin_id, u32(7), u32(6), 0.010, 0.00998, 0.000018, u32(segs))
+
+  solve_mates()
+  return verify_all_gates()
+}
+
+// Public named presets (clean + fault-injected fail-closed scenarios)
+action build_vessel_clean() -> u32 effects pure {
+  return build_vessel_scene(u32(1), 0)
+}
+
+action build_bracket_clean() -> u32 effects pure {
+  return build_bracket_scene(u32(2), 0)
+}
+
+action build_vessel_floating_mast() -> u32 effects pure {
+  return build_vessel_scene(u32(3), 1)
+}
+
+action build_vessel_overlapping_parts() -> u32 effects pure {
+  return build_vessel_scene(u32(4), 2)
+}
+
+action build_bracket_open_face() -> u32 effects pure {
+  return build_bracket_scene(u32(5), 3)
+}
+
+action build_vessel_open_face() -> u32 effects pure {
+  return build_vessel_scene(u32(6), 3)
+}
+
+action build_bracket_overlapping_parts() -> u32 effects pure {
+  return build_bracket_scene(u32(7), 2)
+}
+
+// ============================================================================
+// 11. Unit-Test Primitive & CSG Builders
+// ============================================================================
+
+action build_unit_box() -> u32 effects pure {
+  init_kernel(u32(101), 0.001, 0.001, 0.001, 0.002)
+  make_box_part(u32(31), u32(1), 2.0, 1.5, 1.0, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_beveled_box() -> u32 effects pure {
+  init_kernel(u32(102), 0.001, 0.001, 0.001, 0.002)
+  make_beveled_box_part(u32(32), u32(1), 2.0, 1.5, 1.0, 0.1, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_shell() -> u32 effects pure {
+  init_kernel(u32(103), 0.001, 0.001, 0.001, 0.002)
+  make_shelled_box_part(u32(33), u32(1), 2.0, 1.5, 1.0, 0.15, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_cylinder() -> u32 effects pure {
+  init_kernel(u32(104), 0.001, 0.001, 0.001, 0.002)
+  make_frustum_part(u32(35), u32(1), 0.5, 0.5, 0.5, 0.5, 2.0, 24, u32(6))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_ellipsoid() -> u32 effects pure {
+  init_kernel(u32(105), 0.001, 0.001, 0.001, 0.002)
+  make_ellipsoid_part(u32(36), u32(1), 1.0, 0.5, 0.4, 20, 10, u32(5))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_foil() -> u32 effects pure {
+  init_kernel(u32(106), 0.001, 0.001, 0.001, 0.002)
+  make_foil_loft_part(u32(37), u32(1), 1.2, 0.6, 0.12, 1.0, -0.15, 12, u32(5))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_plate_4holes() -> u32 effects pure {
+  init_kernel(u32(107), 0.00001, 0.001, 0.00001, 0.00005)
+  make_plate_four_holes_part(u32(38), u32(1), 0.160, 0.110, 0.014, 0.0015, 0.062, 0.037, 0.0065, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_bored_boss() -> u32 effects pure {
+  init_kernel(u32(108), 0.00001, 0.001, 0.00001, 0.00005)
+  make_bored_boss_web_part(u32(39), u32(1), 0.104, 0.014, 0.116, 0.019, 0.035, 0.014, 0.076, 0.032, 0.001, 0.039, 0.015, 64, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}

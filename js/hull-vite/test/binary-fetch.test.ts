@@ -1,0 +1,268 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { resolveHullBin } from "../src/compiler.ts";
+
+function currentReleaseTarget(): string {
+  if (process.platform === "darwin" && process.arch === "arm64") return "aarch64-macos";
+  if (process.platform === "linux" && process.arch === "x64") return "x86_64-linux";
+  if (process.platform === "linux" && process.arch === "arm64") return "aarch64-linux";
+  throw new Error(`Unsupported test platform: ${process.platform}/${process.arch}`);
+}
+
+function stripHullFromPath(rawPath: string | undefined): string {
+  if (!rawPath) return "/usr/bin:/bin";
+  const kept: string[] = [];
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    if (existsSync(join(dir, "hull"))) continue;
+    kept.push(dir);
+  }
+  return kept.join(delimiter);
+}
+
+interface EnvSnapshot {
+  readonly HULL_BIN: string | undefined;
+  readonly HULL_CACHE_DIR: string | undefined;
+  readonly HULL_RELEASE_BASE_URL: string | undefined;
+  readonly HULL_VERSION: string | undefined;
+  readonly HULL_NO_DOWNLOAD: string | undefined;
+  readonly PATH: string | undefined;
+}
+
+function captureEnv(): EnvSnapshot {
+  return {
+    HULL_BIN: process.env.HULL_BIN,
+    HULL_CACHE_DIR: process.env.HULL_CACHE_DIR,
+    HULL_RELEASE_BASE_URL: process.env.HULL_RELEASE_BASE_URL,
+    HULL_VERSION: process.env.HULL_VERSION,
+    HULL_NO_DOWNLOAD: process.env.HULL_NO_DOWNLOAD,
+    PATH: process.env.PATH,
+  };
+}
+
+function restoreEnvKey(key: keyof EnvSnapshot, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+}
+
+function restoreEnv(snap: EnvSnapshot): void {
+  restoreEnvKey("HULL_BIN", snap.HULL_BIN);
+  restoreEnvKey("HULL_CACHE_DIR", snap.HULL_CACHE_DIR);
+  restoreEnvKey("HULL_RELEASE_BASE_URL", snap.HULL_RELEASE_BASE_URL);
+  restoreEnvKey("HULL_VERSION", snap.HULL_VERSION);
+  restoreEnvKey("HULL_NO_DOWNLOAD", snap.HULL_NO_DOWNLOAD);
+  restoreEnvKey("PATH", snap.PATH);
+}
+
+interface FixtureServer {
+  readonly baseUrl: string;
+  readonly archiveName: string;
+  getRequests(): number;
+  resetRequests(): void;
+  setTamperedChecksum(tampered: boolean): void;
+  close(): Promise<void>;
+}
+
+const SERVER_SCRIPT = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+
+const [archiveName, archivePath, validSha256, modePath, countPath] = process.argv.slice(2);
+const archiveBytes = readFileSync(archivePath);
+const badSha256 = "0".repeat(64);
+
+const server = createServer((req, res) => {
+  const curCount = Number(readFileSync(countPath, "utf8").trim() || "0");
+  writeFileSync(countPath, String(curCount + 1), "utf8");
+
+  const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+  if (reqPath === "/" + archiveName) {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader("Content-Length", String(archiveBytes.byteLength));
+    res.end(archiveBytes);
+    return;
+  }
+  if (reqPath === "/SHA256SUMS.txt") {
+    const tampered = readFileSync(modePath, "utf8").trim() === "tampered";
+    const hash = tampered ? badSha256 : validSha256;
+    const body = Buffer.from(hash + "  " + archiveName + "\\n", "utf8");
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Length", String(body.byteLength));
+    res.end(body);
+    return;
+  }
+  res.statusCode = 404;
+  res.end("not found");
+});
+
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  if (!addr || typeof addr === "string") process.exit(1);
+  process.stdout.write(String(addr.port) + "\\n");
+});
+`;
+
+async function startArchiveServer(stageDir: string): Promise<FixtureServer> {
+  const target = currentReleaseTarget();
+  const archiveName = `hull-${target}.tar.gz`;
+
+  const payloadDir = join(stageDir, "payload");
+  mkdirSync(payloadDir, { recursive: true });
+  const fakeHull = join(payloadDir, "hull");
+  writeFileSync(fakeHull, '#!/bin/sh\necho "hull 0.1.0-fetched"\n', "utf8");
+  chmodSync(fakeHull, 0o755);
+
+  const archivePath = join(stageDir, archiveName);
+  execFileSync("tar", ["-czf", archivePath, "-C", payloadDir, "hull"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const archiveBytes = readFileSync(archivePath);
+  const validSha256 = createHash("sha256").update(archiveBytes).digest("hex");
+
+  const serverScriptPath = join(stageDir, "server.mjs");
+  const modePath = join(stageDir, "mode.txt");
+  const countPath = join(stageDir, "count.txt");
+  writeFileSync(serverScriptPath, SERVER_SCRIPT, "utf8");
+  writeFileSync(modePath, "valid", "utf8");
+  writeFileSync(countPath, "0", "utf8");
+
+  // Run the HTTP fixture server in a child process so synchronous `execFileSync("curl")`
+  // inside `resolveHullBin` never blocks the server's event loop.
+  const child: ChildProcess = spawn(
+    "node",
+    [serverScriptPath, archiveName, archivePath, validSha256, modePath, countPath],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  const port = await new Promise<number>((resolvePort, rejectPort) => {
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    child.once("error", rejectPort);
+    child.once("exit", (code) => {
+      rejectPort(new Error(`Fixture server exited early (${code}): ${stderrBuf}`));
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBuf += chunk.toString("utf8");
+      const nl = stdoutBuf.indexOf("\n");
+      if (nl >= 0) {
+        const parsed = Number(stdoutBuf.slice(0, nl).trim());
+        if (Number.isInteger(parsed) && parsed > 0) {
+          resolvePort(parsed);
+        } else {
+          rejectPort(new Error(`Invalid fixture server port: ${stdoutBuf}`));
+        }
+      }
+    });
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    archiveName,
+    getRequests: () => Number(readFileSync(countPath, "utf8").trim() || "0"),
+    resetRequests: () => {
+      writeFileSync(countPath, "0", "utf8");
+    },
+    setTamperedChecksum: (v: boolean) => {
+      writeFileSync(modePath, v ? "tampered" : "valid", "utf8");
+    },
+    close: () =>
+      new Promise<void>((done) => {
+        if (child.exitCode !== null || child.killed) {
+          done();
+          return;
+        }
+        child.once("exit", () => done());
+        child.kill("SIGTERM");
+      }),
+  };
+}
+
+describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
+  let savedEnv: EnvSnapshot;
+  let workRoot: string;
+  let fixture: FixtureServer;
+
+  beforeEach(async () => {
+    savedEnv = captureEnv();
+    workRoot = mkdtempSync(join(tmpdir(), "hull-bin-fetch-"));
+    fixture = await startArchiveServer(join(workRoot, "server-stage"));
+
+    delete process.env.HULL_BIN;
+    delete process.env.HULL_NO_DOWNLOAD;
+    process.env.PATH = stripHullFromPath(savedEnv.PATH);
+    process.env.HULL_CACHE_DIR = join(workRoot, "cache");
+    process.env.HULL_RELEASE_BASE_URL = fixture.baseUrl;
+    process.env.HULL_VERSION = "0.1.0-test";
+  });
+
+  afterEach(async () => {
+    await fixture.close();
+    restoreEnv(savedEnv);
+    rmSync(workRoot, { recursive: true, force: true });
+  });
+
+  test("downloads valid archive, verifies SHA-256, caches, executes, and hits cache offline", () => {
+    const projectDir = join(workRoot, "empty-project");
+    mkdirSync(projectDir, { recursive: true });
+
+    const binPath = resolveHullBin(projectDir);
+    const expectedCacheBin = join(workRoot, "cache", "bin", "0.1.0-test", "hull");
+    expect(binPath).toBe(expectedCacheBin);
+    expect(existsSync(binPath)).toBe(true);
+    expect(fixture.getRequests()).toBe(2); // archive + SHA256SUMS.txt
+
+    const out = execFileSync(binPath, ["--version"], { encoding: "utf8" }).trim();
+    expect(out).toBe("hull 0.1.0-fetched");
+
+    // Second call must hit cache offline without contacting the server
+    fixture.resetRequests();
+    process.env.HULL_NO_DOWNLOAD = "1";
+    const cachedPath = resolveHullBin(projectDir);
+    expect(cachedPath).toBe(expectedCacheBin);
+    expect(fixture.getRequests()).toBe(0);
+  });
+
+  test("fails closed on tampered SHA-256 and leaves zero corrupt binary or temp dirs in cache", () => {
+    const projectDir = join(workRoot, "tampered-project");
+    mkdirSync(projectDir, { recursive: true });
+    fixture.setTamperedChecksum(true);
+
+    expect(() => resolveHullBin(projectDir)).toThrow("SHA-256 verification failed");
+
+    const versionDir = join(workRoot, "cache", "bin", "0.1.0-test");
+    expect(existsSync(join(versionDir, "hull"))).toBe(false);
+    if (existsSync(versionDir)) {
+      expect(readdirSync(versionDir)).toEqual([]);
+    }
+  });
+
+  test("fails immediately without contacting server when HULL_NO_DOWNLOAD=1", () => {
+    const projectDir = join(workRoot, "offline-project");
+    mkdirSync(projectDir, { recursive: true });
+    process.env.HULL_NO_DOWNLOAD = "1";
+
+    expect(() => resolveHullBin(projectDir)).toThrow("HULL_NO_DOWNLOAD=1");
+    expect(fixture.getRequests()).toBe(0);
+  });
+});

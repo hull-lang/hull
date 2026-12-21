@@ -225,7 +225,7 @@ pub fn isWordTag(t: Tag) bool {
 pub fn isBuiltinName(name: []const u8) bool {
     const builtins = [_][]const u8{
         "f32",   "f64",  "i32",  "u32",   "i64",  "u64",   "bool", "some",
-        "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2",
+        "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2", "pow",
         "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep",
         "insert",
     };

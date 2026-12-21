@@ -1,0 +1,104 @@
+// hull-physics: User-space deterministic 6-DOF rigid body SoA schemas & actions.
+// Zero physics logic lives inside hull; all state is fixed-budget SoA.
+
+@budget(hull_bytes: 65536, tables: 2)
+
+enum ShapeKind {
+  Aabb
+  Capsule
+  Plane
+  Sphere
+}
+
+hull RigidBodies[256] {
+  px: [256]f32 @unit(Meters)
+  py: [256]f32 @unit(Meters)
+  pz: [256]f32 @unit(Meters)
+  pred_x: [256]f32 @unit(Meters)
+  pred_y: [256]f32 @unit(Meters)
+  pred_z: [256]f32 @unit(Meters)
+  vx: [256]f32
+  vy: [256]f32
+  vz: [256]f32
+  qx: [256]f32
+  qy: [256]f32
+  qz: [256]f32
+  qw: [256]f32
+  wx: [256]f32
+  wy: [256]f32
+  wz: [256]f32
+  inv_mass: [256]f32
+  inv_inertia: [256]f32
+  shape: [256]ShapeKind
+  radius: [256]f32 @unit(Meters)
+  half_x: [256]f32 @unit(Meters)
+  half_y: [256]f32 @unit(Meters)
+  half_z: [256]f32 @unit(Meters)
+  friction: [256]f32 @unit(Ratio)
+  restitution: [256]f32 @unit(Ratio)
+  active: [256]u8
+}
+
+hull BodyImpulses[256, ring] {
+  body_idx: [256]u16
+  tick: [256]u32
+  ix: [256]f32
+  iy: [256]f32
+  iz: [256]f32
+  tx: [256]f32
+  ty: [256]f32
+  tz: [256]f32
+}
+
+pub action spawn_sphere(
+  bodies: mut RigidBodies,
+  x: f32 @unit(Meters),
+  y: f32 @unit(Meters),
+  z: f32 @unit(Meters),
+  radius: f32 @unit(Meters),
+  inv_mass: f32,
+  friction: f32 @unit(Ratio),
+  restitution: f32 @unit(Ratio),
+) -> Handle(RigidBodies)
+  requires inv_mass >= 0
+  effects pure
+{
+  let row = insert(bodies)
+  let slot = row.slot
+  bodies.px[slot] = x
+  bodies.py[slot] = y
+  bodies.pz[slot] = z
+  bodies.pred_x[slot] = x
+  bodies.pred_y[slot] = y
+  bodies.pred_z[slot] = z
+  bodies.qw[slot] = 1
+  bodies.inv_mass[slot] = inv_mass
+  bodies.shape[slot] = ShapeKind.Sphere
+  bodies.radius[slot] = radius
+  bodies.friction[slot] = friction
+  bodies.restitution[slot] = restitution
+  bodies.active[slot] = 1
+
+  return row
+}
+
+pub action queue_impulse(
+  impulses: mut BodyImpulses,
+  body_idx: u16,
+  tick: u32,
+  ix: f32,
+  iy: f32,
+  iz: f32,
+) -> Handle(BodyImpulses)
+  effects pure
+{
+  let row = insert(impulses)
+  let slot = row.slot
+  impulses.body_idx[slot] = body_idx
+  impulses.tick[slot] = tick
+  impulses.ix[slot] = ix
+  impulses.iy[slot] = iy
+  impulses.iz[slot] = iz
+
+  return row
+}

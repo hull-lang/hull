@@ -1,0 +1,58 @@
+// Radial Gauge chart composed from `GaugeMetric[1]` SoA, track & sweep SDF `Arc`s, threshold tick `Segment`, and accessible readout.
+
+use "./tokens"
+
+hull GaugeMetric[1] {
+  max_value: [1]f32
+  min_value: [1]f32
+  threshold: [1]f32
+  value: [1]f32
+}
+
+view GaugeChart(
+  title: Str,
+  subtitle: Str,
+  badge: Str,
+  readout: Str,
+  unit: Str,
+  data: GaugeMetric,
+) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "gauge",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Arc(fill: ChartTheme.border, table: data)
+      Arc(fill: ChartTheme.series_2, hover_fill: ChartTheme.accent, table: data)
+      Segment(stroke: ChartTheme.bear, width: ChartTheme.stroke_w)
+    }
+
+    Stack(dir: Row, role: Group, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Text(label: title, role: Status, style: SparkValue, value: readout)
+        Text(style: ChartSubtitle, value: unit)
+      }
+
+      Stack(dir: Row, role: Group, style: ChartLegend) {
+        Text(value: "Track + Sweep Arc")
+        Text(value: "Threshold tick")
+      }
+    }
+  }
+}

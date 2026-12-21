@@ -1,0 +1,197 @@
+// Shared design tokens and reusable chart surface styles for pure `.hull` charts.
+
+theme ChartTheme {
+  accent: #0ea5e9
+  bear: #dc2626
+  bg: #f8fafc
+  border: #e2e8f0
+  bull: #16a34a
+  canvas_h: 240px
+  fg: #0f172a
+  gap_md: 16px
+  gap_sm: 8px
+  gap_xs: 4px
+  heat_hi: #ef4444
+  heat_lo: #dbeafe
+  leading_md: 24px
+  leading_sm: 18px
+  muted_fg: #475569
+  pad_lg: 24px
+  pad_md: 16px
+  pad_plot: 16px
+  pad_sm: 10px
+  pad_xs: 6px
+  primary: #2563eb
+  radius_md: 12px
+  radius_sm: 6px
+  ring: #2563eb
+  series_1: #2563eb
+  series_2: #10b981
+  series_3: #f59e0b
+  series_4: #8b5cf6
+  series_5: #ec4899
+  shadow_sm: shadow(0px, 4px, 14px, 0px, rgba(15, 23, 42, 0.08))
+  spark_h: 56px
+  stroke_w: 2px
+  surface: #ffffff
+  surface_alt: #f1f5f9
+  text_lg: 18px
+  text_md: 15px
+  text_sm: 13px
+  text_xl: 24px
+  text_xs: 12px
+
+  dark {
+    accent: #38bdf8
+    bear: #f87171
+    bg: #090d16
+    border: #1e293b
+    bull: #34d399
+    fg: #f8fafc
+    heat_hi: #f43f5e
+    heat_lo: #1e3a5f
+    muted_fg: #94a3b8
+    primary: #3b82f6
+    ring: #38bdf8
+    series_1: #3b82f6
+    series_2: #34d399
+    series_3: #fbbf24
+    series_4: #a78bfa
+    series_5: #f472b6
+    shadow_sm: shadow(0px, 6px, 18px, 0px, rgba(0, 0, 0, 0.36))
+    surface: #111827
+    surface_alt: #182234
+  }
+}
+
+style ChartCard uses ChartTheme {
+  bg: ChartTheme.surface
+  border: 1px Solid ChartTheme.border
+  dir: Col
+  display: Flex
+  gap: ChartTheme.gap_sm
+  overflow: Hidden
+  pad: ChartTheme.pad_md
+  radius: ChartTheme.radius_md
+  shadow: ChartTheme.shadow_sm
+}
+
+style ChartHeader uses ChartTheme {
+  align: Center
+  display: Flex
+  gap: ChartTheme.gap_sm
+  justify: Between
+  wrap: Wrap
+}
+
+style ChartHeaderText uses ChartTheme {
+  dir: Col
+  display: Flex
+  gap: ChartTheme.gap_xs
+}
+
+style ChartTitle uses ChartTheme {
+  fg: ChartTheme.fg
+  font_weight: 600
+  leading: ChartTheme.leading_md
+  text_size: ChartTheme.text_md
+}
+
+style ChartSubtitle uses ChartTheme {
+  fg: ChartTheme.muted_fg
+  leading: ChartTheme.leading_sm
+  text_size: ChartTheme.text_xs
+}
+
+style ChartBadge uses ChartTheme {
+  bg: ChartTheme.surface_alt
+  border: 1px Solid ChartTheme.border
+  fg: ChartTheme.muted_fg
+  font_weight: 600
+  leading: ChartTheme.leading_sm
+  pad_x: 8px
+  pad_y: 2px
+  radius: ChartTheme.radius_sm
+  text_size: ChartTheme.text_xs
+}
+
+style ChartLegend uses ChartTheme {
+  align: Center
+  display: Flex
+  fg: ChartTheme.muted_fg
+  gap: ChartTheme.gap_md
+  leading: ChartTheme.leading_sm
+  text_size: ChartTheme.text_xs
+  wrap: Wrap
+}
+
+style ChartCanvas uses ChartTheme {
+  bg: ChartTheme.surface_alt
+  border: 1px Solid ChartTheme.border
+  display: Block
+  h: 240px
+  radius: ChartTheme.radius_sm
+}
+
+style ChartCanvasTall uses ChartTheme {
+  bg: ChartTheme.surface_alt
+  border: 1px Solid ChartTheme.border
+  display: Block
+  h: 280px
+  radius: ChartTheme.radius_sm
+}
+
+style SparkCard uses ChartTheme {
+  bg: ChartTheme.surface
+  border: 1px Solid ChartTheme.border
+  dir: Col
+  display: Flex
+  gap: ChartTheme.gap_xs
+  pad: ChartTheme.pad_sm
+  radius: ChartTheme.radius_md
+  shadow: ChartTheme.shadow_sm
+}
+
+style SparkValue uses ChartTheme {
+  fg: ChartTheme.fg
+  font_weight: 700
+  leading: ChartTheme.leading_md
+  text_size: ChartTheme.text_lg
+}
+
+style SparkCanvas uses ChartTheme {
+  bg: ChartTheme.surface_alt
+  border: 1px Solid ChartTheme.border
+  display: Block
+  h: 56px
+  min_w: 256px
+  radius: ChartTheme.radius_sm
+}
+
+style ChartControlBtn uses ChartTheme {
+  align: Center
+  bg: ChartTheme.surface
+  border: 1px Solid ChartTheme.border
+  cursor: Pointer
+  display: InlineFlex
+  fg: ChartTheme.fg
+  font_weight: 600
+  gap: ChartTheme.gap_xs
+  h: 36px
+  justify: Center
+  pad_x: 14px
+  radius: ChartTheme.radius_sm
+  select: None
+  text_size: ChartTheme.text_sm
+  transition: [bg, border_color, color] 150ms EaseOut
+
+  hover {
+    bg: ChartTheme.surface_alt
+  }
+
+  focus_visible {
+    outline: None
+    ring: 2px ChartTheme.ring
+    ring_offset: 2px ChartTheme.bg
+  }
+}

@@ -1,0 +1,86 @@
+// Scatter and Bubble charts composed from instanced SDF `Circle` + `Segment` gridlines.
+
+use "./tokens"
+
+hull ScatterPoints[512] {
+  groups: [512]u8
+  radii: [512]f32
+  xs: [512]f32
+  ys: [512]f32
+}
+
+view ScatterChart(title: Str, subtitle: Str, badge: Str, data: ScatterPoints) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "scatter",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Circle(
+        fill: ChartTheme.series_1,
+        stroke: ChartTheme.surface,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "320 instanced SDF circles")
+      Text(value: "3 cluster cohorts")
+    }
+  }
+}
+
+view BubbleChart(title: Str, subtitle: Str, badge: Str, data: ScatterPoints) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "bubble",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Circle(
+        fill: ChartTheme.series_5,
+        stroke: ChartTheme.surface,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Radius encodes volume")
+      Text(value: "Instanced SDF Circle")
+    }
+  }
+}

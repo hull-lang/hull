@@ -1,0 +1,83 @@
+// Cumulative Waterfall chart composed from `WaterfallSteps[64]` positive/negative delta `Rect` bars and connector `Segment` rules.
+
+use "./tokens"
+
+hull WaterfallSteps[64] {
+  cumulative: [64]f32
+  delta: [64]f32
+  h: [64]f32
+  kind: [64]u8
+  w: [64]f32
+  x: [64]f32
+  x0: [64]f32
+  x1: [64]f32
+  y: [64]f32
+  y0: [64]f32
+  y1: [64]f32
+}
+
+view WaterfallChart(title: Str, subtitle: Str, badge: Str, data: WaterfallSteps) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "waterfall",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(
+        stroke: ChartTheme.muted_fg,
+        table: data,
+        width: ChartTheme.stroke_w,
+        x0: data.x0,
+        x1: data.x1,
+        y0: data.y0,
+        y1: data.y1,
+      )
+
+      Rect(
+        fill: ChartTheme.bull,
+        h: data.h,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+        w: data.w,
+        x: data.x,
+        y: data.y,
+      )
+
+      Rect(
+        fill: ChartTheme.bear,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+
+      Rect(
+        fill: ChartTheme.primary,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Positive delta")
+      Text(value: "Negative delta")
+      Text(value: "Total + Connector rules")
+    }
+  }
+}

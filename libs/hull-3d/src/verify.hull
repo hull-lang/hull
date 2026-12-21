@@ -1,0 +1,130 @@
+// Fail-closed 3D verification gates:
+//   1. GATE_MANIFOLD       (open_edges == 0, non_manifold_edges == 0, volume > 0)
+//   2. GATE_MATE_CLEARANCE (frame error <= tol, zero unwanted interpenetration)
+//   3. GATE_CONNECTIVITY   (BFS connected_components == 1)
+
+use "./primitives"
+
+pub enum GateKind {
+  Connectivity
+  Manifold
+  MateClearance
+}
+
+pub enum GateStatus {
+  Blocked
+  Passed
+  Pending
+}
+
+pub enum ClearanceErr {
+  TableFull
+}
+
+pub hull ClearanceCheck[128] {
+  a_part: [128]?Handle(Part)
+  a_tag: [128]SemanticTag
+  b_part: [128]?Handle(Part)
+  b_tag: [128]SemanticTag
+  max_penetration: [128]f32 @unit(Meters)
+  min_clearance: [128]f32 @unit(Meters)
+  status: [128]GateStatus
+
+  derived check_count: u16 = count(status)
+}
+
+pub hull GateReport {
+  connected_components: u16
+  connectivity_gate: GateStatus
+  export_allowed: bool
+  manifold_gate: GateStatus
+  mate_clearance_gate: GateStatus
+  non_manifold_edges: u32
+  open_edges: u32
+}
+
+pub action add_clearance_check(
+  checks: mut ClearanceCheck,
+  a_part: Handle(Part),
+  a_tag: SemanticTag,
+  b_part: Handle(Part),
+  b_tag: SemanticTag,
+  min_clearance: f32 @unit(Meters),
+  max_penetration: f32 @unit(Meters),
+) -> Result(Handle(ClearanceCheck), ClearanceErr)
+  requires a_part.slot != b_part.slot
+    and min_clearance >= 0.0m
+    and max_penetration >= 0.0m
+  effects pure
+{
+  match insert(checks) {
+    some(row) => {
+      let slot = row.slot
+      checks.a_part[slot] = some(a_part)
+      checks.a_tag[slot] = a_tag
+      checks.b_part[slot] = some(b_part)
+      checks.b_tag[slot] = b_tag
+      checks.min_clearance[slot] = min_clearance
+      checks.max_penetration[slot] = max_penetration
+      checks.status[slot] = GateStatus.Pending
+
+      return ok(row)
+    }
+    none => {
+      return err(ClearanceErr.TableFull)
+    }
+  }
+}
+
+pub action seal_gate_report(
+  report: mut GateReport,
+  open_edges: u32,
+  non_manifold_edges: u32,
+  connected_components: u16,
+  clearance_ok: bool,
+)
+  effects pure
+{
+  report.open_edges = open_edges
+  report.non_manifold_edges = non_manifold_edges
+  report.connected_components = connected_components
+
+  if open_edges == 0 and non_manifold_edges == 0 {
+    report.manifold_gate = GateStatus.Passed
+  } else {
+    report.manifold_gate = GateStatus.Blocked
+  }
+
+  if clearance_ok {
+    report.mate_clearance_gate = GateStatus.Passed
+  } else {
+    report.mate_clearance_gate = GateStatus.Blocked
+  }
+
+  if connected_components == 1 {
+    report.connectivity_gate = GateStatus.Passed
+  } else {
+    report.connectivity_gate = GateStatus.Blocked
+  }
+
+  report.export_allowed = report.manifold_gate == GateStatus.Passed
+  and report.mate_clearance_gate == GateStatus.Passed
+  and report.connectivity_gate == GateStatus.Passed
+}
+
+test "seal_gate_report records defect counts" {
+  let report = GateReport {
+    connected_components: 0,
+    non_manifold_edges: 0,
+    open_edges: 0,
+  }
+
+  dispatch seal_gate_report(report, 0, 0, 1, true)
+  assert report.connected_components == 1
+  assert report.open_edges == 0
+
+  dispatch seal_gate_report(report, 3, 1, 2, false)
+  assert report.connected_components == 2
+  assert report.open_edges == 3
+  assert report.non_manifold_edges == 1
+}

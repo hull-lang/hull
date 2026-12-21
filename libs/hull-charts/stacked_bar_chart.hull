@@ -1,0 +1,68 @@
+// Multi-series Stacked Bar chart composed from a `StackedBins[64]` SoA table and instanced SDF `Rect` layers.
+
+use "./tokens"
+
+hull StackedBins[64] {
+  series_a: [64]f32
+  series_b: [64]f32
+  series_c: [64]f32
+  totals: [64]f32
+}
+
+view StackedBarChart(title: Str, subtitle: Str, badge: Str, data: StackedBins) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: ChartCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Stack(dir: Col, style: ChartHeaderText) {
+        Heading(label: title, style: ChartTitle)
+        Text(style: ChartSubtitle, value: subtitle)
+      }
+
+      Badge(style: ChartBadge, value: badge)
+    }
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "stacked_bar",
+      height: ChartTheme.canvas_h,
+      label: title,
+      pad: ChartTheme.pad_plot,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: ChartCanvas,
+    ) {
+      Segment(stroke: ChartTheme.border, width: ChartTheme.stroke_w)
+
+      Rect(
+        data: data.series_a,
+        fill: ChartTheme.series_1,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+
+      Rect(
+        data: data.series_b,
+        fill: ChartTheme.series_2,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+
+      Rect(
+        data: data.series_c,
+        fill: ChartTheme.series_3,
+        hover_fill: ChartTheme.accent,
+        radius: ChartTheme.radius_sm,
+        table: data,
+      )
+    }
+
+    Stack(dir: Row, role: Group, style: ChartLegend) {
+      Text(value: "Series A")
+      Text(value: "Series B")
+      Text(value: "Series C")
+      Text(value: "64 SDF Rect bins")
+    }
+  }
+}

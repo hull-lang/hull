@@ -1,0 +1,40 @@
+// Compact inline KPI Sparkline composed from WebGPU `Path` + `reduce: minmax(128)`.
+
+use "./tokens"
+
+hull SparkSeries[256, ring] {
+  values: [256]f32
+}
+
+view Sparkline(title: Str, metric: Str, delta: Str, data: SparkSeries, stroke_col: Str) uses ChartTheme {
+  @dom Section(label: title, role: Region, style: SparkCard) {
+    Stack(dir: Row, style: ChartHeader) {
+      Text(style: ChartSubtitle, value: title)
+      Badge(style: ChartBadge, value: delta)
+    }
+
+    Text(style: SparkValue, value: metric)
+
+    @gpu Canvas(
+      bg: ChartTheme.surface_alt,
+      border: ChartTheme.border,
+      data_chart_kind: "sparkline",
+      height: ChartTheme.spark_h,
+      label: title,
+      pad: ChartTheme.pad_xs,
+      radius: ChartTheme.radius_sm,
+      role: Img,
+      style: SparkCanvas,
+    ) {
+      Path(
+        data: data.values,
+        fill_from: stroke_col,
+        fill_to: ChartTheme.surface_alt,
+        hover: ChartTheme.accent,
+        reduce: minmax(128),
+        stroke: stroke_col,
+        width: ChartTheme.stroke_w,
+      )
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "hull-monorepo",
+  "private": true,
+  "workspaces": ["js/*"],
+  "scripts": {
+    "build:js": "bun run --cwd js/hull-sdk build && bun run --cwd js/hull-vite build",
+    "typecheck:js": "bun run --cwd js/hull-sdk typecheck && bun run --cwd js/hull-vite typecheck",
+    "test:js": "bun --cwd js/hull-sdk test && bun --cwd js/hull-vite test",
+    "test:libs": "sh scripts/test-libs.sh",
+    "test:zig": "zig build test --summary all",
+    "test:all": "bun run test:zig && bun run build:js && bun run typecheck:js && bun run test:js && bun run test:libs"
+  }
+}

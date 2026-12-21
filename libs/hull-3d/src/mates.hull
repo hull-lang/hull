@@ -1,0 +1,89 @@
+// Rigid Mate Frame declarations and assembly constraints.
+// Parts connect strictly via named semantic frames (zero raw XYZ guessing).
+
+use "./primitives"
+
+pub enum MateKind {
+  Concentric
+  Flush
+  RigidOffset
+}
+
+pub enum MateErr {
+  SelfMate
+  TableFull
+}
+
+pub hull Mate[128] {
+  child_frame: [128]SemanticTag
+  child_part: [128]?Handle(Part)
+  kind: [128]MateKind
+  offset_x: [128]f32 @unit(Meters)
+  offset_y: [128]f32 @unit(Meters)
+  offset_z: [128]f32 @unit(Meters)
+  parent_frame: [128]SemanticTag
+  parent_part: [128]?Handle(Part)
+  rot_x: [128]f32 @unit(Deg)
+  rot_y: [128]f32 @unit(Deg)
+  rot_z: [128]f32 @unit(Deg)
+  solved: [128]u8
+
+  index unsolved where solved == 0
+
+  derived mate_count: u16 = count(kind)
+  derived unsolved_count: u16 = count(unsolved)
+}
+
+pub action add_mate(
+  mates: mut Mate,
+  parent_part: Handle(Part),
+  parent_frame: SemanticTag,
+  child_part: Handle(Part),
+  child_frame: SemanticTag,
+  kind: MateKind,
+) -> Result(Handle(Mate), MateErr)
+  requires parent_part.slot != child_part.slot
+  effects pure
+{
+  match insert(mates) {
+    some(row) => {
+      let slot = row.slot
+      mates.parent_part[slot] = some(parent_part)
+      mates.parent_frame[slot] = parent_frame
+      mates.child_part[slot] = some(child_part)
+      mates.child_frame[slot] = child_frame
+      mates.kind[slot] = kind
+      mates.offset_x[slot] = 0.0m
+      mates.offset_y[slot] = 0.0m
+      mates.offset_z[slot] = 0.0m
+      mates.rot_x[slot] = 0.0deg
+      mates.rot_y[slot] = 0.0deg
+      mates.rot_z[slot] = 0.0deg
+      mates.solved[slot] = 0
+
+      return ok(row)
+    }
+    none => {
+      return err(MateErr.TableFull)
+    }
+  }
+}
+
+pub action set_mate_offset(
+  mates: mut Mate,
+  mate_row: Handle(Mate),
+  dx: f32 @unit(Meters),
+  dy: f32 @unit(Meters),
+  dz: f32 @unit(Meters),
+  rz: f32 @unit(Deg),
+)
+  requires alive(mates, mate_row)
+  ensures mates.offset_z[mate_row.slot] == dz
+  effects pure
+{
+  let slot = mate_row.slot
+  mates.offset_x[slot] = dx
+  mates.offset_y[slot] = dy
+  mates.offset_z[slot] = dz
+  mates.rot_z[slot] = rz
+}

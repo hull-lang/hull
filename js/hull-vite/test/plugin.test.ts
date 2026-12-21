@@ -1,0 +1,529 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { compileHullFile, resolveHullBin } from "../src/compiler.ts";
+import { generateHullTypes } from "../src/dts.ts";
+import { scaffoldHullViteSite } from "../src/init.ts";
+import { rewriteHullWasmJs } from "../src/plugin.ts";
+import {
+  createRenderBindGroup,
+  createShaderBindGroup,
+  dispatchChainedCompute,
+  type BindGroupDescriptorLike,
+  type ComputeDispatchSpec,
+  type ShaderBindingMap,
+} from "../src/runtime.ts";
+import { buildWgslModuleDtsBody, buildWgslModuleJs, processWgslFile } from "../src/wgsl.ts";
+
+const PLUGIN_DIR = join(import.meta.dir, "..");
+const HULL_BIN = resolveHullBin(PLUGIN_DIR);
+
+describe("@hull-lang/vite: WGSL validation, @hull-structs injection, SIMD preservation, typed reflection & runtime", () => {
+  test("a types cache hit still checks the entry and invalidates same-size edits", () => {
+    const root = "/tmp/hull-vite-test-checked-cache";
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "src"), { recursive: true });
+    const entryFile = join(root, "src", "sim.hull");
+    const source = "hull State[1] { value: i32 }\npub action step() effects pure { State.value += 1 }\n";
+    writeFileSync(entryFile, source);
+    utimesSync(entryFile, 1, 1);
+    writeFileSync(join(root, "src", "app.ts"), 'import { HULL_LAYOUT } from "./sim.hull?wasm";');
+    generateHullTypes({ root, hullBin: HULL_BIN });
+    const opts = { root, hullBin: HULL_BIN, entryFile, target: "wasm" } as const;
+    const cached = compileHullFile({ ...opts, check: false });
+    const receipt = join(cached.outDir, ".checked");
+    expect(existsSync(receipt)).toBe(false);
+    const checked = compileHullFile({ ...opts, check: true });
+    expect(checked.cacheKey).toBe(cached.cacheKey);
+    expect(existsSync(receipt)).toBe(true);
+    writeFileSync(entryFile, source.replace("+= 1", "+= 2"));
+    utimesSync(entryFile, 1, 1);
+    const changed = compileHullFile({ ...opts, check: true });
+    expect(changed.cacheKey).not.toBe(checked.cacheKey);
+    expect(readFileSync(changed.jsPath)).not.toEqual(readFileSync(checked.jsPath));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("injects // @hull-structs from .hull, validates via hull check --wgsl, and emits ENTRY_POINTS/BINDINGS/STRUCT_SIZES", () => {
+    const tmp = "/tmp/hull-vite-test-wgsl-ok";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+
+    writeFileSync(
+      join(tmp, "src", "sim.hull"),
+      `@budget(hull_kb: 16, tables: 1)
+hull Fleet[64] {
+  pos: [64]Vec4
+  vel: [64]Vec4
+}
+pub action step() effects pure {
+  Fleet.pos[0].x += 1.0
+}
+`,
+      "utf8",
+    );
+
+    const wgslPath = join(tmp, "src", "render.wgsl");
+    writeFileSync(
+      wgslPath,
+      `// @hull-structs "./sim.hull"
+struct SceneUniforms {
+  view_proj: mat4x4<f32>,
+  cam_pos: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> scene: SceneUniforms;
+@group(0) @binding(1) var<storage, read> fleet: FleetSlab;
+@compute @workgroup_size(64)
+fn cs_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let _p = fleet.pos[gid.x] + scene.cam_pos;
+}
+`,
+      "utf8",
+    );
+
+    const res = processWgslFile({ hullBin: HULL_BIN, root: tmp, wgslFile: wgslPath });
+    expect(res.code).toContain("struct FleetSlab");
+    expect(res.hullDeps.length).toBe(1);
+    expect(res.entryPoints).toEqual([{ name: "cs_update", stage: "compute" }]);
+    expect(res.bindings).toEqual([
+      { name: "scene", group: 0, binding: 0, kind: "uniform" },
+      { name: "fleet", group: 0, binding: 1, kind: "storage" },
+    ]);
+    const sceneStruct = res.structs.find((s) => s.name === "SceneUniforms");
+    expect(sceneStruct?.size).toBe(80);
+
+    const js = buildWgslModuleJs(res);
+    expect(js).toContain("ENTRY_POINTS");
+    expect(js).toContain("ENTRY_BINDINGS");
+    expect(js).toContain('"cs_update":"cs_update"');
+    expect(js).toContain('"SceneUniforms":80');
+
+    const dts = buildWgslModuleDtsBody(res);
+    expect(dts).toContain('readonly "cs_update": "cs_update"');
+    expect(dts).toContain(
+      'readonly "scene": { readonly group: 0; readonly binding: 0; readonly kind: "uniform" }',
+    );
+    expect(dts).toContain("export const ENTRY_BINDINGS:");
+    expect(dts).toContain(
+      'readonly "cs_update": {\n    readonly "scene": { readonly group: 0; readonly binding: 0; readonly kind: "uniform" };\n    readonly "fleet": { readonly group: 0; readonly binding: 1; readonly kind: "storage" };\n  };',
+    );
+    expect(dts).toContain('readonly "SceneUniforms": 80');
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("emits per-entry ENTRY_BINDINGS (including 0-binding entry points) compatible with createShaderBindGroup and createRenderBindGroup", async () => {
+    const tmp = "/tmp/hull-vite-test-entry-bindings";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+
+    const wgslPath = join(tmp, "src", "multi.wgsl");
+    writeFileSync(
+      wgslPath,
+      `struct Camera {
+  view_proj: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> cam: Camera;
+@group(0) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(2) var albedo_samp: sampler;
+@group(0) @binding(3) var<storage, read_write> scratch: array<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return cam.view_proj * vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return textureSampleLevel(albedo_tex, albedo_samp, pos.xy, 0.0) + cam.view_proj[0];
+}
+
+@vertex
+fn vs_empty(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+
+@compute @workgroup_size(64)
+fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+  scratch[gid.x] = cam.view_proj[0][0];
+}
+`,
+      "utf8",
+    );
+
+    const processed = processWgslFile({ hullBin: HULL_BIN, root: tmp, wgslFile: wgslPath });
+    expect(processed.entryPoints.map((e) => e.name)).toEqual([
+      "vs_main",
+      "fs_main",
+      "vs_empty",
+      "cs_step",
+    ]);
+
+    const js = buildWgslModuleJs(processed);
+    const dts = buildWgslModuleDtsBody(processed);
+    expect(dts).toContain('readonly "vs_empty": {};');
+    expect(dts).toContain('readonly "cs_step": {');
+
+    const modFile = join(tmp, "multi-wgsl.mjs");
+    writeFileSync(modFile, js, "utf8");
+    const mod: {
+      ENTRY_BINDINGS: {
+        readonly vs_main: ShaderBindingMap;
+        readonly fs_main: ShaderBindingMap;
+        readonly vs_empty: ShaderBindingMap;
+        readonly cs_step: ShaderBindingMap;
+      };
+    } = await import(`${modFile}?t=${Date.now()}`);
+
+    expect(Object.isFrozen(mod.ENTRY_BINDINGS)).toBe(true);
+    expect(Object.isFrozen(mod.ENTRY_BINDINGS.vs_empty)).toBe(true);
+    expect(Object.keys(mod.ENTRY_BINDINGS.vs_empty)).toEqual([]);
+    expect(Object.keys(mod.ENTRY_BINDINGS.vs_main)).toEqual(["cam"]);
+    expect(Object.keys(mod.ENTRY_BINDINGS.fs_main)).toEqual(["cam", "albedo_tex", "albedo_samp"]);
+    expect(Object.keys(mod.ENTRY_BINDINGS.cs_step)).toEqual(["cam", "scratch"]);
+
+    const captured: BindGroupDescriptorLike<string, unknown>[] = [];
+    const fakeDevice = {
+      createBindGroup(desc: BindGroupDescriptorLike<string, unknown>): string {
+        captured.push(desc);
+        return `bg:${desc.label ?? ""}`;
+      },
+    };
+    const fakePipeline = {
+      getBindGroupLayout(index: number): string {
+        return `layout:${index}`;
+      },
+    };
+
+    const camBuf = { __brand: "GPUBuffer" as const, size: 64 };
+    const scratchBuf = { __brand: "GPUBuffer" as const, size: 256 };
+    const texView = { __brand: "GPUTextureView" as const, label: "albedo" };
+    const samp = { __brand: "GPUSampler" as const, label: "linear" };
+
+    const csBg = createShaderBindGroup(
+      fakeDevice,
+      fakePipeline,
+      mod.ENTRY_BINDINGS.cs_step,
+      0,
+      { cam: camBuf, scratch: scratchBuf },
+      { label: "cs" },
+    );
+    expect(csBg).toBe("bg:cs");
+
+    const renderBg = createRenderBindGroup(
+      fakeDevice,
+      fakePipeline,
+      mod.ENTRY_BINDINGS.vs_main,
+      mod.ENTRY_BINDINGS.fs_main,
+      0,
+      { cam: camBuf, albedo_tex: texView, albedo_samp: samp },
+      { label: "render" },
+    );
+    expect(renderBg).toBe("bg:render");
+
+    expect(captured.length).toBe(2);
+    expect(captured[0]?.entries).toEqual([
+      { binding: 0, resource: { buffer: camBuf } },
+      { binding: 3, resource: { buffer: scratchBuf } },
+    ]);
+    expect(captured[1]?.entries).toEqual([
+      { binding: 0, resource: { buffer: camBuf } },
+      { binding: 1, resource: texView },
+      { binding: 2, resource: samp },
+    ]);
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("preserves SIMD_WASM_BYTES and prog.simd in ?wasm virtual module while stripping main _b64, and emits strict zero-any .hull-types/hull-modules.d.ts", async () => {
+    const tmp = "/tmp/hull-vite-test-wasm-simd";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+
+    const simPath = join(tmp, "src", "sim.hull");
+    writeFileSync(
+      simPath,
+      `@budget(hull_kb: 16, tables: 2)
+hull SimState[1] {
+  tick: i32
+}
+hull Samples[128] {
+  values: [128]f32
+}
+pub action fill_wave() effects pure {
+  SimState.tick += 1
+  for i in 0..128 {
+    Samples.values[i] = f32(i) * 0.5
+  }
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "app.ts"),
+      `import { createProgramStreaming, HULL_LAYOUT, SIMD_WASM_BYTES, wasmUrl } from "./sim.hull?wasm";
+export { createProgramStreaming, HULL_LAYOUT, SIMD_WASM_BYTES, wasmUrl };
+`,
+      "utf8",
+    );
+
+    const compiled = compileHullFile({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: simPath,
+      target: "wasm",
+      check: true,
+    });
+    expect(compiled.wasmPath).not.toBeNull();
+    const rawJs = readFileSync(compiled.jsPath, "utf8");
+    const rewritten = rewriteHullWasmJs(rawJs, JSON.stringify("/@hull-wasm/sim.wasm"), true);
+
+    expect(rewritten).not.toContain("const _b64 =");
+    expect(rewritten).toContain("export const WASM_BYTES = new Uint8Array(0);");
+    expect(rewritten).toContain("export const WASM_MODULE = null;");
+    expect(rewritten).toContain("const _simdB64 =");
+    expect(rewritten).toContain("export const SIMD_WASM_BYTES = _dec(_simdB64);");
+    expect(rewritten).toContain("export const wasmUrl =");
+
+    // Dynamically import the rewritten virtual module and verify SIMD kernels execute on shared memory
+    const modFile = join(tmp, "virtual-sim.mjs");
+    writeFileSync(modFile, rewritten, "utf8");
+    const mod: {
+      WASM_BYTES: Uint8Array;
+      WASM_MODULE: WebAssembly.Module | null;
+      SIMD_WASM_BYTES: Uint8Array;
+      HULL_LAYOUT: {
+        tables: {
+          Samples: { columns: { values: { offset: number; len: number } } };
+        };
+      };
+      wasmUrl: string;
+      createProgram: () => unknown;
+      createProgramFromBytes: (bytes: Uint8Array) => {
+        actions: { fill_wave: () => void };
+        tables: { SimState: { tick: Int32Array }; Samples: { values: Float32Array } };
+        simd: {
+          simd_minmax_f32: (ptr: number, len: number, outPtr: number) => void;
+        };
+        memory: WebAssembly.Memory;
+        dispose: () => void;
+      };
+    } = await import(`${modFile}?t=${Date.now()}`);
+
+    expect(mod.WASM_BYTES.byteLength).toBe(0);
+    expect(mod.WASM_MODULE).toBeNull();
+    expect(mod.SIMD_WASM_BYTES.byteLength).toBeGreaterThan(1000);
+    expect(mod.wasmUrl).toBe("/@hull-wasm/sim.wasm");
+    expect(() => mod.createProgram()).toThrow("createProgramStreaming");
+
+    expect(compiled.wasmPath).not.toBeNull();
+    if (!compiled.wasmPath) throw new Error("expected compiled.wasmPath");
+    const wasmBytes = new Uint8Array(readFileSync(compiled.wasmPath));
+    const prog = mod.createProgramFromBytes(wasmBytes);
+    prog.actions.fill_wave();
+    expect(prog.tables.SimState.tick[0]).toBe(1);
+    expect(prog.tables.Samples.values[10]).toBeCloseTo(5.0, 4);
+
+    // Execute SIMD128 kernel directly on Hull linear memory
+    const col = mod.HULL_LAYOUT.tables.Samples.columns.values;
+    const scratchPtr = 0; // first 64B header scratch area is safe for 8-byte out [min, max]
+    prog.simd.simd_minmax_f32(col.offset, col.len, scratchPtr);
+    const outView = new Float32Array(prog.memory.buffer, scratchPtr, 2);
+    expect(outView[0]).toBeCloseTo(0.0, 4);
+    expect(outView[1]).toBeCloseTo(63.5, 4);
+    prog.dispose();
+
+    // Verify generated .hull-types/hull-modules.d.ts is strict zero-any and exposes full HullProgram + simd API
+    const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    expect(dtsRes.count).toBe(1);
+    expect(dtsRes.outFile).toBe(join(tmp, ".hull-types", "hull-modules.d.ts"));
+    const dtsText = readFileSync(dtsRes.outFile, "utf8");
+    expect(dtsText).toContain("export declare const HULL_LAYOUT: HullLayout;");
+    expect(dtsText).toContain("export interface HullProgram {");
+    expect(dtsText).toContain("readonly simd: HullSimdKernels;");
+    expect(dtsText).toContain("export interface HullFixedLoop {");
+    expect(dtsText).toContain("export interface HullPerfStats {");
+    expect(dtsText).toContain("export declare const SIMD_WASM_BYTES: Uint8Array;");
+    expect(dtsText).toContain("export function createProgramStreaming(");
+    expect(dtsText).toContain("wasmUrl?: string | URL");
+    expect(dtsText).toContain("export const wasmUrl: string;");
+    const dtsCodeOnly = dtsText.replace(/\/\/.*$/gm, "");
+    expect(dtsCodeOnly).not.toMatch(/\bany\b/);
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("fails closed in <5ms on WGSL reserved words, >8 storage buffers, and rgba16float read_write storage textures", () => {
+    const tmp = "/tmp/hull-vite-test-wgsl-bad";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(tmp, { recursive: true });
+
+    const reservedPath = join(tmp, "reserved.wgsl");
+    writeFileSync(
+      reservedPath,
+      `struct Bad { meta: vec4<f32>, filter: f32 }
+@group(0) @binding(0) var<uniform> pass: Bad;
+@compute @workgroup_size(1) fn cs_bad() { let _x = pass.filter; }
+`,
+      "utf8",
+    );
+    expect(() => processWgslFile({ hullBin: HULL_BIN, root: tmp, wgslFile: reservedPath })).toThrow(
+      "E_WGSL_RESERVED_WORD",
+    );
+
+    const limitPath = join(tmp, "limit.wgsl");
+    writeFileSync(
+      limitPath,
+      Array.from(
+        { length: 9 },
+        (_, i) => `@group(0) @binding(${i}) var<storage, read_write> b${i}: array<f32>;`,
+      ).join("\n") +
+        `\n@group(1) @binding(0) var rw: texture_storage_2d<rgba16float, read_write>;
+@compute @workgroup_size(1) fn cs_lim() {
+  b8[0] = b0[0] + b1[0] + b2[0] + b3[0] + b4[0] + b5[0] + b6[0] + b7[0];
+  textureStore(rw, vec2<i32>(0, 0), vec4<f32>(b8[0]));
+}
+`,
+      "utf8",
+    );
+    let errMsg = "";
+    try {
+      processWgslFile({ hullBin: HULL_BIN, root: tmp, wgslFile: limitPath });
+    } catch (e) {
+      errMsg = e instanceof Error ? e.message : String(e);
+    }
+    expect(errMsg).toContain("E_WGSL_STORAGE_BUFFER_LIMIT");
+    expect(errMsg).toContain("E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS");
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("dispatchChainedCompute inserts separate beginComputePass/end boundaries per pass", () => {
+    const events: string[] = [];
+    const fakeEncoder = {
+      beginComputePass(desc?: { readonly label?: string }) {
+        events.push(`begin:${desc?.label ?? ""}`);
+        return {
+          setPipeline(p: string) {
+            events.push(`pipe:${p}`);
+          },
+          setBindGroup(g: number, bg: string | null) {
+            events.push(`bg:${g}:${bg ?? "null"}`);
+          },
+          dispatchWorkgroups(x: number, y?: number, z?: number) {
+            events.push(`dispatch:${x}x${y ?? 1}x${z ?? 1}`);
+          },
+          end() {
+            events.push("end");
+          },
+        };
+      },
+    };
+
+    const specs: ComputeDispatchSpec<string, string>[] = [
+      { label: "p0", pipeline: "pipe0", bindGroups: ["bg0"], workgroups: [16, 16, 1] },
+      { label: "p1", pipeline: "pipe1", bindGroups: ["bg1"], workgroups: [2, 2] },
+    ];
+    dispatchChainedCompute(fakeEncoder, specs);
+    expect(events).toEqual([
+      "begin:p0",
+      "pipe:pipe0",
+      "bg:0:bg0",
+      "dispatch:16x16x1",
+      "end",
+      "begin:p1",
+      "pipe:pipe1",
+      "bg:0:bg1",
+      "dispatch:2x2x1",
+      "end",
+    ]);
+  });
+
+  test("scaffolded Solid 2 + Vite 8 site with @hull-lang/sdk, @webgpu/types, and typed .wgsl + // @hull-structs passes tsc --noEmit and vite build", () => {
+    const tmp = "/tmp/hull-vite-test-scaffold-e2e";
+    rmSync(tmp, { recursive: true, force: true });
+    scaffoldHullViteSite({ targetDir: tmp, workerName: "hull-e2e-app", pluginDir: PLUGIN_DIR });
+
+    // Add a custom .wgsl shader using `// @hull-structs "./sim.hull"` and import its typed reflection!
+    writeFileSync(
+      join(tmp, "src", "custom.wgsl"),
+      `// @hull-structs "./sim.hull"
+struct DrawUniforms {
+  mvp: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> draw_u: DrawUniforms;
+@group(0) @binding(1) var<storage, read> samples: SamplesSlab;
+@group(0) @binding(2) var lut_tex: texture_2d<f32>;
+@group(0) @binding(3) var lut_samp: sampler;
+@compute @workgroup_size(64)
+fn cs_copy(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let _v = samples.values[gid.x] + draw_u.mvp[0][0];
+}
+@vertex
+fn vs_quad(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  return draw_u.mvp * vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment
+fn fs_quad(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return textureSampleLevel(lut_tex, lut_samp, pos.xy, 0.0) + draw_u.mvp[0];
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "gpuCheck.ts"),
+      `import { createRenderBindGroup, createShaderBindGroup } from "@hull-lang/vite/runtime";
+import shaderCode, { BINDINGS, ENTRY_BINDINGS, ENTRY_POINTS, STRUCT_SIZES } from "./custom.wgsl";
+export const shaderMeta = {
+  len: shaderCode.length,
+  ep: ENTRY_POINTS.cs_copy,
+  uSize: STRUCT_SIZES.DrawUniforms,
+  uGroup: BINDINGS.draw_u.group,
+  uBinding: BINDINGS.draw_u.binding,
+} as const;
+export function buildTypedBindGroups(
+  device: GPUDevice,
+  computePipe: GPUComputePipeline,
+  renderPipe: GPURenderPipeline,
+  drawBuf: GPUBuffer,
+  samplesBuf: GPUBuffer,
+  lutView: GPUTextureView,
+  lutSamp: GPUSampler,
+): readonly [GPUBindGroup, GPUBindGroup] {
+  const csBg = createShaderBindGroup(device, computePipe, ENTRY_BINDINGS.cs_copy, 0, {
+    draw_u: drawBuf,
+    samples: samplesBuf,
+  });
+  const renderBg = createRenderBindGroup(
+    device,
+    renderPipe,
+    ENTRY_BINDINGS.vs_quad,
+    ENTRY_BINDINGS.fs_quad,
+    0,
+    {
+      draw_u: drawBuf,
+      lut_tex: lutView,
+      lut_samp: lutSamp,
+    },
+  );
+  return [csBg, renderBg];
+}
+export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GPURenderPassDepthStencilAttachment {
+  return { ...desc, depthStoreOp: "store" };
+}
+`,
+      "utf8",
+    );
+
+    execFileSync("bun", ["install"], { cwd: tmp, stdio: "pipe" });
+    const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    expect(dtsRes.count).toBe(3); // sim.hull?wasm + chart.hull?gpu + custom.wgsl
+    execFileSync("bun", ["run", "build"], { cwd: tmp, stdio: "pipe" });
+    expect(existsSync(join(tmp, ".cloudflare/output/v1/workers/default/worker.config.json"))).toBe(
+      true,
+    );
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+});

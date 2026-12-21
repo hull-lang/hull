@@ -1,0 +1,2285 @@
+// hull-physics: 100% pure .hull deterministic 6-DOF XPBD rigid body + cloth/sail solver.
+// Compiles directly to WebAssembly 2.0 via `hull build src/solver.hull --target=wasm --out=dist/wasm`.
+// Zero Zig kernels. Zero JS Math imports. Zero heap allocations. Fixed-budget SoA memory.
+
+@budget(hull_bytes: 524288, tables: 18)
+
+// ============================================================================
+// Fixed-Budget SoA Tables (Deterministic State vs Scratch vs Rollback Ring)
+// ============================================================================
+
+hull WorldState[1] {
+  dt: f32
+  substeps: u32
+  solver_iters: u32
+  gravity_y: f32
+  cell_size: f32
+  inv_cell_size: f32
+  linear_damping: f32
+  angular_damping: f32
+  cloth_damping: f32
+  floor_y: f32
+  max_penetration_eps: f32
+  max_energy_bound: f32
+  restitution_thresh: f32
+  wind_x: f32
+  wind_y: f32
+  wind_z: f32
+  fluid_density: f32
+  drag_scale: f32
+  lift_scale: f32
+  enable_wind: u32
+  tick: u32
+  body_count: u32
+  plane_count: u32
+  particle_count: u32
+  edge_count: u32
+  bend_count: u32
+  tri_count: u32
+  last_contact_count: u32
+  max_penetration: f32
+  kinetic_energy: f32
+  gate_mask: u32
+  hash_lo: u32
+  hash_hi: u32
+}
+
+hull Planes[8] {
+  nx: [8]f32
+  ny: [8]f32
+  nz: [8]f32
+  dist: [8]f32
+  friction: [8]f32
+  restitution: [8]f32
+}
+
+// 128 6-DOF rigid bodies (0=Sphere, 1=Capsule, 2=AABB) — canonical rollback state.
+hull RigidBodies[128] {
+  px: [128]f32
+  py: [128]f32
+  pz: [128]f32
+  vx: [128]f32
+  vy: [128]f32
+  vz: [128]f32
+  qx: [128]f32
+  qy: [128]f32
+  qz: [128]f32
+  qw: [128]f32
+  wx: [128]f32
+  wy: [128]f32
+  wz: [128]f32
+  inv_mass: [128]f32
+  inv_inertia: [128]f32
+  radius: [128]f32
+  half_x: [128]f32
+  half_y: [128]f32
+  half_z: [128]f32
+  friction: [128]f32
+  restitution: [128]f32
+  shape: [128]u32
+  active: [128]u32
+}
+
+// 128 cloth/sail particles — canonical rollback state.
+hull ClothParticles[128] {
+  px: [128]f32
+  py: [128]f32
+  pz: [128]f32
+  vx: [128]f32
+  vy: [128]f32
+  vz: [128]f32
+  inv_mass: [128]f32
+}
+
+// Static cloth topology (immutable across rollback ticks).
+hull ClothEdges[512] {
+  p0: [512]u32
+  p1: [512]u32
+  rest_len: [512]f32
+  compliance: [512]f32
+}
+
+hull ClothBends[256] {
+  p0: [256]u32
+  p1: [256]u32
+  rest_len: [256]f32
+  compliance: [256]f32
+}
+
+hull ClothTris[256] {
+  p0: [256]u32
+  p1: [256]u32
+  p2: [256]u32
+}
+
+// Per-substep scratch buffers (not part of canonical rollback state).
+hull RigidScratch[128] {
+  pred_x: [128]f32
+  pred_y: [128]f32
+  pred_z: [128]f32
+  pred_qx: [128]f32
+  pred_qy: [128]f32
+  pred_qz: [128]f32
+  pred_qw: [128]f32
+  min_x: [128]f32
+  min_y: [128]f32
+  min_z: [128]f32
+  max_x: [128]f32
+  max_y: [128]f32
+  max_z: [128]f32
+  pair_stamp: [128]u32
+}
+
+hull ClothScratch[128] {
+  pred_x: [128]f32
+  pred_y: [128]f32
+  pred_z: [128]f32
+}
+
+hull SpatialScratch[1] {
+  grid_epoch: u32
+  dedup_epoch: u32
+  entry_count: u32
+  pair_count: u32
+  contact_count: u32
+  plane_contact_count: u32
+}
+
+// Zero-alloc 3D uniform spatial hash (O(1) epoch clear, zero full-grid memset).
+hull SpatialGrid[4096] {
+  bucket_head: [4096]u32
+  bucket_stamp: [4096]u32
+  entry_body: [4096]u32
+  entry_next: [4096]u32
+  entry_cx: [4096]i32
+  entry_cy: [4096]i32
+  entry_cz: [4096]i32
+}
+
+hull BroadPairs[1024] {
+  body_a: [1024]u32
+  body_b: [1024]u32
+}
+
+hull Contacts[1024] {
+  body_a: [1024]u32
+  body_b: [1024]u32
+  nx: [1024]f32
+  ny: [1024]f32
+  nz: [1024]f32
+  penetration: [1024]f32
+  cp_x: [1024]f32
+  cp_y: [1024]f32
+  cp_z: [1024]f32
+  pre_vn: [1024]f32
+}
+
+hull PlaneContacts[256] {
+  body_idx: [256]u32
+  plane_idx: [256]u32
+  pre_vn: [256]f32
+}
+
+// Scratch return register for narrowphase & aero helpers (zero allocation).
+hull NarrowHit[1] {
+  hit: u32
+  nx: f32
+  ny: f32
+  nz: f32
+  depth: f32
+  cp_x: f32
+  cp_y: f32
+  cp_z: f32
+  fx: f32
+  fy: f32
+  fz: f32
+}
+
+// 16-tick rollback ring buffer (16 * 128 = 2048 slots) in pure .hull SoA memory.
+hull RollbackMeta[16] {
+  valid: [16]u32
+  tick: [16]u32
+  body_count: [16]u32
+  particle_count: [16]u32
+  last_contact_count: [16]u32
+  max_penetration: [16]f32
+  kinetic_energy: [16]f32
+  gate_mask: [16]u32
+  wind_x: [16]f32
+  wind_y: [16]f32
+  wind_z: [16]f32
+}
+
+hull RollbackRigid[2048] {
+  px: [2048]f32
+  py: [2048]f32
+  pz: [2048]f32
+  vx: [2048]f32
+  vy: [2048]f32
+  vz: [2048]f32
+  qx: [2048]f32
+  qy: [2048]f32
+  qz: [2048]f32
+  qw: [2048]f32
+  wx: [2048]f32
+  wy: [2048]f32
+  wz: [2048]f32
+}
+
+hull RollbackCloth[2048] {
+  px: [2048]f32
+  py: [2048]f32
+  pz: [2048]f32
+  vx: [2048]f32
+  vy: [2048]f32
+  vz: [2048]f32
+}
+
+// ============================================================================
+// 1. Deterministic Math & Canonical IEEE-754 Bit Helpers
+// ============================================================================
+
+action imod(a: i32, b: i32) -> i32 effects pure {
+  return a - (a / b) * b
+}
+
+action is_finite_f32(x: f32) -> bool effects pure {
+  let d = x - x
+  return d == 0.0
+}
+
+action canon_f32(x: f32) -> f32 effects pure {
+  if x == 0.0 {
+    return 0.0
+  }
+  return x
+}
+
+action det_sqrt(x: f32) -> f32 effects pure {
+  if x <= 0.0 {
+    return 0.0
+  }
+  return sqrt(x)
+}
+
+action det_floor_i32(x: f32) -> i32 effects pure {
+  let c = clamp(x, -100000000.0, 100000000.0)
+  return i32(floor(c))
+}
+
+// Exact IEEE-754 f32 bit representation in pure .hull (canonicalizes -0.0 -> 0, NaN -> 0x7FC00000).
+action f32_to_canon_bits(x: f32) -> u32 effects pure {
+  if not (x >= 0.0 or x < 0.0) {
+    return u32(2143289344)
+  }
+  if x == 0.0 {
+    return u32(0)
+  }
+  let mut sign: u32 = u32(0)
+  let mut v = x
+  if v < 0.0 {
+    sign = u32(2147483648)
+    v = -v
+  }
+  if v - v != 0.0 {
+    return sign | u32(2139095040)
+  }
+  let mut exp: i32 = 127
+  while v >= 65536.0 {
+    v *= 0.0000152587890625
+    exp += 16
+  }
+  while v >= 256.0 {
+    v *= 0.00390625
+    exp += 8
+  }
+  while v >= 16.0 {
+    v *= 0.0625
+    exp += 4
+  }
+  while v >= 2.0 {
+    v *= 0.5
+    exp += 1
+  }
+  while v < 0.0000152587890625 and exp >= 16 {
+    v *= 65536.0
+    exp -= 16
+  }
+  while v < 0.00390625 and exp >= 8 {
+    v *= 256.0
+    exp -= 8
+  }
+  while v < 0.0625 and exp >= 4 {
+    v *= 16.0
+    exp -= 4
+  }
+  while v < 1.0 and exp > 0 {
+    v *= 2.0
+    exp -= 1
+  }
+  if exp == 0 {
+    let sub_mant = u32(v * 4194304.0)
+    return sign | sub_mant
+  }
+  let mant = u32((v - 1.0) * 8388608.0)
+  return sign | (u32(exp) << 23) | mant
+}
+
+action qrot_x(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 effects pure {
+  let tx = 2.0 * (qy * vz - qz * vy)
+  let ty = 2.0 * (qz * vx - qx * vz)
+  let tz = 2.0 * (qx * vy - qy * vx)
+  return vx + qw * tx + (qy * tz - qz * ty)
+}
+
+action qrot_y(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 effects pure {
+  let tx = 2.0 * (qy * vz - qz * vy)
+  let ty = 2.0 * (qz * vx - qx * vz)
+  let tz = 2.0 * (qx * vy - qy * vx)
+  return vy + qw * ty + (qz * tx - qx * tz)
+}
+
+action qrot_z(qx: f32, qy: f32, qz: f32, qw: f32, vx: f32, vy: f32, vz: f32) -> f32 effects pure {
+  let tx = 2.0 * (qy * vz - qz * vy)
+  let ty = 2.0 * (qz * vx - qx * vz)
+  let tz = 2.0 * (qx * vy - qy * vx)
+  return vz + qw * tz + (qx * ty - qy * tx)
+}
+
+action apply_angular_correction(i: i32, dtx: f32, dty: f32, dtz: f32) effects pure {
+  let qx = RigidBodies.qx[i]
+  let qy = RigidBodies.qy[i]
+  let qz = RigidBodies.qz[i]
+  let qw = RigidBodies.qw[i]
+  let dqx = dtx * qw + dty * qz - dtz * qy
+  let dqy = dty * qw + dtz * qx - dtx * qz
+  let dqz = dtz * qw + dtx * qy - dty * qx
+  let dqw = -dtx * qx - dty * qy - dtz * qz
+  let nx = qx + 0.5 * dqx
+  let ny = qy + 0.5 * dqy
+  let nz = qz + 0.5 * dqz
+  let nw = qw + 0.5 * dqw
+  let nrm = det_sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
+  if nrm <= 0.000001 {
+    RigidBodies.qx[i] = 0.0
+    RigidBodies.qy[i] = 0.0
+    RigidBodies.qz[i] = 0.0
+    RigidBodies.qw[i] = 1.0
+    return
+  }
+  let mut s = 1.0 / nrm
+  if nw < 0.0 {
+    s = -s
+  }
+  RigidBodies.qx[i] = canon_f32(nx * s)
+  RigidBodies.qy[i] = canon_f32(ny * s)
+  RigidBodies.qz[i] = canon_f32(nz * s)
+  RigidBodies.qw[i] = canon_f32(nw * s)
+}
+
+// ============================================================================
+// 2. World Initialization & Scene Builders
+// ============================================================================
+
+action init_world() effects pure {
+  WorldState.dt = 0.016666668
+  WorldState.substeps = u32(2)
+  WorldState.solver_iters = u32(4)
+  WorldState.gravity_y = -9.81
+  WorldState.cell_size = 1.6
+  WorldState.inv_cell_size = 0.625
+  WorldState.linear_damping = 0.996
+  WorldState.angular_damping = 0.992
+  WorldState.cloth_damping = 0.994
+  WorldState.floor_y = 0.05
+  WorldState.max_penetration_eps = 0.015
+  WorldState.max_energy_bound = 500000.0
+  WorldState.restitution_thresh = 0.25
+  WorldState.wind_x = 0.0
+  WorldState.wind_y = 0.0
+  WorldState.wind_z = 0.0
+  WorldState.fluid_density = 1.225
+  WorldState.drag_scale = 0.65
+  WorldState.lift_scale = 1.15
+  WorldState.enable_wind = u32(1)
+  WorldState.tick = u32(0)
+  WorldState.body_count = u32(0)
+  WorldState.plane_count = u32(0)
+  WorldState.particle_count = u32(0)
+  WorldState.edge_count = u32(0)
+  WorldState.bend_count = u32(0)
+  WorldState.tri_count = u32(0)
+  WorldState.last_contact_count = u32(0)
+  WorldState.max_penetration = 0.0
+  WorldState.kinetic_energy = 0.0
+  WorldState.gate_mask = u32(7)
+  WorldState.hash_lo = u32(0)
+  WorldState.hash_hi = u32(0)
+  WorldState.len = 1
+
+  RigidBodies.len = 0
+  Planes.len = 0
+  ClothParticles.len = 0
+  ClothEdges.len = 0
+  ClothBends.len = 0
+  ClothTris.len = 0
+
+  for i in 0..128 {
+    RigidBodies.px[i] = 0.0
+    RigidBodies.py[i] = 0.0
+    RigidBodies.pz[i] = 0.0
+    RigidBodies.vx[i] = 0.0
+    RigidBodies.vy[i] = 0.0
+    RigidBodies.vz[i] = 0.0
+    RigidBodies.qx[i] = 0.0
+    RigidBodies.qy[i] = 0.0
+    RigidBodies.qz[i] = 0.0
+    RigidBodies.qw[i] = 1.0
+    RigidBodies.wx[i] = 0.0
+    RigidBodies.wy[i] = 0.0
+    RigidBodies.wz[i] = 0.0
+    RigidBodies.inv_mass[i] = 0.0
+    RigidBodies.inv_inertia[i] = 0.0
+    RigidBodies.radius[i] = 0.5
+    RigidBodies.half_x[i] = 0.5
+    RigidBodies.half_y[i] = 0.5
+    RigidBodies.half_z[i] = 0.5
+    RigidBodies.friction[i] = 0.4
+    RigidBodies.restitution[i] = 0.2
+    RigidBodies.shape[i] = u32(0)
+    RigidBodies.active[i] = u32(0)
+    RigidScratch.pair_stamp[i] = u32(0)
+
+    ClothParticles.px[i] = 0.0
+    ClothParticles.py[i] = 0.0
+    ClothParticles.pz[i] = 0.0
+    ClothParticles.vx[i] = 0.0
+    ClothParticles.vy[i] = 0.0
+    ClothParticles.vz[i] = 0.0
+    ClothParticles.inv_mass[i] = 0.0
+  }
+
+  for s in 0..16 {
+    RollbackMeta.valid[s] = u32(0)
+    RollbackMeta.tick[s] = u32(0)
+  }
+
+  SpatialScratch.grid_epoch += u32(1)
+  if SpatialScratch.grid_epoch == u32(0) {
+    for b in 0..4096 {
+      SpatialGrid.bucket_stamp[b] = u32(0)
+    }
+    SpatialScratch.grid_epoch = u32(1)
+  }
+  SpatialScratch.dedup_epoch = u32(1)
+  SpatialScratch.entry_count = u32(0)
+  SpatialScratch.pair_count = u32(0)
+  SpatialScratch.contact_count = u32(0)
+  SpatialScratch.plane_contact_count = u32(0)
+}
+
+action set_cell_size(cell_size: f32) effects pure {
+  let safe = max(cell_size, 0.05)
+  WorldState.cell_size = safe
+  WorldState.inv_cell_size = 1.0 / safe
+}
+
+action add_plane(nx: f32, ny: f32, nz: f32, dist: f32, friction: f32, restitution: f32) effects pure {
+  let idx = i32(WorldState.plane_count)
+  if idx >= 8 {
+    return
+  }
+  let mag = det_sqrt(nx * nx + ny * ny + nz * nz)
+  if mag <= 0.000001 {
+    return
+  }
+  let inv = 1.0 / mag
+  Planes.nx[idx] = nx * inv
+  Planes.ny[idx] = ny * inv
+  Planes.nz[idx] = nz * inv
+  Planes.dist[idx] = dist
+  Planes.friction[idx] = friction
+  Planes.restitution[idx] = restitution
+  WorldState.plane_count = u32(idx + 1)
+  Planes.len = idx + 1
+}
+
+action add_body(
+  shape: u32,
+  px: f32,
+  py: f32,
+  pz: f32,
+  vx: f32,
+  vy: f32,
+  vz: f32,
+  mass: f32,
+  radius: f32,
+  hx: f32,
+  hy: f32,
+  hz: f32,
+  friction: f32,
+  restitution: f32,
+) -> u32 effects pure {
+  let idx = i32(WorldState.body_count)
+  if idx >= 128 {
+    return u32(127)
+  }
+  RigidBodies.px[idx] = px
+  RigidBodies.py[idx] = py
+  RigidBodies.pz[idx] = pz
+  RigidBodies.vx[idx] = vx
+  RigidBodies.vy[idx] = vy
+  RigidBodies.vz[idx] = vz
+  RigidBodies.qx[idx] = 0.0
+  RigidBodies.qy[idx] = 0.0
+  RigidBodies.qz[idx] = 0.0
+  RigidBodies.qw[idx] = 1.0
+  RigidBodies.wx[idx] = 0.0
+  RigidBodies.wy[idx] = 0.0
+  RigidBodies.wz[idx] = 0.0
+
+  let mut im = 0.0
+  if mass > 0.000001 {
+    im = 1.0 / mass
+  }
+  let mut r_eff = radius
+  if shape == u32(1) {
+    r_eff = radius + hy
+  } else if shape == u32(2) {
+    r_eff = max(hx, max(hy, hz))
+  }
+  let inertia = 0.4 * mass * r_eff * r_eff
+  let mut ii = 0.0
+  if inertia > 0.000001 {
+    ii = 1.0 / inertia
+  }
+
+  RigidBodies.inv_mass[idx] = im
+  RigidBodies.inv_inertia[idx] = ii
+  RigidBodies.shape[idx] = shape
+  RigidBodies.radius[idx] = radius
+  RigidBodies.half_x[idx] = hx
+  RigidBodies.half_y[idx] = hy
+  RigidBodies.half_z[idx] = hz
+  RigidBodies.friction[idx] = friction
+  RigidBodies.restitution[idx] = restitution
+  RigidBodies.active[idx] = u32(1)
+
+  WorldState.body_count = u32(idx + 1)
+  RigidBodies.len = idx + 1
+  return u32(idx)
+}
+
+action apply_impulse(body_idx: u32, ix: f32, iy: f32, iz: f32, tx: f32, ty: f32, tz: f32) effects pure {
+  let idx = i32(body_idx)
+  if idx < 0 or idx >= i32(WorldState.body_count) {
+    return
+  }
+  if RigidBodies.active[idx] == u32(0) {
+    return
+  }
+  let im = RigidBodies.inv_mass[idx]
+  let ii = RigidBodies.inv_inertia[idx]
+  RigidBodies.vx[idx] += ix * im
+  RigidBodies.vy[idx] += iy * im
+  RigidBodies.vz[idx] += iz * im
+  RigidBodies.wx[idx] += tx * ii
+  RigidBodies.wy[idx] += ty * ii
+  RigidBodies.wz[idx] += tz * ii
+}
+
+action apply_misprediction_impulse(body_idx: u32, ix: f32, iy: f32, iz: f32) effects pure {
+  apply_impulse(body_idx, ix, iy, iz, 1.5, -2.0, 0.9)
+}
+
+action add_cloth_edge(p0: u32, p1: u32, rest_len: f32, comp: f32) effects pure {
+  let idx = i32(WorldState.edge_count)
+  if idx >= 512 {
+    return
+  }
+  ClothEdges.p0[idx] = p0
+  ClothEdges.p1[idx] = p1
+  ClothEdges.rest_len[idx] = rest_len
+  ClothEdges.compliance[idx] = comp
+  WorldState.edge_count = u32(idx + 1)
+  ClothEdges.len = idx + 1
+}
+
+action add_cloth_bend(p0: u32, p1: u32, rest_len: f32, comp: f32) effects pure {
+  let idx = i32(WorldState.bend_count)
+  if idx >= 256 {
+    return
+  }
+  ClothBends.p0[idx] = p0
+  ClothBends.p1[idx] = p1
+  ClothBends.rest_len[idx] = rest_len
+  ClothBends.compliance[idx] = comp
+  WorldState.bend_count = u32(idx + 1)
+  ClothBends.len = idx + 1
+}
+
+action add_cloth_tri(p0: u32, p1: u32, p2: u32) effects pure {
+  let idx = i32(WorldState.tri_count)
+  if idx >= 256 {
+    return
+  }
+  ClothTris.p0[idx] = p0
+  ClothTris.p1[idx] = p1
+  ClothTris.p2[idx] = p2
+  WorldState.tri_count = u32(idx + 1)
+  ClothTris.len = idx + 1
+}
+
+action build_grid_cloth(
+  rows: i32,
+  cols: i32,
+  spacing: f32,
+  ox: f32,
+  oy: f32,
+  oz: f32,
+  particle_mass: f32,
+  dist_comp: f32,
+  bend_comp: f32,
+) effects pure {
+  WorldState.particle_count = u32(0)
+  WorldState.edge_count = u32(0)
+  WorldState.bend_count = u32(0)
+  WorldState.tri_count = u32(0)
+  ClothParticles.len = 0
+  ClothEdges.len = 0
+  ClothBends.len = 0
+  ClothTris.len = 0
+
+  let mut inv_m = 0.0
+  if particle_mass > 0.000001 {
+    inv_m = 1.0 / particle_mass
+  }
+
+  let mut count = 0
+  for r in 0..rows {
+    for c in 0..cols {
+      if count >= 128 {
+        break
+      }
+      let x = ox + f32(c) * spacing
+      let y = oy - f32(r) * spacing
+      let z = oz
+      ClothParticles.px[count] = x
+      ClothParticles.py[count] = y
+      ClothParticles.pz[count] = z
+      ClothParticles.vx[count] = 0.0
+      ClothParticles.vy[count] = 0.0
+      ClothParticles.vz[count] = 0.0
+      if c == 0 {
+        ClothParticles.inv_mass[count] = 0.0
+      } else {
+        ClothParticles.inv_mass[count] = inv_m
+      }
+      count += 1
+    }
+  }
+  WorldState.particle_count = u32(count)
+  ClothParticles.len = count
+
+  let diag_len = spacing * 1.41421356
+  for r in 0..rows {
+    for c in 0..cols {
+      let i = r * cols + c
+      if i >= count {
+        break
+      }
+      if c + 1 < cols and i + 1 < count {
+        add_cloth_edge(u32(i), u32(i + 1), spacing, dist_comp)
+      }
+      if r + 1 < rows and i + cols < count {
+        add_cloth_edge(u32(i), u32(i + cols), spacing, dist_comp)
+      }
+      if r + 1 < rows and c + 1 < cols and i + cols + 1 < count {
+        add_cloth_edge(u32(i), u32(i + cols + 1), diag_len, dist_comp * 2.0)
+        add_cloth_tri(u32(i), u32(i + 1), u32(i + cols + 1))
+        add_cloth_tri(u32(i), u32(i + cols + 1), u32(i + cols))
+      }
+      if c + 2 < cols and i + 2 < count {
+        add_cloth_bend(u32(i), u32(i + 2), spacing * 2.0, bend_comp)
+      }
+      if r + 2 < rows and i + cols * 2 < count {
+        add_cloth_bend(u32(i), u32(i + cols * 2), spacing * 2.0, bend_comp)
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 3. Zero-Alloc 3D Uniform Spatial Hash Broadphase (O(1) Epoch Clear)
+// ============================================================================
+
+action hash_cell(cx: i32, cy: i32, cz: i32) -> i32 effects pure {
+  let h = ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & 4095
+  return h
+}
+
+action compute_body_aabb(i: i32) effects pure {
+  let cx = RigidBodies.px[i]
+  let cy = RigidBodies.py[i]
+  let cz = RigidBodies.pz[i]
+  let pad = 0.14
+  let sh = RigidBodies.shape[i]
+  let mut ex = RigidBodies.radius[i] + pad
+  let mut ey = ex
+  let mut ez = ex
+  if sh == u32(1) {
+    let hy = RigidBodies.half_y[i]
+    let qx = RigidBodies.qx[i]
+    let qy = RigidBodies.qy[i]
+    let qz = RigidBodies.qz[i]
+    let qw = RigidBodies.qw[i]
+    let ax = qrot_x(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let ay = qrot_y(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let az = qrot_z(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let r = RigidBodies.radius[i]
+    ex = abs(ax) + r + pad
+    ey = abs(ay) + r + pad
+    ez = abs(az) + r + pad
+  } else if sh == u32(2) {
+    ex = RigidBodies.half_x[i] + pad
+    ey = RigidBodies.half_y[i] + pad
+    ez = RigidBodies.half_z[i] + pad
+  }
+  RigidScratch.min_x[i] = cx - ex
+  RigidScratch.min_y[i] = cy - ey
+  RigidScratch.min_z[i] = cz - ez
+  RigidScratch.max_x[i] = cx + ex
+  RigidScratch.max_y[i] = cy + ey
+  RigidScratch.max_z[i] = cz + ez
+}
+
+action broadphase_build_and_query() effects pure {
+  // O(1) clear: bump grid_epoch (zero full-grid memset).
+  SpatialScratch.grid_epoch += u32(1)
+  if SpatialScratch.grid_epoch == u32(0) {
+    for b in 0..4096 {
+      SpatialGrid.bucket_stamp[b] = u32(0)
+    }
+    SpatialScratch.grid_epoch = u32(1)
+  }
+  let epoch = SpatialScratch.grid_epoch
+  let mut entries = 0
+  let mut pairs = 0
+  let n = i32(WorldState.body_count)
+  let inv_cs = WorldState.inv_cell_size
+
+  // Pass 1: Insert in reverse order (n-1 down to 0) so bucket chains are naturally ascending.
+  let mut ri = n
+  while ri > 0 {
+    ri -= 1
+    if RigidBodies.active[ri] == u32(0) {
+      continue
+    }
+    let min_x = det_floor_i32(RigidScratch.min_x[ri] * inv_cs)
+    let min_y = det_floor_i32(RigidScratch.min_y[ri] * inv_cs)
+    let min_z = det_floor_i32(RigidScratch.min_z[ri] * inv_cs)
+    let max_x = min(det_floor_i32(RigidScratch.max_x[ri] * inv_cs), min_x + 8)
+    let max_y = min(det_floor_i32(RigidScratch.max_y[ri] * inv_cs), min_y + 8)
+    let max_z = min(det_floor_i32(RigidScratch.max_z[ri] * inv_cs), min_z + 8)
+
+    for cz in min_z..=max_z {
+      for cy in min_y..=max_y {
+        for cx in min_x..=max_x {
+          if entries >= 4096 {
+            break
+          }
+          let bucket = hash_cell(cx, cy, cz)
+          if SpatialGrid.bucket_stamp[bucket] != epoch {
+            SpatialGrid.bucket_stamp[bucket] = epoch
+            SpatialGrid.bucket_head[bucket] = u32(65535)
+          }
+          SpatialGrid.entry_body[entries] = u32(ri)
+          SpatialGrid.entry_cx[entries] = cx
+          SpatialGrid.entry_cy[entries] = cy
+          SpatialGrid.entry_cz[entries] = cz
+          SpatialGrid.entry_next[entries] = SpatialGrid.bucket_head[bucket]
+          SpatialGrid.bucket_head[bucket] = u32(entries)
+          entries += 1
+        }
+      }
+    }
+  }
+  SpatialScratch.entry_count = u32(entries)
+
+  // Pass 2: Query per body in deterministic 0..n order with exact (cx,cy,cz) & canonical a < b dedup.
+  for a in 0..n {
+    if RigidBodies.active[a] == u32(0) {
+      continue
+    }
+    SpatialScratch.dedup_epoch += u32(1)
+    if SpatialScratch.dedup_epoch == u32(0) {
+      for k in 0..128 {
+        RigidScratch.pair_stamp[k] = u32(0)
+      }
+      SpatialScratch.dedup_epoch = u32(1)
+    }
+    let de = SpatialScratch.dedup_epoch
+
+    let amin_x = RigidScratch.min_x[a]
+    let amin_y = RigidScratch.min_y[a]
+    let amin_z = RigidScratch.min_z[a]
+    let amax_x = RigidScratch.max_x[a]
+    let amax_y = RigidScratch.max_y[a]
+    let amax_z = RigidScratch.max_z[a]
+
+    let min_x = det_floor_i32(amin_x * inv_cs)
+    let min_y = det_floor_i32(amin_y * inv_cs)
+    let min_z = det_floor_i32(amin_z * inv_cs)
+    let max_x = min(det_floor_i32(amax_x * inv_cs), min_x + 8)
+    let max_y = min(det_floor_i32(amax_y * inv_cs), min_y + 8)
+    let max_z = min(det_floor_i32(amax_z * inv_cs), min_z + 8)
+
+    for cz in min_z..=max_z {
+      for cy in min_y..=max_y {
+        for cx in min_x..=max_x {
+          let bucket = hash_cell(cx, cy, cz)
+          if SpatialGrid.bucket_stamp[bucket] != epoch {
+            continue
+          }
+          let mut cur = i32(SpatialGrid.bucket_head[bucket])
+          while cur != 65535 {
+            let nxt = i32(SpatialGrid.entry_next[cur])
+            if SpatialGrid.entry_cx[cur] == cx and SpatialGrid.entry_cy[cur] == cy and SpatialGrid.entry_cz[cur] == cz {
+              let b = i32(SpatialGrid.entry_body[cur])
+              if b > a and RigidScratch.pair_stamp[b] != de {
+                RigidScratch.pair_stamp[b] = de
+                if amin_x <= RigidScratch.max_x[b] and amax_x >= RigidScratch.min_x[b] and
+                   amin_y <= RigidScratch.max_y[b] and amax_y >= RigidScratch.min_y[b] and
+                   amin_z <= RigidScratch.max_z[b] and amax_z >= RigidScratch.min_z[b] {
+                  if pairs < 1024 {
+                    BroadPairs.body_a[pairs] = u32(a)
+                    BroadPairs.body_b[pairs] = u32(b)
+                    pairs += 1
+                  }
+                }
+              }
+            }
+            cur = nxt
+          }
+        }
+      }
+    }
+  }
+  SpatialScratch.pair_count = u32(pairs)
+  BroadPairs.len = pairs
+}
+
+action run_broadphase() -> u32 effects pure {
+  let n = i32(WorldState.body_count)
+  for i in 0..n {
+    if RigidBodies.active[i] != u32(0) {
+      compute_body_aabb(i)
+    }
+  }
+  broadphase_build_and_query()
+  return SpatialScratch.pair_count
+}
+
+// ============================================================================
+// 4. Deterministic Narrowphase (Sphere / Capsule / AABB / Plane)
+// ============================================================================
+
+action test_sphere_sphere(
+  ax: f32, ay: f32, az: f32, ra: f32,
+  bx: f32, by: f32, bz: f32, rb: f32,
+) effects pure {
+  let dx = bx - ax
+  let dy = by - ay
+  let dz = bz - az
+  let r_sum = ra + rb
+  let d2 = dx * dx + dy * dy + dz * dz
+  if d2 >= r_sum * r_sum {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  let dist = det_sqrt(d2)
+  let mut nx = 0.0
+  let mut ny = 1.0
+  let mut nz = 0.0
+  if dist > 0.000001 {
+    let inv = 1.0 / dist
+    nx = dx * inv
+    ny = dy * inv
+    nz = dz * inv
+  }
+  NarrowHit.hit = u32(1)
+  NarrowHit.nx = nx
+  NarrowHit.ny = ny
+  NarrowHit.nz = nz
+  NarrowHit.depth = r_sum - dist
+  NarrowHit.cp_x = ax + nx * ra
+  NarrowHit.cp_y = ay + ny * ra
+  NarrowHit.cp_z = az + nz * ra
+}
+
+action test_sphere_aabb(
+  sx: f32, sy: f32, sz: f32, rs: f32,
+  bx: f32, by: f32, bz: f32, hx: f32, hy: f32, hz: f32,
+) effects pure {
+  let rx = sx - bx
+  let ry = sy - by
+  let rz = sz - bz
+  let cx = bx + clamp(rx, -hx, hx)
+  let cy = by + clamp(ry, -hy, hy)
+  let cz = bz + clamp(rz, -hz, hz)
+  let dx = cx - sx
+  let dy = cy - sy
+  let dz = cz - sz
+  let d2 = dx * dx + dy * dy + dz * dz
+  if d2 >= rs * rs {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  let dist = det_sqrt(d2)
+  if dist > 0.000001 {
+    let inv = 1.0 / dist
+    NarrowHit.hit = u32(1)
+    NarrowHit.nx = dx * inv
+    NarrowHit.ny = dy * inv
+    NarrowHit.nz = dz * inv
+    NarrowHit.depth = rs - dist
+    NarrowHit.cp_x = cx
+    NarrowHit.cp_y = cy
+    NarrowHit.cp_z = cz
+    return
+  }
+  let ox = hx - abs(rx)
+  let oy = hy - abs(ry)
+  let oz = hz - abs(rz)
+  NarrowHit.hit = u32(1)
+  NarrowHit.cp_x = cx
+  NarrowHit.cp_y = cy
+  NarrowHit.cp_z = cz
+  if ox <= oy and ox <= oz {
+    if rx < 0.0 {
+      NarrowHit.nx = 1.0
+    } else {
+      NarrowHit.nx = -1.0
+    }
+    NarrowHit.ny = 0.0
+    NarrowHit.nz = 0.0
+    NarrowHit.depth = ox + rs
+  } else if oy <= oz {
+    NarrowHit.nx = 0.0
+    if ry < 0.0 {
+      NarrowHit.ny = 1.0
+    } else {
+      NarrowHit.ny = -1.0
+    }
+    NarrowHit.nz = 0.0
+    NarrowHit.depth = oy + rs
+  } else {
+    NarrowHit.nx = 0.0
+    NarrowHit.ny = 0.0
+    if rz < 0.0 {
+      NarrowHit.nz = 1.0
+    } else {
+      NarrowHit.nz = -1.0
+    }
+    NarrowHit.depth = oz + rs
+  }
+}
+
+action test_aabb_aabb(
+  ax: f32, ay: f32, az: f32, hax: f32, hay: f32, haz: f32,
+  bx: f32, by: f32, bz: f32, hbx: f32, hby: f32, hbz: f32,
+) effects pure {
+  let dx = bx - ax
+  let dy = by - ay
+  let dz = bz - az
+  let ox = (hax + hbx) - abs(dx)
+  if ox <= 0.0 {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  let oy = (hay + hby) - abs(dy)
+  if oy <= 0.0 {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  let oz = (haz + hbz) - abs(dz)
+  if oz <= 0.0 {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  NarrowHit.hit = u32(1)
+  NarrowHit.cp_x = (ax + bx) * 0.5
+  NarrowHit.cp_y = (ay + by) * 0.5
+  NarrowHit.cp_z = (az + bz) * 0.5
+  if ox <= oy and ox <= oz {
+    if dx >= 0.0 {
+      NarrowHit.nx = 1.0
+    } else {
+      NarrowHit.nx = -1.0
+    }
+    NarrowHit.ny = 0.0
+    NarrowHit.nz = 0.0
+    NarrowHit.depth = ox
+  } else if oy <= oz {
+    NarrowHit.nx = 0.0
+    if dy >= 0.0 {
+      NarrowHit.ny = 1.0
+    } else {
+      NarrowHit.ny = -1.0
+    }
+    NarrowHit.nz = 0.0
+    NarrowHit.depth = oy
+  } else {
+    NarrowHit.nx = 0.0
+    NarrowHit.ny = 0.0
+    if dz >= 0.0 {
+      NarrowHit.nz = 1.0
+    } else {
+      NarrowHit.nz = -1.0
+    }
+    NarrowHit.depth = oz
+  }
+}
+
+action closest_t_on_seg(
+  ax: f32, ay: f32, az: f32,
+  bx: f32, by: f32, bz: f32,
+  px: f32, py: f32, pz: f32,
+) -> f32 effects pure {
+  let abx = bx - ax
+  let aby = by - ay
+  let abz = bz - az
+  let denom = abx * abx + aby * aby + abz * abz
+  if denom <= 0.000001 {
+    return 0.0
+  }
+  let num = (px - ax) * abx + (py - ay) * aby + (pz - az) * abz
+  return clamp(num / denom, 0.0, 1.0)
+}
+
+action test_body_plane(i: i32, pi: i32) effects pure {
+  let nx = Planes.nx[pi]
+  let ny = Planes.ny[pi]
+  let nz = Planes.nz[pi]
+  let pd = Planes.dist[pi]
+  let px = RigidBodies.px[i]
+  let py = RigidBodies.py[i]
+  let pz = RigidBodies.pz[i]
+  let sh = RigidBodies.shape[i]
+
+  if sh == u32(0) {
+    let r = RigidBodies.radius[i]
+    let signed = px * nx + py * ny + pz * nz - pd - r
+    if signed >= 0.0 {
+      NarrowHit.hit = u32(0)
+      return
+    }
+    NarrowHit.hit = u32(1)
+    NarrowHit.nx = nx
+    NarrowHit.ny = ny
+    NarrowHit.nz = nz
+    NarrowHit.depth = -signed
+    NarrowHit.cp_x = px - nx * r
+    NarrowHit.cp_y = py - ny * r
+    NarrowHit.cp_z = pz - nz * r
+    return
+  }
+
+  if sh == u32(1) {
+    let hy = RigidBodies.half_y[i]
+    let qx = RigidBodies.qx[i]
+    let qy = RigidBodies.qy[i]
+    let qz = RigidBodies.qz[i]
+    let qw = RigidBodies.qw[i]
+    let ax = qrot_x(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let ay = qrot_y(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let az = qrot_z(qx, qy, qz, qw, 0.0, hy, 0.0)
+    let r = RigidBodies.radius[i]
+    let p0x = px - ax
+    let p0y = py - ay
+    let p0z = pz - az
+    let p1x = px + ax
+    let p1y = py + ay
+    let p1z = pz + az
+    let d0 = p0x * nx + p0y * ny + p0z * nz - pd - r
+    let d1 = p1x * nx + p1y * ny + p1z * nz - pd - r
+    let mut signed = d0
+    let mut dx = p0x
+    let mut dy = p0y
+    let mut dz = p0z
+    if d1 < d0 {
+      signed = d1
+      dx = p1x
+      dy = p1y
+      dz = p1z
+    }
+    if signed >= 0.0 {
+      NarrowHit.hit = u32(0)
+      return
+    }
+    NarrowHit.hit = u32(1)
+    NarrowHit.nx = nx
+    NarrowHit.ny = ny
+    NarrowHit.nz = nz
+    NarrowHit.depth = -signed
+    NarrowHit.cp_x = dx - nx * r
+    NarrowHit.cp_y = dy - ny * r
+    NarrowHit.cp_z = dz - nz * r
+    return
+  }
+
+  // AABB vs plane
+  let ext = abs(nx) * RigidBodies.half_x[i] + abs(ny) * RigidBodies.half_y[i] + abs(nz) * RigidBodies.half_z[i]
+  let signed = px * nx + py * ny + pz * nz - ext - pd
+  if signed >= 0.0 {
+    NarrowHit.hit = u32(0)
+    return
+  }
+  NarrowHit.hit = u32(1)
+  NarrowHit.nx = nx
+  NarrowHit.ny = ny
+  NarrowHit.nz = nz
+  NarrowHit.depth = -signed
+  NarrowHit.cp_x = px - nx * ext
+  NarrowHit.cp_y = py - ny * ext
+  NarrowHit.cp_z = pz - nz * ext
+}
+
+action test_body_pair(a: i32, b: i32) effects pure {
+  let sa = RigidBodies.shape[a]
+  let sb = RigidBodies.shape[b]
+  let ax = RigidBodies.px[a]
+  let ay = RigidBodies.py[a]
+  let az = RigidBodies.pz[a]
+  let bx = RigidBodies.px[b]
+  let by = RigidBodies.py[b]
+  let bz = RigidBodies.pz[b]
+
+  if sa == u32(0) and sb == u32(0) {
+    test_sphere_sphere(ax, ay, az, RigidBodies.radius[a], bx, by, bz, RigidBodies.radius[b])
+    return
+  }
+  if sa == u32(2) and sb == u32(2) {
+    test_aabb_aabb(
+      ax, ay, az, RigidBodies.half_x[a], RigidBodies.half_y[a], RigidBodies.half_z[a],
+      bx, by, bz, RigidBodies.half_x[b], RigidBodies.half_y[b], RigidBodies.half_z[b],
+    )
+    return
+  }
+  if sa == u32(0) and sb == u32(2) {
+    test_sphere_aabb(
+      ax, ay, az, RigidBodies.radius[a],
+      bx, by, bz, RigidBodies.half_x[b], RigidBodies.half_y[b], RigidBodies.half_z[b],
+    )
+    return
+  }
+  if sa == u32(2) and sb == u32(0) {
+    test_sphere_aabb(
+      bx, by, bz, RigidBodies.radius[b],
+      ax, ay, az, RigidBodies.half_x[a], RigidBodies.half_y[a], RigidBodies.half_z[a],
+    )
+    NarrowHit.nx = -NarrowHit.nx
+    NarrowHit.ny = -NarrowHit.ny
+    NarrowHit.nz = -NarrowHit.nz
+    return
+  }
+
+  // Capsule cases (1)
+  if sa == u32(1) and sb == u32(0) {
+    let hy = RigidBodies.half_y[a]
+    let ex = qrot_x(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let ey = qrot_y(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let ez = qrot_z(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let p0x = ax - ex
+    let p0y = ay - ey
+    let p0z = az - ez
+    let p1x = ax + ex
+    let p1y = ay + ey
+    let p1z = az + ez
+    let t = closest_t_on_seg(p0x, p0y, p0z, p1x, p1y, p1z, bx, by, bz)
+    let cx = p0x + (p1x - p0x) * t
+    let cy = p0y + (p1y - p0y) * t
+    let cz = p0z + (p1z - p0z) * t
+    test_sphere_sphere(cx, cy, cz, RigidBodies.radius[a], bx, by, bz, RigidBodies.radius[b])
+    return
+  }
+  if sa == u32(0) and sb == u32(1) {
+    let hy = RigidBodies.half_y[b]
+    let ex = qrot_x(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+    let ey = qrot_y(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+    let ez = qrot_z(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+    let p0x = bx - ex
+    let p0y = by - ey
+    let p0z = bz - ez
+    let p1x = bx + ex
+    let p1y = by + ey
+    let p1z = bz + ez
+    let t = closest_t_on_seg(p0x, p0y, p0z, p1x, p1y, p1z, ax, ay, az)
+    let cx = p0x + (p1x - p0x) * t
+    let cy = p0y + (p1y - p0y) * t
+    let cz = p0z + (p1z - p0z) * t
+    test_sphere_sphere(ax, ay, az, RigidBodies.radius[a], cx, cy, cz, RigidBodies.radius[b])
+    return
+  }
+  if sa == u32(1) and sb == u32(1) {
+    let hya = RigidBodies.half_y[a]
+    let eax = qrot_x(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hya, 0.0)
+    let eay = qrot_y(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hya, 0.0)
+    let eaz = qrot_z(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hya, 0.0)
+    let a0x = ax - eax
+    let a0y = ay - eay
+    let a0z = az - eaz
+    let a1x = ax + eax
+    let a1y = ay + eay
+    let a1z = az + eaz
+
+    let hyb = RigidBodies.half_y[b]
+    let ebx = qrot_x(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hyb, 0.0)
+    let eby = qrot_y(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hyb, 0.0)
+    let ebz = qrot_z(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hyb, 0.0)
+    let b0x = bx - ebx
+    let b0y = by - eby
+    let b0z = bz - ebz
+    let b1x = bx + ebx
+    let b1y = by + eby
+    let b1z = bz + ebz
+
+    let ta1 = closest_t_on_seg(a0x, a0y, a0z, a1x, a1y, a1z, bx, by, bz)
+    let cax1 = a0x + (a1x - a0x) * ta1
+    let cay1 = a0y + (a1y - a0y) * ta1
+    let caz1 = a0z + (a1z - a0z) * ta1
+    let tb = closest_t_on_seg(b0x, b0y, b0z, b1x, b1y, b1z, cax1, cay1, caz1)
+    let cbx = b0x + (b1x - b0x) * tb
+    let cby = b0y + (b1y - b0y) * tb
+    let cbz = b0z + (b1z - b0z) * tb
+    let ta2 = closest_t_on_seg(a0x, a0y, a0z, a1x, a1y, a1z, cbx, cby, cbz)
+    let cax = a0x + (a1x - a0x) * ta2
+    let cay = a0y + (a1y - a0y) * ta2
+    let caz = a0z + (a1z - a0z) * ta2
+    test_sphere_sphere(cax, cay, caz, RigidBodies.radius[a], cbx, cby, cbz, RigidBodies.radius[b])
+    return
+  }
+  if sa == u32(1) and sb == u32(2) {
+    let hy = RigidBodies.half_y[a]
+    let ex = qrot_x(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let ey = qrot_y(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let ez = qrot_z(RigidBodies.qx[a], RigidBodies.qy[a], RigidBodies.qz[a], RigidBodies.qw[a], 0.0, hy, 0.0)
+    let p0x = ax - ex
+    let p0y = ay - ey
+    let p0z = az - ez
+    let p1x = ax + ex
+    let p1y = ay + ey
+    let p1z = az + ez
+    let t = closest_t_on_seg(p0x, p0y, p0z, p1x, p1y, p1z, bx, by, bz)
+    let cx = p0x + (p1x - p0x) * t
+    let cy = p0y + (p1y - p0y) * t
+    let cz = p0z + (p1z - p0z) * t
+    test_sphere_aabb(
+      cx, cy, cz, RigidBodies.radius[a],
+      bx, by, bz, RigidBodies.half_x[b], RigidBodies.half_y[b], RigidBodies.half_z[b],
+    )
+    return
+  }
+  // AABB vs Capsule
+  let hy = RigidBodies.half_y[b]
+  let ex = qrot_x(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+  let ey = qrot_y(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+  let ez = qrot_z(RigidBodies.qx[b], RigidBodies.qy[b], RigidBodies.qz[b], RigidBodies.qw[b], 0.0, hy, 0.0)
+  let p0x = bx - ex
+  let p0y = by - ey
+  let p0z = bz - ez
+  let p1x = bx + ex
+  let p1y = by + ey
+  let p1z = bz + ez
+  let t = closest_t_on_seg(p0x, p0y, p0z, p1x, p1y, p1z, ax, ay, az)
+  let cx = p0x + (p1x - p0x) * t
+  let cy = p0y + (p1y - p0y) * t
+  let cz = p0z + (p1z - p0z) * t
+  test_sphere_aabb(
+    cx, cy, cz, RigidBodies.radius[b],
+    ax, ay, az, RigidBodies.half_x[a], RigidBodies.half_y[a], RigidBodies.half_z[a],
+  )
+  NarrowHit.nx = -NarrowHit.nx
+  NarrowHit.ny = -NarrowHit.ny
+  NarrowHit.nz = -NarrowHit.nz
+}
+
+// ============================================================================
+// 5. 6-DOF XPBD Rigid Body Solver (Position + Friction + Spin + Restitution)
+// ============================================================================
+
+action solve_body_plane(i: i32, pi: i32, h: f32, record: i32) -> u32 effects pure {
+  let im = RigidBodies.inv_mass[i]
+  if im <= 0.0 {
+    return u32(0)
+  }
+  test_body_plane(i, pi)
+  if NarrowHit.hit == u32(0) {
+    return u32(0)
+  }
+  let nx = NarrowHit.nx
+  let ny = NarrowHit.ny
+  let nz = NarrowHit.nz
+  let depth = NarrowHit.depth
+  let cpx = NarrowHit.cp_x
+  let cpy = NarrowHit.cp_y
+  let cpz = NarrowHit.cp_z
+
+  if record == 1 {
+    let pc = i32(SpatialScratch.plane_contact_count)
+    if pc < 256 {
+      PlaneContacts.body_idx[pc] = u32(i)
+      PlaneContacts.plane_idx[pc] = u32(pi)
+      PlaneContacts.pre_vn[pc] = RigidBodies.vx[i] * nx + RigidBodies.vy[i] * ny + RigidBodies.vz[i] * nz
+      SpatialScratch.plane_contact_count = u32(pc + 1)
+    }
+  }
+
+  RigidBodies.px[i] += nx * depth
+  RigidBodies.py[i] += ny * depth
+  RigidBodies.pz[i] += nz * depth
+
+  let rx = cpx - RigidBodies.px[i]
+  let ry = cpy - RigidBodies.py[i]
+  let rz = cpz - RigidBodies.pz[i]
+  let wx = RigidBodies.wx[i]
+  let wy = RigidBodies.wy[i]
+  let wz = RigidBodies.wz[i]
+
+  let sx = (RigidBodies.vx[i] + (wy * rz - wz * ry)) * h
+  let sy = (RigidBodies.vy[i] + (wz * rx - wx * rz)) * h
+  let sz = (RigidBodies.vz[i] + (wx * ry - wy * rx)) * h
+  let s_dot_n = sx * nx + sy * ny + sz * nz
+  let stx = sx - nx * s_dot_n
+  let sty = sy - ny * s_dot_n
+  let stz = sz - nz * s_dot_n
+  let slen = det_sqrt(stx * stx + sty * sty + stz * stz)
+
+  if slen > 0.000001 {
+    let mu = det_sqrt(RigidBodies.friction[i] * Planes.friction[pi])
+    let mag = min(slen, mu * depth)
+    let inv_s = 1.0 / slen
+    let thx = stx * inv_s
+    let thy = sty * inv_s
+    let thz = stz * inv_s
+    let rtx = ry * thz - rz * thy
+    let rty = rz * thx - rx * thz
+    let rtz = rx * thy - ry * thx
+    let ii = RigidBodies.inv_inertia[i]
+    let wt = im + (rtx * rtx + rty * rty + rtz * rtz) * ii
+    if wt > 0.000001 {
+      let dl = -mag / wt
+      RigidBodies.px[i] += thx * (dl * im)
+      RigidBodies.py[i] += thy * (dl * im)
+      RigidBodies.pz[i] += thz * (dl * im)
+      apply_angular_correction(i, rtx * (dl * ii), rty * (dl * ii), rtz * (dl * ii))
+      test_body_plane(i, pi)
+      if NarrowHit.hit != u32(0) {
+        RigidBodies.px[i] += NarrowHit.nx * NarrowHit.depth
+        RigidBodies.py[i] += NarrowHit.ny * NarrowHit.depth
+        RigidBodies.pz[i] += NarrowHit.nz * NarrowHit.depth
+      }
+    }
+  }
+  return u32(1)
+}
+
+action solve_body_pair(a: i32, b: i32, h: f32, record: i32) -> u32 effects pure {
+  let wa = RigidBodies.inv_mass[a]
+  let wb = RigidBodies.inv_mass[b]
+  let w_sum = wa + wb
+  if w_sum <= 0.0 {
+    return u32(0)
+  }
+  test_body_pair(a, b)
+  if NarrowHit.hit == u32(0) {
+    return u32(0)
+  }
+  let nx = NarrowHit.nx
+  let ny = NarrowHit.ny
+  let nz = NarrowHit.nz
+  let depth = NarrowHit.depth
+  let cpx = NarrowHit.cp_x
+  let cpy = NarrowHit.cp_y
+  let cpz = NarrowHit.cp_z
+
+  if record == 1 {
+    let ci = i32(SpatialScratch.contact_count)
+    if ci < 1024 {
+      Contacts.body_a[ci] = u32(a)
+      Contacts.body_b[ci] = u32(b)
+      Contacts.nx[ci] = nx
+      Contacts.ny[ci] = ny
+      Contacts.nz[ci] = nz
+      Contacts.penetration[ci] = depth
+      Contacts.cp_x[ci] = cpx
+      Contacts.cp_y[ci] = cpy
+      Contacts.cp_z[ci] = cpz
+      Contacts.pre_vn[ci] = (RigidBodies.vx[b] - RigidBodies.vx[a]) * nx +
+                            (RigidBodies.vy[b] - RigidBodies.vy[a]) * ny +
+                            (RigidBodies.vz[b] - RigidBodies.vz[a]) * nz
+      SpatialScratch.contact_count = u32(ci + 1)
+    }
+  }
+
+  let lam = depth / w_sum
+  RigidBodies.px[a] -= nx * (lam * wa)
+  RigidBodies.py[a] -= ny * (lam * wa)
+  RigidBodies.pz[a] -= nz * (lam * wa)
+  RigidBodies.px[b] += nx * (lam * wb)
+  RigidBodies.py[b] += ny * (lam * wb)
+  RigidBodies.pz[b] += nz * (lam * wb)
+
+  let rax = cpx - RigidBodies.px[a]
+  let ray = cpy - RigidBodies.py[a]
+  let raz = cpz - RigidBodies.pz[a]
+  let rbx = cpx - RigidBodies.px[b]
+  let rby = cpy - RigidBodies.py[b]
+  let rbz = cpz - RigidBodies.pz[b]
+
+  let vax = RigidBodies.vx[a] + (RigidBodies.wy[a] * raz - RigidBodies.wz[a] * ray)
+  let vay = RigidBodies.vy[a] + (RigidBodies.wz[a] * rax - RigidBodies.wx[a] * raz)
+  let vaz = RigidBodies.vz[a] + (RigidBodies.wx[a] * ray - RigidBodies.wy[a] * rax)
+  let vbx = RigidBodies.vx[b] + (RigidBodies.wy[b] * rbz - RigidBodies.wz[b] * rby)
+  let vby = RigidBodies.vy[b] + (RigidBodies.wz[b] * rbx - RigidBodies.wx[b] * rbz)
+  let vbz = RigidBodies.vz[b] + (RigidBodies.wx[b] * rby - RigidBodies.wy[b] * rbx)
+
+  let relx = (vbx - vax) * h
+  let rely = (vby - vay) * h
+  let relz = (vbz - vaz) * h
+  let r_dot_n = relx * nx + rely * ny + relz * nz
+  let rtx = relx - nx * r_dot_n
+  let rty = rely - ny * r_dot_n
+  let rtz = relz - nz * r_dot_n
+  let tlen = det_sqrt(rtx * rtx + rty * rty + rtz * rtz)
+
+  if tlen > 0.000001 {
+    let mu = det_sqrt(RigidBodies.friction[a] * RigidBodies.friction[b])
+    let mag = min(tlen, mu * depth)
+    let inv_t = 1.0 / tlen
+    let thx = rtx * inv_t
+    let thy = rty * inv_t
+    let thz = rtz * inv_t
+    let ratx = ray * thz - raz * thy
+    let raty = raz * thx - rax * thz
+    let ratz = rax * thy - ray * thx
+    let rbtx = rby * thz - rbz * thy
+    let rbty = rbz * thx - rbx * thz
+    let rbtz = rbx * thy - rby * thx
+    let iia = RigidBodies.inv_inertia[a]
+    let iib = RigidBodies.inv_inertia[b]
+    let wt = w_sum + (ratx * ratx + raty * raty + ratz * ratz) * iia +
+                     (rbtx * rbtx + rbty * rbty + rbtz * rbtz) * iib
+    if wt > 0.000001 {
+      let dl = mag / wt
+      RigidBodies.px[a] += thx * (dl * wa)
+      RigidBodies.py[a] += thy * (dl * wa)
+      RigidBodies.pz[a] += thz * (dl * wa)
+      RigidBodies.px[b] -= thx * (dl * wb)
+      RigidBodies.py[b] -= thy * (dl * wb)
+      RigidBodies.pz[b] -= thz * (dl * wb)
+      apply_angular_correction(a, ratx * (dl * iia), raty * (dl * iia), ratz * (dl * iia))
+      apply_angular_correction(b, rbtx * (-dl * iib), rbty * (-dl * iib), rbtz * (-dl * iib))
+    }
+  }
+  return u32(1)
+}
+
+action step_rigid_substep(h: f32) effects pure {
+  let n = i32(WorldState.body_count)
+  if n <= 0 {
+    WorldState.last_contact_count = u32(0)
+    WorldState.max_penetration = 0.0
+    SpatialScratch.contact_count = u32(0)
+    Contacts.len = 0
+    return
+  }
+  let inv_h = 1.0 / h
+  let gy = WorldState.gravity_y
+  let lin_damp = WorldState.linear_damping
+  let ang_damp = WorldState.angular_damping
+  let iters = i32(WorldState.solver_iters)
+  let pcount = i32(WorldState.plane_count)
+
+  // 1. Symplectic predict & save x_pred / q_pred for cancellation-free velocity update.
+  for i in 0..n {
+    if RigidBodies.active[i] == u32(0) or RigidBodies.inv_mass[i] <= 0.0 {
+      compute_body_aabb(i)
+      continue
+    }
+    RigidBodies.vy[i] += gy * h
+    let px = RigidBodies.px[i] + RigidBodies.vx[i] * h
+    let py = RigidBodies.py[i] + RigidBodies.vy[i] * h
+    let pz = RigidBodies.pz[i] + RigidBodies.vz[i] * h
+    RigidScratch.pred_x[i] = px
+    RigidScratch.pred_y[i] = py
+    RigidScratch.pred_z[i] = pz
+    RigidBodies.px[i] = px
+    RigidBodies.py[i] = py
+    RigidBodies.pz[i] = pz
+
+    let qx = RigidBodies.qx[i]
+    let qy = RigidBodies.qy[i]
+    let qz = RigidBodies.qz[i]
+    let qw = RigidBodies.qw[i]
+    let wx = RigidBodies.wx[i]
+    let wy = RigidBodies.wy[i]
+    let wz = RigidBodies.wz[i]
+    let half_h = 0.5 * h
+    let nqx = qx + (wx * qw + wy * qz - wz * qy) * half_h
+    let nqy = qy + (wy * qw + wz * qx - wx * qz) * half_h
+    let nqz = qz + (wz * qw + wx * qy - wy * qx) * half_h
+    let nqw = qw + (-wx * qx - wy * qy - wz * qz) * half_h
+    let qn = det_sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw)
+    let mut fqx = 0.0
+    let mut fqy = 0.0
+    let mut fqz = 0.0
+    let mut fqw = 1.0
+    if qn > 0.000001 {
+      let mut qs = 1.0 / qn
+      if nqw < 0.0 {
+        qs = -qs
+      }
+      fqx = canon_f32(nqx * qs)
+      fqy = canon_f32(nqy * qs)
+      fqz = canon_f32(nqz * qs)
+      fqw = canon_f32(nqw * qs)
+    }
+    RigidScratch.pred_qx[i] = fqx
+    RigidScratch.pred_qy[i] = fqy
+    RigidScratch.pred_qz[i] = fqz
+    RigidScratch.pred_qw[i] = fqw
+    RigidBodies.qx[i] = fqx
+    RigidBodies.qy[i] = fqy
+    RigidBodies.qz[i] = fqz
+    RigidBodies.qw[i] = fqw
+
+    compute_body_aabb(i)
+  }
+
+  // 2. Deterministic spatial-hash broadphase.
+  broadphase_build_and_query()
+  let pair_n = i32(SpatialScratch.pair_count)
+
+  // 3. Positional XPBD contact projection (body-body + body-plane).
+  SpatialScratch.contact_count = u32(0)
+  SpatialScratch.plane_contact_count = u32(0)
+  let mut contacts_seen = u32(0)
+
+  for iter in 0..iters {
+    let mut rec = 0
+    if iter == 0 {
+      rec = 1
+    }
+    for pi in 0..pair_n {
+      let hit = solve_body_pair(i32(BroadPairs.body_a[pi]), i32(BroadPairs.body_b[pi]), h, rec)
+      if rec == 1 {
+        contacts_seen += hit
+      }
+    }
+    for bi in 0..n {
+      if RigidBodies.active[bi] == u32(0) or RigidBodies.inv_mass[bi] <= 0.0 {
+        continue
+      }
+      for pli in 0..pcount {
+        let hit = solve_body_plane(bi, pli, h, rec)
+        if rec == 1 {
+          contacts_seen += hit
+        }
+      }
+    }
+  }
+  Contacts.len = i32(SpatialScratch.contact_count)
+  WorldState.last_contact_count = contacts_seen
+
+  // 4. Cancellation-free linear & angular velocity update.
+  for i in 0..n {
+    if RigidBodies.active[i] == u32(0) or RigidBodies.inv_mass[i] <= 0.0 {
+      continue
+    }
+    RigidBodies.vx[i] = canon_f32((RigidBodies.vx[i] + (RigidBodies.px[i] - RigidScratch.pred_x[i]) * inv_h) * lin_damp)
+    RigidBodies.vy[i] = canon_f32((RigidBodies.vy[i] + (RigidBodies.py[i] - RigidScratch.pred_y[i]) * inv_h) * lin_damp)
+    RigidBodies.vz[i] = canon_f32((RigidBodies.vz[i] + (RigidBodies.pz[i] - RigidScratch.pred_z[i]) * inv_h) * lin_damp)
+
+    let qx = RigidBodies.qx[i]
+    let qy = RigidBodies.qy[i]
+    let qz = RigidBodies.qz[i]
+    let qw = RigidBodies.qw[i]
+    let pxq = -RigidScratch.pred_qx[i]
+    let pyq = -RigidScratch.pred_qy[i]
+    let pzq = -RigidScratch.pred_qz[i]
+    let pwq = RigidScratch.pred_qw[i]
+    let dqx = qw * pxq + qx * pwq + qy * pzq - qz * pyq
+    let dqy = qw * pyq - qx * pzq + qy * pwq + qz * pxq
+    let dqz = qw * pzq + qx * pyq - qy * pxq + qz * pwq
+    let dqw = qw * pwq - qx * pxq - qy * pyq - qz * pzq
+    let mut sgn = 2.0 * inv_h
+    if dqw < 0.0 {
+      sgn = -sgn
+    }
+    RigidBodies.wx[i] = canon_f32((RigidBodies.wx[i] + dqx * sgn) * ang_damp)
+    RigidBodies.wy[i] = canon_f32((RigidBodies.wy[i] + dqy * sgn) * ang_damp)
+    RigidBodies.wz[i] = canon_f32((RigidBodies.wz[i] + dqz * sgn) * ang_damp)
+  }
+
+  // 5. XPBD velocity-level restitution solve (momentum-conserving, threshold-gated for zero stack jitter).
+  let rthresh = WorldState.restitution_thresh
+  let ccount = i32(SpatialScratch.contact_count)
+  for ci in 0..ccount {
+    let pre_vn = Contacts.pre_vn[ci]
+    if pre_vn >= -rthresh {
+      continue
+    }
+    let a = i32(Contacts.body_a[ci])
+    let b = i32(Contacts.body_b[ci])
+    let wa = RigidBodies.inv_mass[a]
+    let wb = RigidBodies.inv_mass[b]
+    let w_sum = wa + wb
+    if w_sum <= 0.0 {
+      continue
+    }
+    let e = min(RigidBodies.restitution[a], RigidBodies.restitution[b])
+    if e <= 0.0 {
+      continue
+    }
+    let nx = Contacts.nx[ci]
+    let ny = Contacts.ny[ci]
+    let nz = Contacts.nz[ci]
+    let post_vn = (RigidBodies.vx[b] - RigidBodies.vx[a]) * nx +
+                  (RigidBodies.vy[b] - RigidBodies.vy[a]) * ny +
+                  (RigidBodies.vz[b] - RigidBodies.vz[a]) * nz
+    let target_vn = -e * pre_vn
+    if target_vn > post_vn {
+      let j = (target_vn - post_vn) / w_sum
+      RigidBodies.vx[a] = canon_f32(RigidBodies.vx[a] - nx * (j * wa))
+      RigidBodies.vy[a] = canon_f32(RigidBodies.vy[a] - ny * (j * wa))
+      RigidBodies.vz[a] = canon_f32(RigidBodies.vz[a] - nz * (j * wa))
+      RigidBodies.vx[b] = canon_f32(RigidBodies.vx[b] + nx * (j * wb))
+      RigidBodies.vy[b] = canon_f32(RigidBodies.vy[b] + ny * (j * wb))
+      RigidBodies.vz[b] = canon_f32(RigidBodies.vz[b] + nz * (j * wb))
+    }
+  }
+
+  let pcc = i32(SpatialScratch.plane_contact_count)
+  for pci in 0..pcc {
+    let pre_vn = PlaneContacts.pre_vn[pci]
+    if pre_vn >= -rthresh {
+      continue
+    }
+    let bi = i32(PlaneContacts.body_idx[pci])
+    let pli = i32(PlaneContacts.plane_idx[pci])
+    let e = min(RigidBodies.restitution[bi], Planes.restitution[pli])
+    if e <= 0.0 {
+      continue
+    }
+    let nx = Planes.nx[pli]
+    let ny = Planes.ny[pli]
+    let nz = Planes.nz[pli]
+    let post_vn = RigidBodies.vx[bi] * nx + RigidBodies.vy[bi] * ny + RigidBodies.vz[bi] * nz
+    let target_vn = -e * pre_vn
+    if target_vn > post_vn {
+      let dv = target_vn - post_vn
+      RigidBodies.vx[bi] = canon_f32(RigidBodies.vx[bi] + nx * dv)
+      RigidBodies.vy[bi] = canon_f32(RigidBodies.vy[bi] + ny * dv)
+      RigidBodies.vz[bi] = canon_f32(RigidBodies.vz[bi] + nz * dv)
+    }
+  }
+
+  // 6. Measure post-solve max unresolved penetration for GATE_PENETRATION.
+  let mut max_pen = 0.0
+  for pi in 0..pair_n {
+    test_body_pair(i32(BroadPairs.body_a[pi]), i32(BroadPairs.body_b[pi]))
+    if NarrowHit.hit != u32(0) and NarrowHit.depth > max_pen {
+      max_pen = NarrowHit.depth
+    }
+  }
+  for bi in 0..n {
+    if RigidBodies.active[bi] == u32(0) or RigidBodies.inv_mass[bi] <= 0.0 {
+      continue
+    }
+    for pli in 0..pcount {
+      test_body_plane(bi, pli)
+      if NarrowHit.hit != u32(0) and NarrowHit.depth > max_pen {
+        max_pen = NarrowHit.depth
+      }
+    }
+  }
+  WorldState.max_penetration = max_pen
+}
+
+// ============================================================================
+// 6. XPBD Cloth / Sail Solver with Thin-Airfoil Aerodynamics
+// ============================================================================
+
+action aero_sail_force(t0: i32, t1: i32, t2: i32) effects pure {
+  let e1x = ClothParticles.px[t1] - ClothParticles.px[t0]
+  let e1y = ClothParticles.py[t1] - ClothParticles.py[t0]
+  let e1z = ClothParticles.pz[t1] - ClothParticles.pz[t0]
+  let e2x = ClothParticles.px[t2] - ClothParticles.px[t0]
+  let e2y = ClothParticles.py[t2] - ClothParticles.py[t0]
+  let e2z = ClothParticles.pz[t2] - ClothParticles.pz[t0]
+  let cx = e1y * e2z - e1z * e2y
+  let cy = e1z * e2x - e1x * e2z
+  let cz = e1x * e2y - e1y * e2x
+  let double_area = det_sqrt(cx * cx + cy * cy + cz * cz)
+  if double_area <= 0.000001 {
+    NarrowHit.fx = 0.0
+    NarrowHit.fy = 0.0
+    NarrowHit.fz = 0.0
+    return
+  }
+  let area = 0.5 * double_area
+  let inv_da = 1.0 / double_area
+  let nx = cx * inv_da
+  let ny = cy * inv_da
+  let nz = cz * inv_da
+
+  let inv3 = 0.33333334
+  let avx = (ClothParticles.vx[t0] + ClothParticles.vx[t1] + ClothParticles.vx[t2]) * inv3
+  let avy = (ClothParticles.vy[t0] + ClothParticles.vy[t1] + ClothParticles.vy[t2]) * inv3
+  let avz = (ClothParticles.vz[t0] + ClothParticles.vz[t1] + ClothParticles.vz[t2]) * inv3
+
+  let vrx = WorldState.wind_x - avx
+  let vry = WorldState.wind_y - avy
+  let vrz = WorldState.wind_z - avz
+  let speed_sq = vrx * vrx + vry * vry + vrz * vrz
+  if speed_sq <= 0.000001 {
+    NarrowHit.fx = 0.0
+    NarrowHit.fy = 0.0
+    NarrowHit.fz = 0.0
+    return
+  }
+  let speed = det_sqrt(speed_sq)
+  let inv_sp = 1.0 / speed
+  let vdx = vrx * inv_sp
+  let vdy = vry * inv_sp
+  let vdz = vrz * inv_sp
+
+  let n_dot_v = nx * vdx + ny * vdy + nz * vdz
+  let abs_ndv = abs(n_dot_v)
+  let q_dyn = 0.5 * WorldState.fluid_density * area * speed_sq
+  let p_mag = q_dyn * WorldState.lift_scale * n_dot_v * (1.0 + abs_ndv)
+  let d_mag = q_dyn * WorldState.drag_scale * (0.15 + abs_ndv)
+
+  NarrowHit.fx = nx * p_mag + vdx * d_mag
+  NarrowHit.fy = ny * p_mag + vdy * d_mag
+  NarrowHit.fz = nz * p_mag + vdz * d_mag
+}
+
+action solve_cloth_distance_pair(a: i32, b: i32, rest: f32, comp: f32, inv_h2: f32) effects pure {
+  let wa = ClothParticles.inv_mass[a]
+  let wb = ClothParticles.inv_mass[b]
+  let w_sum = wa + wb
+  if w_sum <= 0.0 {
+    return
+  }
+  let dx = ClothParticles.px[b] - ClothParticles.px[a]
+  let dy = ClothParticles.py[b] - ClothParticles.py[a]
+  let dz = ClothParticles.pz[b] - ClothParticles.pz[a]
+  let d2 = dx * dx + dy * dy + dz * dz
+  if d2 <= 0.000000000001 {
+    return
+  }
+  let dist = det_sqrt(d2)
+  let alpha = comp * inv_h2
+  let s = (dist - rest) / (dist * w_sum + alpha)
+  let sa = s * wa
+  let sb = s * wb
+  ClothParticles.px[a] += dx * sa
+  ClothParticles.py[a] += dy * sa
+  ClothParticles.pz[a] += dz * sa
+  ClothParticles.px[b] -= dx * sb
+  ClothParticles.py[b] -= dy * sb
+  ClothParticles.pz[b] -= dz * sb
+}
+
+action step_cloth_substep(h: f32) effects pure {
+  let n = i32(WorldState.particle_count)
+  if n <= 0 {
+    return
+  }
+  let inv_h = 1.0 / h
+  let inv_h2 = inv_h * inv_h
+  let gy = WorldState.gravity_y
+  let damp = WorldState.cloth_damping
+  let floor_y = WorldState.floor_y
+  let iters = i32(WorldState.solver_iters)
+  let ecount = i32(WorldState.edge_count)
+  let bcount = i32(WorldState.bend_count)
+  let tcount = i32(WorldState.tri_count)
+
+  // 1. Per-triangle thin-airfoil aerodynamic wind forces.
+  if WorldState.enable_wind != u32(0) and tcount > 0 {
+    let scale = 0.33333334 * h
+    for ti in 0..tcount {
+      let t0 = i32(ClothTris.p0[ti])
+      let t1 = i32(ClothTris.p1[ti])
+      let t2 = i32(ClothTris.p2[ti])
+      aero_sail_force(t0, t1, t2)
+      let fx = NarrowHit.fx * scale
+      let fy = NarrowHit.fy * scale
+      let fz = NarrowHit.fz * scale
+      let im0 = ClothParticles.inv_mass[t0]
+      if im0 > 0.0 {
+        ClothParticles.vx[t0] += fx * im0
+        ClothParticles.vy[t0] += fy * im0
+        ClothParticles.vz[t0] += fz * im0
+      }
+      let im1 = ClothParticles.inv_mass[t1]
+      if im1 > 0.0 {
+        ClothParticles.vx[t1] += fx * im1
+        ClothParticles.vy[t1] += fy * im1
+        ClothParticles.vz[t1] += fz * im1
+      }
+      let im2 = ClothParticles.inv_mass[t2]
+      if im2 > 0.0 {
+        ClothParticles.vx[t2] += fx * im2
+        ClothParticles.vy[t2] += fy * im2
+        ClothParticles.vz[t2] += fz * im2
+      }
+    }
+  }
+
+  // 2. Symplectic predict & save pred_pos for cancellation-free velocity update.
+  for i in 0..n {
+    if ClothParticles.inv_mass[i] <= 0.0 {
+      ClothScratch.pred_x[i] = ClothParticles.px[i]
+      ClothScratch.pred_y[i] = ClothParticles.py[i]
+      ClothScratch.pred_z[i] = ClothParticles.pz[i]
+      continue
+    }
+    ClothParticles.vy[i] += gy * h
+    let px = ClothParticles.px[i] + ClothParticles.vx[i] * h
+    let py = ClothParticles.py[i] + ClothParticles.vy[i] * h
+    let pz = ClothParticles.pz[i] + ClothParticles.vz[i] * h
+    ClothScratch.pred_x[i] = px
+    ClothScratch.pred_y[i] = py
+    ClothScratch.pred_z[i] = pz
+    ClothParticles.px[i] = px
+    ClothParticles.py[i] = py
+    ClothParticles.pz[i] = pz
+  }
+
+  // 3. XPBD distance + bending constraint iterations + floor clamp.
+  for iter in 0..iters {
+    for ei in 0..ecount {
+      solve_cloth_distance_pair(
+        i32(ClothEdges.p0[ei]),
+        i32(ClothEdges.p1[ei]),
+        ClothEdges.rest_len[ei],
+        ClothEdges.compliance[ei],
+        inv_h2,
+      )
+    }
+    for bi in 0..bcount {
+      solve_cloth_distance_pair(
+        i32(ClothBends.p0[bi]),
+        i32(ClothBends.p1[bi]),
+        ClothBends.rest_len[bi],
+        ClothBends.compliance[bi],
+        inv_h2,
+      )
+    }
+    for i in 0..n {
+      if ClothParticles.inv_mass[i] > 0.0 and ClothParticles.py[i] < floor_y {
+        ClothParticles.py[i] = floor_y
+      }
+    }
+  }
+
+  // 4. Cancellation-free velocity update: v = (v + (x - pred_x) / h) * damp.
+  for i in 0..n {
+    if ClothParticles.inv_mass[i] <= 0.0 {
+      continue
+    }
+    ClothParticles.vx[i] = canon_f32((ClothParticles.vx[i] + (ClothParticles.px[i] - ClothScratch.pred_x[i]) * inv_h) * damp)
+    ClothParticles.vy[i] = canon_f32((ClothParticles.vy[i] + (ClothParticles.py[i] - ClothScratch.pred_y[i]) * inv_h) * damp)
+    ClothParticles.vz[i] = canon_f32((ClothParticles.vz[i] + (ClothParticles.pz[i] - ClothScratch.pred_z[i]) * inv_h) * damp)
+  }
+}
+
+// ============================================================================
+// 7. 16-Tick Rollback Ring, Canonical FNV-1a Digest & Fail-Closed Gates
+// ============================================================================
+
+action save_snapshot() effects pure {
+  let slot = i32(WorldState.tick & u32(15))
+  let base = slot * 128
+
+  RollbackMeta.valid[slot] = u32(1)
+  RollbackMeta.tick[slot] = WorldState.tick
+  RollbackMeta.body_count[slot] = WorldState.body_count
+  RollbackMeta.particle_count[slot] = WorldState.particle_count
+  RollbackMeta.last_contact_count[slot] = WorldState.last_contact_count
+  RollbackMeta.max_penetration[slot] = WorldState.max_penetration
+  RollbackMeta.kinetic_energy[slot] = WorldState.kinetic_energy
+  RollbackMeta.gate_mask[slot] = WorldState.gate_mask
+  RollbackMeta.wind_x[slot] = WorldState.wind_x
+  RollbackMeta.wind_y[slot] = WorldState.wind_y
+  RollbackMeta.wind_z[slot] = WorldState.wind_z
+
+  let bn = i32(WorldState.body_count)
+  for i in 0..bn {
+    let dst = base + i
+    RollbackRigid.px[dst] = RigidBodies.px[i]
+    RollbackRigid.py[dst] = RigidBodies.py[i]
+    RollbackRigid.pz[dst] = RigidBodies.pz[i]
+    RollbackRigid.vx[dst] = RigidBodies.vx[i]
+    RollbackRigid.vy[dst] = RigidBodies.vy[i]
+    RollbackRigid.vz[dst] = RigidBodies.vz[i]
+    RollbackRigid.qx[dst] = RigidBodies.qx[i]
+    RollbackRigid.qy[dst] = RigidBodies.qy[i]
+    RollbackRigid.qz[dst] = RigidBodies.qz[i]
+    RollbackRigid.qw[dst] = RigidBodies.qw[i]
+    RollbackRigid.wx[dst] = RigidBodies.wx[i]
+    RollbackRigid.wy[dst] = RigidBodies.wy[i]
+    RollbackRigid.wz[dst] = RigidBodies.wz[i]
+  }
+
+  let cn = i32(WorldState.particle_count)
+  for i in 0..cn {
+    let dst = base + i
+    RollbackCloth.px[dst] = ClothParticles.px[i]
+    RollbackCloth.py[dst] = ClothParticles.py[i]
+    RollbackCloth.pz[dst] = ClothParticles.pz[i]
+    RollbackCloth.vx[dst] = ClothParticles.vx[i]
+    RollbackCloth.vy[dst] = ClothParticles.vy[i]
+    RollbackCloth.vz[dst] = ClothParticles.vz[i]
+  }
+}
+
+action rollback_to(target_tick: u32) -> u32 effects pure {
+  let slot = i32(target_tick & u32(15))
+  if RollbackMeta.valid[slot] == u32(0) {
+    return u32(0)
+  }
+  if RollbackMeta.tick[slot] != target_tick {
+    return u32(0)
+  }
+  let base = slot * 128
+
+  WorldState.tick = RollbackMeta.tick[slot]
+  WorldState.body_count = RollbackMeta.body_count[slot]
+  WorldState.particle_count = RollbackMeta.particle_count[slot]
+  WorldState.last_contact_count = RollbackMeta.last_contact_count[slot]
+  WorldState.max_penetration = RollbackMeta.max_penetration[slot]
+  WorldState.kinetic_energy = RollbackMeta.kinetic_energy[slot]
+  WorldState.gate_mask = RollbackMeta.gate_mask[slot]
+  WorldState.wind_x = RollbackMeta.wind_x[slot]
+  WorldState.wind_y = RollbackMeta.wind_y[slot]
+  WorldState.wind_z = RollbackMeta.wind_z[slot]
+  RigidBodies.len = i32(WorldState.body_count)
+  ClothParticles.len = i32(WorldState.particle_count)
+
+  let bn = i32(WorldState.body_count)
+  for i in 0..bn {
+    let src = base + i
+    RigidBodies.px[i] = RollbackRigid.px[src]
+    RigidBodies.py[i] = RollbackRigid.py[src]
+    RigidBodies.pz[i] = RollbackRigid.pz[src]
+    RigidBodies.vx[i] = RollbackRigid.vx[src]
+    RigidBodies.vy[i] = RollbackRigid.vy[src]
+    RigidBodies.vz[i] = RollbackRigid.vz[src]
+    RigidBodies.qx[i] = RollbackRigid.qx[src]
+    RigidBodies.qy[i] = RollbackRigid.qy[src]
+    RigidBodies.qz[i] = RollbackRigid.qz[src]
+    RigidBodies.qw[i] = RollbackRigid.qw[src]
+    RigidBodies.wx[i] = RollbackRigid.wx[src]
+    RigidBodies.wy[i] = RollbackRigid.wy[src]
+    RigidBodies.wz[i] = RollbackRigid.wz[src]
+  }
+
+  let cn = i32(WorldState.particle_count)
+  for i in 0..cn {
+    let src = base + i
+    ClothParticles.px[i] = RollbackCloth.px[src]
+    ClothParticles.py[i] = RollbackCloth.py[src]
+    ClothParticles.pz[i] = RollbackCloth.pz[src]
+    ClothParticles.vx[i] = RollbackCloth.vx[src]
+    ClothParticles.vy[i] = RollbackCloth.vy[src]
+    ClothParticles.vz[i] = RollbackCloth.vz[src]
+  }
+  return u32(1)
+}
+
+action check_finite() -> bool effects pure {
+  let bn = i32(WorldState.body_count)
+  for i in 0..bn {
+    if RigidBodies.active[i] == u32(0) {
+      continue
+    }
+    if not is_finite_f32(RigidBodies.px[i]) or not is_finite_f32(RigidBodies.py[i]) or not is_finite_f32(RigidBodies.pz[i]) {
+      return false
+    }
+    if not is_finite_f32(RigidBodies.vx[i]) or not is_finite_f32(RigidBodies.vy[i]) or not is_finite_f32(RigidBodies.vz[i]) {
+      return false
+    }
+    let qx = RigidBodies.qx[i]
+    let qy = RigidBodies.qy[i]
+    let qz = RigidBodies.qz[i]
+    let qw = RigidBodies.qw[i]
+    if not is_finite_f32(qx) or not is_finite_f32(qy) or not is_finite_f32(qz) or not is_finite_f32(qw) {
+      return false
+    }
+    if not is_finite_f32(RigidBodies.wx[i]) or not is_finite_f32(RigidBodies.wy[i]) or not is_finite_f32(RigidBodies.wz[i]) {
+      return false
+    }
+    let qn = qx * qx + qy * qy + qz * qz + qw * qw
+    if abs(qn - 1.0) > 0.05 {
+      return false
+    }
+  }
+  let cn = i32(WorldState.particle_count)
+  for i in 0..cn {
+    if not is_finite_f32(ClothParticles.px[i]) or not is_finite_f32(ClothParticles.py[i]) or not is_finite_f32(ClothParticles.pz[i]) {
+      return false
+    }
+    if not is_finite_f32(ClothParticles.vx[i]) or not is_finite_f32(ClothParticles.vy[i]) or not is_finite_f32(ClothParticles.vz[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+action compute_kinetic_energy() -> f32 effects pure {
+  let mut ke = 0.0
+  let bn = i32(WorldState.body_count)
+  for i in 0..bn {
+    if RigidBodies.active[i] == u32(0) or RigidBodies.inv_mass[i] <= 0.0 {
+      continue
+    }
+    let m = 1.0 / RigidBodies.inv_mass[i]
+    let vx = RigidBodies.vx[i]
+    let vy = RigidBodies.vy[i]
+    let vz = RigidBodies.vz[i]
+    ke += 0.5 * m * (vx * vx + vy * vy + vz * vz)
+    let ii = RigidBodies.inv_inertia[i]
+    if ii > 0.0 {
+      let wx = RigidBodies.wx[i]
+      let wy = RigidBodies.wy[i]
+      let wz = RigidBodies.wz[i]
+      ke += 0.5 * (1.0 / ii) * (wx * wx + wy * wy + wz * wz)
+    }
+  }
+  let cn = i32(WorldState.particle_count)
+  for i in 0..cn {
+    let im = ClothParticles.inv_mass[i]
+    if im <= 0.0 {
+      continue
+    }
+    let m = 1.0 / im
+    let vx = ClothParticles.vx[i]
+    let vy = ClothParticles.vy[i]
+    let vz = ClothParticles.vz[i]
+    ke += 0.5 * m * (vx * vx + vy * vy + vz * vz)
+  }
+  return ke
+}
+
+action evaluate_step_gates() -> u32 effects pure {
+  let mut mask: u32 = u32(0)
+  let finite = check_finite()
+  if finite {
+    mask = mask | u32(1)
+  }
+  if finite and is_finite_f32(WorldState.max_penetration) and WorldState.max_penetration <= WorldState.max_penetration_eps {
+    mask = mask | u32(2)
+  }
+  let mut ke = 1000000000.0
+  if finite {
+    ke = compute_kinetic_energy()
+  }
+  WorldState.kinetic_energy = ke
+  if finite and is_finite_f32(ke) and ke <= WorldState.max_energy_bound {
+    mask = mask | u32(4)
+  }
+  WorldState.gate_mask = mask
+  return mask
+}
+
+action fnv_mix_u32(h: u32, v: u32) -> u32 effects pure {
+  let p = u32(16777619)
+  let mut x = h
+  x = (x ^ (v & u32(255))) * p
+  x = (x ^ ((v >> 8) & u32(255))) * p
+  x = (x ^ ((v >> 16) & u32(255))) * p
+  x = (x ^ ((v >> 24) & u32(255))) * p
+  return x
+}
+
+// Canonical 64-bit split FNV-1a digest over exact IEEE-754 bits of all active rigid + cloth state.
+action compute_state_hash() -> u32 effects pure {
+  let mut h1 = u32(2166136261)
+  let mut h2 = u32(3735928559)
+
+  h1 = fnv_mix_u32(h1, WorldState.tick)
+  h2 = fnv_mix_u32(h2, WorldState.tick ^ u32(2654435761))
+  h1 = fnv_mix_u32(h1, WorldState.body_count)
+  h2 = fnv_mix_u32(h2, WorldState.particle_count)
+
+  let bn = i32(WorldState.body_count)
+  for i in 0..bn {
+    if RigidBodies.active[i] == u32(0) {
+      continue
+    }
+    let b0 = f32_to_canon_bits(RigidBodies.px[i])
+    let b1 = f32_to_canon_bits(RigidBodies.py[i])
+    let b2 = f32_to_canon_bits(RigidBodies.pz[i])
+    let b3 = f32_to_canon_bits(RigidBodies.vx[i])
+    let b4 = f32_to_canon_bits(RigidBodies.vy[i])
+    let b5 = f32_to_canon_bits(RigidBodies.vz[i])
+    let b6 = f32_to_canon_bits(RigidBodies.qx[i])
+    let b7 = f32_to_canon_bits(RigidBodies.qy[i])
+    let b8 = f32_to_canon_bits(RigidBodies.qz[i])
+    let b9 = f32_to_canon_bits(RigidBodies.qw[i])
+    let b10 = f32_to_canon_bits(RigidBodies.wx[i])
+    let b11 = f32_to_canon_bits(RigidBodies.wy[i])
+    let b12 = f32_to_canon_bits(RigidBodies.wz[i])
+
+    h1 = fnv_mix_u32(h1, b0)
+    h1 = fnv_mix_u32(h1, b1)
+    h1 = fnv_mix_u32(h1, b2)
+    h1 = fnv_mix_u32(h1, b3)
+    h1 = fnv_mix_u32(h1, b4)
+    h1 = fnv_mix_u32(h1, b5)
+    h1 = fnv_mix_u32(h1, b6)
+    h1 = fnv_mix_u32(h1, b7)
+    h1 = fnv_mix_u32(h1, b8)
+    h1 = fnv_mix_u32(h1, b9)
+    h1 = fnv_mix_u32(h1, b10)
+    h1 = fnv_mix_u32(h1, b11)
+    h1 = fnv_mix_u32(h1, b12)
+
+    h2 = fnv_mix_u32(h2, b0 ^ b3 ^ b6 ^ b10)
+    h2 = fnv_mix_u32(h2, b1 ^ b4 ^ b7 ^ b11)
+    h2 = fnv_mix_u32(h2, b2 ^ b5 ^ b8 ^ b9 ^ b12)
+  }
+
+  let cn = i32(WorldState.particle_count)
+  for i in 0..cn {
+    let c0 = f32_to_canon_bits(ClothParticles.px[i])
+    let c1 = f32_to_canon_bits(ClothParticles.py[i])
+    let c2 = f32_to_canon_bits(ClothParticles.pz[i])
+    let c3 = f32_to_canon_bits(ClothParticles.vx[i])
+    let c4 = f32_to_canon_bits(ClothParticles.vy[i])
+    let c5 = f32_to_canon_bits(ClothParticles.vz[i])
+
+    h1 = fnv_mix_u32(h1, c0)
+    h1 = fnv_mix_u32(h1, c1)
+    h1 = fnv_mix_u32(h1, c2)
+    h1 = fnv_mix_u32(h1, c3)
+    h1 = fnv_mix_u32(h1, c4)
+    h1 = fnv_mix_u32(h1, c5)
+
+    h2 = fnv_mix_u32(h2, c0 ^ c3)
+    h2 = fnv_mix_u32(h2, c1 ^ c4)
+    h2 = fnv_mix_u32(h2, c2 ^ c5)
+  }
+
+  WorldState.hash_lo = h1
+  WorldState.hash_hi = h2
+  return h1
+}
+
+// ============================================================================
+// 8. Step Entry Points & 128-Body + 128-Particle 600-Tick Benchmark Scenario
+// ============================================================================
+
+action step_no_snap(dt_override: f32) -> u32 effects pure {
+  let mut dt = WorldState.dt
+  if dt_override > 0.0 {
+    dt = dt_override
+  }
+  let mut subs = i32(WorldState.substeps)
+  if subs <= 0 {
+    subs = 1
+  }
+  let h = dt / f32(subs)
+
+  let mut worst_pen = 0.0
+  for s in 0..subs {
+    step_rigid_substep(h)
+    if WorldState.max_penetration > worst_pen {
+      worst_pen = WorldState.max_penetration
+    }
+    step_cloth_substep(h)
+  }
+  WorldState.max_penetration = worst_pen
+  WorldState.tick += u32(1)
+  return evaluate_step_gates()
+}
+
+action step(dt_override: f32) -> u32 effects pure {
+  save_snapshot()
+  return step_no_snap(dt_override)
+}
+
+action init_bench() effects pure {
+  init_world()
+  // Floor (y = 0) + 4 arena walls (+/- 12m).
+  add_plane(0.0, 1.0, 0.0, 0.0, 0.55, 0.25)
+  add_plane(1.0, 0.0, 0.0, -12.0, 0.4, 0.3)
+  add_plane(-1.0, 0.0, 0.0, -12.0, 0.4, 0.3)
+  add_plane(0.0, 0.0, 1.0, -12.0, 0.4, 0.3)
+  add_plane(0.0, 0.0, -1.0, -12.0, 0.4, 0.3)
+
+  // 128 mixed 6-DOF rigid bodies: 8 x 8 x 2 lattice (sphere, capsule, AABB).
+  for idx in 0..128 {
+    let gx = f32(idx & 7)
+    let gz = f32((idx >> 3) & 7)
+    let gy = f32(idx >> 6)
+    let x = -8.75 + gx * 2.5
+    let z = -8.75 + gz * 2.5
+    let y = 1.2 + gy * 2.4 + 0.2 * sin(f32(idx))
+    let vx = 1.8 * cos(f32(idx) * 0.7)
+    let vz = 1.8 * sin(f32(idx) * 0.9)
+    let rem = imod(idx, 3)
+    if rem == 0 {
+      add_body(u32(0), x, y, z, vx, 0.0, vz, 2.0, 0.42, 0.42, 0.42, 0.42, 0.45, 0.25)
+    } else if rem == 1 {
+      add_body(u32(1), x, y, z, vx, 0.0, vz, 2.0, 0.32, 0.32, 0.45, 0.32, 0.45, 0.25)
+    } else {
+      add_body(u32(2), x, y, z, vx, 0.0, vz, 2.0, 0.42, 0.40, 0.40, 0.40, 0.45, 0.25)
+    }
+  }
+
+  // 8 x 16 = 128-particle pinned aerodynamic sail cloth (337 distance + 208 bending + 210 tris).
+  build_grid_cloth(8, 16, 0.35, -2.6, 6.8, 0.0, 0.12, 0.0005, 0.008)
+  save_snapshot()
+}
+
+action step_bench_tick() -> u32 effects pure {
+  save_snapshot()
+  let t_f = f32(WorldState.tick) * WorldState.dt
+  WorldState.wind_x = 4.5 + 2.0 * sin(t_f * 1.3)
+  WorldState.wind_y = 0.6 * cos(t_f * 0.7)
+  WorldState.wind_z = 2.8 + 1.5 * cos(t_f * 1.1)
+
+  if (WorldState.tick & u32(7)) == u32(0) and WorldState.body_count > u32(0) {
+    let target = u32(imod(i32(WorldState.tick >> 3), i32(WorldState.body_count)))
+    apply_impulse(target, 3.2 * cos(t_f), 2.0, 3.2 * sin(t_f), 0.4, 0.8, -0.3)
+  }
+  return step_no_snap(0.0)
+}
+
+action verify_rollback_16() -> u32 effects pure {
+  let end_tick = WorldState.tick
+  if end_tick < u32(16) {
+    return u32(0)
+  }
+  compute_state_hash()
+  let ref_lo = WorldState.hash_lo
+  let ref_hi = WorldState.hash_hi
+  let target_tick = end_tick - u32(16)
+  if rollback_to(target_tick) == u32(0) {
+    return u32(0)
+  }
+  for k in 0..16 {
+    step_bench_tick()
+  }
+  compute_state_hash()
+  if WorldState.hash_lo == ref_lo and WorldState.hash_hi == ref_hi {
+    return u32(1)
+  }
+  return u32(0)
+}

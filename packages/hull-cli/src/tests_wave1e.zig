@@ -65,16 +65,27 @@ test "Wave 1E: slab check --wgsl validates single file & directory with structur
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw_dir.written(), .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
-    // Verify frag_costs serialized in --wgsl --json output
+    // Verify frag_costs and entry_point_bindings serialized in --wgsl --json output
     var saw_frag_cost = false;
+    var saw_ep_binding = false;
     for (parsed.value.array.items) |item| {
         const fc = item.object.get("frag_costs").?.array.items;
         if (fc.len > 0) {
             saw_frag_cost = true;
             try std.testing.expectEqualStrings("fs_main", fc[0].object.get("name").?.string);
         }
+        const epb = item.object.get("entry_point_bindings").?.array.items;
+        if (epb.len > 0) {
+            saw_ep_binding = true;
+            try std.testing.expectEqualStrings("main", epb[0].object.get("entry_point").?.string);
+            try std.testing.expectEqualStrings("params", epb[0].object.get("name").?.string);
+            try std.testing.expectEqual(@as(i64, 0), epb[0].object.get("group").?.integer);
+            try std.testing.expectEqual(@as(i64, 0), epb[0].object.get("binding").?.integer);
+            try std.testing.expectEqualStrings("uniform", epb[0].object.get("kind").?.string);
+        }
     }
     try std.testing.expect(saw_frag_cost);
+    try std.testing.expect(saw_ep_binding);
 }
 
 test "Wave 1E: hull-prover wired in slab check & audit (catches OOB/div-zero, 0 false positives on golden examples)" {

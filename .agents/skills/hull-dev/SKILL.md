@@ -7,11 +7,14 @@ description: Author, build, and integrate Hull (https://hull-lang.org) determini
 
 Authoring and integration guide for **[Hull](https://hull-lang.org)** — deterministic Struct-of-Arrays (SoA) engines (`.hull`), `@hull-lang/vite` (Vite 8 plugin + CLI), and `@hull-lang/sdk` (zero-dep WebGPU & host runtime) inside Solid 2, React, Workers, or native hosts.
 
-Install portable skills into any agent environment:
+Install the `hull` CLI and portable skills into any agent environment:
 
 ```sh
+curl -fsSL https://hull-lang.org/install.sh | sh   # Optional: @hull-lang/vite also auto-fetches a SHA-256-verified `hull` binary
 npx skills add hull-lang/skills
 ```
+
+**3-Repo Ecosystem:** `hull-lang/hull` (monorepo: `packages/` compiler, `js/hull-sdk`, `js/hull-vite`, `libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts`), `hull-lang/skills`, and `hull-lang/hull-site`.
 
 **Two-Layer Model:**
 - **Pure GPU shader / visual apps** can adopt `@hull-lang/sdk` + `@hull-lang/vite` + offline `<5 ms` `hull check --wgsl` + `hull vqa` + `hull-vite perf` (120 Hz Retina leak gate) directly without writing `.hull` kernels.
@@ -91,10 +94,10 @@ export default defineConfig({
 | `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
-| `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` |
+| `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` |
 
 - **Built-in zero-copy `prog.simd`:** Every `HullProgram` returned by `createProgram` / `createProgramFromBytes` / `createProgramStreaming` exposes `prog.simd` (`HullSimdKernels`), lazily instantiated over the exact same `prog.memory` `WebAssembly.Memory` (zero-alloc on the hot path, nulled on `prog.dispose()`). Never alias `soa_simd.js` in `vite.config.ts` — call `prog.simd.simd_integrate_pos_f32(...)`, `prog.simd.simd_radius_mask_f32(...)`, `prog.simd.simd_count_zero_u8(...)`, `prog.simd.simd_minmax_f32(...)`, `prog.simd.simd_filter_u16_le(...)`, `prog.simd.simd_filter_u8_eq(...)`, or `prog.simd.simd_sum_minmax_f32(...)` directly with offsets from `HULL_LAYOUT`.
-- **Zero-drift CPU ↔ GPU struct layout:** Place `// @hull-structs "./sim.hull"` inside `.wgsl` files. `@hull-lang/vite` injects the compiler-emitted `structs.wgsl` and validates the combined WGSL with `hull check --wgsl --json` during dev, HMR, and build.
+- **Zero-drift CPU ↔ GPU struct layout & bind groups:** Place `// @hull-structs "./sim.hull"` inside `.wgsl` files. `@hull-lang/vite` injects the compiler-emitted `structs.wgsl`, validates the combined WGSL with `hull check --wgsl --json` (auto-fetching a SHA-256-verified `hull` binary if none is installed locally), and emits per-entry `ENTRY_BINDINGS` so `createShaderBindGroup` and `createRenderBindGroup` enforce exact binding names and resource kinds at compile time.
 - **Strict TypeScript:** Run `hull-vite types` (also automatic on `vite dev` / `vite build`) to generate `.hull-types/hull-modules.d.ts`, include `"types": ["@webgpu/types"]` in `tsconfig.json`, and avoid `as any`, `as unknown`, `as never`, `!`, or `@ts-ignore`.
 
 ---
@@ -108,6 +111,7 @@ export default defineConfig({
 | `@hull-lang/sdk` | `createGpuContext(canvas, { signal })` | Requests adapter/device, configures canvas swapchain, picks `ctx.hdrFormat` (`rg11b10ufloat` when renderable), handles DPR-safe resize & device loss, exposes idempotent `ctx.dispose()`. |
 | `@hull-lang/sdk` | `createGpuGraph(ctx, spec)` | Compiles WGSL `shaders`, builds pipelines and resize-managed targets (`createMsaaTarget`, `createMipPyramid`), pairs with `createTableBuffers(device, HULL_LAYOUT, tables)`, wires `graph.timer`. |
 | `@hull-lang/sdk` | `createViewportHost(ctx, panels, { signal })` | Renders multiple DOM-anchored live viewports onto one fixed canvas and single `GPUDevice` via `host.update()` + `host.applyToPass(pass, panel)` (`applyPanelViewport`). |
+| `@hull-lang/sdk` | `createShaderBindGroup`, `createRenderBindGroup` | Zero-drift bind-group builders driven by WGSL `ENTRY_BINDINGS` (compile-time binding key + resource kind checks, automatic buffer wrapping, shared vertex/fragment deduplication). |
 | `@hull-lang/sdk` | `dispatchChainedCompute`, `createFixedStepLoop`, `createGpuPassTimer`, `installGpuLeakGuard` | Metal-safe compute pass barriers, fixed-timestep 60/120 Hz pacing, double-buffered `timestamp-query` profiling, and GPU resource leak assertions. |
 | `@hull-lang/sdk/solid` | `createHullStage(() => canvas, mount, opts)` | Solid 2 `onSettled` lifecycle hook with automatic `AbortController` teardown on unmount/route change, reactive `status()` (`"loading" \| "live" \| "fallback"`), and `retry()`. |
 | `@hull-lang/sdk/react` | `useHullStage(canvasRef, mount, deps, opts)` | React 18+ `useEffect` equivalent returning `{ status, retry }` with automatic `AbortController` teardown and fallback handling. |

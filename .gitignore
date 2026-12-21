@@ -16,13 +16,17 @@
 # Content-addressed cache & daemon sockets
 /.hull/
 .hull/
+.hull-cache/
+.hull-types/
 .hull-qa/
 .hull-worker-dist/
 compiler/out/
+libs/hull-3d/out/
 *.sock
 
 # JS / benchmark harness artifacts
 node_modules/
 bun.lockb
+*.tsbuildinfo
 .turbo/
 bench-results/

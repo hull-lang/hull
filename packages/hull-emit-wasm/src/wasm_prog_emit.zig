@@ -9,6 +9,7 @@ const syntax = @import("hull_syntax");
 const ir = @import("hull_ir");
 const enc = @import("wasm_enc.zig");
 const math_helpers = @import("wasm_math_helpers.zig");
+const math_pow = @import("wasm_math_pow.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const stmt = @import("wasm_compile_stmt.zig");
@@ -41,6 +42,7 @@ const MathUsage = struct {
     uses_cos: bool = false,
     uses_exp: bool = false,
     uses_atan2: bool = false,
+    uses_pow: bool = false,
 };
 
 fn validateFunctionNames(funcs: []const pir.ProgFunc) ctx_mod.CompileError!void {
@@ -149,6 +151,8 @@ fn scanMathUsage(source: []const u8, unit: *const syntax.ParsedUnit, funcs: []co
                 u.uses_exp = true;
             } else if (std.mem.eql(u8, w, "atan2")) {
                 u.uses_atan2 = true;
+            } else if (std.mem.eql(u8, w, "pow")) {
+                u.uses_pow = true;
             }
         }
     }
@@ -207,6 +211,10 @@ pub fn compileProgramWasm(
     }
     if (math_usage.uses_atan2) {
         helper_ids.atan2 = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_pow) {
+        helper_ids.pow = next_helper_idx;
         next_helper_idx += 1;
     }
 
@@ -270,11 +278,18 @@ pub fn compileProgramWasm(
             std.debug.assert(actual_exp == helper_ids.exp.?);
         }
     }
-    if (math_usage.uses_atan2) {
+    if (math_usage.uses_atan2 or math_usage.uses_pow) {
         const t_f32_f32_f32 = try mod.addType(.{ .params = &.{ .f32, .f32 }, .results = &.{.f32} });
-        const atan2_body = try math_helpers.emitDetAtan2Body(gpa);
-        const actual_atan2 = try mod.addFunction(t_f32_f32_f32, atan2_body);
-        std.debug.assert(actual_atan2 == helper_ids.atan2.?);
+        if (math_usage.uses_atan2) {
+            const atan2_body = try math_helpers.emitDetAtan2Body(gpa);
+            const actual_atan2 = try mod.addFunction(t_f32_f32_f32, atan2_body);
+            std.debug.assert(actual_atan2 == helper_ids.atan2.?);
+        }
+        if (math_usage.uses_pow) {
+            const pow_body = try math_pow.emitDetPowBody(gpa);
+            const actual_pow = try mod.addFunction(t_f32_f32_f32, pow_body);
+            std.debug.assert(actual_pow == helper_ids.pow.?);
+        }
     }
 
     const wasm_bytes = try mod.finish();
