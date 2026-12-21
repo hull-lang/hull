@@ -10,6 +10,7 @@ const cg = @import("core_codegen.zig");
 const lp = @import("core_lexer_proof.zig");
 
 test "M50: byte_at(ptr, idx) lowers to 1-instruction LDRB Wd, [Xn, Xm] and rejects bad arity" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const sum_src =
         \\fn sum_bytes(ptr: i64, len: i64) -> i64 {
@@ -53,6 +54,7 @@ test "M50: byte_at(ptr, idx) lowers to 1-instruction LDRB Wd, [Xn, Xm] and rejec
 }
 
 test "M50: native ARM64 Slab lexer edge-case & stack-spill parity vs Stage 0 lexer" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cases = [_][]const u8{
         "",
@@ -91,6 +93,7 @@ test "M50: native ARM64 Slab lexer edge-case & stack-spill parity vs Stage 0 lex
 }
 
 test "M50 live Apple Silicon: native ARM64 Slab lexer exact parity on counter.hull & gpu_compute_flow.hull + 10k bench" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

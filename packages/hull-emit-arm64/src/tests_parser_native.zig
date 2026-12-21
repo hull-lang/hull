@@ -24,6 +24,7 @@ fn hasDisasmLine(disasm: []const u8, op_prefix: []const u8, suffix: []const u8) 
 }
 
 test "M59: LDR/STR [Xn, Xm, LSL #3] encodings, i64_at/i64_set 64-bit SoA round-trip & otool -tv proof" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
 
     // Exact ARMv8-A encodings:
@@ -95,6 +96,7 @@ test "M59: LDR/STR [Xn, Xm, LSL #3] encodings, i64_at/i64_set 64-bit SoA round-t
 }
 
 test "M59: multi-pass parser edge cases (use, pub, fn, strings/comments, unbalanced braces, stack spill)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
 
     const mixed_src =
@@ -161,6 +163,7 @@ test "M59: multi-pass parser edge cases (use, pub, fn, strings/comments, unbalan
 }
 
 test "M59 live Apple Silicon: 100% Stage 0 parity on counter, styled_controls, gpu_compute_flow + 5k bench" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

@@ -21,7 +21,7 @@ export interface ComputeDispatchSpec<
    * Optional timestamp writes attached directly to this compute pass.
    * Mutable so callers can toggle profiling in place with zero per-frame allocations.
    */
-  timestampWrites?: TTimestampWrites;
+  timestampWrites?: TTimestampWrites | undefined;
 }
 
 export interface ComputePassEncoderLike<
@@ -60,9 +60,15 @@ export function dispatchChainedCompute<
   for (let i = 0; i < passes.length; i++) {
     const spec = passes[i];
     if (!spec) continue;
-    const pass = encoder.beginComputePass(
-      spec.label !== undefined || spec.timestampWrites !== undefined ? spec : undefined,
-    );
+    const desc: ComputePassDescriptorLike<TTimestampWrites> | undefined =
+      spec.timestampWrites !== undefined
+        ? spec.label !== undefined
+          ? { label: spec.label, timestampWrites: spec.timestampWrites }
+          : { timestampWrites: spec.timestampWrites }
+        : spec.label !== undefined
+          ? { label: spec.label }
+          : undefined;
+    const pass = encoder.beginComputePass(desc);
     pass.setPipeline(spec.pipeline);
     const bindGroups = spec.bindGroups;
     for (let group = 0; group < bindGroups.length; group++) {

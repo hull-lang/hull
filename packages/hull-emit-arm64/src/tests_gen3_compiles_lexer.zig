@@ -213,6 +213,7 @@ fn runAndAssertFileCase(
 }
 
 test "M103 bare-metal gen3 compiles Slab CLI Token Lexer into zero-dylib ARM64 Mach-O (5 live CLI cases)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

@@ -101,6 +101,7 @@ test "arm64_alu & arm64_enc extended ALU, conditional branches, BL, and FP/SP fr
 }
 
 test "live Apple Silicon execution: standalone fib(30) == 832040" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const macho = try root.compileCoreToMachO(gpa, CORE_BENCH_SUITE, .{
         .calls = &.{.{ .fn_name = "fib", .args = &.{30} }},
@@ -113,6 +114,7 @@ test "live Apple Silicon execution: standalone fib(30) == 832040" {
 }
 
 test "live Apple Silicon execution: standalone gcd(1071, 462) == 21" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const macho = try root.compileCoreToMachO(gpa, CORE_BENCH_SUITE, .{
         .calls = &.{.{ .fn_name = "gcd", .args = &.{ 1071, 462 } }},
@@ -125,6 +127,7 @@ test "live Apple Silicon execution: standalone gcd(1071, 462) == 21" {
 }
 
 test "live Apple Silicon execution: standalone sum_squares(1000) == 333833500" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const macho = try root.compileCoreToMachO(gpa, CORE_BENCH_SUITE, .{
         .calls = &.{.{ .fn_name = "sum_squares", .args = &.{1000} }},
@@ -137,6 +140,7 @@ test "live Apple Silicon execution: standalone sum_squares(1000) == 333833500" {
 }
 
 test "live Apple Silicon execution: standalone collatz_steps(27) == 111" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const macho = try root.compileCoreToMachO(gpa, CORE_BENCH_SUITE, .{
         .calls = &.{.{ .fn_name = "collatz_steps", .args = &.{27} }},
@@ -149,6 +153,7 @@ test "live Apple Silicon execution: standalone collatz_steps(27) == 111" {
 }
 
 test "live Apple Silicon execution: multi-call + forced FP/SP stack-frame spill parity" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const calls = [_]cg.CoreCall{
         .{ .fn_name = "fib", .args = &.{30} },
@@ -182,6 +187,7 @@ test "live Apple Silicon execution: multi-call + forced FP/SP stack-frame spill 
 }
 
 test "live Apple Silicon execution: bitwise, shifts, signed division, negatives, and 12-local stack spill" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const src =
         \\fn mix(a: i64, b: i64) -> i64 {
@@ -287,6 +293,7 @@ test "core_codegen & core_ast reject unknown fn, arity mismatch, undefined var, 
 }
 
 test "live Apple Silicon execution: >4096-byte stack frame uses SUB/ADD SP ext without corrupting FP/LR" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     var src: std.ArrayList(u8) = .empty;
     defer src.deinit(gpa);

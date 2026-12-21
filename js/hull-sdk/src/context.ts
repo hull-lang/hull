@@ -244,7 +244,7 @@ export async function createGpuContext<
 
   const device = await adapter.requestDevice({
     requiredFeatures: Array.from(featureSet),
-    requiredLimits: opts.requiredLimits,
+    ...(opts.requiredLimits !== undefined ? { requiredLimits: opts.requiredLimits } : {}),
   });
 
   if (signal?.aborted) {

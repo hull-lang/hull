@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -17,35 +20,86 @@ import { basename, delimiter, dirname, extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const HULL_VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
-function readPackageVersion(): string {
-  try {
-    const pkgPath = resolve(__dirname, "..", "package.json");
-    const raw: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
-    if (
-      typeof raw === "object" &&
-      raw !== null &&
-      "version" in raw &&
-      typeof raw.version === "string" &&
-      raw.version.length > 0
-    ) {
-      return raw.version;
-    }
-  } catch {
-    // Fallback to default below when package.json cannot be read.
-  }
-  return "0.1.0";
+export interface PackageMetadata {
+  readonly version: string;
+  readonly hullVersion: string;
 }
 
-const PACKAGE_VERSION = readPackageVersion();
+export function readPackageMetadata(pkgDir: string = resolve(__dirname, "..")): PackageMetadata {
+  const pkgPath = resolve(pkgDir, "package.json");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(pkgPath, "utf8"));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to read @hull-lang/vite package.json at ${pkgPath}: ${detail}`);
+  }
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error(`Invalid package.json at ${pkgPath}: expected a JSON object.`);
+  }
+  if (!("version" in raw) || typeof raw.version !== "string" || raw.version.trim().length === 0) {
+    throw new Error(`Invalid package.json at ${pkgPath}: missing non-empty string "version".`);
+  }
+  if (
+    !("hullVersion" in raw) ||
+    typeof raw.hullVersion !== "string" ||
+    raw.hullVersion.trim().length === 0
+  ) {
+    throw new Error(`Invalid package.json at ${pkgPath}: missing non-empty string "hullVersion".`);
+  }
+  return {
+    version: raw.version.trim(),
+    hullVersion: normalizeHullVersion(raw.hullVersion.trim()),
+  };
+}
+
+export function normalizeHullVersion(rawVersion: string): string {
+  if (!HULL_VERSION_RE.test(rawVersion)) {
+    throw new Error(
+      `Invalid HULL_VERSION "${rawVersion}". Expected semver matching /^v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$/.`,
+    );
+  }
+  const normalized = rawVersion.startsWith("v") ? rawVersion.slice(1) : rawVersion;
+  if (normalized.includes("..")) {
+    throw new Error(`Invalid HULL_VERSION "${rawVersion}": path traversal segments are forbidden.`);
+  }
+  return normalized;
+}
+
+const PACKAGE_META = readPackageMetadata();
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRosettaTranslated(): boolean {
+  try {
+    const out = execFileSync("sysctl", ["-n", "sysctl.proc_translated"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "1";
+  } catch {
+    return false;
+  }
+}
 
 function resolveReleaseTarget(platform: NodeJS.Platform, arch: string): string {
   if (platform === "darwin" && arch === "arm64") return "aarch64-macos";
+  if (platform === "darwin" && arch === "x64" && isRosettaTranslated()) return "aarch64-macos";
   if (platform === "linux" && arch === "x64") return "x86_64-linux";
   if (platform === "linux" && arch === "arm64") return "aarch64-linux";
   throw new Error(
     `Unsupported platform for automatic \`hull\` binary download: ${platform}/${arch}. ` +
-      `Supported targets: darwin/arm64 (aarch64-macos), linux/x64 (x86_64-linux), linux/arm64 (aarch64-linux). ` +
+      `Supported targets: darwin/arm64 (aarch64-macos, incl. Rosetta), linux/x64 (x86_64-linux), linux/arm64 (aarch64-linux). ` +
       `Build from source with Zig 0.16 or set HULL_BIN.`,
   );
 }
@@ -63,6 +117,32 @@ function parseExpectedSha256(sumsText: string, archiveName: string): string | nu
     }
   }
   return null;
+}
+
+function validateArchiveEntries(archivePath: string, archiveName: string): void {
+  const listing = execFileSync("tar", ["-tzf", archivePath], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const entries = listing
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (entries.length !== 1) {
+    throw new Error(
+      `Refusing to extract ${archiveName}: expected exactly 1 member ("hull"), found ${entries.length}.`,
+    );
+  }
+  const entry = entries[0] ?? "";
+  if (
+    entry.startsWith("/") ||
+    entry.includes("..") ||
+    (entry !== "hull" && entry !== "./hull")
+  ) {
+    throw new Error(
+      `Refusing to extract ${archiveName}: unexpected archive entry ${JSON.stringify(entry)} (expected "hull").`,
+    );
+  }
 }
 
 function downloadVerifiedHullBin(version: string, cachedBin: string): string {
@@ -106,13 +186,23 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
       );
     }
 
+    validateArchiveEntries(archivePath, archiveName);
+
     execFileSync("tar", ["-xzf", archivePath, "-C", tmpDir], {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
     const extractedBin = join(tmpDir, "hull");
-    if (!existsSync(extractedBin)) {
+    let extractedStat;
+    try {
+      extractedStat = lstatSync(extractedBin);
+    } catch {
       throw new Error(`Downloaded archive ${archiveName} did not contain a \`hull\` binary.`);
+    }
+    if (!extractedStat.isFile()) {
+      throw new Error(
+        `Refusing to install ${archiveName}: extracted \`hull\` entry is not a regular file (symlinks and special files are rejected).`,
+      );
     }
 
     chmodSync(extractedBin, 0o755);
@@ -157,17 +247,34 @@ export function parseHullImportId(id: string): ParsedHullId | null {
 }
 
 export function resolveHullBin(root: string, explicit?: string): string {
-  if (explicit && existsSync(explicit)) return resolve(explicit);
+  if (explicit !== undefined) {
+    const resolvedExplicit = resolve(explicit);
+    if (explicit.length === 0 || !isExecutableFile(resolvedExplicit)) {
+      throw new Error(
+        `Configured hullBin is not an executable regular file: ${JSON.stringify(explicit)} (resolved: ${resolvedExplicit}).`,
+      );
+    }
+    return resolvedExplicit;
+  }
+
   const envBin = process.env.HULL_BIN;
-  if (envBin && existsSync(envBin)) return resolve(envBin);
+  if (envBin !== undefined && envBin.length > 0) {
+    const resolvedEnv = resolve(envBin);
+    if (!isExecutableFile(resolvedEnv)) {
+      throw new Error(
+        `HULL_BIN is not an executable regular file: ${JSON.stringify(envBin)} (resolved: ${resolvedEnv}).`,
+      );
+    }
+    return resolvedEnv;
+  }
 
   // Walk up up to 6 levels checking both monorepo (`zig-out/bin/hull`) and sibling (`hull/zig-out/bin/hull`)
   let cur = resolve(root);
   for (let depth = 0; depth <= 6; depth++) {
-    const monorepoCandidate = join(cur, "zig-out", "bin", "hull");
-    if (existsSync(monorepoCandidate)) return monorepoCandidate;
-    const siblingCandidate = join(cur, "hull", "zig-out", "bin", "hull");
-    if (existsSync(siblingCandidate)) return siblingCandidate;
+    const monorepoCandidate = resolve(cur, "zig-out", "bin", "hull");
+    if (isExecutableFile(monorepoCandidate)) return monorepoCandidate;
+    const siblingCandidate = resolve(cur, "hull", "zig-out", "bin", "hull");
+    if (isExecutableFile(siblingCandidate)) return siblingCandidate;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
@@ -177,21 +284,21 @@ export function resolveHullBin(root: string, explicit?: string): string {
   const pathEnv = process.env.PATH ?? "";
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, "hull");
-    if (existsSync(candidate)) return candidate;
+    const candidate = resolve(dir, "hull");
+    if (isExecutableFile(candidate)) return candidate;
   }
 
   // Cached release binary
   const version =
     process.env.HULL_VERSION && process.env.HULL_VERSION.length > 0
-      ? process.env.HULL_VERSION
-      : PACKAGE_VERSION;
+      ? normalizeHullVersion(process.env.HULL_VERSION)
+      : PACKAGE_META.hullVersion;
   const cacheDir =
     process.env.HULL_CACHE_DIR && process.env.HULL_CACHE_DIR.length > 0
-      ? process.env.HULL_CACHE_DIR
-      : join(homedir(), ".cache", "hull");
-  const cachedBin = join(cacheDir, "bin", version, "hull");
-  if (existsSync(cachedBin)) return cachedBin;
+      ? resolve(process.env.HULL_CACHE_DIR)
+      : resolve(homedir(), ".cache", "hull");
+  const cachedBin = resolve(cacheDir, "bin", version, "hull");
+  if (isExecutableFile(cachedBin)) return cachedBin;
 
   if (process.env.HULL_NO_DOWNLOAD !== "1") {
     return downloadVerifiedHullBin(version, cachedBin);
@@ -203,10 +310,46 @@ export function resolveHullBin(root: string, explicit?: string): string {
 }
 
 const USE_RE = /^\s*use\s+"([^"]+)"/gm;
+const PACKAGES_BLOCK_RE = /\bpackages\s*\{([^}]*)\}/;
+const PACKAGE_ENTRY_RE = /"([^"]+)"\s*:\s*"([^"]+)"/g;
+
+function loadNearestHullPackages(startDir: string): ReadonlyMap<string, string> {
+  const packages = new Map<string, string>();
+  let cur = resolve(startDir);
+  while (true) {
+    const cfgPath = join(cur, ".config.hull");
+    if (existsSync(cfgPath)) {
+      try {
+        const text = readFileSync(cfgPath, "utf8");
+        const block = PACKAGES_BLOCK_RE.exec(text);
+        if (block && block[1]) {
+          PACKAGE_ENTRY_RE.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = PACKAGE_ENTRY_RE.exec(block[1])) !== null) {
+            const pkgName = m[1];
+            const pkgRel = m[2];
+            if (pkgName && pkgRel) {
+              packages.set(pkgName, resolve(cur, pkgRel));
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable optional .config.hull
+      }
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return packages;
+}
 
 export function collectUseDeps(entryFile: string): readonly string[] {
+  const absEntry = resolve(entryFile);
+  const packages = loadNearestHullPackages(dirname(absEntry));
   const visited = new Set<string>();
-  const stack: string[] = [resolve(entryFile)];
+  const stack: string[] = [absEntry];
 
   while (stack.length > 0) {
     const cur = stack.pop();
@@ -218,11 +361,28 @@ export function collectUseDeps(entryFile: string): readonly string[] {
     let match: RegExpExecArray | null;
     USE_RE.lastIndex = 0;
     while ((match = USE_RE.exec(src)) !== null) {
-      const rel = match[1];
-      if (!rel || !rel.startsWith(".")) continue;
-      const withExt = rel.endsWith(".hull") ? rel : `${rel}.hull`;
-      const resolved = resolve(baseDir, withExt);
-      if (existsSync(resolved) && !visited.has(resolved)) {
+      const spec = match[1];
+      if (!spec) continue;
+      let resolved: string | null = null;
+      if (spec.startsWith(".")) {
+        const withExt = spec.endsWith(".hull") ? spec : `${spec}.hull`;
+        resolved = resolve(baseDir, withExt);
+      } else {
+        const slash = spec.indexOf("/");
+        const pkgName = slash >= 0 ? spec.slice(0, slash) : spec;
+        const pkgRoot = packages.get(pkgName);
+        if (pkgRoot) {
+          const sub = slash >= 0 ? spec.slice(slash + 1) : "index";
+          if (sub.length > 0) {
+            const subWithExt = sub.endsWith(".hull") ? sub : `${sub}.hull`;
+            resolved = resolve(pkgRoot, subWithExt);
+          }
+        } else {
+          const withExt = spec.endsWith(".hull") ? spec : `${spec}.hull`;
+          resolved = resolve(baseDir, withExt);
+        }
+      }
+      if (resolved && existsSync(resolved) && !visited.has(resolved)) {
         stack.push(resolved);
       }
     }

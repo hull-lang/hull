@@ -47,7 +47,7 @@ export async function runCli(
     const workerName = parseFlag(args.slice(2), "--name=");
     const res = scaffoldHullViteSite({
       targetDir,
-      workerName,
+      ...(workerName !== undefined ? { workerName } : {}),
       pluginDir,
     });
     console.log(`Created Solid 2 + Vite 8 + Hull site at ${res.dir} (worker: ${res.workerName})`);
@@ -75,7 +75,10 @@ export async function runCli(
       execFileSync("bun", ["run", "build"], { cwd: root, stdio: "inherit" });
     }
 
-    deployToCloudflare({ root, accountId });
+    deployToCloudflare({
+      root,
+      ...(accountId !== undefined ? { accountId } : {}),
+    });
     return 0;
   }
 

@@ -56,6 +56,7 @@ fn writeJsAndVerifyNode(
 }
 
 test "M69: Darwin ARM64 CLI argc/argv + SYS_open/SYS_read/SYS_close runtime & validation checks" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -141,6 +142,7 @@ test "M69: Darwin ARM64 CLI argc/argv + SYS_open/SYS_read/SYS_close runtime & va
 }
 
 test "M69 live Apple Silicon: ONE standalone native ARM64 CLI compiler (slab-arm64-js) across 5 real CLI invocations" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

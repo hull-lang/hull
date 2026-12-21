@@ -142,6 +142,7 @@ fn compileAndVerifyChildElf(
 }
 
 test "M89 live Apple Silicon: zero-dylib slab-arm64-elf64 cross-compiling Linux x86-64 ELF64 executables" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -241,6 +242,7 @@ test "M89 live Apple Silicon: zero-dylib slab-arm64-elf64 cross-compiling Linux 
 }
 
 test "M89 live Apple Silicon: 5,000-iter CNTVCT_EL0 & 20x cold CLI fib_30 -> Linux x86-64 ELF64 benchmark" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const iters: u64 = 5_000;
 

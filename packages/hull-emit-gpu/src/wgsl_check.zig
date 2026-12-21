@@ -26,7 +26,7 @@ pub const Code = enum {
     unbalanced_delimiter, invalid_entry_point, duplicate_entry_point, missing_workgroup_size,
     duplicate_binding, duplicate_struct, derivative_uniformity, uniform_array_stride,
     uniform_runtime_array, storage_runtime_array_position, uniform_struct_align, invalid_align_attr,
-    reserved_word, storage_buffer_limit, storage_texture_limit, uniform_buffer_limit,
+    invalid_binding_attr, reserved_word, storage_buffer_limit, storage_texture_limit, uniform_buffer_limit,
     unsupported_storage_texture_access, frag_tap_budget, frag_loop_mat_mul, frag_loop_sample,
 };
 
@@ -287,6 +287,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
 
     var aliases: std.StringHashMapUnmanaged([]const u8) = .empty;
     defer aliases.deinit(gpa);
+    try layout.collectTopLevelAliases(gpa, wgsl, toks, &aliases);
     var structs: std.StringHashMapUnmanaged(StructInfo) = .empty;
     defer {
         var it = structs.valueIterator();
@@ -333,9 +334,18 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
                 const rp = findClose(toks, i, .l_paren, .r_paren) orelse i;
                 if (std.mem.eql(u8, an, "workgroup_size")) has_wg_size = true;
                 if (std.mem.eql(u8, an, "diagnostic") and isDiagOffDeriv(toks, i)) fn_diag_off = true;
-                if (std.mem.eql(u8, an, "group") and i + 1 < rp) grp_id = layout.parseUintTok(toks[i + 1]);
-                if (std.mem.eql(u8, an, "binding") and i + 1 < rp) { bnd_id = layout.parseUintTok(toks[i + 1]); bnd_loc = t.loc(); }
+                if (std.mem.eql(u8, an, "group")) {
+                    grp_id = layout.parseSingleUintAttr(toks, i, rp);
+                    if (grp_id == null) try addDiag(gpa, &rep, .invalid_binding_attr, .err, t.loc(), "@group(...) requires a single non-negative integer literal", .{});
+                }
+                if (std.mem.eql(u8, an, "binding")) {
+                    bnd_id = layout.parseSingleUintAttr(toks, i, rp);
+                    bnd_loc = t.loc();
+                    if (bnd_id == null) try addDiag(gpa, &rep, .invalid_binding_attr, .err, t.loc(), "@binding(...) requires a single non-negative integer literal", .{});
+                }
                 i = rp + 1;
+            } else if (std.mem.eql(u8, an, "group") or std.mem.eql(u8, an, "binding")) {
+                try addDiag(gpa, &rep, .invalid_binding_attr, .err, t.loc(), "@{s} requires a single non-negative integer literal argument", .{an});
             }
             continue;
         }
@@ -364,8 +374,9 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
             var next_i: ?usize = null;
             if (j + 2 < toks.len and toks[j].kind == .ident and toks[j + 1].kind == .colon) {
                 const tsp = layout.parseTypeSpan(wgsl, toks, j + 2);
-                res_kind = bnd_chk.classifyResourceType(tsp.text, is_uniform, is_storage);
-                try bnd_chk.checkStorageTextureAccess(gpa, tsp.text, toks[j].loc(), &rep, addDiag);
+                const resolved_ty = bnd_chk.resolveAliasType(tsp.text, &aliases);
+                res_kind = bnd_chk.classifyResourceType(resolved_ty, is_uniform, is_storage);
+                try bnd_chk.checkStorageTextureAccess(gpa, resolved_ty, toks[j].loc(), &rep, addDiag);
                 if (is_uniform) try layout.validateUniformType(gpa, &rep, addDiag, tsp.text, toks[j].loc(), &aliases, &structs, 0);
                 if (is_storage) {
                     if (layout.resolveTypeLayoutDepth(tsp.text, &aliases, &structs, 0)) |lay| {

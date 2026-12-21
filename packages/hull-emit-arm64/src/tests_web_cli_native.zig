@@ -46,6 +46,7 @@ fn checkEmbeddedModuleSyntax(gpa: std.mem.Allocator, mjs_name: []const u8, html:
 }
 
 test "M73 live Apple Silicon + Headless Chrome: ONE zero-dylib CLI (slab-arm64-web) on counter & gpu_compute_flow" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

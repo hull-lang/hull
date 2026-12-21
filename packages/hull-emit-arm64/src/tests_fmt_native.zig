@@ -14,6 +14,7 @@ const lp = @import("core_lexer_proof.zig");
 const fp = @import("core_fmt_proof.zig");
 
 test "M56: STRB Wt, [Xn, Xm] encoding, byte_set(ptr, idx, val) disassembly, and error checks" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
 
     // Exact ARMv8-A encoding: STRB W5, [X3, X4] -> 0x38206800 | (4 << 16) | (3 << 5) | 5 = 0x38246865
@@ -86,6 +87,7 @@ test "M56: STRB Wt, [Xn, Xm] encoding, byte_set(ptr, idx, val) disassembly, and 
 }
 
 test "M56: normalize_slab edge-case & forced stack-spill byte parity + >64 KiB SYS_mmap buffer" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const edge_src =
         "// leading comment 1\r\n" ++
@@ -150,6 +152,7 @@ test "M56: normalize_slab edge-case & forced stack-spill byte parity + >64 KiB S
 }
 
 test "M56 live Apple Silicon: byte-for-byte parity on counter.hull & gpu_compute_flow.hull + 10k bench" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

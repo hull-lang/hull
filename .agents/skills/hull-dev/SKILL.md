@@ -49,7 +49,7 @@ Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or Type
   Supported eviction policies: `reject` (default), `ring` (power-of-2), `lru`, `drop_newest`.
 - **Exports, `@shared fn`, dimensional units & proofs:**
   - Export Wasm entry points with `pub action step(dt: f32) effects pure { ... }` (or `pub fn`).
-  - Write pure CPU + GPU math once with `@shared fn` — compiles into BOTH `program.wasm` (Wasm32) and `structs.wgsl` (WGSL) for zero-drift `// @hull-structs` shader injection (verified fail-closed for purity & WGSL types):
+  - Write pure CPU + GPU math once with `@shared fn` — compiles into BOTH `program.wasm` (Wasm32, including deterministic trap-free `pow(x, y)`, `exp`, `sin`, `cos`, `sqrt`, `atan2` with zero JS `Math` imports) and `structs.wgsl` (WGSL) for zero-drift `// @hull-structs` shader injection (verified fail-closed for purity & WGSL types):
     ```hull
     @shared
     fn wave_mode(x: f32, z: f32, t: f32) -> f32 {
@@ -69,7 +69,7 @@ Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or Type
 ### Scaffold a New App
 
 ```sh
-hull-vite init my-hull-app
+npx --package @hull-lang/vite hull-vite init my-hull-app
 cd my-hull-app && bun install && bun run dev
 ```
 
@@ -94,7 +94,7 @@ export default defineConfig({
 | `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
-| `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` |
+| `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` (when `@fragment` entry points exist); `./shader.wgsl?raw` exports only `default` |
 
 - **Built-in zero-copy `prog.simd`:** Every `HullProgram` returned by `createProgram` / `createProgramFromBytes` / `createProgramStreaming` exposes `prog.simd` (`HullSimdKernels`), lazily instantiated over the exact same `prog.memory` `WebAssembly.Memory` (zero-alloc on the hot path, nulled on `prog.dispose()`). Never alias `soa_simd.js` in `vite.config.ts` — call `prog.simd.simd_integrate_pos_f32(...)`, `prog.simd.simd_radius_mask_f32(...)`, `prog.simd.simd_count_zero_u8(...)`, `prog.simd.simd_minmax_f32(...)`, `prog.simd.simd_filter_u16_le(...)`, `prog.simd.simd_filter_u8_eq(...)`, or `prog.simd.simd_sum_minmax_f32(...)` directly with offsets from `HULL_LAYOUT`.
 - **Zero-drift CPU ↔ GPU struct layout & bind groups:** Place `// @hull-structs "./sim.hull"` inside `.wgsl` files. `@hull-lang/vite` injects the compiler-emitted `structs.wgsl`, validates the combined WGSL with `hull check --wgsl --json` (auto-fetching a SHA-256-verified `hull` binary if none is installed locally), and emits per-entry `ENTRY_BINDINGS` so `createShaderBindGroup` and `createRenderBindGroup` enforce exact binding names and resource kinds at compile time.

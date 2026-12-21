@@ -160,9 +160,37 @@ pub fn findClose(toks: []const Token, open_idx: usize, open_k: TokKind, close_k:
 }
 
 pub fn parseUintTok(t: Token) ?u32 {
+    if (t.kind != .number) return null;
     var s = t.text;
     while (s.len > 0 and (s[s.len - 1] == 'u' or s[s.len - 1] == 'i')) s = s[0 .. s.len - 1];
     return std.fmt.parseInt(u32, s, 0) catch null;
+}
+
+pub fn parseSingleUintAttr(toks: []const Token, lp: usize, rp: usize) ?u32 {
+    const end = if (rp > lp + 1 and toks[rp - 1].kind == .comma) rp - 1 else rp;
+    if (end != lp + 2) return null;
+    return parseUintTok(toks[lp + 1]);
+}
+
+pub fn collectTopLevelAliases(
+    gpa: std.mem.Allocator,
+    wgsl: []const u8,
+    toks: []const Token,
+    aliases: *std.StringHashMapUnmanaged([]const u8),
+) !void {
+    var ai: usize = 0;
+    var depth: usize = 0;
+    while (ai < toks.len) : (ai += 1) {
+        if (toks[ai].kind == .l_brace) { depth += 1; continue; }
+        if (toks[ai].kind == .r_brace) { if (depth > 0) depth -= 1; continue; }
+        if (depth == 0 and toks[ai].kind == .ident and std.mem.eql(u8, toks[ai].text, "alias") and
+            ai + 3 < toks.len and toks[ai + 1].kind == .ident and toks[ai + 2].kind == .eq)
+        {
+            const sp = parseTypeSpan(wgsl, toks, ai + 3);
+            if (sp.text.len > 0) try aliases.put(gpa, toks[ai + 1].text, sp.text);
+            ai = if (sp.next > ai) sp.next - 1 else ai;
+        }
+    }
 }
 
 pub fn parseTypeSpan(src: []const u8, toks: []const Token, start: usize) struct { text: []const u8, next: usize } {

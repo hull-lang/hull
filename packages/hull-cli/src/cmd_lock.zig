@@ -76,7 +76,9 @@ pub fn runLock(
         };
         defer gpa.free(src);
 
-        const audit = try lock_mod.auditSource(gpa, f, src);
+        var norm_f = f;
+        while (std.mem.startsWith(u8, norm_f, "./")) norm_f = norm_f[2..];
+        const audit = try lock_mod.auditSource(gpa, norm_f, src);
         if (lock_mod.verifyCeiling(&audit, ceiling)) |esc| {
             try stdout.print(
                 "error[{s}] {s}: capability escalation outside `{s}` ceiling (net={}, gpu={}, persist={}, hitch={})\n",

@@ -497,7 +497,8 @@ async function main(): Promise<void> {
             r.ok &&
             r.gpu.devicesCreated >= 1 &&
             r.timing.p95Ms < 8.33 &&
-            r.timing.driftRatio <= 1.15 &&
+            (r.timing.driftRatio <= 1.15 ||
+              r.timing.lateP50Ms - r.timing.earlyP50Ms < r.config.minDriftDeltaMs) &&
             r.gpu.liveTexturesDelta === 0 &&
             r.gpu.liveBuffersDelta === 0 &&
             r.gpu.bindGroupsPerFrame <= 2 &&

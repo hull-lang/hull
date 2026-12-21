@@ -131,6 +131,7 @@ fn runWasmCaseAndVerifyV8(
 }
 
 test "M104 bare-metal gen3 compiles Slab-to-WebAssembly 2.0 cross-compiler (wasm_from_gen3, 0 dylib, live V8)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

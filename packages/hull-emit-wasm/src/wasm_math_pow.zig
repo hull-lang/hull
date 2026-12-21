@@ -1,6 +1,7 @@
 //! Self-contained, 100% cross-ISA deterministic Layer-1 WebAssembly `pow(x: f32, y: f32) -> f32`.
 //! Emitted on demand (tree-shaken) with ZERO JS Math imports. Uses native Wasm32 `f64` bit
 //! decomposition + atanh log series + Cody-Waite exp for `< 1 ULP` f32 accuracy.
+//! Trap-free for every `(f32, f32)` bit pattern and preserves IEEE-754 `-0.0` / underflow signs.
 //! Pure Layer 1 module: imports ONLY `std`, `wasm_enc.zig`, and `wasm_enc_ext.zig`.
 
 const std = @import("std");
@@ -8,6 +9,24 @@ const enc = @import("wasm_enc.zig");
 const ext = @import("wasm_enc_ext.zig");
 
 const FuncBuilder = enc.FuncBuilder;
+
+/// Pushes `i32` (`1` iff `y` is a finite odd integer, `0` otherwise).
+/// For `±Inf`, `y * 0.5 == floor(y * 0.5)` evaluates to `0`, so infinities are never odd.
+fn emitIsOddInt(fb: *FuncBuilder, p_y: u32) !void {
+    try fb.localGet(p_y);
+    try fb.localGet(p_y);
+    try ext.f32Floor(fb);
+    try ext.f32Eq(fb);
+    try fb.localGet(p_y);
+    try fb.f32Const(0.5);
+    try fb.f32Mul();
+    try fb.localGet(p_y);
+    try fb.f32Const(0.5);
+    try fb.f32Mul();
+    try ext.f32Floor(fb);
+    try ext.f32Ne(fb);
+    try fb.i32And();
+}
 
 pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     var fb = FuncBuilder.init(gpa);
@@ -29,9 +48,18 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     const l_bits: u32 = 11;
     const l_neg: u32 = 12;
 
-    // y == 0.0 => 1.0
+    // y == 0.0 => 1.0 (IEEE-754 pow(x, ±0) == 1 even for x = NaN / ±Inf)
     try fb.localGet(p_y);
     try fb.f32Const(0.0);
+    try ext.f32Eq(&fb);
+    try fb.ifBlock(.void);
+    try fb.f32Const(1.0);
+    try fb.ret();
+    try fb.end();
+
+    // x == 1.0 => 1.0 (IEEE-754 pow(1, y) == 1 even for y = ±Inf / NaN)
+    try fb.localGet(p_x);
+    try fb.f32Const(1.0);
     try ext.f32Eq(&fb);
     try fb.ifBlock(.void);
     try fb.f32Const(1.0);
@@ -53,56 +81,36 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     try fb.ret();
     try fb.end();
 
-    // x == 1.0 => 1.0
-    try fb.localGet(p_x);
-    try fb.f32Const(1.0);
-    try ext.f32Eq(&fb);
-    try fb.ifBlock(.void);
-    try fb.f32Const(1.0);
-    try fb.ret();
-    try fb.end();
-
-    // x == 0.0 => y > 0 ? 0.0 : +Inf
+    // x == ±0.0 => (y > 0 ? 0.0 : +Inf), preserving `-0.0` sign bit for odd integer y
     try fb.localGet(p_x);
     try fb.f32Const(0.0);
     try ext.f32Eq(&fb);
     try fb.ifBlock(.void);
+    try fb.localGet(p_x);
+    try ext.i32ReinterpretF32(&fb);
+    try fb.i32Const(0);
+    try fb.i32LtS();
+    try emitIsOddInt(&fb, p_y);
+    try fb.i32And();
+    try fb.localSet(l_neg);
     try fb.f32Const(0.0);
     try fb.f32Const(std.math.inf(f32));
     try fb.localGet(p_y);
     try fb.f32Const(0.0);
     try fb.f32Gt();
     try fb.select();
-    try fb.ret();
-    try fb.end();
-
-    // Negative base handling: integer exponent keeps (-1)^y sign, non-integer => NaN
-    try fb.i32Const(0);
-    try fb.localSet(l_neg);
+    try fb.localSet(p_x);
+    try fb.localGet(l_neg);
+    try fb.ifBlock(.void);
     try fb.localGet(p_x);
-    try fb.f32Const(0.0);
-    try fb.f32Lt();
-    try fb.ifBlock(.void);
-    try fb.localGet(p_y);
-    try fb.localGet(p_y);
-    try ext.f32Floor(&fb);
-    try ext.f32Ne(&fb);
-    try fb.ifBlock(.void);
-    try fb.f32Const(std.math.nan(f32));
+    try ext.f32Neg(&fb);
+    try fb.localSet(p_x);
+    try fb.end();
+    try fb.localGet(p_x);
     try fb.ret();
     try fb.end();
-    try fb.localGet(p_y);
-    try fb.f32Const(0.5);
-    try fb.f32Mul();
-    try fb.localGet(p_y);
-    try fb.f32Const(0.5);
-    try fb.f32Mul();
-    try ext.f32Floor(&fb);
-    try ext.f32Ne(&fb);
-    try fb.localSet(l_neg);
-    try fb.end();
 
-    // ax = f64(|x|), yd = f64(y)
+    // ax = f64(|x|); handle x == ±Inf before finite negative-base checks
     try fb.localGet(p_x);
     try ext.f32Abs(&fb);
     try ext.f64PromoteF32(&fb);
@@ -110,6 +118,12 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     try ext.f64Const(&fb, std.math.inf(f64));
     try ext.f64Eq(&fb);
     try fb.ifBlock(.void);
+    try fb.localGet(p_x);
+    try fb.f32Const(0.0);
+    try fb.f32Lt();
+    try emitIsOddInt(&fb, p_y);
+    try fb.i32And();
+    try fb.localSet(l_neg);
     try fb.f32Const(std.math.inf(f32));
     try fb.f32Const(0.0);
     try fb.localGet(p_y);
@@ -125,6 +139,42 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     try fb.end();
     try fb.localGet(p_x);
     try fb.ret();
+    try fb.end();
+
+    // Finite negative base handling:
+    //   - pow(-1.0, ±Inf) => 1.0 (avoids 0 * Inf = NaN into i64.trunc_f64_s)
+    //   - |y| == Inf with x != -1 => sign is positive (handled via ±Inf overflow/underflow)
+    //   - finite non-integer y => NaN; finite integer y => l_neg = odd(y)
+    try fb.i32Const(0);
+    try fb.localSet(l_neg);
+    try fb.localGet(p_x);
+    try fb.f32Const(0.0);
+    try fb.f32Lt();
+    try fb.ifBlock(.void);
+    try fb.localGet(p_y);
+    try ext.f32Abs(&fb);
+    try fb.f32Const(std.math.inf(f32));
+    try ext.f32Eq(&fb);
+    try fb.ifBlock(.void);
+    try fb.localGet(p_x);
+    try fb.f32Const(-1.0);
+    try ext.f32Eq(&fb);
+    try fb.ifBlock(.void);
+    try fb.f32Const(1.0);
+    try fb.ret();
+    try fb.end();
+    try fb.elseBlock();
+    try fb.localGet(p_y);
+    try fb.localGet(p_y);
+    try ext.f32Floor(&fb);
+    try ext.f32Ne(&fb);
+    try fb.ifBlock(.void);
+    try fb.f32Const(std.math.nan(f32));
+    try fb.ret();
+    try fb.end();
+    try emitIsOddInt(&fb, p_y);
+    try fb.localSet(l_neg);
+    try fb.end();
     try fb.end();
 
     try fb.localGet(p_y);
@@ -197,7 +247,16 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     try ext.f64Mul(&fb);
     try fb.localSet(l_p);
 
-    // Overflow & underflow guards on p = y * ln(|x|)
+    // Belt-and-suspenders NaN guard before f64.nearest / i64.trunc_f64_s (eliminates all traps)
+    try fb.localGet(l_p);
+    try fb.localGet(l_p);
+    try ext.f64Ne(&fb);
+    try fb.ifBlock(.void);
+    try fb.f32Const(std.math.nan(f32));
+    try fb.ret();
+    try fb.end();
+
+    // Overflow & underflow guards on p = y * ln(|x|), preserving `-0.0` / `-Inf` sign bit
     try fb.localGet(l_p);
     try ext.f64Const(&fb, 88.72283935546875);
     try ext.f64Ge(&fb);
@@ -213,7 +272,10 @@ pub fn emitDetPowBody(gpa: std.mem.Allocator) ![]u8 {
     try ext.f64Const(&fb, -104.0);
     try ext.f64Le(&fb);
     try fb.ifBlock(.void);
+    try fb.f32Const(-@as(f32, 0.0));
     try fb.f32Const(0.0);
+    try fb.localGet(l_neg);
+    try fb.select();
     try fb.ret();
     try fb.end();
 

@@ -26,6 +26,7 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .storage_runtime_array_position => "E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION",
         .uniform_struct_align => "E_WGSL_UNIFORM_STRUCT_ALIGN",
         .invalid_align_attr => "E_WGSL_INVALID_ALIGN_ATTR",
+        .invalid_binding_attr => "E_WGSL_INVALID_BINDING_ATTR",
         .reserved_word => "E_WGSL_RESERVED_WORD",
         .storage_buffer_limit => "E_WGSL_STORAGE_BUFFER_LIMIT",
         .storage_texture_limit => "E_WGSL_STORAGE_TEXTURE_LIMIT",

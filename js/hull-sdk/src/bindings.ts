@@ -5,6 +5,7 @@ export type ShaderBindingKind =
   | "storage"
   | "storage_texture"
   | "texture"
+  | "external_texture"
   | "sampler"
   | "other";
 
@@ -44,19 +45,30 @@ export interface SamplerResourceLike {
   readonly destroy?: never;
 }
 
+export interface ExternalTextureResourceLike {
+  readonly __brand?: "GPUExternalTexture";
+  readonly label?: string;
+  readonly size?: never;
+  readonly buffer?: never;
+  readonly destroy?: never;
+}
+
 export type ShaderResourceForKind<
   TKind extends string,
   TBuffer = GPUBuffer,
   TTextureView = GPUTextureView,
   TSampler = GPUSampler,
+  TExternalTexture = GPUExternalTexture,
   TOther = GPUBindingResource,
 > = TKind extends "uniform" | "storage"
   ? TBuffer | GPUBufferBindingLike<TBuffer>
   : TKind extends "texture" | "storage_texture"
     ? TTextureView
-    : TKind extends "sampler"
-      ? TSampler
-      : TOther;
+    : TKind extends "external_texture"
+      ? TExternalTexture
+      : TKind extends "sampler"
+        ? TSampler
+        : TOther;
 
 export type ShaderGroupKeys<
   TBindings extends ShaderBindingMap,
@@ -71,6 +83,7 @@ export type ShaderGroupResources<
   TBuffer = GPUBuffer,
   TTextureView = GPUTextureView,
   TSampler = GPUSampler,
+  TExternalTexture = GPUExternalTexture,
   TOther = GPUBindingResource,
 > = {
   readonly [K in ShaderGroupKeys<TBindings, TGroup>]: ShaderResourceForKind<
@@ -78,6 +91,7 @@ export type ShaderGroupResources<
     TBuffer,
     TTextureView,
     TSampler,
+    TExternalTexture,
     TOther
   >;
 };
@@ -89,17 +103,46 @@ export type MergedShaderGroupResources<
   TBuffer = GPUBuffer,
   TTextureView = GPUTextureView,
   TSampler = GPUSampler,
+  TExternalTexture = GPUExternalTexture,
   TOther = GPUBindingResource,
 > = {
   readonly [K in
     | ShaderGroupKeys<TVertex, TGroup>
     | ShaderGroupKeys<TFragment, TGroup>]: K extends ShaderGroupKeys<TVertex, TGroup>
     ? K extends ShaderGroupKeys<TFragment, TGroup>
-      ? ShaderResourceForKind<TVertex[K]["kind"], TBuffer, TTextureView, TSampler, TOther> &
-          ShaderResourceForKind<TFragment[K]["kind"], TBuffer, TTextureView, TSampler, TOther>
-      : ShaderResourceForKind<TVertex[K]["kind"], TBuffer, TTextureView, TSampler, TOther>
+      ? ShaderResourceForKind<
+          TVertex[K]["kind"],
+          TBuffer,
+          TTextureView,
+          TSampler,
+          TExternalTexture,
+          TOther
+        > &
+          ShaderResourceForKind<
+            TFragment[K]["kind"],
+            TBuffer,
+            TTextureView,
+            TSampler,
+            TExternalTexture,
+            TOther
+          >
+      : ShaderResourceForKind<
+          TVertex[K]["kind"],
+          TBuffer,
+          TTextureView,
+          TSampler,
+          TExternalTexture,
+          TOther
+        >
     : K extends ShaderGroupKeys<TFragment, TGroup>
-      ? ShaderResourceForKind<TFragment[K]["kind"], TBuffer, TTextureView, TSampler, TOther>
+      ? ShaderResourceForKind<
+          TFragment[K]["kind"],
+          TBuffer,
+          TTextureView,
+          TSampler,
+          TExternalTexture,
+          TOther
+        >
       : never;
 };
 
@@ -140,12 +183,16 @@ type ExtractBufferFromResource<TResource> = unknown extends TResource
       | (TResource extends GPUBufferBindingLike<infer TBuffer> ? TBuffer : never);
 
 type ExtractTextureViewFromResource<TResource> = unknown extends TResource
-  ? TextureViewResourceLike
+  ? TextureViewResourceLike & TResource
   : Extract<TResource, TextureViewResourceLike>;
 
 type ExtractSamplerFromResource<TResource> = unknown extends TResource
-  ? SamplerResourceLike
+  ? SamplerResourceLike & TResource
   : Extract<TResource, SamplerResourceLike>;
+
+type ExtractExternalTextureFromResource<TResource> = unknown extends TResource
+  ? ExternalTextureResourceLike & TResource
+  : Extract<TResource, ExternalTextureResourceLike>;
 
 interface ResolvedBindingSlot {
   readonly name: string;
@@ -189,12 +236,28 @@ function collectGroupSlots(
   }
 }
 
-function finalizeBindGroup<TLayout, TBindGroup, TResource>(
-  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource>,
+function isBufferBindingLike<TBuffer>(
+  value: unknown,
+): value is GPUBufferBindingLike<TBuffer> {
+  return typeof value === "object" && value !== null && "buffer" in value;
+}
+
+function isRawBufferLike<TBuffer>(value: unknown): value is TBuffer {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !("buffer" in value) &&
+    "size" in value &&
+    typeof value.size === "number"
+  );
+}
+
+function finalizeBindGroup<TLayout, TBindGroup, TBuffer, TResource>(
+  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource | GPUBufferBindingLike<TBuffer>>,
   pipeline: BindGroupPipelineLike<TLayout>,
   groupIndex: number,
   byBinding: Map<number, ResolvedBindingSlot>,
-  resources: Readonly<Record<string, unknown>>,
+  resources: Readonly<Record<string, TResource | TBuffer | GPUBufferBindingLike<TBuffer>>>,
   opts: ShaderBindGroupOptions | undefined,
 ): TBindGroup {
   if (byBinding.size === 0) {
@@ -204,7 +267,7 @@ function finalizeBindGroup<TLayout, TBindGroup, TResource>(
   const slots = Array.from(byBinding.values());
   slots.sort((a, b) => a.binding - b.binding);
 
-  const entries: BindGroupEntryLike<TResource>[] = [];
+  const entries: BindGroupEntryLike<TResource | GPUBufferBindingLike<TBuffer>>[] = [];
   for (let i = 0; i < slots.length; i++) {
     const slot = slots[i];
     if (!slot) continue;
@@ -217,27 +280,32 @@ function finalizeBindGroup<TLayout, TBindGroup, TResource>(
       );
     }
 
-    let resource: unknown;
     if (slot.kind === "uniform" || slot.kind === "storage") {
-      if (typeof raw === "object" && "buffer" in raw) {
+      if (isBufferBindingLike<TBuffer>(raw)) {
         if (raw.buffer === undefined || raw.buffer === null) {
           throw new Error(
             `Invalid buffer binding for shader binding "${slot.name}" (@group(${groupIndex}) @binding(${slot.binding})): missing buffer`,
           );
         }
-        resource = raw;
+        entries.push({ binding: slot.binding, resource: raw });
+      } else if (isRawBufferLike<TBuffer>(raw)) {
+        entries.push({ binding: slot.binding, resource: { buffer: raw } });
       } else {
-        resource = { buffer: raw };
+        throw new Error(
+          `Invalid buffer resource for shader binding "${slot.name}" (@group(${groupIndex}) @binding(${slot.binding})): expected buffer or { buffer }`,
+        );
       }
+    } else if (isRawBufferLike<TBuffer>(raw)) {
+      throw new Error(
+        `Invalid resource for shader binding "${slot.name}" (@group(${groupIndex}) @binding(${slot.binding}), kind: ${slot.kind}): unexpected raw buffer`,
+      );
     } else {
-      resource = raw;
+      entries.push({ binding: slot.binding, resource: raw });
     }
-
-    entries.push({ binding: slot.binding, resource: resource as TResource });
   }
 
   const layout = pipeline.getBindGroupLayout(groupIndex);
-  const descriptor: BindGroupDescriptorLike<TLayout, TResource> =
+  const descriptor: BindGroupDescriptorLike<TLayout, TResource | GPUBufferBindingLike<TBuffer>> =
     opts?.label !== undefined
       ? { label: opts.label, layout, entries }
       : { layout, entries };
@@ -247,17 +315,22 @@ function finalizeBindGroup<TLayout, TBindGroup, TResource>(
 
 /**
  * Creates a `GPUBindGroup` for `groupIndex` directly from a shader binding map,
- * enforcing exact binding keys and resource kinds at compile time and auto-wrapping
- * raw buffers for `"uniform"` / `"storage"` slots.
+ * enforcing exact binding keys, valid group numbers, and resource kinds at compile time
+ * and auto-wrapping raw buffers for `"uniform"` / `"storage"` slots.
  */
 export function createShaderBindGroup<
   const TBindings extends ShaderBindingMap,
-  const TGroup extends number,
+  const TGroup extends TBindings[keyof TBindings]["group"],
   TLayout = GPUBindGroupLayout,
   TBindGroup = GPUBindGroup,
   TResource = GPUBindingResource,
 >(
-  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource>,
+  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource> &
+    BindGroupDeviceLike<
+      TLayout,
+      TBindGroup,
+      TResource | GPUBufferBindingLike<ExtractBufferFromResource<NoInfer<TResource>>>
+    >,
   pipeline: BindGroupPipelineLike<TLayout>,
   bindings: TBindings,
   groupIndex: TGroup,
@@ -267,6 +340,7 @@ export function createShaderBindGroup<
     ExtractBufferFromResource<TResource>,
     ExtractTextureViewFromResource<TResource>,
     ExtractSamplerFromResource<TResource>,
+    ExtractExternalTextureFromResource<TResource>,
     TResource
   >,
   opts?: ShaderBindGroupOptions,
@@ -274,7 +348,14 @@ export function createShaderBindGroup<
   const byBinding = new Map<number, ResolvedBindingSlot>();
   const byName = new Map<string, ResolvedBindingSlot>();
   collectGroupSlots(bindings, groupIndex, byBinding, byName);
-  return finalizeBindGroup(device, pipeline, groupIndex, byBinding, resources, opts);
+  return finalizeBindGroup<TLayout, TBindGroup, ExtractBufferFromResource<TResource>, TResource>(
+    device,
+    pipeline,
+    groupIndex,
+    byBinding,
+    resources,
+    opts,
+  );
 }
 
 /**
@@ -285,12 +366,17 @@ export function createShaderBindGroup<
 export function createRenderBindGroup<
   const TVertex extends ShaderBindingMap,
   const TFragment extends ShaderBindingMap,
-  const TGroup extends number,
+  const TGroup extends TVertex[keyof TVertex]["group"] | TFragment[keyof TFragment]["group"],
   TLayout = GPUBindGroupLayout,
   TBindGroup = GPUBindGroup,
   TResource = GPUBindingResource,
 >(
-  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource>,
+  device: BindGroupDeviceLike<TLayout, TBindGroup, TResource> &
+    BindGroupDeviceLike<
+      TLayout,
+      TBindGroup,
+      TResource | GPUBufferBindingLike<ExtractBufferFromResource<NoInfer<TResource>>>
+    >,
   pipeline: BindGroupPipelineLike<TLayout>,
   vertexBindings: TVertex,
   fragmentBindings: TFragment,
@@ -302,6 +388,7 @@ export function createRenderBindGroup<
     ExtractBufferFromResource<TResource>,
     ExtractTextureViewFromResource<TResource>,
     ExtractSamplerFromResource<TResource>,
+    ExtractExternalTextureFromResource<TResource>,
     TResource
   >,
   opts?: ShaderBindGroupOptions,
@@ -310,5 +397,12 @@ export function createRenderBindGroup<
   const byName = new Map<string, ResolvedBindingSlot>();
   collectGroupSlots(vertexBindings, groupIndex, byBinding, byName);
   collectGroupSlots(fragmentBindings, groupIndex, byBinding, byName);
-  return finalizeBindGroup(device, pipeline, groupIndex, byBinding, resources, opts);
+  return finalizeBindGroup<TLayout, TBindGroup, ExtractBufferFromResource<TResource>, TResource>(
+    device,
+    pipeline,
+    groupIndex,
+    byBinding,
+    resources,
+    opts,
+  );
 }

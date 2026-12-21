@@ -122,6 +122,7 @@ fn compileSignAndRunChild(
 }
 
 test "M85 live Apple Silicon: zero-dylib slab-arm64-macho emitting live zero-dylib ARM64 Mach-O child binaries" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -208,6 +209,7 @@ test "M85 live Apple Silicon: zero-dylib slab-arm64-macho emitting live zero-dyl
 }
 
 test "M85 live Apple Silicon: 5,000-iter CNTVCT_EL0 & 20x cold CLI fib_30 -> 16,400 B ARM64 Mach-O benchmark" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const iters: u64 = 5_000;
 

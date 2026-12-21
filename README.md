@@ -10,10 +10,10 @@
 - Website & Docs: **[hull-lang.org](https://hull-lang.org)** · **[hull-lang.org/docs](https://hull-lang.org/docs)**
 
 ```sh
-curl -fsSL https://hull-lang.org/install.sh | sh   # Install the single-binary `hull` CLI (or let @hull-lang/vite auto-fetch it)
-npx skills add hull-lang/skills                    # Install portable agent skills (hull-dev, hull-verify-gpu)
-hull-vite init my-app                              # Scaffold a Solid 2 + Vite 8 + WebGPU/Hull app
-zig build -Doptimize=ReleaseFast                   # Or build `hull` from source (Zig 0.16)
+curl -fsSL https://hull-lang.org/install.sh | sh     # Install the single-binary `hull` CLI (or let @hull-lang/vite auto-fetch it)
+npx skills add hull-lang/skills                      # Install portable agent skills (hull-dev, hull-verify-gpu)
+npx --package @hull-lang/vite hull-vite init my-app  # Scaffold a Solid 2 + Vite 8 + WebGPU/Hull app on a clean machine
+zig build -Doptimize=ReleaseFast                     # Or build `hull` from source (Zig 0.16)
 ```
 
 ## Two Ways to Use Hull
@@ -54,7 +54,7 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 1. **LL(1) cache-dense syntax.** Explicit `{ ... }` blocks, zero `<...>` generics (`Handle(T)`, `[N]T`, `?T`), zero `;` clutter, zero exceptions/ternaries/barrels, 80-column breathing room, and canonical alphabetization via `hull fmt`. Source parses into 5-byte SoA tokens and 8-byte flat postorder AST nodes.
 2. **Static verification (`hull-verify` Passes 1–17f) + `hull-prover` + `hull-vqa`.** Deterministic C-ABI alignment-descending SoA memory layout, static budgets/taint firewall (`preventer`), temporal/effect verification (`telltale`), zero-byte `spec` capability contracts, typed `theme`/`style` exhaustiveness, GPU-only `motion:` proofs, WCAG 2.1 AA/AAA contrast, first-class `machine` reachability/deadlock proofs, linear `borrow`/`consume` resource proofs, zero-cost dimensional units (`@unit(...)`), Interval × Tnum BCE/overflow/div-zero proofs (`hull-prover`), Pass 15 `@budget(...)` proofs, and 32 compile-time guardrails with safe auto-fixes shared across `hull audit --fix`, `hull check --fix`, and `hull lsp`.
 3. **1-for-1 CPU ↔ Wasm ↔ GPU Memory & Typed Host Interop.** Flat SoA `hull` tables compile to:
-   - **Wasm 2.0 + SIMD128 (`--target=wasm`):** `program.wasm`, `program.js` (`createProgram`, `createProgramFromBytes`, `createProgramStreaming`, zero-copy `prog.simd` bound to `prog.memory`, zero-alloc `prog.createFixedLoop`, idempotent `dispose()`), strict zero-`any` `program.d.ts`, and byte-exact `structs.wgsl` (`// @hull-structs`) including pure `@shared fn` math compiled identically to both Wasm32 and WGSL.
+   - **Wasm 2.0 + SIMD128 (`--target=wasm`):** `program.wasm`, `program.js` (`createProgram`, `createProgramFromBytes`, `createProgramStreaming`, zero-copy `prog.simd` bound to `prog.memory`, zero-alloc `prog.createFixedLoop`, idempotent `dispose()`), strict zero-`any` `program.d.ts`, and byte-exact `structs.wgsl` (`// @hull-structs`) including pure `@shared fn` math (with deterministic, trap-free `pow`, `exp`, `sin`, `cos`, `sqrt`, `atan2`, and zero JS `Math` imports) compiled identically to both Wasm32 and WGSL.
    - **WebGPU Compute & Render (`--target=gpu`):** tree-shaken WGSL (`@gpu ComputePass`, `ShaderPass`, `Camera2D`, workspace-jailed `@embed("relative/path.wgsl")`, SDF marks, `MediaQuad`), offline `<5 ms` WGSL verifier + fragment-cost analyzer (`hull check --wgsl --json`), leak-free `mountHullGpu` / `createHullHost`, and strict zero-`any` `gpu.d.ts`.
    - **Apple Silicon Metal (`--target=native`):** native `kernel void` shaders (`MTLStorageModeShared`) with bit-exact IEEE-754 parity.
 4. **Deterministic Multiplayer Simulation (`--target=sim`).** Zero-DOM `sim.mjs`, quantized fixed-byte delta codecs (`16–26 B/entity`), fixed-timestep `stepFrame`, FNV-1a `stateHash`, spatial hash grid (`queryRadius`/`queryCone`/`packAoiDelta`), and 64-tick client-prediction rollback.
@@ -223,6 +223,10 @@ hull build tests/fixtures/counter.hull --target=sim --out=dist/sim
 # Seal and verify capability lockfile
 hull lock --seal=ui --pkg=fixtures --out=hull.lock tests/fixtures/counter.hull
 hull lock --check --seal=ui --pkg=fixtures --out=hull.lock tests/fixtures/counter.hull
+
+# Publish JS workspace packages (use `bun publish`, NOT `npm publish`, so `workspace:*` is rewritten)
+(cd js/hull-sdk && bun publish)
+(cd js/hull-vite && bun publish)
 ```
 
 ## License

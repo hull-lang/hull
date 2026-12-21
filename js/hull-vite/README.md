@@ -1,4 +1,4 @@
-![@hull-lang/vite](docs/assets/banner.png)
+![@hull-lang/vite](https://raw.githubusercontent.com/hull-lang/hull/main/js/hull-vite/docs/assets/banner.png)
 
 # `@hull-lang/vite`
 
@@ -10,8 +10,8 @@ Vite 8 plugin, Solid 2 scaffolder, 5 ms WGSL validator/reflection emitter, Retin
 ## Quickstart
 
 ```bash
-curl -fsSL https://hull-lang.org/install.sh | sh   # Optional: @hull-lang/vite also auto-fetches a SHA-256-verified `hull` binary
-hull-vite init my-hull-app
+curl -fsSL https://hull-lang.org/install.sh | sh          # Optional: @hull-lang/vite also auto-fetches a SHA-256-verified `hull` binary
+npx --package @hull-lang/vite hull-vite init my-hull-app  # Clean-machine scaffolder (or `hull-vite init` once installed)
 cd my-hull-app && bun install && bun run dev
 bun run deploy
 ```
@@ -43,7 +43,8 @@ import {
 - **`.hull?gpu`** — compiles `--target=gpu --format=esm`, exports `wgsl`, and defaults `createHullHost()` / `mountHullGpu()` to the compiled shader.
 - **`.hull?sim`** — compiles `--target=sim` binary delta / rollback codecs.
 - **`.hull?structs`** — exports canonical WGSL storage struct declarations matching `HULL_LAYOUT` plus compiled `@shared fn` pure math functions.
-- **`.wgsl` (and `.wgsl?raw`)** — supports `// @hull-structs "./sim.hull"` zero-drift struct injection, runs Hull's 5 ms offline `hull check --wgsl --json` validator (WGSL §15.3 reserved words, §13.3 per-entry-point bindings, Core `<= 8` storage buffers / `<= 4` storage textures / `<= 12` uniforms, `read_write` storage texture formats, `derivative_uniformity`, and `var<uniform>` alignment), and exports typed `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, and `FRAG_COSTS`.
+- **`.wgsl`** — supports `// @hull-structs "./sim.hull"` zero-drift struct injection, runs Hull's 5 ms offline `hull check --wgsl --json` validator (WGSL §15.3 reserved words, §13.3 per-entry-point bindings, Core `<= 8` storage buffers / `<= 4` storage textures / `<= 12` uniforms, `read_write` storage texture formats, `derivative_uniformity`, and `var<uniform>` alignment), and exports `default` (expanded WGSL string), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, plus `FRAG_COSTS` when the shader declares `@fragment` entry points.
+- **`.wgsl?raw`** — runs the same `// @hull-structs` expansion and offline `hull check --wgsl --json` validation, exporting only the expanded WGSL source string as `default`.
 - **`@hull-lang/vite/runtime`** — re-exports `@hull-lang/sdk` (`createShaderBindGroup`, `createRenderBindGroup`, `createFixedStepLoop`, `dispatchChainedCompute`, `createGpuPassTimer`, `installGpuLeakGuard`, `createGpuContext`, `createGpuGraph`, `createViewportHost`, and more). Pair `ENTRY_BINDINGS.<entry>` with `createShaderBindGroup` / `createRenderBindGroup` for zero-drift compile-time bind-group construction.
 - **Strict TypeScript** — `hull-vite types` (auto-run by `vite dev`/`vite build`) writes strict zero-`any` declarations to `.hull-types/hull-modules.d.ts`, paired with `@webgpu/types` in `hull-vite init`.
 
@@ -71,6 +72,10 @@ Runs headless Chrome CDP at `1728x1117` @ `2x` DPR (`3456x2234` physical pixels)
 Use `--min-drift-ms 0` to enforce the ratio even for sub-millisecond changes. The JSON report records the applied minimum in `config.minDriftDeltaMs`.
 
 Use `--path` to load a same-origin route directly, including query strings and hashes. Local directories serve `index.html` for extensionless SPA paths. The route loads before `--setup-js` and warmup.
+
+## Publishing
+
+Publish from the monorepo with `bun publish` (not `npm publish`) so `@hull-lang/sdk: "workspace:*"` is rewritten to a concrete semver range before upload (`prepack` runs `bun run build` automatically).
 
 ## Ecosystem
 

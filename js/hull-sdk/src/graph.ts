@@ -568,7 +568,7 @@ export interface GpuGraphContextLike<
   TBuffer extends GpuReadbackBufferLike = GpuReadbackBufferLike,
 > {
   readonly device: GpuGraphDeviceLike<TModule, TQuerySet, TBuffer>;
-  readonly guard?: GpuLeakGuardHandle;
+  readonly guard?: GpuLeakGuardHandle | undefined;
   resize(opts?: GpuResizeOptions): GpuCanvasSize;
 }
 
@@ -697,8 +697,8 @@ export async function createGpuGraph<
 
   try {
     const compiled = await compileShaders(ctx.device, spec.shaders, {
-      signal,
-      failOnWarning: spec.failOnWarning,
+      ...(signal !== undefined ? { signal } : {}),
+      ...(spec.failOnWarning !== undefined ? { failOnWarning: spec.failOnWarning } : {}),
     });
 
     throwIfSignalAborted(signal);

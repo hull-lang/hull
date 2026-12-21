@@ -113,6 +113,7 @@ fn runHtmlCaseAndCheckSyntax(
 }
 
 test "M113 bare-metal gen3 compiles Slab-to-HTML5 app compiler (html_from_gen3, 0 dylib, live Chrome)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

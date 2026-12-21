@@ -12,6 +12,7 @@ pub const ResourceKind = enum {
     storage,
     storage_texture,
     texture,
+    external_texture,
     sampler,
     other,
 
@@ -21,6 +22,7 @@ pub const ResourceKind = enum {
             .storage => "storage",
             .storage_texture => "storage_texture",
             .texture => "texture",
+            .external_texture => "external_texture",
             .sampler => "sampler",
             .other => "other",
         };
@@ -57,10 +59,24 @@ pub const MAX_STORAGE_BUFFERS_PER_STAGE: u32 = 8;
 pub const MAX_STORAGE_TEXTURES_PER_STAGE: u32 = 4;
 pub const MAX_UNIFORM_BUFFERS_PER_STAGE: u32 = 12;
 
+pub fn resolveAliasType(
+    raw: []const u8,
+    aliases: *const std.StringHashMapUnmanaged([]const u8),
+) []const u8 {
+    var cur = std.mem.trim(u8, raw, " \t\r\n");
+    var depth: u8 = 0;
+    while (depth < 16) : (depth += 1) {
+        const next = aliases.get(cur) orelse break;
+        cur = std.mem.trim(u8, next, " \t\r\n");
+    }
+    return cur;
+}
+
 pub fn classifyResourceType(type_str: []const u8, is_uniform: bool, is_storage: bool) ResourceKind {
     if (is_uniform) return .uniform;
     if (is_storage) return .storage;
     const t = std.mem.trim(u8, type_str, " \t\r\n");
+    if (std.mem.eql(u8, t, "texture_external")) return .external_texture;
     if (std.mem.startsWith(u8, t, "texture_storage_")) return .storage_texture;
     if (std.mem.startsWith(u8, t, "texture_")) return .texture;
     if (std.mem.startsWith(u8, t, "sampler")) return .sampler;
@@ -172,6 +188,26 @@ pub fn checkFunctionDeclsReserved(
     }
 }
 
+fn isShadowed(shadowed: []const []const u8, name: []const u8) bool {
+    for (shadowed) |s| if (std.mem.eql(u8, s, name)) return true;
+    return false;
+}
+
+fn collectParamNames(gpa: std.mem.Allocator, toks: []const Token, f: FuncSpan, out: *std.ArrayList([]const u8)) !void {
+    const p = f.fn_kw + 2;
+    if (p >= f.body_l or toks[p].kind != .l_paren) return;
+    const rp = layout.findClose(toks, p, .l_paren, .r_paren) orelse f.body_l;
+    var depth: usize = 0;
+    var k = p + 1;
+    while (k + 1 < rp) : (k += 1) {
+        if (toks[k].kind == .l_paren) { depth += 1; continue; }
+        if (toks[k].kind == .r_paren) { if (depth > 0) depth -= 1; continue; }
+        if (depth == 0 and toks[k].kind == .ident and toks[k + 1].kind == .colon) {
+            try out.append(gpa, toks[k].text);
+        }
+    }
+}
+
 pub fn checkBindingsAndLimits(
     gpa: std.mem.Allocator,
     toks: []const Token,
@@ -199,13 +235,70 @@ pub fn checkBindingsAndLimits(
     defer gpa.free(edges);
     @memset(edges, false);
 
+    var shadowed: std.ArrayList([]const u8) = .empty;
+    defer shadowed.deinit(gpa);
+    var scope_marks: std.ArrayList(usize) = .empty;
+    defer scope_marks.deinit(gpa);
+
     for (funcs, 0..) |f, fi| {
+        shadowed.clearRetainingCapacity();
+        scope_marks.clearRetainingCapacity();
+        try collectParamNames(gpa, toks, f, &shadowed);
+        try scope_marks.append(gpa, shadowed.items.len);
+
+        var pending_for_scope = false;
+        var pending_decl: ?[]const u8 = null;
         var k = f.body_l + 1;
         while (k < f.body_r) : (k += 1) {
-            if (toks[k].kind != .ident) continue;
+            const tk = toks[k];
+            if (tk.kind == .l_brace) {
+                if (pending_decl) |dn| { try shadowed.append(gpa, dn); pending_decl = null; }
+                if (pending_for_scope) {
+                    pending_for_scope = false;
+                } else {
+                    try scope_marks.append(gpa, shadowed.items.len);
+                }
+                continue;
+            }
+            if (tk.kind == .r_brace) {
+                pending_decl = null;
+                if (scope_marks.items.len > 1) {
+                    shadowed.shrinkRetainingCapacity(scope_marks.pop().?);
+                }
+                continue;
+            }
+            if (tk.kind == .semi) {
+                if (pending_decl) |dn| { try shadowed.append(gpa, dn); pending_decl = null; }
+                continue;
+            }
+            if (tk.kind != .ident) continue;
             const prev_dot = k > f.body_l and toks[k - 1].kind == .punct and std.mem.eql(u8, toks[k - 1].text, ".");
             if (prev_dot) continue;
-            const txt = toks[k].text;
+            const txt = tk.text;
+            if (std.mem.eql(u8, txt, "for") and k + 1 < f.body_r and toks[k + 1].kind == .l_paren) {
+                try scope_marks.append(gpa, shadowed.items.len);
+                pending_for_scope = true;
+                continue;
+            }
+            if (std.mem.eql(u8, txt, "let") or std.mem.eql(u8, txt, "const")) {
+                if (k + 1 < f.body_r and toks[k + 1].kind == .ident) {
+                    pending_decl = toks[k + 1].text;
+                    k += 1;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, txt, "var")) {
+                var j = k + 1;
+                if (j < f.body_r and toks[j].kind == .lt) {
+                    j = (layout.findClose(toks, j, .lt, .gt) orelse j) + 1;
+                }
+                if (j < f.body_r and toks[j].kind == .ident) {
+                    pending_decl = toks[j].text;
+                    k = j;
+                }
+                continue;
+            }
+            if (isShadowed(shadowed.items, txt)) continue;
             if (k + 1 < f.body_r and toks[k + 1].kind == .l_paren) {
                 if (fn_index.get(txt)) |callee| edges[fi * n_fn + callee] = true;
             } else {

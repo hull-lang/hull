@@ -55,6 +55,7 @@
   },
   "scripts": {
     "build": "rm -rf dist && bun build src/index.ts --outdir dist --target browser --format esm --minify && bun build src/solid.ts --outdir dist --target browser --format esm --minify --external solid-js && bun build src/react.ts --outdir dist --target browser --format esm --minify --external react && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "prepack": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   }

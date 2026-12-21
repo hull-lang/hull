@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     name: Build & Test (${{ matrix.os }})
@@ -49,7 +52,13 @@ jobs:
         run: bun run typecheck:js
 
       - name: Test JS packages
+        env:
+          HULL_BIN: ${{ github.workspace }}/zig-out/bin/hull
+          HULL_NO_DOWNLOAD: "1"
         run: bun run test:js
 
       - name: Test pure Hull libraries
+        env:
+          HULL_BIN: ${{ github.workspace }}/zig-out/bin/hull
+          HULL_NO_DOWNLOAD: "1"
         run: bun run test:libs

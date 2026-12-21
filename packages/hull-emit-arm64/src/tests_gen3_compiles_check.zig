@@ -93,6 +93,7 @@ fn runCheckCase(
 }
 
 test "M118 bare-metal gen3 compiles Slab static verifier CLI (check_from_gen3, 0 dylib, live diagnostics)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

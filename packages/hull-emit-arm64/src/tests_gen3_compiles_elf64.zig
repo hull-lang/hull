@@ -142,6 +142,7 @@ fn compileAndVerifyChildElf(
 }
 
 test "M123 bare-metal gen3 compiles Linux x86-64 ELF64 cross-compiler (elf64_from_gen3, 0 dylib)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

@@ -102,6 +102,7 @@ export {
   type BindGroupEntryLike,
   type BindGroupPipelineLike,
   type BufferResourceLike,
+  type ExternalTextureResourceLike,
   type GPUBufferBindingLike,
   type MergedShaderGroupResources,
   type SamplerResourceLike,

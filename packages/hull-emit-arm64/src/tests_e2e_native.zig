@@ -52,6 +52,7 @@ fn writeJsAndVerifyNode(
 }
 
 test "M62: 3-pass native ARM64 Slab-to-JS edge cases, all TypedArrays, otool -tv & stack-spill parity" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
 
     const all_types_src =
@@ -155,6 +156,7 @@ test "M62: 3-pass native ARM64 Slab-to-JS edge cases, all TypedArrays, otool -tv
 }
 
 test "M62 live Apple Silicon: counter.hull & gpu_compute_flow.hull native ARM64 -> JS + Node ESM + Stage 0 IR parity" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -224,6 +226,7 @@ test "M62 live Apple Silicon: counter.hull & gpu_compute_flow.hull native ARM64 
 }
 
 test "M62 live Apple Silicon: 5,000-iter CNTVCT_EL0 E2E Lex+Parse+Codegen JS benchmark (counter + gpu_compute_flow)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
     const iters: u64 = 5_000;

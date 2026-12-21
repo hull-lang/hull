@@ -1,6 +1,7 @@
 {
   "name": "@hull-lang/vite",
   "version": "0.1.0",
+  "hullVersion": "0.1.0",
   "description": "Vite plugin, Solid 2 scaffolder, WGSL validator/reflection emitter, Retina 120 Hz perf gate, and Cloudflare prebuilt deployer for Hull (.hull?wasm, .hull?gpu, .hull?sim)",
   "type": "module",
   "license": "MIT",
@@ -39,6 +40,7 @@
   },
   "scripts": {
     "build": "rm -rf dist && bun build src/index.ts src/cf.ts src/runtime.ts --target=node --outdir=dist --external=vite --external=@hull-lang/sdk && bun build src/bin.ts --target=node --outfile=dist/cli.js --external=vite --external=@hull-lang/sdk --banner='#!/usr/bin/env node' && chmod +x dist/cli.js && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "prepack": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "prove:gates": "bun scripts/prove-gates.ts"

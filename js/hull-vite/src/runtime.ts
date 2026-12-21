@@ -29,6 +29,7 @@ export {
   type ComputePassDescriptorLike,
   type ComputePassEncoderLike,
   type DestroyableTarget,
+  type ExternalTextureResourceLike,
   type FixedStepLoopHandle,
   type FixedStepLoopOptions,
   type FixedStepPerfStats,

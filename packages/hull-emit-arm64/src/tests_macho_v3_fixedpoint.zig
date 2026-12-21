@@ -142,6 +142,7 @@ fn compileSignDisasmAndRunChild(
 }
 
 test "M96 bare-metal Apple Silicon self-hosting fixed point: gen1 -> gen2 -> gen3 (sha256 exact, 0 .dylib)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

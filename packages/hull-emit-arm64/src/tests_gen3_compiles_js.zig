@@ -132,6 +132,7 @@ fn runJsCaseAndVerifyNode(
 }
 
 test "M108 bare-metal gen3 compiles Slab-to-JS ES module compiler (js_from_gen3, 0 dylib, live Node ESM)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 

@@ -15,12 +15,14 @@ const WGSL_SPEC_RE =
 
 interface DiscoveredHullImport {
   readonly specifier: string;
+  readonly pattern: string;
   readonly absEntry: string;
   readonly target: HullQueryTarget;
 }
 
 interface DiscoveredWgslImport {
   readonly specifier: string;
+  readonly pattern: string;
   readonly absEntry: string;
 }
 
@@ -38,7 +40,18 @@ function walkSourceFiles(dir: string, out: string[]): void {
   }
 }
 
-function discoverAllImports(root: string, srcDir = "src"): {
+function toAmbientPattern(specifier: string): string {
+  // TypeScript ambient `declare module` does not match relative `./` or `../` prefixes;
+  // stripping leading relative segments and prefixing `*` gives concise pattern matches.
+  const stripped = specifier.replace(/^(?:\.\.?\/)+/, "");
+  return `*${stripped}`;
+}
+
+function discoverAllImports(
+  root: string,
+  srcDir = "src",
+  includeWgsl = true,
+): {
   readonly hull: readonly DiscoveredHullImport[];
   readonly wgsl: readonly DiscoveredWgslImport[];
 } {
@@ -56,60 +69,77 @@ function discoverAllImports(root: string, srcDir = "src"): {
       IMPORT_SPEC_RE.lastIndex = 0;
       while ((m = IMPORT_SPEC_RE.exec(text)) !== null) {
         const specifier = m[1];
-        if (!specifier || seenHull.has(specifier)) continue;
+        if (!specifier) continue;
         const parsed = parseHullImportId(specifier);
         if (!parsed) continue;
         const absEntry = resolve(fileDir, parsed.filePath);
         if (!existsSync(absEntry)) continue;
-        seenHull.set(specifier, { specifier, absEntry, target: parsed.target });
+        const pattern = toAmbientPattern(specifier);
+        const existing = seenHull.get(pattern);
+        if (existing) {
+          if (existing.absEntry !== absEntry || existing.target !== parsed.target) {
+            throw new Error(
+              `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
+                `both ${existing.absEntry} and ${absEntry} map to the same TypeScript declaration. ` +
+                `Use distinct directory-qualified relative paths or filenames.`,
+            );
+          }
+          continue;
+        }
+        seenHull.set(pattern, { specifier, pattern, absEntry, target: parsed.target });
       }
     }
 
-    if (text.includes(".wgsl")) {
+    if (includeWgsl && text.includes(".wgsl")) {
       WGSL_SPEC_RE.lastIndex = 0;
       while ((m = WGSL_SPEC_RE.exec(text)) !== null) {
         const specifier = m[1];
-        if (!specifier || seenWgsl.has(specifier)) continue;
+        if (!specifier) continue;
         const absEntry = resolve(fileDir, specifier);
         if (!existsSync(absEntry)) continue;
-        seenWgsl.set(specifier, { specifier, absEntry });
+        const pattern = toAmbientPattern(specifier);
+        const existing = seenWgsl.get(pattern);
+        if (existing) {
+          if (existing.absEntry !== absEntry) {
+            throw new Error(
+              `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
+                `both ${existing.absEntry} and ${absEntry} map to the same TypeScript declaration. ` +
+                `Use distinct directory-qualified relative paths or filenames.`,
+            );
+          }
+          continue;
+        }
+        seenWgsl.set(pattern, { specifier, pattern, absEntry });
       }
     }
   }
 
   return {
-    hull: Array.from(seenHull.values()).sort((a, b) => a.specifier.localeCompare(b.specifier)),
-    wgsl: Array.from(seenWgsl.values()).sort((a, b) => a.specifier.localeCompare(b.specifier)),
+    hull: Array.from(seenHull.values()).sort((a, b) => a.pattern.localeCompare(b.pattern)),
+    wgsl: Array.from(seenWgsl.values()).sort((a, b) => a.pattern.localeCompare(b.pattern)),
   };
 }
 
 export function discoverHullImports(root: string, srcDir = "src"): readonly DiscoveredHullImport[] {
-  return discoverAllImports(root, srcDir).hull;
+  return discoverAllImports(root, srcDir, false).hull;
 }
 
 export function discoverWgslImports(root: string, srcDir = "src"): readonly DiscoveredWgslImport[] {
-  return discoverAllImports(root, srcDir).wgsl;
+  return discoverAllImports(root, srcDir, true).wgsl;
 }
 
-function toAmbientPattern(specifier: string): string {
-  // TypeScript ambient `declare module` does not match relative `./` or `../` prefixes;
-  // stripping leading relative segments and prefixing `*` gives exact, collision-free matches.
-  const stripped = specifier.replace(/^(?:\.\.?\/)+/, "");
-  return `*${stripped}`;
-}
-
-function wrapAmbientModule(specifier: string, body: string): string {
+function wrapAmbientModule(pattern: string, body: string): string {
   const indented = body
     .trim()
     .split("\n")
     .map((line) => (line.length > 0 ? `  ${line}` : ""))
     .join("\n");
-  return `declare module ${JSON.stringify(toAmbientPattern(specifier))} {\n${indented}\n}`;
+  return `declare module ${JSON.stringify(pattern)} {\n${indented}\n}`;
 }
 
-function formatHullModule(specifier: string, target: HullQueryTarget, rawDts: string): string {
+function formatHullModule(pattern: string, target: HullQueryTarget, rawDts: string): string {
   if (target === "structs") {
-    return wrapAmbientModule(specifier, "const wgslStructs: string;\nexport default wgslStructs;");
+    return wrapAmbientModule(pattern, "const wgslStructs: string;\nexport default wgslStructs;");
   }
   let body = rawDts.trim();
   if (target === "wasm") {
@@ -126,7 +156,7 @@ function formatHullModule(specifier: string, target: HullQueryTarget, rawDts: st
   } else if (target === "gpu") {
     body += "\n\nexport const wgsl: string;";
   }
-  return wrapAmbientModule(specifier, body);
+  return wrapAmbientModule(pattern, body);
 }
 
 export interface GenerateTypesOptions {
@@ -135,6 +165,7 @@ export interface GenerateTypesOptions {
   readonly outFile?: string;
   readonly hullBin?: string;
   readonly check?: boolean;
+  readonly checkWgsl?: boolean;
 }
 
 export function generateHullTypes(opts: GenerateTypesOptions): {
@@ -143,7 +174,12 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
 } {
   const root = resolve(opts.root);
   const hullBin = resolveHullBin(root, opts.hullBin);
-  const { hull: imports, wgsl: wgslImports } = discoverAllImports(root, opts.srcDir ?? "src");
+  const includeWgsl = opts.checkWgsl ?? true;
+  const { hull: imports, wgsl: wgslImports } = discoverAllImports(
+    root,
+    opts.srcDir ?? "src",
+    includeWgsl,
+  );
   const outFile = resolve(root, opts.outFile ?? ".hull-types/hull-modules.d.ts");
   mkdirSync(dirname(outFile), { recursive: true });
 
@@ -163,7 +199,7 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
     const rawDts = compiled.dtsPath
       ? readFileSync(compiled.dtsPath, "utf8")
       : "export const moduleReady: boolean;";
-    blocks.push(formatHullModule(item.specifier, item.target, rawDts));
+    blocks.push(formatHullModule(item.pattern, item.target, rawDts));
   }
 
   for (const item of wgslImports) {
@@ -173,7 +209,7 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
       wgslFile: item.absEntry,
       checkHull: opts.check ?? false,
     });
-    blocks.push(wrapAmbientModule(item.specifier, buildWgslModuleDtsBody(processed)));
+    blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed)));
   }
 
   const nextContent = `${blocks.join("\n\n")}\n`;

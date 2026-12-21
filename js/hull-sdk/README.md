@@ -1,4 +1,4 @@
-![@hull-lang/sdk](docs/assets/banner.png)
+![@hull-lang/sdk](https://raw.githubusercontent.com/hull-lang/hull/main/js/hull-sdk/docs/assets/banner.png)
 
 # `@hull-lang/sdk`
 
@@ -202,7 +202,7 @@ bun test
 
 ## Ecosystem
 
-Part of **[Hull](https://hull-lang.org)** ([docs](https://hull-lang.org/docs) · `npx skills add hull-lang/skills`). See [`hull-lang/hull`](https://github.com/hull-lang/hull) and [`hull-lang/hull-vite`](https://github.com/hull-lang/hull-vite).
+Part of **[Hull](https://hull-lang.org)** ([docs](https://hull-lang.org/docs) · `npx skills add hull-lang/skills`). See [`hull-lang/hull`](https://github.com/hull-lang/hull) and [`@hull-lang/vite`](https://github.com/hull-lang/hull/tree/main/js/hull-vite).
 
 ## License
 

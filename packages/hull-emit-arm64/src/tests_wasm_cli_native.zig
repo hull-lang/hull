@@ -58,6 +58,7 @@ fn writeFixture(sub_path: []const u8, data: []const u8) !void {
 }
 
 test "M82 live Apple Silicon: ONE zero-dylib ARM64 CLI (slab-arm64-wasm) emitting live V8-validated Wasm 2.0 modules" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -240,6 +241,7 @@ test "M82 live Apple Silicon: ONE zero-dylib ARM64 CLI (slab-arm64-wasm) emittin
 }
 
 test "M82 live Apple Silicon: 5,000-iter CNTVCT_EL0 .hull -> .wasm benchmark on gpu_compute_flow.hull" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
     const iters: u64 = 5_000;

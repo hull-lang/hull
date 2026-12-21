@@ -234,12 +234,15 @@ export function parseWgslCheckJson(
     }
   }
 
+  if (!Array.isArray(parsed.entry_point_bindings)) {
+    throw new Error(
+      `hull check --wgsl output for ${absWgsl} is missing entry_point_bindings; please upgrade hull to a compatible version.`,
+    );
+  }
   const entryPointBindings: WgslEntryPointBindingMeta[] = [];
-  if (Array.isArray(parsed.entry_point_bindings)) {
-    for (const item of parsed.entry_point_bindings) {
-      const epb = parseEntryPointBinding(item);
-      if (epb) entryPointBindings.push(epb);
-    }
+  for (const item of parsed.entry_point_bindings) {
+    const epb = parseEntryPointBinding(item);
+    if (epb) entryPointBindings.push(epb);
   }
 
   const structs: WgslStructMeta[] = [];
@@ -315,7 +318,7 @@ export function processWgslFile(opts: {
   if (existsSync(cacheJsonPath)) {
     try {
       const cached: unknown = JSON.parse(readFileSync(cacheJsonPath, "utf8"));
-      if (isRecord(cached) && cached.ok === true) {
+      if (isRecord(cached) && cached.ok === true && Array.isArray(cached.entry_point_bindings)) {
         parsed = cached;
         fromCache = true;
       }
@@ -406,7 +409,7 @@ export function buildWgslModuleJs(processed: ProcessedWgsl): string {
 
   const bndObj: Record<string, { group: number; binding: number; kind: string }> = {};
   for (const b of processed.bindings) {
-    if (b.name && !(b.name in bndObj)) {
+    if (b.name && !Object.hasOwn(bndObj, b.name)) {
       bndObj[b.name] = { group: b.group, binding: b.binding, kind: b.kind };
     }
   }

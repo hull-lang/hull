@@ -216,6 +216,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/hull-cli/src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = optimize != .Debug,
         .imports = &.{
             .{ .name = "hull_sys", .module = mod_sys },
             .{ .name = "hull_trace", .module = mod_trace },

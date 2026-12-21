@@ -84,6 +84,7 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           outFile: options.dts ?? ".hull-types/hull-modules.d.ts",
           hullBin,
           check: options.check ?? false,
+          checkWgsl: options.checkWgsl ?? true,
         });
       }
     },
@@ -254,6 +255,7 @@ export function mountHullGpu(c, o = {}) {
           outFile: options.dts ?? ".hull-types/hull-modules.d.ts",
           hullBin: hullBin || resolveHullBin(config.root, options.hullBin),
           check: options.check ?? false,
+          checkWgsl: options.checkWgsl ?? true,
         });
       }
 

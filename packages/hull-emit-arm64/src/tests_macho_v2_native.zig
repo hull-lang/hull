@@ -140,6 +140,7 @@ fn compileSignDisasmAndRunChild(
 }
 
 test "M93 live Apple Silicon: zero-dylib slab-arm64-macho-v2 multi-fn BL/RET recursion & AAPCS64 frames" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -250,6 +251,7 @@ test "M93 live Apple Silicon: zero-dylib slab-arm64-macho-v2 multi-fn BL/RET rec
 }
 
 test "M93 live Apple Silicon: 5,000-iter CNTVCT_EL0 multi-fn recursive fib(20) -> 16,400 B Mach-O benchmark" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const iters: u64 = 5_000;
 

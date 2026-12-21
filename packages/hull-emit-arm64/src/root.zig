@@ -4,6 +4,7 @@
 //! ZERO external dependencies.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const slab_syntax = @import("hull_syntax");
 const slab_ir = @import("hull_ir");
 
@@ -129,7 +130,12 @@ pub fn runCapture(gpa: std.mem.Allocator, argv: []const []const u8) !struct { ex
     return .{ .exit_code = code, .stdout = try out_list.toOwnedSlice(gpa) };
 }
 
+pub fn requireAppleSiliconHost() !void {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+}
+
 pub fn writeSignAndRun(gpa: std.mem.Allocator, dir_rel: []const u8, bin_name: []const u8, macho_bytes: []const u8) ![]u8 {
+    try requireAppleSiliconHost();
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(std.testing.io, dir_rel);
     var dir = try cwd.openDir(std.testing.io, dir_rel, .{});
@@ -241,6 +247,7 @@ test "macho_enc emits deterministic 16KB-aligned ARM64 Mach-O header with zero l
 }
 
 test "live Apple Silicon execution: Slab JobFlow machine + sum_loop(1000000) + SoA count_zero_u8" {
+    try requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const src =
         \\machine JobFlow {
@@ -287,6 +294,7 @@ test "live Apple Silicon execution: Slab JobFlow machine + sum_loop(1000000) + S
 }
 
 test "live Apple Silicon execution: cyclic DialogState with explicit events + custom SoA & sum_n" {
+    try requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const src =
         \\machine DialogState {
@@ -323,6 +331,7 @@ test "live Apple Silicon execution: cyclic DialogState with explicit events + cu
 }
 
 test "live Apple Silicon execution: zero-iteration kernels & empty machine module" {
+    try requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     var empty_ir: slab_ir.IrModule = .{};
     defer empty_ir.deinit(gpa);

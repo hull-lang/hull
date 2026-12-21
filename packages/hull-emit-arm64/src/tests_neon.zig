@@ -81,6 +81,7 @@ fn refPhysicsChecksum(len: u64, ticks: u64, dt: f32) u64 {
 }
 
 test "otool -tv disassembly confirms real ARM64 NEON cmeq.16b, ushr.16b, uaddlv.16b, fmla.4s" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const macho_a = try root.emitNeonBenchMachO(gpa, .{ .mode = .neon });
     defer gpa.free(macho_a);
@@ -116,6 +117,7 @@ test "otool -tv disassembly confirms real ARM64 NEON cmeq.16b, ushr.16b, uaddlv.
 }
 
 test "live Apple Silicon NEON execution: count_zero_u8 edge sizes (0..33, 63..65, 250007)" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const edge_sizes = [_]u64{ 0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 250_007 };
 
@@ -144,6 +146,7 @@ test "live Apple Silicon NEON execution: count_zero_u8 edge sizes (0..33, 63..65
 }
 
 test "live Apple Silicon NEON execution: custom all-zero, single-lane, and 15360+ batch overflow boundary" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
 
     // 1. All-zero 256-byte slice (exercises 64B batch accumulator with 100% zero density)
@@ -181,6 +184,7 @@ test "live Apple Silicon NEON execution: custom all-zero, single-lane, and 15360
 }
 
 test "live Apple Silicon NEON vs Scalar bit-exact f32 parity: edge sizes + 250,000 entities x 200 ticks" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const dt: f32 = 0.016;
 

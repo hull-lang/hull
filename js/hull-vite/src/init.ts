@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { readPackageMetadata } from "./compiler";
 
 export interface ScaffoldOptions {
   readonly targetDir: string;
@@ -19,9 +20,45 @@ function sanitizeWorkerName(raw: string): string {
 function resolveLocalPackageSpec(realDir: string, pkgDir: string): string {
   const realPkgDir = realpathSync(resolve(pkgDir));
   const relPkg = relative(realDir, realPkgDir).replaceAll("\\", "/");
-  return dirname(realDir) === dirname(realPkgDir)
-    ? `file:${relPkg.startsWith(".") ? relPkg : `./${relPkg}`}`
-    : `file:${realPkgDir}`;
+  if (isAbsolute(relPkg)) {
+    return `file:${realPkgDir}`;
+  }
+  return `file:${relPkg.startsWith(".") ? relPkg : `./${relPkg}`}`;
+}
+
+function lstatOrNull(filePath: string) {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "code" in err &&
+      err.code === "ENOENT"
+    ) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function preflightDirsAndFiles(dir: string, subdirs: readonly string[], files: readonly string[]): void {
+  for (const d of [dir, ...subdirs]) {
+    const st = lstatOrNull(d);
+    if (!st) continue;
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to scaffold into symlink directory: ${d}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Refusing to overwrite non-directory path: ${d}`);
+    }
+  }
+  for (const f of files) {
+    const st = lstatOrNull(f);
+    if (st) {
+      throw new Error(`Refusing to overwrite existing path: ${f}`);
+    }
+  }
 }
 
 export function scaffoldHullViteSite(opts: ScaffoldOptions): {
@@ -29,24 +66,40 @@ export function scaffoldHullViteSite(opts: ScaffoldOptions): {
   readonly workerName: string;
 } {
   const dir = resolve(opts.targetDir);
-  if (existsSync(join(dir, "package.json"))) {
-    throw new Error(`Refusing to overwrite existing project at ${dir}`);
-  }
+  const srcDir = join(dir, "src");
+  const workerDir = join(dir, "worker");
+
+  const targetFiles = [
+    join(dir, "package.json"),
+    join(dir, "tsconfig.json"),
+    join(dir, "vite.config.ts"),
+    join(dir, "index.html"),
+    join(srcDir, "sim.hull"),
+    join(srcDir, "chart.hull"),
+    join(srcDir, "App.tsx"),
+    join(srcDir, "main.tsx"),
+    join(srcDir, "styles.css"),
+    join(workerDir, "index.ts"),
+    join(dir, ".gitignore"),
+  ];
+  preflightDirsAndFiles(dir, [srcDir, workerDir], targetFiles);
 
   const workerName = sanitizeWorkerName(opts.workerName ?? basename(dir));
-  mkdirSync(join(dir, "src"), { recursive: true });
-  mkdirSync(join(dir, "worker"), { recursive: true });
+  mkdirSync(srcDir, { recursive: true });
+  mkdirSync(workerDir, { recursive: true });
 
   const realDir = realpathSync(dir);
   const resolvedPluginDir = resolve(opts.pluginDir);
+  const pkgMeta = readPackageMetadata(resolvedPluginDir);
+  const versionRange = `^${pkgMeta.version}`;
   const isInstalledPackage =
     resolvedPluginDir.includes("/node_modules/") || resolvedPluginDir.includes("\\node_modules\\");
   let pluginSpec: string;
   let sdkSpec: string;
   let hasLocalSdk = false;
   if (isInstalledPackage) {
-    pluginSpec = "^0.1.0";
-    sdkSpec = "^0.1.0";
+    pluginSpec = versionRange;
+    sdkSpec = versionRange;
   } else {
     pluginSpec = resolveLocalPackageSpec(realDir, resolvedPluginDir);
     const siblingSdkDir = resolve(resolvedPluginDir, "..", "hull-sdk");
@@ -54,11 +107,15 @@ export function scaffoldHullViteSite(opts: ScaffoldOptions): {
       sdkSpec = resolveLocalPackageSpec(realDir, siblingSdkDir);
       hasLocalSdk = true;
     } else {
-      sdkSpec = "^0.1.0";
+      sdkSpec = versionRange;
     }
   }
 
-  writeFileSync(
+  const writeExclusive = (filePath: string, content: string): void => {
+    writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
+  };
+
+  writeExclusive(
     join(dir, "package.json"),
     `${JSON.stringify(
       {
@@ -92,10 +149,9 @@ export function scaffoldHullViteSite(opts: ScaffoldOptions): {
       null,
       2,
     )}\n`,
-    "utf8",
   );
 
-  writeFileSync(
+  writeExclusive(
     join(dir, "tsconfig.json"),
     `${JSON.stringify(
       {
@@ -121,10 +177,9 @@ export function scaffoldHullViteSite(opts: ScaffoldOptions): {
       null,
       2,
     )}\n`,
-    "utf8",
   );
 
-  writeFileSync(
+  writeExclusive(
     join(dir, "vite.config.ts"),
     `import { hull, hullCf } from "@hull-lang/vite";
 import solid from "@solidjs/vite-plugin";
@@ -147,10 +202,9 @@ export default defineConfig({
   },
 });
 `,
-    "utf8",
   );
 
-  writeFileSync(
+  writeExclusive(
     join(dir, "index.html"),
     `<!doctype html>
 <html lang="en">
@@ -165,11 +219,10 @@ export default defineConfig({
   </body>
 </html>
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "src", "sim.hull"),
+  writeExclusive(
+    join(srcDir, "sim.hull"),
     `@budget(hull_kb: 16, tables: 2)
 
 hull SimState[1] {
@@ -191,11 +244,10 @@ pub action step_wave(dt: f32) effects pure {
   }
 }
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "src", "chart.hull"),
+  writeExclusive(
+    join(srcDir, "chart.hull"),
     `theme Surface {
   bg: #f8fafc
   border: #e2e8f0
@@ -221,11 +273,10 @@ view WaveChart(s: LiveWave) uses Surface {
   }
 }
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "src", "App.tsx"),
+  writeExclusive(
+    join(srcDir, "App.tsx"),
     `import { createHullStage } from "@hull-lang/sdk/solid";
 import { createSignal } from "solid-js";
 import { createHullHost } from "./chart.hull?gpu";
@@ -240,7 +291,20 @@ export function App() {
     () => canvasEl,
     async (el, { signal, fallback }) => {
       const host = createHullHost(el, { dark: true });
-      const [handle, prog] = await Promise.all([host.ready, createProgramStreaming()]);
+      const disposeHost = () => host.dispose();
+      signal.addEventListener("abort", disposeHost, { once: true });
+
+      let handle: Awaited<typeof host.ready>;
+      let prog: Awaited<ReturnType<typeof createProgramStreaming>>;
+      try {
+        [handle, prog] = await Promise.all([host.ready, createProgramStreaming()]);
+      } catch (err) {
+        signal.removeEventListener("abort", disposeHost);
+        host.dispose();
+        throw err;
+      }
+      signal.removeEventListener("abort", disposeHost);
+
       if (signal.aborted || !handle || host.disposed) {
         host.dispose();
         prog.dispose();
@@ -291,11 +355,10 @@ export function App() {
   );
 }
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "src", "main.tsx"),
+  writeExclusive(
+    join(srcDir, "main.tsx"),
     `import { render } from "@solidjs/web";
 import { App } from "./App";
 import "./styles.css";
@@ -303,11 +366,10 @@ import "./styles.css";
 const root = document.getElementById("root");
 if (root) render(() => <App />, root);
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "src", "styles.css"),
+  writeExclusive(
+    join(srcDir, "styles.css"),
     `:root {
   color-scheme: dark;
   font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -337,11 +399,10 @@ body { margin: 0; }
   border: 1px solid #1e293b;
 }
 `,
-    "utf8",
   );
 
-  writeFileSync(
-    join(dir, "worker", "index.ts"),
+  writeExclusive(
+    join(workerDir, "index.ts"),
     `export interface AssetsFetcher {
   fetch(request: Request): Promise<Response>;
 }
@@ -364,10 +425,9 @@ export default {
   },
 };
 `,
-    "utf8",
   );
 
-  writeFileSync(
+  writeExclusive(
     join(dir, ".gitignore"),
     `node_modules/
 dist/
@@ -376,7 +436,6 @@ dist/
 .hull-types/
 .hull-cf.local.json
 `,
-    "utf8",
   );
 
   return { dir, workerName };

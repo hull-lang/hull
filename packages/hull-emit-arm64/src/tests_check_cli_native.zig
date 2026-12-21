@@ -40,6 +40,7 @@ fn writeFixture(sub_path: []const u8, data: []const u8) !void {
 }
 
 test "M77 live Apple Silicon: ONE zero-dylib CLI (slab-arm64-check) across 5 real cases + edge cases" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
 
@@ -237,6 +238,7 @@ test "M77 live Apple Silicon: ONE zero-dylib CLI (slab-arm64-check) across 5 rea
 }
 
 test "M77 live Apple Silicon: 5,000-iter CNTVCT_EL0 check benchmark + 20 cold CLI runs on gpu_compute_flow.hull" {
+    try root.requireAppleSiliconHost();
     const gpa = std.testing.allocator;
     const cwd = std.Io.Dir.cwd();
     const iters: u64 = 5_000;

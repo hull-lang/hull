@@ -53,10 +53,10 @@ use "hull-charts/heatmap_chart"
 
 ### From Solid 2 / React / Vite (`@hull-lang/vite`)
 
-Import any chart module with `?gpu` and mount it onto a canvas sharing one `GPUDevice`:
+Import any chart module via a relative path with `?gpu` and mount it onto a canvas sharing one `GPUDevice` (`.config.hull` package names apply to `.hull` `use` imports; Vite `?gpu` imports resolve relative to the importing file):
 
 ```ts
-import { createHullHost } from "hull-charts/line_chart.hull?gpu";
+import { createHullHost } from "../libs/hull-charts/line_chart.hull?gpu";
 
 const host = createHullHost(canvasEl, { dark: true });
 // On unmount:

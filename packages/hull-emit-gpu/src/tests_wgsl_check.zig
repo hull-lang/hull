@@ -385,3 +385,53 @@ test "wgsl_check: per-entry-point entry_point_bindings reflects direct & transit
         try std.testing.expectEqualStrings(want.kind, got.kind);
     }
 }
+
+test "wgsl_check: param/local shadowing, non-literal @group/@binding fail-closed, alias resolution & texture_external" {
+    const gpa = std.testing.allocator;
+    // 1. Parameter + lexical-block local shadowing excludes shadowed names from entry_point_bindings
+    const shadow_wgsl =
+        \\@group(0) @binding(0) var<uniform> scene: vec4<f32>;
+        \\@group(0) @binding(1) var<uniform> params: vec4<f32>;
+        \\@group(0) @binding(2) var video: texture_external;
+        \\alias StorageRW = texture_storage_2d<r32float, read_write>;
+        \\@group(0) @binding(3) var out_img: StorageRW;
+        \\fn uses_param(scene: f32) -> f32 { return scene * 2.0; }
+        \\@compute @workgroup_size(1) fn cs_shadowed() {
+        \\  let p = uses_param(1.0);
+        \\  { let params = p; _ = params; }
+        \\  let c = textureLoad(video, vec2<i32>(0, 0));
+        \\  textureStore(out_img, vec2<i32>(0, 0), c);
+        \\}
+    ;
+    var r_sh = try wchk.check(gpa, shadow_wgsl);
+    defer r_sh.deinit(gpa);
+    try std.testing.expect(r_sh.isOk());
+    try std.testing.expectEqual(@as(usize, 2), r_sh.entry_point_bindings.items.len);
+    try std.testing.expectEqualStrings("video", r_sh.entry_point_bindings.items[0].name);
+    try std.testing.expectEqualStrings("external_texture", r_sh.entry_point_bindings.items[0].kind);
+    try std.testing.expectEqualStrings("out_img", r_sh.entry_point_bindings.items[1].name);
+    try std.testing.expectEqualStrings("storage_texture", r_sh.entry_point_bindings.items[1].kind);
+
+    // 2. Alias to invalid read_write storage texture format fails closed
+    const bad_alias =
+        \\alias BadRW = texture_storage_2d<rgba16float, read_write>;
+        \\@group(0) @binding(0) var bad_img: BadRW;
+        \\@compute @workgroup_size(1) fn cs_bad() { textureStore(bad_img, vec2<i32>(0, 0), vec4<f32>(0.0)); }
+    ;
+    var r_al = try wchk.check(gpa, bad_alias);
+    defer r_al.deinit(gpa);
+    try std.testing.expect(!r_al.isOk());
+    try std.testing.expect(r_al.hasCode(.unsupported_storage_texture_access));
+
+    // 3. Non-literal @binding(1+2) and @group(G) emit invalid_binding_attr errors
+    const bad_attr =
+        \\const G = 0u;
+        \\@group(G) @binding(1+2) var<uniform> u: vec4<f32>;
+        \\@compute @workgroup_size(1) fn cs_attr() { _ = u; }
+    ;
+    var r_at = try wchk.check(gpa, bad_attr);
+    defer r_at.deinit(gpa);
+    try std.testing.expect(!r_at.isOk());
+    try std.testing.expect(r_at.hasCode(.invalid_binding_attr));
+    try std.testing.expectEqual(@as(usize, 2), r_at.diagnostics.items.len);
+}

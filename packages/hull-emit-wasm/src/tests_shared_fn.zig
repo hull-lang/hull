@@ -245,3 +245,41 @@ test "@shared fn math parity: exp, floor, sqrt, sin, cos, abs, min, max, clamp, 
         \\}
     );
 }
+
+test "det pow(x, y) is trap-free across all IEEE-754 edge cases and preserves -0.0 / underflow sign bits" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub @shared fn test_pow(x: f32, y: f32) -> f32 {
+        \\  return pow(x, y)
+        \\}
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const { test_pow } = createProgram().exports;
+        \\// Zero-trap checks on ±1 with ±Inf, NaN propagation, and y == 0
+        \\assert.equal(test_pow(-1, Infinity), 1);
+        \\assert.equal(test_pow(-1, -Infinity), 1);
+        \\assert.equal(test_pow(1, Infinity), 1);
+        \\assert.equal(test_pow(1, -Infinity), 1);
+        \\assert.equal(test_pow(NaN, 0), 1);
+        \\assert.equal(Number.isNaN(test_pow(NaN, 2)), true);
+        \\assert.equal(Number.isNaN(test_pow(2, NaN)), true);
+        \\assert.equal(Number.isNaN(test_pow(-2, 0.5)), true);
+        \\// Sign-bit preservation for -0.0 and negative-base underflow
+        \\assert.equal(Object.is(test_pow(-0, 3), -0), true);
+        \\assert.equal(test_pow(-0, -3), -Infinity);
+        \\assert.equal(Object.is(test_pow(-0, 2), 0), true);
+        \\assert.equal(test_pow(-0, -2), Infinity);
+        \\assert.equal(Object.is(test_pow(-2, -151), -0), true);
+        \\assert.equal(Object.is(test_pow(-2, -150), 0), true);
+        \\// Infinite bases with odd/even/fractional exponents
+        \\assert.equal(test_pow(-Infinity, 3), -Infinity);
+        \\assert.equal(Object.is(test_pow(-Infinity, -3), -0), true);
+        \\assert.equal(test_pow(-Infinity, 1.5), Infinity);
+        \\assert.equal(test_pow(-2, Infinity), Infinity);
+        \\assert.equal(Object.is(test_pow(-2, -Infinity), 0), true);
+    );
+}

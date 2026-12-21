@@ -14,7 +14,12 @@ import {
   type ComputeDispatchSpec,
   type ShaderBindingMap,
 } from "../src/runtime.ts";
-import { buildWgslModuleDtsBody, buildWgslModuleJs, processWgslFile } from "../src/wgsl.ts";
+import {
+  buildWgslModuleDtsBody,
+  buildWgslModuleJs,
+  parseWgslCheckJson,
+  processWgslFile,
+} from "../src/wgsl.ts";
 
 const PLUGIN_DIR = join(import.meta.dir, "..");
 const HULL_BIN = resolveHullBin(PLUGIN_DIR);
@@ -519,11 +524,121 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
     execFileSync("bun", ["install"], { cwd: tmp, stdio: "pipe" });
     const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
     expect(dtsRes.count).toBe(3); // sim.hull?wasm + chart.hull?gpu + custom.wgsl
-    execFileSync("bun", ["run", "build"], { cwd: tmp, stdio: "pipe" });
+    execFileSync("bun", ["run", "build"], {
+      cwd: tmp,
+      stdio: "pipe",
+      env: { ...process.env, HULL_BIN, HULL_NO_DOWNLOAD: "1" },
+    });
     expect(existsSync(join(tmp, ".cloudflare/output/v1/workers/default/worker.config.json"))).toBe(
       true,
     );
 
     rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("fails fast on missing entry_point_bindings, preserves Object.prototype binding names, respects checkWgsl: false, detects ambient collisions, and invalidates package use edits", async () => {
+    // 1. Missing entry_point_bindings fails fast with upgrade guidance; empty array is valid
+    expect(() =>
+      parseWgslCheckJson(
+        { ok: true, entry_point_list: [], binding_list: [], struct_list: [] },
+        "/tmp/old.wgsl",
+      ),
+    ).toThrow("upgrade hull");
+    const emptyOk = parseWgslCheckJson(
+      { ok: true, entry_point_list: [], binding_list: [], entry_point_bindings: [], struct_list: [] },
+      "/tmp/empty.wgsl",
+    );
+    expect(emptyOk.entryPointBindings).toEqual([]);
+
+    // 2. Object.prototype binding name ("constructor") is preserved via Object.hasOwn
+    const protoJs = buildWgslModuleJs({
+      code: "",
+      entryPoints: [{ name: "cs_main", stage: "compute" }],
+      bindings: [{ name: "constructor", group: 0, binding: 0, kind: "uniform" }],
+      entryPointBindings: [
+        { entryPoint: "cs_main", name: "constructor", group: 0, binding: 0, kind: "uniform" },
+      ],
+      structs: [],
+      hullDeps: [],
+    });
+    expect(protoJs).toContain('"constructor":{"group":0,"binding":0,"kind":"uniform"}');
+
+    // 3. checkWgsl: false skips .wgsl scanning/validation in generateHullTypes
+    const tmp = "/tmp/hull-vite-test-extra-guards";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    writeFileSync(
+      join(tmp, "src", "sim.hull"),
+      "hull State[1] { value: i32 }\npub action step() effects pure { State.value += 1 }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "broken.wgsl"),
+      "@group(G) @binding(1+2) var<uniform> bad: vec4<f32>;\n@compute fn cs_no_wg() { let x = (; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "app.ts"),
+      'import { HULL_LAYOUT } from "./sim.hull?wasm";\nimport broken from "./broken.wgsl";\nexport { HULL_LAYOUT, broken };\n',
+      "utf8",
+    );
+    const skipRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN, checkWgsl: false });
+    expect(skipRes.count).toBe(1);
+    expect(() => generateHullTypes({ root: tmp, hullBin: HULL_BIN, checkWgsl: true })).toThrow();
+
+    // 4. Ambient module pattern collision across two distinct files throws naming both paths
+    const colRoot = "/tmp/hull-vite-test-collision";
+    rmSync(colRoot, { recursive: true, force: true });
+    mkdirSync(join(colRoot, "src", "a"), { recursive: true });
+    mkdirSync(join(colRoot, "src", "b"), { recursive: true });
+    writeFileSync(join(colRoot, "src", "a", "sim.hull"), "hull A[1] { v: i32 }\n", "utf8");
+    writeFileSync(join(colRoot, "src", "b", "sim.hull"), "hull B[1] { v: i32 }\n", "utf8");
+    writeFileSync(join(colRoot, "src", "a", "one.ts"), 'import { HULL_LAYOUT } from "./sim.hull?wasm";\nexport { HULL_LAYOUT };\n', "utf8");
+    writeFileSync(join(colRoot, "src", "b", "two.ts"), 'import { HULL_LAYOUT } from "./sim.hull?wasm";\nexport { HULL_LAYOUT };\n', "utf8");
+    expect(() => generateHullTypes({ root: colRoot, hullBin: HULL_BIN })).toThrow(
+      "Ambient module pattern collision",
+    );
+
+    // 5. Package `use "pkg/mod"` via .config.hull invalidates cache on package edit
+    const pkgRoot = "/tmp/hull-vite-test-pkg-deps";
+    rmSync(pkgRoot, { recursive: true, force: true });
+    mkdirSync(join(pkgRoot, "pkg"), { recursive: true });
+    mkdirSync(join(pkgRoot, "src"), { recursive: true });
+    writeFileSync(
+      join(pkgRoot, ".config.hull"),
+      'config {\n  packages {\n    "my-pkg": "./pkg"\n  }\n}\n',
+      "utf8",
+    );
+    const pkgMod = join(pkgRoot, "pkg", "math.hull");
+    const entryMod = join(pkgRoot, "src", "entry.hull");
+    writeFileSync(pkgMod, "pub @shared fn bump(x: f32) -> f32 {\n  return x + 1.0\n}\n", "utf8");
+    utimesSync(pkgMod, 1, 1);
+    writeFileSync(
+      entryMod,
+      'use "my-pkg/math"\nhull S[1] { v: f32 }\npub action go() effects pure { S.v = bump(S.v) }\n',
+      "utf8",
+    );
+    const first = compileHullFile({
+      hullBin: HULL_BIN,
+      root: pkgRoot,
+      entryFile: entryMod,
+      target: "wasm",
+      check: false,
+    });
+    expect(first.deps).toContain(pkgMod);
+    writeFileSync(pkgMod, "pub @shared fn bump(x: f32) -> f32 {\n  return x + 2.0\n}\n", "utf8");
+    utimesSync(pkgMod, 1, 1);
+    const second = compileHullFile({
+      hullBin: HULL_BIN,
+      root: pkgRoot,
+      entryFile: entryMod,
+      target: "wasm",
+      check: false,
+    });
+    expect(second.cacheKey).not.toBe(first.cacheKey);
+
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(colRoot, { recursive: true, force: true });
+    rmSync(pkgRoot, { recursive: true, force: true });
   });
 });

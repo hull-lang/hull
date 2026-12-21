@@ -9,10 +9,11 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { resolveHullBin } from "../src/compiler.ts";
 
 function currentReleaseTarget(): string {
@@ -120,15 +121,22 @@ server.listen(0, "127.0.0.1", () => {
 });
 `;
 
-async function startArchiveServer(stageDir: string): Promise<FixtureServer> {
+async function startArchiveServer(
+  stageDir: string,
+  opts: { readonly symlinkPayload?: boolean } = {},
+): Promise<FixtureServer> {
   const target = currentReleaseTarget();
   const archiveName = `hull-${target}.tar.gz`;
 
   const payloadDir = join(stageDir, "payload");
   mkdirSync(payloadDir, { recursive: true });
   const fakeHull = join(payloadDir, "hull");
-  writeFileSync(fakeHull, '#!/bin/sh\necho "hull 0.1.0-fetched"\n', "utf8");
-  chmodSync(fakeHull, 0o755);
+  if (opts.symlinkPayload) {
+    symlinkSync("/bin/sh", fakeHull);
+  } else {
+    writeFileSync(fakeHull, '#!/bin/sh\necho "hull 0.1.0-fetched"\n', "utf8");
+    chmodSync(fakeHull, 0o755);
+  }
 
   const archivePath = join(stageDir, archiveName);
   execFileSync("tar", ["-czf", archivePath, "-C", payloadDir, "hull"], {
@@ -263,6 +271,66 @@ describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
     process.env.HULL_NO_DOWNLOAD = "1";
 
     expect(() => resolveHullBin(projectDir)).toThrow("HULL_NO_DOWNLOAD=1");
+    expect(fixture.getRequests()).toBe(0);
+  });
+
+  test("rejects symlink tar payloads even with valid SHA-256 and leaves cache clean", async () => {
+    const symFixture = await startArchiveServer(join(workRoot, "symlink-stage"), {
+      symlinkPayload: true,
+    });
+    try {
+      const projectDir = join(workRoot, "symlink-project");
+      mkdirSync(projectDir, { recursive: true });
+      process.env.HULL_RELEASE_BASE_URL = symFixture.baseUrl;
+      process.env.HULL_VERSION = "0.1.0-sym";
+
+      expect(() => resolveHullBin(projectDir)).toThrow("not a regular file");
+      const versionDir = join(workRoot, "cache", "bin", "0.1.0-sym");
+      expect(existsSync(join(versionDir, "hull"))).toBe(false);
+    } finally {
+      await symFixture.close();
+    }
+  });
+
+  test("rejects HULL_VERSION traversal/malformed values and strips optional leading v", () => {
+    const projectDir = join(workRoot, "ver-project");
+    mkdirSync(projectDir, { recursive: true });
+
+    for (const badVer of ["../../evil", "0.1.0/../../x", "0.1.0-..", "latest", "v1.0"]) {
+      process.env.HULL_VERSION = badVer;
+      expect(() => resolveHullBin(projectDir)).toThrow("Invalid HULL_VERSION");
+    }
+    expect(fixture.getRequests()).toBe(0);
+
+    process.env.HULL_VERSION = "v0.1.0-test";
+    const resolved = resolveHullBin(projectDir);
+    expect(isAbsolute(resolved)).toBe(true);
+    expect(resolved).toBe(join(workRoot, "cache", "bin", "0.1.0-test", "hull"));
+  });
+
+  test("fails fast on invalid or non-executable explicit hullBin or HULL_BIN", () => {
+    const projectDir = join(workRoot, "invalid-bin-project");
+    mkdirSync(projectDir, { recursive: true });
+    const nonExec = join(workRoot, "not-exec-hull");
+    writeFileSync(nonExec, "#!/bin/sh\necho hi\n", "utf8");
+    chmodSync(nonExec, 0o644);
+
+    // Explicit hullBin argument
+    expect(() => resolveHullBin(projectDir, join(workRoot, "missing-hull"))).toThrow(
+      "Configured hullBin is not an executable regular file",
+    );
+    expect(() => resolveHullBin(projectDir, projectDir)).toThrow(
+      "Configured hullBin is not an executable regular file",
+    );
+    expect(() => resolveHullBin(projectDir, nonExec)).toThrow(
+      "Configured hullBin is not an executable regular file",
+    );
+
+    // HULL_BIN env var
+    process.env.HULL_BIN = join(workRoot, "missing-hull");
+    expect(() => resolveHullBin(projectDir)).toThrow("HULL_BIN is not an executable regular file");
+    process.env.HULL_BIN = nonExec;
+    expect(() => resolveHullBin(projectDir)).toThrow("HULL_BIN is not an executable regular file");
     expect(fixture.getRequests()).toBe(0);
   });
 });

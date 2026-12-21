@@ -18,6 +18,7 @@ import {
   type BindGroupDescriptorLike,
   type BufferResourceLike,
   type ComputeDispatchSpec,
+  type ExternalTextureResourceLike,
   type GPUBufferBindingLike,
   type GpuCanvasContextLike,
   type GpuCanvasLike,
@@ -53,12 +54,12 @@ import { useHullStage } from "../src/react";
 
 interface MockTextureView {
   readonly kind: "view";
-  readonly descriptor?: GPUTextureViewDescriptor;
-  readonly textureLabel?: string;
+  readonly descriptor?: GPUTextureViewDescriptor | undefined;
+  readonly textureLabel?: string | undefined;
 }
 
 interface MockTexture {
-  readonly label?: string;
+  readonly label?: string | undefined;
   readonly descriptor: {
     readonly label?: string;
     readonly size: readonly [number, number];
@@ -73,7 +74,7 @@ interface MockTexture {
 }
 
 interface MockBuffer {
-  readonly label?: string;
+  readonly label?: string | undefined;
   readonly size: number;
   readonly usage: number;
   destroyed: number;
@@ -105,7 +106,7 @@ interface MockComputePassRecord {
 }
 
 interface MockShaderModule {
-  readonly label?: string;
+  readonly label?: string | undefined;
   readonly code: string;
   getCompilationInfo(): Promise<{ readonly messages: readonly ShaderCompilationMessageLike[] }>;
 }
@@ -1600,12 +1601,23 @@ describe("createShaderBindGroup & createRenderBindGroup", () => {
     );
     expect(inlineBg.descriptor.entries).toEqual([{ binding: 0, resource: { buffer: sceneBuf } }]);
 
-    // Empty group throws
+    // Empty group throws at runtime when called with dynamic ShaderBindingMap / number group
+    const dynamicBindings: ShaderBindingMap = vertA;
+    const dynamicFragBindings: ShaderBindingMap = fragA;
+    const missingGroup2: number = 2;
+    const missingGroup3: number = 3;
     expect(() =>
-      createShaderBindGroup(harness.device, harness.pipeline, vertA, 2, {}),
+      createShaderBindGroup(harness.device, harness.pipeline, dynamicBindings, missingGroup2, {}),
     ).toThrow("No shader bindings found for bind group 2");
     expect(() =>
-      createRenderBindGroup(harness.device, harness.pipeline, vertA, fragA, 3, {}),
+      createRenderBindGroup(
+        harness.device,
+        harness.pipeline,
+        dynamicBindings,
+        dynamicFragBindings,
+        missingGroup3,
+        {},
+      ),
     ).toThrow("No shader bindings found for bind group 3");
 
     // Missing required resource at runtime (e.g. untyped JS caller or undefined property)
@@ -1614,7 +1626,6 @@ describe("createShaderBindGroup & createRenderBindGroup", () => {
         return { descriptor };
       },
     };
-    const dynamicBindings: ShaderBindingMap = vertA;
     const dynamicGroup: number = 0;
     expect(() =>
       createShaderBindGroup(untypedDevice, harness.pipeline, dynamicBindings, dynamicGroup, {}),
@@ -1757,32 +1768,48 @@ describe("framework lifecycle hooks", () => {
         fragment: { module: graph.modules.main, entryPoint: "fs", targets: [{ format: ctx.outputFormat }] },
       });
       const _sampler: GPUSampler = _device.createSampler();
+      const _extTex: GPUExternalTexture = _device.importExternalTexture({
+        source: document.createElement("video"),
+      });
       const _bufBinding: GPUBufferBinding = { buffer: _sceneBuf, offset: 0, size: 64 };
 
       // Structural *Like resource compatibility with real WebGPU types
       const _bufLike: BufferResourceLike = _sceneBuf;
       const _viewLike: TextureViewResourceLike = _view;
       const _samplerLike: SamplerResourceLike = _sampler;
-      const _kindCheck: ShaderBindingKind = "storage_texture";
-      void [_bufLike, _viewLike, _samplerLike, _kindCheck];
+      const _extTexLike: ExternalTextureResourceLike = _extTex;
+      const _kindCheck: ShaderBindingKind = "external_texture";
+      void [_bufLike, _viewLike, _samplerLike, _extTexLike, _kindCheck];
 
-      // Negative structural checks: real GPUBuffer/GPUSampler/GPUTextureView cannot cross-assign
+      // Negative structural checks: real GPUBuffer/GPUSampler/GPUTextureView/GPUExternalTexture cannot cross-assign
       // @ts-expect-error GPUBuffer is not a TextureViewResourceLike
       const _badViewFromBuf: TextureViewResourceLike = _sceneBuf;
       // @ts-expect-error GPUSampler is not a TextureViewResourceLike
       const _badViewFromSampler: TextureViewResourceLike = _sampler;
+      // @ts-expect-error GPUExternalTexture is not a TextureViewResourceLike
+      const _badViewFromExt: TextureViewResourceLike = _extTex;
       // @ts-expect-error GPUBuffer is not a SamplerResourceLike
       const _badSamplerFromBuf: SamplerResourceLike = _sceneBuf;
       // @ts-expect-error GPUTextureView is not a SamplerResourceLike
       const _badSamplerFromView: SamplerResourceLike = _view;
       // @ts-expect-error GPUBufferBinding is not a TextureViewResourceLike
       const _badViewFromBufBinding: TextureViewResourceLike = _bufBinding;
+      // @ts-expect-error GPUTextureView is not an ExternalTextureResourceLike
+      const _badExtFromView: ExternalTextureResourceLike = _view;
+      // @ts-expect-error GPUSampler is not an ExternalTextureResourceLike
+      const _badExtFromSampler: ExternalTextureResourceLike = _sampler;
+      // @ts-expect-error GPUBuffer is not an ExternalTextureResourceLike
+      const _badExtFromBuf: ExternalTextureResourceLike = _sceneBuf;
       void [
         _badViewFromBuf,
         _badViewFromSampler,
+        _badViewFromExt,
         _badSamplerFromBuf,
         _badSamplerFromView,
         _badViewFromBufBinding,
+        _badExtFromView,
+        _badExtFromSampler,
+        _badExtFromBuf,
       ];
 
       const computeBindings = {
@@ -1790,14 +1817,16 @@ describe("framework lifecycle hooks", () => {
         bodies: { group: 0, binding: 1, kind: "storage" },
         hdrTex: { group: 0, binding: 2, kind: "texture" },
         linear: { group: 0, binding: 3, kind: "sampler" },
+        video: { group: 0, binding: 4, kind: "external_texture" },
         outTex: { group: 1, binding: 0, kind: "storage_texture" },
       } as const satisfies ShaderBindingMap;
 
       const _g0Keys: ShaderGroupKeys<typeof computeBindings, 0> = "scene";
       const _g1Keys: ShaderGroupKeys<typeof computeBindings, 1> = "outTex";
       const _resUniform: ShaderResourceForKind<"uniform"> = _sceneBuf;
+      const _resExt: ShaderResourceForKind<"external_texture"> = _extTex;
       const _resGroup1: ShaderGroupResources<typeof computeBindings, 1> = { outTex: _view };
-      void [_g0Keys, _g1Keys, _resUniform, _resGroup1];
+      void [_g0Keys, _g1Keys, _resUniform, _resExt, _resGroup1];
 
       // Zero type arguments required at call sites with real WebGPU types
       const computeBg0: GPUBindGroup = createShaderBindGroup(
@@ -1810,6 +1839,7 @@ describe("framework lifecycle hooks", () => {
           bodies: _bufBinding,
           hdrTex: _view,
           linear: _sampler,
+          video: _extTex,
         },
         { label: "compute-g0" },
       );
@@ -1821,6 +1851,10 @@ describe("framework lifecycle hooks", () => {
         { outTex: _view },
       );
 
+      // Negative compile-time checks on nonexistent group numbers
+      // @ts-expect-error Group 2 does not exist in computeBindings
+      createShaderBindGroup(_device, computePipeline, computeBindings, 2, {});
+
       // Negative compile-time checks on real GPUDevice + computePipeline
       createShaderBindGroup(_device, computePipeline, computeBindings, 0, {
         scene: _sceneBuf,
@@ -1829,6 +1863,8 @@ describe("framework lifecycle hooks", () => {
         hdrTex: _sceneBuf,
         // @ts-expect-error GPUBuffer cannot be bound to a sampler slot
         linear: _sceneBuf,
+        // @ts-expect-error GPUTextureView cannot be bound to an external_texture slot
+        video: _view,
       });
       createShaderBindGroup(_device, computePipeline, computeBindings, 0, {
         // @ts-expect-error GPUSampler cannot be bound to a uniform slot
@@ -1839,18 +1875,22 @@ describe("framework lifecycle hooks", () => {
         hdrTex: _sampler,
         // @ts-expect-error GPUTextureView cannot be bound to a sampler slot
         linear: _view,
+        // @ts-expect-error GPUSampler cannot be bound to an external_texture slot
+        video: _sampler,
       });
       // @ts-expect-error Missing required binding "linear" for group 0
       createShaderBindGroup(_device, computePipeline, computeBindings, 0, {
         scene: _sceneBuf,
         bodies: _sceneBuf,
         hdrTex: _view,
+        video: _extTex,
       });
       createShaderBindGroup(_device, computePipeline, computeBindings, 0, {
         scene: _sceneBuf,
         bodies: _sceneBuf,
         hdrTex: _view,
         linear: _sampler,
+        video: _extTex,
         // @ts-expect-error Group 1 key "outTex" is not allowed in group 0
         outTex: _view,
       });
@@ -1864,6 +1904,9 @@ describe("framework lifecycle hooks", () => {
         albedo: { group: 0, binding: 2, kind: "texture" },
         linear: { group: 0, binding: 3, kind: "sampler" },
       } as const satisfies ShaderBindingMap;
+
+      // @ts-expect-error Group 3 does not exist in vertBindings or fragBindings
+      createRenderBindGroup(_device, renderPipeline, vertBindings, fragBindings, 3, {});
 
       const renderBg0: GPUBindGroup = createRenderBindGroup(
         _device,
