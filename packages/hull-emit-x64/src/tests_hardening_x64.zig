@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const disasm = @import("disasm_test_util.zig");
 const enc = @import("x64_enc.zig");
 const elf64 = @import("elf64_enc.zig");
 const core = @import("core_x64.zig");
@@ -28,13 +29,12 @@ fn writeAndDisassemble(gpa: std.mem.Allocator, bin_name: []const u8, elf_bytes: 
     try std.testing.expectEqual(@as(u8, 0), file_res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, file_res.stdout, "ELF 64-bit LSB executable, x86-64") != null);
 
-    const dis_res = try root.runCapture(gpa, &.{ "objdump", "-d", "--section=.text", full_path });
-    errdefer gpa.free(dis_res.stdout);
-    try std.testing.expectEqual(@as(u8, 0), dis_res.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "Disassembly of section .text:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "<unknown>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "(bad)") == null);
-    return dis_res.stdout;
+    const dis_out = try disasm.disassembleX64(gpa, full_path, true);
+    errdefer gpa.free(dis_out);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "Disassembly of section .text:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "<unknown>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "(bad)") == null);
+    return dis_out;
 }
 
 test "hardening: SUB/ADD RSP imm8 (<=127 B) vs imm32 (128..4095 B & >4096 B) exact bytes + objdump" {

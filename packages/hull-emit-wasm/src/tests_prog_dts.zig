@@ -373,9 +373,16 @@ test "prog.simd: zero-copy SIMD128 kernels share prog.memory across all factorie
         ,
     });
 
-    var child = try std.process.spawn(std.testing.io, .{
+    const tsc_bin: []const u8 = if (cwd.access(std.testing.io, "js/hull-sdk/node_modules/.bin/tsc", .{}))
+        "./js/hull-sdk/node_modules/.bin/tsc"
+    else |_| if (cwd.access(std.testing.io, "node_modules/.bin/tsc", .{}))
+        "./node_modules/.bin/tsc"
+    else |_|
+        "tsc";
+
+    var child = std.process.spawn(std.testing.io, .{
         .argv = &.{
-            "tsc",
+            tsc_bin,
             "--noEmit",
             "--strict",
             "--target",
@@ -390,7 +397,10 @@ test "prog.simd: zero-copy SIMD128 kernels share prog.memory across all factorie
         },
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
     errdefer child.kill(std.testing.io);
     var out_buf: [4096]u8 = undefined;
     var out_len: usize = 0;

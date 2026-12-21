@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const disasm = @import("disasm_test_util.zig");
 const enc = @import("x64_enc.zig");
 const elf64 = @import("elf64_enc.zig");
 const proofs = @import("core_x64_proofs.zig");
@@ -66,13 +67,12 @@ fn verifyElfFileAndDisasm(gpa: std.mem.Allocator, bin_name: []const u8, elf_byte
         "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped",
     ) != null);
 
-    const dis_res = try root.runCapture(gpa, &.{ "objdump", "-d", "--section=.text", full_path });
-    errdefer gpa.free(dis_res.stdout);
-    try std.testing.expectEqual(@as(u8, 0), dis_res.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "Disassembly of section .text:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "<unknown>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "(bad)") == null);
-    return .{ .file_out = file_res.stdout, .dis_out = dis_res.stdout };
+    const dis_out = try disasm.disassembleX64(gpa, full_path, true);
+    errdefer gpa.free(dis_out);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "Disassembly of section .text:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "<unknown>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "(bad)") == null);
+    return .{ .file_out = file_res.stdout, .dis_out = dis_out };
 }
 
 test "M72: x64_enc SIB scale-8 movLoadQwordIdx8 & movStoreQwordIdx8 byte encodings + objdump" {

@@ -298,6 +298,6 @@ pub const CHROME_VERIFY_SCRIPT =
     \\    const t = setTimeout(() => { chrome.kill("SIGKILL"); resolve(); }, 3000);
     \\    chrome.once("exit", () => { clearTimeout(t); resolve(); });
     \\  });
-    \\  fs.rmSync(profileDir, { recursive: true, force: true });
+    \\  try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {}
     \\}
 ;

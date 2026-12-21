@@ -334,6 +334,7 @@ test "lower_ir handles custom options, empty machine, and rejects missing machin
 }
 
 test {
+    _ = @import("disasm_test_util.zig");
     _ = @import("tests_simd_core.zig");
     _ = @import("tests_byte_slice_x64.zig");
     _ = @import("tests_cli_x64.zig");

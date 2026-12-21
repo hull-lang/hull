@@ -10,6 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const disasm = @import("disasm_test_util.zig");
 const enc = @import("x64_enc.zig");
 const elf64 = @import("elf64_enc.zig");
 const proofs = @import("core_x64_proofs.zig");
@@ -61,14 +62,13 @@ fn verifyElfFileAndDisasm(gpa: std.mem.Allocator, bin_name: []const u8, elf_byte
     try std.testing.expectEqual(@as(u8, 0), file_res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, file_res.stdout, "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked") != null);
 
-    // Disassemble 100% of `.text` via Apple LLVM objdump and assert zero bad/unknown instructions.
-    const dis_res = try root.runCapture(gpa, &.{ "objdump", "-d", "--section=.text", full_path });
-    errdefer gpa.free(dis_res.stdout);
-    try std.testing.expectEqual(@as(u8, 0), dis_res.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "Disassembly of section .text:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "<unknown>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "(bad)") == null);
-    return dis_res.stdout;
+    // Disassemble 100% of `.text` via LLVM or normalized GNU objdump and assert zero bad/unknown instructions.
+    const dis_out = try disasm.disassembleX64(gpa, full_path, true);
+    errdefer gpa.free(dis_out);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "Disassembly of section .text:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "<unknown>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "(bad)") == null);
+    return dis_out;
 }
 
 test "M58: x64_enc SIB movzxByteIdx & movStoreByteIdx REX/RSP/R12/RBP/R13 byte encodings + objdump" {

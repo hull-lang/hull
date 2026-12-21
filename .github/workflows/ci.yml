@@ -36,14 +36,14 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install JS workspace dependencies
+        run: bun install
+
       - name: Run Zig test suite
         run: zig build test --summary all
 
       - name: Build ReleaseFast binary
         run: zig build -Doptimize=ReleaseFast
-
-      - name: Install JS workspace dependencies
-        run: bun install
 
       - name: Build JS packages
         run: bun run build:js

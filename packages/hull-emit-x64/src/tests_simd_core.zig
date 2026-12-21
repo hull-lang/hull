@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const root = @import("root.zig");
+const disasm = @import("disasm_test_util.zig");
 const enc = @import("x64_enc.zig");
 const sse = @import("x64_sse.zig");
 const core = @import("core_x64.zig");
@@ -53,12 +54,11 @@ fn writeElfAndDisassemble(gpa: std.mem.Allocator, bin_name: []const u8, elf_byte
     try std.testing.expect(std.mem.indexOf(u8, file_res.stdout, "ELF 64-bit LSB executable") != null);
     try std.testing.expect(std.mem.indexOf(u8, file_res.stdout, "x86-64") != null);
 
-    const dis_res = try root.runCapture(gpa, &.{ "objdump", "-d", full_path });
-    errdefer gpa.free(dis_res.stdout);
-    try std.testing.expectEqual(@as(u8, 0), dis_res.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "<unknown>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "(bad)") == null);
-    return dis_res.stdout;
+    const dis_out = try disasm.disassembleX64(gpa, full_path, false);
+    errdefer gpa.free(dis_out);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "<unknown>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "(bad)") == null);
+    return dis_out;
 }
 
 test "x64_sse exact SSE2/POPCNT XMM0..XMM15 opcode encodings" {

@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
@@ -101,3 +102,109 @@ jobs:
             dist/hull-x86_64-linux.tar.gz
             dist/hull-aarch64-linux.tar.gz
             dist/SHA256SUMS.txt
+
+  publish-npm:
+    name: Publish @hull-lang/sdk & @hull-lang/vite to npm
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify package versions match release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.argv[1];
+            const sdk = JSON.parse(fs.readFileSync("js/hull-sdk/package.json", "utf8"));
+            const vite = JSON.parse(fs.readFileSync("js/hull-vite/package.json", "utf8"));
+            if (sdk.version !== expected) {
+              throw new Error(`js/hull-sdk version (${sdk.version}) !== tag version (${expected})`);
+            }
+            if (vite.version !== expected) {
+              throw new Error(`js/hull-vite version (${vite.version}) !== tag version (${expected})`);
+            }
+            if (vite.hullVersion !== expected) {
+              throw new Error(`js/hull-vite hullVersion (${vite.hullVersion}) !== tag version (${expected})`);
+            }
+            console.log(`Verified versions match ${expected}: @hull-lang/sdk@${sdk.version}, @hull-lang/vite@${vite.version} (hullVersion=${vite.hullVersion})`);
+          ' "${EXPECTED_VERSION}"
+
+      - name: Install, build, and typecheck JS packages
+        run: |
+          set -euo pipefail
+          bun install
+          bun run build:js
+          bun run typecheck:js
+
+      - name: Pack npm tarballs and verify zero workspace:* refs
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          rm -rf dist-npm
+          mkdir -p dist-npm
+
+          (cd js/hull-sdk && bun pm pack --destination ../../dist-npm --quiet)
+          (cd js/hull-vite && bun pm pack --destination ../../dist-npm --quiet)
+
+          SDK_TGZ="dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
+          VITE_TGZ="dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
+          test -f "${SDK_TGZ}"
+          test -f "${VITE_TGZ}"
+
+          if tar -xOzf "${VITE_TGZ}" package/package.json | grep -Fq "workspace:"; then
+            echo "ERROR: ${VITE_TGZ} still contains unresolved workspace: dependency!" >&2
+            exit 1
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const expected = process.argv[2];
+            const pkg = JSON.parse(execFileSync("tar", ["-xOzf", process.argv[1], "package/package.json"], { encoding: "utf8" }));
+            if (pkg.dependencies?.["@hull-lang/sdk"] !== expected) {
+              throw new Error(`Expected @hull-lang/sdk dependency ${expected}, got ${pkg.dependencies?.["@hull-lang/sdk"]}`);
+            }
+            const cliHead = execFileSync("tar", ["-xOzf", process.argv[1], "package/dist/cli.js"], { encoding: "utf8" }).slice(0, 32);
+            if (!cliHead.startsWith("#!/usr/bin/env node")) {
+              throw new Error("dist/cli.js missing #!/usr/bin/env node shebang");
+            }
+          ' "${VITE_TGZ}" "${EXPECTED_VERSION}"
+          ls -lh dist-npm
+
+      - name: Publish @hull-lang/sdk and @hull-lang/vite
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          SDK_TGZ="dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
+          VITE_TGZ="dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
+
+          if npm view "@hull-lang/sdk@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
+            echo "@hull-lang/sdk@${EXPECTED_VERSION} is already published; skipping."
+          else
+            npm publish "${SDK_TGZ}" --access public --provenance
+          fi
+
+          if npm view "@hull-lang/vite@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
+            echo "@hull-lang/vite@${EXPECTED_VERSION} is already published; skipping."
+          else
+            npm publish "${VITE_TGZ}" --access public --provenance
+          fi

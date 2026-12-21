@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
+const disasm = @import("disasm_test_util.zig");
 const elf64 = @import("elf64_enc.zig");
 const self_src = @import("core_x64_self_src.zig");
 
@@ -102,15 +103,14 @@ fn writeAndVerifyElf(gpa: std.mem.Allocator, bin_name: []const u8, elf_bytes: []
         "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped",
     ) != null);
 
-    const dis_res = try root.runCapture(gpa, &.{ "objdump", "-d", "--section=.text", full_path });
-    errdefer gpa.free(dis_res.stdout);
-    try std.testing.expectEqual(@as(u8, 0), dis_res.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, dis_res.stdout, "Disassembly of section .text:") != null);
+    const dis_out = try disasm.disassembleX64(gpa, full_path, true);
+    errdefer gpa.free(dis_out);
+    try std.testing.expect(std.mem.indexOf(u8, dis_out, "Disassembly of section .text:") != null);
 
-    const stats = parseObjdumpStats(dis_res.stdout);
+    const stats = parseObjdumpStats(dis_out);
     try std.testing.expectEqual(@as(usize, 0), stats.bad_count);
     try std.testing.expect(stats.total_insts > 0);
-    return .{ .dis_out = dis_res.stdout, .stats = stats };
+    return .{ .dis_out = dis_out, .stats = stats };
 }
 
 fn verifyDirectRecursiveElf(
