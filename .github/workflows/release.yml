@@ -48,8 +48,58 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify package versions match release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.argv[1];
+            const sdk = JSON.parse(fs.readFileSync("js/hull-sdk/package.json", "utf8"));
+            const vite = JSON.parse(fs.readFileSync("js/hull-vite/package.json", "utf8"));
+            if (sdk.version !== expected) {
+              throw new Error(`js/hull-sdk version (${sdk.version}) !== tag version (${expected})`);
+            }
+            if (vite.version !== expected) {
+              throw new Error(`js/hull-vite version (${vite.version}) !== tag version (${expected})`);
+            }
+            if (vite.hullVersion !== expected) {
+              throw new Error(`js/hull-vite hullVersion (${vite.hullVersion}) !== tag version (${expected})`);
+            }
+            console.log(`Verified versions match ${expected}: @hull-lang/sdk@${sdk.version}, @hull-lang/vite@${vite.version} (hullVersion=${vite.hullVersion})`);
+          ' "${EXPECTED_VERSION}"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install JS workspace dependencies
+        run: bun install
+
       - name: Run Zig test suite
         run: zig build test --summary all
+
+      - name: Build ReleaseFast binary for JS and library tests
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Build and typecheck JS packages
+        run: |
+          set -euo pipefail
+          bun run build:js
+          bun run typecheck:js
+
+      - name: Test JS packages
+        env:
+          HULL_BIN: ${{ github.workspace }}/zig-out/bin/hull
+          HULL_NO_DOWNLOAD: "1"
+        run: bun run test:js
+
+      - name: Test pure Hull libraries
+        env:
+          HULL_BIN: ${{ github.workspace }}/zig-out/bin/hull
+          HULL_NO_DOWNLOAD: "1"
+        run: bun run test:libs
 
       - name: Build, verify, and package release archives
         run: |
@@ -125,35 +175,11 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Verify package versions match release tag
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          EXPECTED_VERSION="${RELEASE_TAG#v}"
-          node -e '
-            const fs = require("node:fs");
-            const expected = process.argv[1];
-            const sdk = JSON.parse(fs.readFileSync("js/hull-sdk/package.json", "utf8"));
-            const vite = JSON.parse(fs.readFileSync("js/hull-vite/package.json", "utf8"));
-            if (sdk.version !== expected) {
-              throw new Error(`js/hull-sdk version (${sdk.version}) !== tag version (${expected})`);
-            }
-            if (vite.version !== expected) {
-              throw new Error(`js/hull-vite version (${vite.version}) !== tag version (${expected})`);
-            }
-            if (vite.hullVersion !== expected) {
-              throw new Error(`js/hull-vite hullVersion (${vite.hullVersion}) !== tag version (${expected})`);
-            }
-            console.log(`Verified versions match ${expected}: @hull-lang/sdk@${sdk.version}, @hull-lang/vite@${vite.version} (hullVersion=${vite.hullVersion})`);
-          ' "${EXPECTED_VERSION}"
-
-      - name: Install, build, and typecheck JS packages
+      - name: Install and build JS packages
         run: |
           set -euo pipefail
           bun install
           bun run build:js
-          bun run typecheck:js
 
       - name: Pack npm tarballs and verify zero workspace:* refs
         env:

@@ -20,19 +20,20 @@ pub const ExprVal = struct {
 };
 
 pub fn compileNumberLiteral(fc: *FuncCompiler, negated: bool, hint: ?SlabType) CompileError!ExprVal {
+    const lit_pos = fc.pos;
     const raw = fc.sliceAt(fc.pos);
     fc.pos += 1;
-    if (raw.len == 0) return error.InvalidLiteral;
+    if (raw.len == 0) return fc.failAt(lit_pos, error.InvalidLiteral);
 
     // 1. Hexadecimal integer literal: `0x...` / `0X...`
     if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X')) {
-        const val = try parseIntRadix(raw[2..], 16);
-        return emitIntLiteral(fc, val, negated, hint);
+        const val = parseIntRadix(raw[2..], 16) catch |e| return fc.failAt(lit_pos, e);
+        return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
     }
     // 2. Binary integer literal: `0b...` / `0B...`
     if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'b' or raw[1] == 'B')) {
-        const val = try parseIntRadix(raw[2..], 2);
-        return emitIntLiteral(fc, val, negated, hint);
+        const val = parseIntRadix(raw[2..], 2) catch |e| return fc.failAt(lit_pos, e);
+        return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
     }
 
     // 3. Float literal (contains `.` or scientific `e`/`E`)
@@ -44,12 +45,12 @@ pub fn compileNumberLiteral(fc: *FuncCompiler, negated: bool, hint: ?SlabType) C
         }
     }
     if (is_float) {
-        return emitFloatLiteral(fc, raw, negated, hint);
+        return emitFloatLiteral(fc, raw, negated, hint) catch |e| return fc.failAt(lit_pos, e);
     }
 
     // 4. Decimal integer literal
-    const val = try parseIntRadix(raw, 10);
-    return emitIntLiteral(fc, val, negated, hint);
+    const val = parseIntRadix(raw, 10) catch |e| return fc.failAt(lit_pos, e);
+    return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
 }
 
 pub fn parseIntRadix(digits: []const u8, radix: u64) CompileError!u64 {

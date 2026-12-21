@@ -12,6 +12,7 @@ const std = @import("std");
 const syntax = @import("hull_syntax");
 const layout = @import("layout.zig");
 const scan = @import("scan.zig");
+const float_ty = @import("lint_float_type.zig");
 
 const lexer = syntax.lexer;
 const Tag = lexer.Tag;
@@ -55,7 +56,7 @@ pub fn check(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.Par
         }
         if (kind == .route) try checkRouteOrder(gpa, source, tokens, start_toks[di], name_toks[di], et, &seen_routes, sink);
         if (has_body and (kind == .action or kind == .view or kind == .test_block or kind == .fuzz_block or kind == .bench_block or kind == .spec or kind == .machine or kind == .hull)) {
-            try checkConditions(gpa, source, tokens, b_start, b_end, sink);
+            try checkConditions(gpa, source, unit, di, b_start, b_end, sink);
         }
         if (has_body and kind == .style) try checkStyleLints(gpa, source, tokens, dname, b_start, b_end, sink);
         if (has_body and (kind == .view or kind == .action)) try checkMaxNesting(gpa, source, tokens, kind, dname, b_start, b_end, sink);
@@ -158,7 +159,8 @@ fn checkRouteOrder(gpa: std.mem.Allocator, source: []const u8, tokens: *const To
     try seen.append(gpa, .{ .norm_path = norm, .raw_path = raw, .wc_prefix = cur_wc });
 }
 
-fn checkConditions(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, end: usize, sink: DiagSink) !void {
+fn checkConditions(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize, start: usize, end: usize, sink: DiagSink) !void {
+    const tokens = &unit.tokens;
     const tags, const starts = .{ tokens.items(.tag), tokens.items(.start) };
     var i = start;
     while (i < end) : (i += 1) {
@@ -196,6 +198,7 @@ fn checkConditions(gpa: std.mem.Allocator, source: []const u8, tokens: *const To
             if (after_r < ce and (tags[after_r] == .dot or tags[after_r] == .l_paren or tags[after_r] == .l_bracket)) continue;
             const lname = lexer.sliceOf(source, tokens, lhs);
             if (!std.mem.eql(u8, lname, lexer.sliceOf(source, tokens, rhs))) continue;
+            if (tags[k] == .bang_eq and float_ty.isKnownFloatIdent(source, unit, decl_idx, lhs, lname)) continue;
             const ce_msg = try sink.allocPrint(gpa, "self-comparison '{s} {s} {s}' compares an identifier to itself", .{ lname, lexer.sliceOf(source, tokens, k), lname });
             const tip = try sink.allocPrint(gpa, "Compare `{s}` against a different value or remove the tautological check.", .{lname});
             try sink.emit(gpa, source, starts[lhs], @intCast(lexer.tokenEnd(source, .ident, starts[rhs])), "E_SELF_COMPARE", "comparing an identifier against itself", ce_msg, tip, null);
@@ -382,6 +385,8 @@ test "lint_agent: all 7 oxlint-grade rules (positive + negative) and strict_lint
         .{ .src = "hull S { x: u32 }\naction a(s: mut S, n: u32) { if n != n { s.x = 1 } }", .code = "E_SELF_COMPARE" },
         .{ .src = "hull S { x: u32 }\naction a(s: mut S, n: u32) { if n < n { s.x = 1 } }", .code = "E_SELF_COMPARE" },
         .{ .src = "hull S { x: u32 }\naction a(s: mut S, n: u32) { when n > n { s.x = 1 } }", .code = "E_SELF_COMPARE" },
+        .{ .src = "hull S { x: f32 }\naction a(s: mut S, x: u32) { if x != x { s.x = 0.0 } }", .code = "E_SELF_COMPARE" },
+        .{ .src = "hull S { x: f32 }\naction a(s: mut S, x: f32) { if x == x { s.x = 0.0 } }", .code = "E_SELF_COMPARE" },
         .{ .src = "style Wide { w: 480px }", .code = "E_FIXED_MOBILE_WIDTH" }, .{ .src = "style WideMin { min_w: 720px }", .code = "E_FIXED_MOBILE_WIDTH" },
         .{ .src = "style RawHex { bg: #ff0000 }", .code = "E_HARDCODED_COLOR" }, .{ .src = "style RawRgb { fg: rgb(12, 34, 56) }", .code = "E_HARDCODED_COLOR" },
         .{ .src = "style RawRgba { color: rgba(0, 0, 0, 0.5) }", .code = "E_HARDCODED_COLOR" }, .{ .src = "style RawHsl { border: 1px Solid hsl(210, 50, 40) }", .code = "E_HARDCODED_COLOR" },
@@ -400,6 +405,8 @@ test "lint_agent: all 7 oxlint-grade rules (positive + negative) and strict_lint
         "style Clear { bg: rgba(0, 0, 0, 0), border: 1px Solid raw(#18181b) }",
         H ++ "route \"/about\" { view: H }\nroute \"/docs/*\" { view: H }\nroute \"/pricing\" { view: H }\nroute \"/*\" { view: H }",
         "hull S { n: u32 }\naction a(s: mut S, n: u32) { if s.n == n { s.n += 1 } }",
+        "hull S { vel: [4]f32\n err: u32 }\naction check_nan(s: mut S, a: f32, b: f64) { let c: f32 = a\n let d = s.vel[0]\n if a != a { s.err = 1 }\n if b != b { s.err = 2 }\n if c != c { s.err = 3 }\n if d != d { s.err = 4 } }",
+        "hull FloatCol { x: f32\n when x != x { x = 0.0 } }",
         "style SafePct { w: 480px\n max_w: \"100%\" }\nstyle SafeVw { min_w: 480px\n max_w: 100vw }\nstyle SafeMedia { w: 480px\n at (min_w >= 768px) { w: 640px } }\nstyle SafeSmall { w: 340px\n min_w: 320px }",
         "view Ok10() { @dom Stack(role: Main) { Stack { Stack { Stack { Stack { Stack { Stack { Stack { Stack { Stack { Text(label: \"Ok\", value: 1) } } } } } } } } } } }",
     };

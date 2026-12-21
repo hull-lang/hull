@@ -356,3 +356,83 @@ test "Float modulo (f32/f64 %) and mid-expression unary minus emit valid Wasm wi
         \\assert.equal(neg_mix(3.0, 4.0, 5), -31.0);
     );
 }
+
+test "DX parity (a)-(e): CompileDiag, pub fn exports, if-exprs, contextual keywords (on), and for (i+1)..N" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Sim[8] {
+        \\  x: [8]f32
+        \\  vortex_on: u32
+        \\  pairs_sum: i32
+        \\}
+        \\pub action set_vortex(s: mut Sim, on: u32) effects pure {
+        \\  let mut active: u32 = on
+        \\  active |= 0
+        \\  s.vortex_on = active
+        \\}
+        \\pub action count_pairs(s: mut Sim) effects pure {
+        \\  let mut total: i32 = 0
+        \\  for i in 0..8 {
+        \\    for j in (i + 1)..8 {
+        \\      total += j - i
+        \\    }
+        \\  }
+        \\  s.pairs_sum = total
+        \\}
+        \\pub fn state_hash() -> u32 {
+        \\  let mut h: u32 = 0x811c9dc5
+        \\  for i in 0..8 {
+        \\    h = (h ^ (h << 13)) ^ (h >> 17)
+        \\    h ^= u32(i) + Sim.vortex_on
+        \\  }
+        \\  return h
+        \\}
+        \\pub fn choose_f32(on: u32, a: f32, b: f32) -> f32 {
+        \\  let s: f32 = if on != 0 { a } else { b }
+        \\  let c = if a > 0.0 { 1.0 } else if a < 0.0 { -1.0 } else { 0.0 }
+        \\  return s + c
+        \\}
+        \\pub fn choose_u32(flag: bool, x: u32) -> u32 {
+        \\  return if flag { x } else { 0 }
+        \\}
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const p = createProgram();
+        \\p.actions.set_vortex(1);
+        \\assert.equal(p.tables.Sim.vortex_on[0], 1);
+        \\p.actions.count_pairs();
+        \\// sum_{0<=i<j<8} (j - i) = 84
+        \\assert.equal(p.tables.Sim.pairs_sum[0], 84);
+        \\const h1 = p.actions.state_hash() >>> 0;
+        \\p.actions.set_vortex(0);
+        \\const h0 = p.actions.state_hash() >>> 0;
+        \\assert.notEqual(h1, h0);
+        \\assert.equal(p.actions.choose_f32(1, 3.0, -2.0), 4.0);
+        \\assert.equal(p.actions.choose_f32(0, -3.0, 5.0), 4.0);
+        \\assert.equal(p.actions.choose_u32(1, 99) >>> 0, 99);
+        \\assert.equal(p.actions.choose_u32(0, 99) >>> 0, 0);
+    );
+
+    // Strict branch type mismatch & missing else rejected
+    try expectCompileError(gpa, "pub fn bad(c: bool, a: i32) -> f32 {\n  return if c { a } else { 2.0 }\n}", error.TypeMismatch);
+    try expectCompileError(gpa, "pub fn bad(c: bool) -> i32 {\n  let x = if c { 1 } else { 2.0 }\n  return 0\n}", error.TypeMismatch);
+    try expectCompileError(gpa, "pub fn bad(c: bool, a: u32, b: i32) -> i32 {\n  return if c { a } else { b }\n}", error.TypeMismatch);
+    try expectCompileError(gpa, "pub fn bad(c: bool) -> i32 {\n  return if c { 1 }\n}", error.InvalidSyntax);
+
+    // Structured CompileDiag reports exact fn name, line, col, token, and message
+    const bad_src = "pub fn broken_fn(x: i32) -> i32 {\n  let y = x + ghost_var\n  return y\n}\n";
+    var unit = try syntax.parseUnit(gpa, bad_src);
+    defer unit.deinit(gpa);
+    var ir = try ir_mod.lower(gpa, bad_src, &unit);
+    defer ir.deinit(gpa);
+    var diag: root.CompileDiag = .{};
+    try std.testing.expectError(error.UnknownIdentifier, root.compileProgramWasmWithDiag(gpa, bad_src, &unit, &ir, &diag));
+    try std.testing.expectEqualStrings("broken_fn", diag.func_name);
+    try std.testing.expectEqual(@as(u32, 2), diag.line);
+    try std.testing.expectEqualStrings("ghost_var", diag.token_text);
+    try std.testing.expect(diag.message.len > 0);
+}

@@ -4,6 +4,15 @@
 const std = @import("std");
 const Tag = @import("lexer.zig").Tag;
 
+/// Returns true for an identifier, or for a keyword that `.hull` also accepts as a parameter or local
+/// name (`on`, `params`, `at`, ...).
+pub fn isContextualIdent(tag: Tag) bool {
+    return switch (tag) {
+        .kw_pub, .kw_use, .kw_let, .kw_if, .kw_else, .kw_match, .kw_each, .kw_for, .kw_in, .kw_dispatch, .kw_assert, .kw_emit, .kw_return, .kw_mut, .kw_and, .kw_or, .kw_not, .kw_true, .kw_false, .kw_none => false,
+        else => tag == .ident or (@intFromEnum(tag) >= @intFromEnum(Tag.kw_pub) and @intFromEnum(tag) <= @intFromEnum(Tag.kw_none)),
+    };
+}
+
 pub fn keywordTag(word: []const u8) Tag {
     return switch (word.len) {
         2 => if (std.mem.eql(u8, word, "if")) .kw_if

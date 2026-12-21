@@ -17,22 +17,26 @@ pub const rust_wgsl_bindings = @import("rust_wgsl_bindings.zig");
 pub const RustBundle = struct {
     layout_rs: []u8,
     structs_wgsl: []u8,
+    compute_wgsl: ?[]u8 = null,
     table_count: u32 = 0,
     shared_fn_count: u32 = 0,
 
     pub fn deinit(self: *RustBundle, gpa: std.mem.Allocator) void {
         gpa.free(self.layout_rs);
         gpa.free(self.structs_wgsl);
+        if (self.compute_wgsl) |cw| gpa.free(cw);
     }
 };
 
 /// Emits zero-drift `hull_layout.rs` (matching `HULL_LAYOUT` & `structs.wgsl` byte-for-byte)
 /// alongside `structs.wgsl` (tables + `@shared fn`s) from one canonical `SlabLayout`.
+/// A WGSL lowering failure fills `diag_out`.
 pub fn emitRustBundle(
     gpa: std.mem.Allocator,
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     ir_mod: *const ir.IrModule,
+    diag_out: ?*emit_wasm.CompileDiag,
 ) !RustBundle {
     var funcs = try emit_wasm.wasm_prog_ir.collectFunctions(gpa, source, unit, ir_mod);
     defer {
@@ -43,6 +47,13 @@ pub fn emitRustBundle(
     var layout = try emit_wasm.wasm_prog_ir.buildSlabLayout(gpa, source, unit, ir_mod, funcs.items);
     defer layout.deinit(gpa);
 
+    // WGSL lowering runs first because its failures have a source location.
+    const structs_wgsl = try emit_wasm.emitWgslStructsWithShared(gpa, &layout, source, unit, diag_out);
+    errdefer gpa.free(structs_wgsl);
+
+    const compute_wgsl = try emit_wasm.emitComputeWgsl(gpa, &layout, source, unit, diag_out);
+    errdefer if (compute_wgsl) |cw| gpa.free(cw);
+
     var rs_out: std.ArrayList(u8) = .empty;
     errdefer rs_out.deinit(gpa);
 
@@ -51,12 +62,10 @@ pub fn emitRustBundle(
     const layout_rs = try rs_out.toOwnedSlice(gpa);
     errdefer gpa.free(layout_rs);
 
-    const structs_wgsl = try emit_wasm.emitWgslStructsWithShared(gpa, &layout, source, unit);
-    errdefer gpa.free(structs_wgsl);
-
     return .{
         .layout_rs = layout_rs,
         .structs_wgsl = structs_wgsl,
+        .compute_wgsl = compute_wgsl,
         .table_count = @intCast(layout.tables.items.len),
         .shared_fn_count = shared_fn_count,
     };

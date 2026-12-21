@@ -392,7 +392,7 @@ fn parseColumnType(source: []const u8, tokens: *const TokenList, start: usize, l
         if (j < limit and tags[j] == .l_paren) j = tu.skipBalancedParens(tags, j, limit);
         return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .handle_t, .type_name = "Handle", .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = j };
     }
-    if (scalarInfo(word)) |st| return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = st, .type_name = word, .elem_size = st.elemSize(), .alignment = st.elemAlign(), .byte_size = st.elemSize() }, .next_idx = i + 1 };
+    if (scalarFromName(word)) |st| return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = st, .type_name = word, .elem_size = st.elemSize(), .alignment = st.elemAlign(), .byte_size = st.elemSize() }, .next_idx = i + 1 };
     for (enums) |e| {
         if (std.mem.eql(u8, e.name, word)) return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .enum_t, .type_name = word, .elem_size = e.byte_size, .alignment = e.byte_size, .byte_size = e.byte_size }, .next_idx = i + 1 };
     }
@@ -401,7 +401,7 @@ fn parseColumnType(source: []const u8, tokens: *const TokenList, start: usize, l
     return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .u32_t, .type_name = word, .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = next_i };
 }
 
-fn scalarInfo(w: []const u8) ?ScalarType {
+pub fn scalarFromName(w: []const u8) ?ScalarType {
     const map = .{
         .{ "u8", ScalarType.u8_t },       .{ "i8", ScalarType.i8_t },       .{ "bool", ScalarType.bool_t },
         .{ "u16", ScalarType.u16_t },     .{ "Frames", ScalarType.u16_t },  .{ "i16", ScalarType.i16_t },

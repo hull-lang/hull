@@ -8,6 +8,7 @@ const ir = @import("hull_ir");
 const enc = @import("wasm_enc.zig");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
+const diag_text = @import("wasm_diag_text.zig");
 
 const lexer = syntax.lexer;
 const Tag = lexer.Tag;
@@ -48,7 +49,32 @@ pub const CompileError = error{
     ReservedFunctionName,
     BuiltinShadowing,
     InvalidSyntax,
+    UnsupportedWgsl,
 };
+
+pub const CompileDiag = struct {
+    err: CompileError = error.CompileFailed,
+    func_name: []const u8 = "",
+    tok_idx: usize = 0,
+    byte_offset: u32 = 0,
+    line: u32 = 1,
+    col: u32 = 1,
+    token_text: []const u8 = "",
+    message: []const u8 = "",
+    hint: []const u8 = "",
+};
+
+pub fn populateDiag(diag: *CompileDiag, err: CompileError, source: []const u8, tokens: *const lexer.TokenList, func_name: []const u8, tok_idx: usize) void {
+    const len = tokens.len;
+    const idx = if (len == 0) 0 else @min(tok_idx, len - 1);
+    const byte_off: u32 = if (len > 0) tokens.items(.start)[idx] else 0;
+    const lc = lexer.lineCol(source, byte_off);
+    const raw = if (len > 0) lexer.sliceOf(source, tokens, idx) else "";
+    diag.* = .{
+        .err = err, .func_name = func_name, .tok_idx = idx, .byte_offset = byte_off,
+        .line = lc.line, .col = lc.col, .token_text = if (raw.len > 0) raw else "<eof>", .message = diag_text.errorMessage(err), .hint = diag_text.errorHint(err),
+    };
+}
 
 pub const FuncCompiler = struct {
     gpa: std.mem.Allocator,
@@ -81,6 +107,7 @@ pub const FuncCompiler = struct {
 
     pos: usize,
     limit: usize,
+    err_tok: ?usize = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -139,9 +166,9 @@ pub const FuncCompiler = struct {
         return if (self.pos < self.limit) self.tags[self.pos] else .eof;
     }
 
-    pub fn sliceAt(self: *const FuncCompiler, idx: usize) []const u8 {
-        return lexer.sliceOf(self.source, self.tokens, idx);
-    }
+    pub fn sliceAt(self: *const FuncCompiler, idx: usize) []const u8 { return lexer.sliceOf(self.source, self.tokens, idx); }
+    pub fn fail(self: *FuncCompiler, err: CompileError) CompileError { if (self.err_tok == null) self.err_tok = self.pos; return err; }
+    pub fn failAt(self: *FuncCompiler, tok_idx: usize, err: CompileError) CompileError { if (self.err_tok == null) self.err_tok = tok_idx; return err; }
 
     pub fn isIdentWord(self: *FuncCompiler, word: []const u8) bool {
         self.skipComments();

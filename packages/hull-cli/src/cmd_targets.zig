@@ -14,6 +14,7 @@ const emit_arm64 = @import("hull_emit_arm64");
 const emit_x64 = @import("hull_emit_x64");
 const emit_sim = @import("hull_emit_sim");
 const emit_rust = @import("hull_emit_rust");
+const module_loader = @import("module_loader.zig");
 
 pub const ExtraTarget = enum { native, wasm, arm64, x64, sim, rust };
 
@@ -23,18 +24,38 @@ fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []con
     try sys.writeFile(io, full_path, bytes);
 }
 
+/// Writes `compute.wgsl`, or deletes the file of an earlier build when no `@compute fn` remains.
+fn writeComputeWgsl(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, compute_wgsl: ?[]const u8) !void {
+    if (compute_wgsl) |bytes| return writeOutFile(io, gpa, out_dir, "compute.wgsl", bytes);
+    const dir = try Io.Dir.cwd().openDir(io, out_dir, .{});
+    defer dir.close(io);
+    dir.deleteFile(io, "compute.wgsl") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
+fn printCompileDiag(stdout: anytype, code: []const u8, path: []const u8, linked: *const module_loader.LinkedSource, diag: emit_wasm.CompileDiag) !void {
+    const loc = linked.mapLine(path, diag.line);
+    try stdout.print(
+        "error[{s}] {s}:{d}:{d}: {s} (near '{s}' in '{s}')\n  tip: {s}\n",
+        .{ code, loc.file, loc.line, diag.col, diag.message, diag.token_text, diag.func_name, diag.hint },
+    );
+}
+
 pub fn runExtraTarget(
     io: Io,
     gpa: std.mem.Allocator,
     target: ExtraTarget,
     path: []const u8,
     out_dir: []const u8,
-    src: []const u8,
+    linked: *const module_loader.LinkedSource,
     unit: *const syntax.ParsedUnit,
     t0: Io.Timestamp,
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
+    const src = linked.source;
     try sys.ensureDir(io, out_dir);
 
     switch (target) {
@@ -69,8 +90,16 @@ pub fn runExtraTarget(
             var prog_dts_len: usize = 0;
             var prog_funcs: u32 = 0;
             var wgsl_structs_len: usize = 0;
+            var compute_wgsl_len: usize = 0;
             if (has_prog) {
-                var prog = try emit_wasm.compileProgramWasm(gpa, src, unit, &ir);
+                var diag: emit_wasm.CompileDiag = .{};
+                var prog = emit_wasm.compileProgramWasmWithDiag(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {
+                        try printCompileDiag(stdout, "E_WASM_COMPILE", path, linked, diag);
+                        return 1;
+                    },
+                };
                 defer prog.deinit(gpa);
                 prog_wasm_len = prog.wasm_bytes.len;
                 prog_js_len = prog.bridge_js.len;
@@ -83,6 +112,8 @@ pub fn runExtraTarget(
                     wgsl_structs_len = prog.wgsl_structs.len;
                     try writeOutFile(io, gpa, out_dir, "structs.wgsl", prog.wgsl_structs);
                 }
+                if (prog.compute_wgsl) |cw| compute_wgsl_len = cw.len;
+                try writeComputeWgsl(io, gpa, out_dir, prog.compute_wgsl);
             } else if (ir.tables.items.len > 0) {
                 var layout = try emit_wasm.wasm_prog_ir.buildSlabLayout(gpa, src, unit, &ir, &.{});
                 defer layout.deinit(gpa);
@@ -91,12 +122,18 @@ pub fn runExtraTarget(
                 wgsl_structs_len = structs_wgsl.len;
                 try writeOutFile(io, gpa, out_dir, "structs.wgsl", structs_wgsl);
             }
+            if (!has_prog) try writeComputeWgsl(io, gpa, out_dir, null);
             if (tracer) |tr| try tr.end(gpa, tok);
 
             try writeOutFile(io, gpa, out_dir, "soa_simd.wasm", wasm_bytes);
             try writeOutFile(io, gpa, out_dir, "soa_simd.js", bridge_js);
             const elapsed_us = sys.elapsedUs(io, t0);
-            if (has_prog and wgsl_structs_len > 0) {
+            if (has_prog and compute_wgsl_len > 0) {
+                try stdout.print(
+                    "built {s} -> {s}/ [wasm] (soa_simd.wasm={d}B, soa_simd.js={d}B, program.wasm={d}B, program.js={d}B, program.d.ts={d}B, structs.wgsl={d}B, compute.wgsl={d}B, funcs={d}, {d} us)\n",
+                    .{ path, out_dir, wasm_bytes.len, bridge_js.len, prog_wasm_len, prog_js_len, prog_dts_len, wgsl_structs_len, compute_wgsl_len, prog_funcs, elapsed_us },
+                );
+            } else if (has_prog and wgsl_structs_len > 0) {
                 try stdout.print(
                     "built {s} -> {s}/ [wasm] (soa_simd.wasm={d}B, soa_simd.js={d}B, program.wasm={d}B, program.js={d}B, program.d.ts={d}B, structs.wgsl={d}B, funcs={d}, {d} us)\n",
                     .{ path, out_dir, wasm_bytes.len, bridge_js.len, prog_wasm_len, prog_js_len, prog_dts_len, wgsl_structs_len, prog_funcs, elapsed_us },
@@ -171,7 +208,8 @@ pub fn runExtraTarget(
             const tok = if (tracer) |tr| tr.begin("emit_rust", "be") else undefined;
             var ir = try ir_mod.lower(gpa, src, unit);
             defer ir.deinit(gpa);
-            var rbundle = emit_rust.emitRustBundle(gpa, src, unit, &ir) catch |err| switch (err) {
+            var diag: emit_wasm.CompileDiag = .{};
+            var rbundle = emit_rust.emitRustBundle(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
                 error.UnsupportedSyntax => {
                     try stdout.print(
                         "error[E_RUST_UNSUPPORTED_SYNTAX] {s}: unsupported syntax in `@shared fn` for `--target=rust`\n",
@@ -179,18 +217,30 @@ pub fn runExtraTarget(
                     );
                     return 1;
                 },
-                else => return err,
+                else => {
+                    if (diag.message.len == 0) return err;
+                    try printCompileDiag(stdout, "E_RUST_UNSUPPORTED_SYNTAX", path, linked, diag);
+                    return 1;
+                },
             };
             defer rbundle.deinit(gpa);
             if (tracer) |tr| try tr.end(gpa, tok);
 
             try writeOutFile(io, gpa, out_dir, "hull_layout.rs", rbundle.layout_rs);
             try writeOutFile(io, gpa, out_dir, "structs.wgsl", rbundle.structs_wgsl);
+            try writeComputeWgsl(io, gpa, out_dir, rbundle.compute_wgsl);
             const elapsed_us = sys.elapsedUs(io, t0);
-            try stdout.print(
-                "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
-                .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
-            );
+            if (rbundle.compute_wgsl) |cw| {
+                try stdout.print(
+                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, compute.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
+                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, cw.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
+                );
+            } else {
+                try stdout.print(
+                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
+                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
+                );
+            }
             return 0;
         },
     }

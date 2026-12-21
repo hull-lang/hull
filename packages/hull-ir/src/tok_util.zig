@@ -181,3 +181,26 @@ pub fn findPropValueEnd(tags: []const Tag, start: usize, limit: usize) usize {
 pub fn isWordTag(t: Tag) bool {
     return t == .ident or (@intFromEnum(t) >= @intFromEnum(Tag.kw_pub) and @intFromEnum(t) <= @intFromEnum(Tag.kw_none));
 }
+
+pub const AssignOp = enum { set, add, sub, mul, div, xor, bit_or, bit_and, shl, shr };
+pub const AssignTok = struct { op: AssignOp, tok_count: usize };
+
+/// Reads the assignment operator at `pos`. Two-token operators (`*=`, `<<=`, ...) must be adjacent.
+pub fn assignOpAt(tags: []const Tag, starts: []const u32, pos: usize, limit: usize) ?AssignTok {
+    if (pos >= limit) return null;
+    const next: Tag = if (pos + 1 < limit and starts[pos] + 1 == starts[pos + 1]) tags[pos + 1] else .eof;
+    return switch (tags[pos]) {
+        .eq => .{ .op = .set, .tok_count = 1 },
+        .plus_eq => .{ .op = .add, .tok_count = 1 },
+        .minus_eq => .{ .op = .sub, .tok_count = 1 },
+        .caret_eq => .{ .op = .xor, .tok_count = 1 },
+        .star => if (next == .eq) .{ .op = .mul, .tok_count = 2 } else null,
+        .slash => if (next == .eq) .{ .op = .div, .tok_count = 2 } else null,
+        .pipe => if (next == .eq) .{ .op = .bit_or, .tok_count = 2 } else null,
+        .amp => if (next == .eq) .{ .op = .bit_and, .tok_count = 2 } else null,
+        // `<<=` lexes as `.lt` + `.lt_eq`; `>>=` lexes as `.gt` + `.gt_eq`.
+        .lt => if (next == .lt_eq) .{ .op = .shl, .tok_count = 2 } else null,
+        .gt => if (next == .gt_eq) .{ .op = .shr, .tok_count = 2 } else null,
+        else => null,
+    };
+}

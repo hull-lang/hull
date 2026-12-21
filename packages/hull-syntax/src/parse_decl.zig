@@ -6,6 +6,7 @@ const lexer = @import("lexer.zig");
 const intern_mod = @import("intern.zig");
 const ast = @import("ast.zig");
 const hints = @import("syntax_hints.zig");
+const parse_attr = @import("parse_attr.zig");
 
 const Tag = lexer.Tag;
 const TokenList = lexer.TokenList;
@@ -48,24 +49,12 @@ pub fn parseDecls(gpa: std.mem.Allocator, source: []const u8, tokens: *const Tok
             continue;
         }
         const start_tok: u32 = @intCast(idx);
-        var is_pub, var is_shared, var shared_tok = .{ false, false, start_tok };
-        while (idx < tags.len and tags[idx] != .eof) {
-            if (!is_pub and tags[idx] == .kw_pub) { is_pub = true; idx = skipComments(tags, idx + 1); }
-            else if (!is_shared and isSharedAnnotation(source, tokens, idx)) { is_shared = true; shared_tok = @intCast(idx); idx = skipComments(tags, idx + 1); }
-            else break;
-        }
-        if (idx >= tags.len or tags[idx] == .eof) {
-            if (is_shared) try emitDiag(gpa, &result, source, starts[shared_tok], starts[shared_tok] + 7, "E_SYNTAX_SHARED", "dangling `@shared` annotation with no `fn` declaration", "", "Follow `@shared` with `fn name(...) -> Ret { ... }`.")
-            else try emitDiag(gpa, &result, source, starts[start_tok], starts[start_tok] + 3, "E_SYNTAX_PUB", "dangling `pub` modifier with no declaration", "", "Follow `pub` with hull, action, fn, view, route, wire, query, stream, theme, style, enum, machine, hitch, or spec.");
-            break;
-        }
+        var pref = try parse_attr.parsePrefix(gpa, &result, source, tokens, idx);
+        if (!try parse_attr.validatePrefixTarget(gpa, &result, source, tokens, start_tok, &pref)) break;
+        idx = pref.next_idx;
         const kw = tags[idx];
-        if (is_shared and !(kw == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "fn"))) {
-            try emitDiag(gpa, &result, source, starts[shared_tok], starts[shared_tok] + 7, "E_SYNTAX_SHARED", "`@shared` can only annotate a `fn` declaration", "", "Place `@shared` directly before `fn name(...) -> Ret { ... }`.");
-            is_shared = false;
-        }
-        if (kw == .kw_use) { idx = try parseUseDecl(gpa, &result, source, tokens, pool, start_tok, idx, is_pub); continue; }
-        if (kw == .kw_budget) { idx = (try parseBudgetDecl(gpa, &result, source, tokens, pool, start_tok, idx, is_pub)) orelse break; continue; }
+        if (kw == .kw_use) { idx = try parseUseDecl(gpa, &result, source, tokens, pool, start_tok, idx, pref.is_pub); continue; }
+        if (kw == .kw_budget) { idx = (try parseBudgetDecl(gpa, &result, source, tokens, pool, start_tok, idx, pref.is_pub)) orelse break; continue; }
         const decl_kind = declKindAt(source, tokens, idx) orelse {
             const bs = starts[idx];
             const tok_end: u32 = @intCast(lexer.tokenEnd(source, kw, bs));
@@ -80,7 +69,7 @@ pub fn parseDecls(gpa: std.mem.Allocator, source: []const u8, tokens: *const Tok
             }
             continue;
         };
-        idx = (try parseNamedDecl(gpa, &result, source, tokens, pool, decl_kind, start_tok, idx, is_pub, is_shared)) orelse break;
+        idx = (try parseNamedDecl(gpa, &result, source, tokens, pool, decl_kind, start_tok, idx, pref)) orelse break;
     }
 
     try result.nodes.append(gpa, .{ .kind = .root, .extra = @intCast(@min(result.decls.len, std.math.maxInt(u16))), .payload = 0 });
@@ -170,7 +159,7 @@ fn parseBudgetDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const
     return end_tok;
 }
 
-fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const u8, tokens: *const TokenList, pool: *InternPool, decl_kind: DeclKind, start_tok: u32, kw_idx: usize, is_pub: bool, is_shared: bool) !?usize {
+fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const u8, tokens: *const TokenList, pool: *InternPool, decl_kind: DeclKind, start_tok: u32, kw_idx: usize, pref: parse_attr.DeclPrefix) !?usize {
     const tags = tokens.items(.tag);
     const starts = tokens.items(.start);
     var idx = skipComments(tags, kw_idx + 1);
@@ -247,7 +236,7 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
     }
 
     const node_idx: u32 = @intCast(result.nodes.items.len);
-    const flags: u8 = (@as(u8, @intFromBool(is_pub))) | (if (policy != .reject) @as(u8, 4) else 0) | (if (persist) @as(u8, 8) else 0) | (if (is_optimistic) @as(u8, 16) else 0) | (if (is_shared) @as(u8, 32) else 0);
+    const flags: u8 = (@as(u8, @intFromBool(pref.is_pub))) | (if (policy != .reject) @as(u8, 4) else 0) | (if (persist) @as(u8, 8) else 0) | (if (is_optimistic) @as(u8, 16) else 0) | (if (pref.is_shared) @as(u8, 32) else 0) | (if (pref.is_compute) @as(u8, 64) else 0);
     try result.nodes.append(gpa, .{ .kind = ast.declToNodeKind(decl_kind), .flags = flags, .extra = child_count, .payload = @intFromEnum(name_id) });
 
     const sig_end: u32 = switch (decl_kind) {
@@ -269,10 +258,12 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
     }
     try result.decls.append(gpa, .{
         .kind = decl_kind,
-        .is_pub = is_pub,
+        .is_pub = pref.is_pub,
         .persist = persist,
         .is_optimistic = is_optimistic,
-        .is_shared = is_shared,
+        .is_shared = pref.is_shared,
+        .is_compute = pref.is_compute,
+        .workgroup_size = pref.workgroup_size,
         .name_id = name_id,
         .name_tok = name_tok,
         .start_tok = start_tok,
@@ -333,13 +324,9 @@ fn declKindAt(source: []const u8, tokens: *const TokenList, idx: usize) ?DeclKin
     return null;
 }
 
-fn isSharedAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
-    return tokens.items(.tag)[idx] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "@shared");
-}
-
 fn isTopLevelStartAt(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     const t = tokens.items(.tag)[idx];
-    return t == .kw_pub or t == .kw_use or t == .kw_budget or isSharedAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx) != null;
+    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx) != null;
 }
 
 fn emitBlockChildren(gpa: std.mem.Allocator, result: *ParseResult, tags: []const Tag, start: usize, end: usize) !u16 {

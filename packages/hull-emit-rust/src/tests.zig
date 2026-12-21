@@ -136,7 +136,7 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
     defer bundle.deinit(gpa);
 
     try std.testing.expectEqual(@as(u32, 2), bundle.table_count);
@@ -336,4 +336,44 @@ test "emitWgslRustBindings on multi-entry WGSL shader compiles with live rustc a
 
     const run_out = try runCmdCapture(gpa, &.{dir ++ "/harness"}, null);
     defer gpa.free(run_out);
+}
+
+test "emitRustBundle emits wgsl_check-valid compute_wgsl for @compute fn and null when absent" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Params[1] { dt: f32, damping: f32 }
+        \\hull Bodies[64] { x: [64]f32, vx: [64]f32 }
+        \\@shared fn damp(v: f32, k: f32) -> f32 { return v * k }
+        \\@compute(64) fn integrate(i: u32, b: mut Bodies, p: Params) {
+        \\  let v = damp(b.vx[i], p.damping)
+        \\  b.vx[i] = v
+        \\  b.x[i] += v * p.dt
+        \\}
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    var ir = try ir_mod.lower(gpa, src, &unit);
+    defer ir.deinit(gpa);
+
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
+    defer bundle.deinit(gpa);
+
+    const cw = bundle.compute_wgsl orelse return error.MissingComputeWgsl;
+    var rep = try emit_gpu.wgsl_check.check(gpa, cw);
+    defer rep.deinit(gpa);
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
+    try std.testing.expectEqual(@as(u32, 1), rep.compute_eps);
+    try std.testing.expectEqual(@as(usize, 2), rep.entry_point_bindings.items.len);
+
+    // Tree-shaking: file without @compute emits compute_wgsl == null
+    const plain = "hull S[1] { v: f32 }\n";
+    var unit2 = try syntax.parseUnit(gpa, plain);
+    defer unit2.deinit(gpa);
+    var ir2 = try ir_mod.lower(gpa, plain, &unit2);
+    defer ir2.deinit(gpa);
+    var b2 = try root.emitRustBundle(gpa, plain, &unit2, &ir2, null);
+    defer b2.deinit(gpa);
+    try std.testing.expectEqual(@as(?[]u8, null), b2.compute_wgsl);
 }

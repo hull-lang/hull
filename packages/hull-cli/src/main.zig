@@ -162,5 +162,6 @@ test {
     _ = @import("tests_vqa.zig");
     _ = @import("tests_wave1e.zig");
     _ = @import("tests_shared_fn_cli.zig");
+    _ = @import("tests_compute_fn_cli.zig");
     _ = @import("tests_rust_cli.zig");
 }

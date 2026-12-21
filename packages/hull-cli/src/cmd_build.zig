@@ -185,12 +185,12 @@ pub fn runBuild(
         return 1;
     }
 
-    if (target == .native) return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, src, &unit, t0, stdout, tracer);
-    if (target == .wasm) return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, src, &unit, t0, stdout, tracer);
-    if (target == .arm64) return cmd_targets.runExtraTarget(io, gpa, .arm64, path, out_dir, src, &unit, t0, stdout, tracer);
-    if (target == .x64) return cmd_targets.runExtraTarget(io, gpa, .x64, path, out_dir, src, &unit, t0, stdout, tracer);
-    if (target == .sim) return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, src, &unit, t0, stdout, tracer);
-    if (target == .rust) return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, src, &unit, t0, stdout, tracer);
+    if (target == .native) return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    if (target == .wasm) return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    if (target == .arm64) return cmd_targets.runExtraTarget(io, gpa, .arm64, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    if (target == .x64) return cmd_targets.runExtraTarget(io, gpa, .x64, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    if (target == .sim) return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    if (target == .rust) return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, &linked, &unit, t0, stdout, tracer);
 
     if (target == .gpu or target == .gpu_media) {
         const is_media = target == .gpu_media;

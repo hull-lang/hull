@@ -25,6 +25,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
     const tags = tokens.items(.tag);
     var indent: usize = 0;
     var at_line_start = true;
+    var prev_prev_tag: ?Tag = null;
     var prev_tag: ?Tag = null;
     var prev_idx: usize = 0;
     var paren_depth: usize = 0;
@@ -68,6 +69,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
             try out.appendSlice(gpa, std.mem.trimEnd(u8, text, "\r \t"));
             try out.append(gpa, '\n');
             at_line_start = true;
+            prev_prev_tag = prev_tag;
             prev_tag = tag;
             prev_idx = i;
             continue;
@@ -90,6 +92,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
                 try out.append(gpa, '\n');
                 at_line_start = true;
             }
+            prev_prev_tag = prev_tag;
             prev_tag = tag;
             prev_idx = i;
             continue;
@@ -98,14 +101,16 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
         // Clause keywords (`requires`, `ensures`, `effects`, `optimistic`, non-block `when` in `capability`,
         // or `budget` in `bench "..." budget 100us` header) live on indented header lines.
         const is_when_clause = tag == .kw_when and !lineEndsWithLBrace(source, tokens, i);
+        const is_effects_clause = tag == .kw_effects and (in_header_clause or nl_since_prev >= 1 or !lineEndsWithLBrace(source, tokens, i));
         const is_budget_clause = tag == .kw_budget and indent == 0 and prev_tag == .string and next_tag != .l_brace;
-        const is_clause_kw = tag == .kw_requires or tag == .kw_ensures or tag == .kw_effects or is_when_clause or (tag == .kw_optimistic and indent == 0 and next_tag != .colon) or is_budget_clause;
+        const is_clause_kw = tag == .kw_requires or tag == .kw_ensures or is_effects_clause or is_when_clause or (tag == .kw_optimistic and indent == 0 and next_tag != .colon) or is_budget_clause;
         if (is_clause_kw and paren_depth == 0) {
             if (!at_line_start) try out.append(gpa, '\n');
             try writeIndent(gpa, &out, indent + 1);
             try out.appendSlice(gpa, text);
             at_line_start = false;
             in_header_clause = true;
+            prev_prev_tag = prev_tag;
             prev_tag = tag;
             prev_idx = i;
             continue;
@@ -118,6 +123,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
             try writeIndent(gpa, &out, indent + paren_depth);
             try out.append(gpa, ')');
             at_line_start = false;
+            prev_prev_tag = prev_tag;
             prev_tag = tag;
             prev_idx = i;
             continue;
@@ -137,7 +143,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
             try out.append(gpa, ' ');
         } else if (in_unquoted_use_path and isUsePathGlue(prev_tag, tag)) {
             // Keep unquoted module path tokens contiguous: `./dom`, `../shared/model`, `ui/tokens.hull`
-        } else if (needsSpace(prev_tag, tag)) {
+        } else if (needsSpace(prev_prev_tag, prev_tag, tag)) {
             try out.append(gpa, ' ');
         }
 
@@ -173,6 +179,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
             }
         }
 
+        prev_prev_tag = prev_tag;
         prev_tag = tag;
         prev_idx = i;
     }
@@ -209,26 +216,27 @@ fn isUsePathSep(tag: Tag) bool {
     return tag == .dot or tag == .dot_dot or tag == .slash or tag == .minus;
 }
 
-fn needsSpace(prev_opt: ?Tag, cur: Tag) bool {
+fn isValueEndingTag(t_opt: ?Tag) bool {
+    const t = t_opt orelse return false;
+    return switch (t) {
+        .number, .r_paren, .r_bracket, .kw_true, .kw_false, .string => true,
+        // An expression follows these words, so a `-` after them is a sign.
+        .kw_requires, .kw_ensures, .kw_when, .kw_where => false,
+        else => syntax.isContextualIdent(t),
+    };
+}
+
+fn needsSpace(prev_prev_opt: ?Tag, prev_opt: ?Tag, cur: Tag) bool {
     const prev = prev_opt orelse return false;
 
     switch (cur) {
         .comma, .colon, .dot, .dot_dot, .r_paren, .r_bracket => return false,
-        .l_paren => return prev == .kw_if or
-            prev == .kw_when or
-            prev == .kw_requires or
-            prev == .kw_ensures or
-            prev == .kw_and or
-            prev == .kw_or or
-            prev == .kw_not or
-            prev == .kw_on or
-            prev == .string or
-            prev == .eq_eq or
-            prev == .bang_eq or
-            prev == .lt or
-            prev == .gt or
-            prev == .lt_eq or
-            prev == .gt_eq,
+        .l_paren => return switch (prev) {
+            .kw_if, .kw_when, .kw_requires, .kw_ensures, .kw_and, .kw_or, .kw_not, .kw_on, .kw_in, .kw_return, .kw_assert, .kw_else, .kw_at, .string, .eq_eq, .bang_eq, .lt, .gt, .lt_eq, .gt_eq, .plus, .plus_eq, .minus_eq, .star, .slash, .percent, .caret, .caret_eq, .amp, .pipe, .comma, .colon, .arrow, .fat_arrow => true,
+            .minus => isValueEndingTag(prev_prev_opt),
+            .eq => prev_prev_opt != .dot_dot,
+            else => false,
+        },
         .l_bracket => return prev == .colon or prev == .eq or prev == .comma or prev == .arrow,
         .l_brace => return true,
         else => {},
@@ -236,8 +244,12 @@ fn needsSpace(prev_opt: ?Tag, cur: Tag) bool {
 
     switch (prev) {
         .l_paren, .l_bracket, .dot, .dot_dot, .question => return false,
-        .star, .slash => if (cur == .eq) return false,
-        .r_bracket => return cur == .number or cur == .annotation or cur == .kw_and or cur == .kw_or or cur == .kw_persist or cur == .kw_from or cur == .kw_key_by or cur == .eq or cur == .eq_eq or cur == .bang_eq or cur == .lt or cur == .gt or cur == .lt_eq or cur == .gt_eq or cur == .plus or cur == .plus_eq or cur == .minus or cur == .minus_eq or cur == .star or cur == .slash or cur == .caret_eq or cur == .l_brace,
+        .star, .slash, .pipe, .amp => if (cur == .eq) return false,
+        .lt => if (cur == .lt or cur == .lt_eq) return false,
+        .gt => if (cur == .gt or cur == .gt_eq) return false,
+        .eq => if (prev_prev_opt == .dot_dot) return false,
+        .minus => if (!isValueEndingTag(prev_prev_opt) and (cur == .number or cur == .l_paren or syntax.isContextualIdent(cur))) return false,
+        .r_bracket => return cur == .number or cur == .annotation or cur == .kw_and or cur == .kw_or or cur == .kw_persist or cur == .kw_from or cur == .kw_key_by or cur == .eq or cur == .eq_eq or cur == .bang_eq or cur == .lt or cur == .gt or cur == .lt_eq or cur == .gt_eq or cur == .plus or cur == .plus_eq or cur == .minus or cur == .minus_eq or cur == .star or cur == .slash or cur == .percent or cur == .caret or cur == .caret_eq or cur == .amp or cur == .pipe or cur == .l_brace,
         else => {},
     }
 
@@ -425,4 +437,5 @@ test "formatter preserves unquoted and quoted use paths idempotently (Finding #3
 
 test {
     _ = @import("tests_fmt_stress.zig");
+    _ = @import("tests_fmt_operators.zig");
 }

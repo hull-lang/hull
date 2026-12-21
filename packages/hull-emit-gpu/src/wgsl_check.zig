@@ -2,15 +2,15 @@
 //! Zero external dependencies (imports ONLY `std` and local `wgsl_layout.zig`). Checks:
 //! 1. Balanced delimiters (`()`, `{}`, `[]`), valid shader entry points (`@vertex`,
 //!    `@fragment`, `@compute` + `@workgroup_size`), and duplicate `@group(g) @binding(b)`.
-//! 2. `derivative_uniformity` static check: detects `dpdx*`, `dpdy*`, `fwidth*`,
-//!    `textureSample`, `textureSampleCompare`, and `textureSampleBias` inside non-uniform
-//!    `if`/`else`/`for`/`while`/`loop`/`switch` blocks (respecting `diagnostic(off, derivative_uniformity)`).
+//! 2. `derivative_uniformity`: derivative calls in control-flow blocks or after a non-uniform `return`
+//!    (see `wgsl_uniformity.zig`), unless `diagnostic(off, derivative_uniformity)` applies.
 //! 3. `var<uniform>` / `var<storage>` struct & array alignment rules via `wgsl_layout.zig`.
 
 const std = @import("std");
 const layout = @import("wgsl_layout.zig");
 const bnd_chk = @import("wgsl_bindings.zig");
 const perf_chk = @import("wgsl_perf.zig");
+const uniformity = @import("wgsl_uniformity.zig");
 
 pub const TypeLayout = layout.TypeLayout;
 pub const StructInfo = layout.StructInfo;
@@ -121,85 +121,6 @@ fn checkDelimiters(gpa: std.mem.Allocator, toks: []const Token, rep: *CheckRepor
     while (stack.items.len > 0) {
         const un = stack.pop().?;
         try addDiag(gpa, rep, .unbalanced_delimiter, .err, un.loc(), "unclosed delimiter '{s}'", .{un.text});
-    }
-}
-
-fn isDerivativeCall(name: []const u8) bool {
-    const fns = [_][]const u8{
-        "dpdx", "dpdxCoarse", "dpdxFine", "dpdy", "dpdyCoarse", "dpdyFine",
-        "fwidth", "fwidthCoarse", "fwidthFine",
-        "textureSample", "textureSampleCompare", "textureSampleBias",
-    };
-    for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
-    return false;
-}
-
-fn isControlKeyword(name: []const u8) bool {
-    return std.mem.eql(u8, name, "if") or std.mem.eql(u8, name, "else") or
-        std.mem.eql(u8, name, "for") or std.mem.eql(u8, name, "while") or
-        std.mem.eql(u8, name, "loop") or std.mem.eql(u8, name, "switch");
-}
-
-fn isDiagOffDeriv(toks: []const Token, lparen: usize) bool {
-    const rp = findClose(toks, lparen, .l_paren, .r_paren) orelse return false;
-    var has_off = false;
-    var has_deriv = false;
-    for (toks[lparen + 1 .. rp]) |t| {
-        if (t.kind == .ident and std.mem.eql(u8, t.text, "off")) has_off = true;
-        if (t.kind == .ident and std.mem.eql(u8, t.text, "derivative_uniformity")) has_deriv = true;
-    }
-    return has_off and has_deriv;
-}
-
-fn checkFunctionUniformity(
-    gpa: std.mem.Allocator,
-    toks: []const Token,
-    body_l: usize,
-    body_r: usize,
-    diag_off_init: bool,
-    rep: *CheckReport,
-) !void {
-    const Frame = struct { non_uniform: bool, diag_off: bool };
-    var frames: std.ArrayList(Frame) = .empty;
-    defer frames.deinit(gpa);
-    try frames.append(gpa, .{ .non_uniform = false, .diag_off = diag_off_init });
-
-    var pend_ctrl = false;
-    var pend_diag_off = false;
-    var i = body_l + 1;
-    while (i < body_r) : (i += 1) {
-        const t = toks[i];
-        if (t.kind == .at and i + 2 < body_r and toks[i + 1].kind == .ident and
-            std.mem.eql(u8, toks[i + 1].text, "diagnostic") and toks[i + 2].kind == .l_paren)
-        {
-            if (isDiagOffDeriv(toks, i + 2)) pend_diag_off = true;
-            i = findClose(toks, i + 2, .l_paren, .r_paren) orelse i + 2;
-            continue;
-        }
-        if (t.kind == .ident and isControlKeyword(t.text)) {
-            pend_ctrl = true;
-            continue;
-        }
-        if (t.kind == .l_brace) {
-            const top = frames.items[frames.items.len - 1];
-            try frames.append(gpa, .{
-                .non_uniform = top.non_uniform or pend_ctrl,
-                .diag_off = top.diag_off or pend_diag_off,
-            });
-            pend_ctrl = false;
-            pend_diag_off = false;
-            continue;
-        }
-        if (t.kind == .r_brace) {
-            if (frames.items.len > 1) _ = frames.pop();
-            continue;
-        }
-        if (t.kind == .ident and isDerivativeCall(t.text) and i + 1 < body_r and toks[i + 1].kind == .l_paren) {
-            const top = frames.items[frames.items.len - 1];
-            if (top.non_uniform and !top.diag_off) {
-                try addDiag(gpa, rep, .derivative_uniformity, .err, t.loc(), "'{s}' called in non-uniform control flow (violates derivative_uniformity)", .{t.text});
-            }
-        }
     }
 }
 
@@ -314,7 +235,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
     while (i < toks.len) {
         const t = toks[i];
         if (t.kind == .ident and std.mem.eql(u8, t.text, "diagnostic") and i + 1 < toks.len and toks[i + 1].kind == .l_paren) {
-            if (isDiagOffDeriv(toks, i + 1)) global_deriv_off = true;
+            if (uniformity.isDiagOffDeriv(toks, i + 1)) global_deriv_off = true;
             i = (findClose(toks, i + 1, .l_paren, .r_paren) orelse i + 1) + 1;
             continue;
         }
@@ -333,7 +254,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
             if (i < toks.len and toks[i].kind == .l_paren) {
                 const rp = findClose(toks, i, .l_paren, .r_paren) orelse i;
                 if (std.mem.eql(u8, an, "workgroup_size")) has_wg_size = true;
-                if (std.mem.eql(u8, an, "diagnostic") and isDiagOffDeriv(toks, i)) fn_diag_off = true;
+                if (std.mem.eql(u8, an, "diagnostic") and uniformity.isDiagOffDeriv(toks, i)) fn_diag_off = true;
                 if (std.mem.eql(u8, an, "group")) {
                     grp_id = layout.parseSingleUintAttr(toks, i, rp);
                     if (grp_id == null) try addDiag(gpa, &rep, .invalid_binding_attr, .err, t.loc(), "@group(...) requires a single non-negative integer literal", .{});
@@ -426,10 +347,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
             if (lb < toks.len) {
                 const rb = findClose(toks, lb, .l_brace, .r_brace) orelse break;
                 try bnd_chk.checkFunctionDeclsReserved(gpa, toks, i, lb, rb, &rep, addDiag);
-                try fn_spans.append(gpa, .{ .name = fname, .is_entry = (stage != .none), .is_fragment = (stage == .fragment), .fn_kw = i, .body_l = lb, .body_r = rb, .loc = toks[i + 1].loc() });
-                if (stage == .fragment or stage == .none) {
-                    try checkFunctionUniformity(gpa, toks, lb, rb, global_deriv_off or fn_diag_off, &rep);
-                }
+                try fn_spans.append(gpa, .{ .name = fname, .is_entry = (stage != .none), .is_fragment = (stage == .fragment), .fn_kw = i, .body_l = lb, .body_r = rb, .loc = toks[i + 1].loc(), .diag_off = fn_diag_off });
                 stage = .none; stage_loc = null; has_wg_size = false; fn_diag_off = false;
                 i = rb + 1;
                 continue;
@@ -438,6 +356,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
         }
         i += 1;
     }
+    try uniformity.check(gpa, toks, fn_spans.items, global_deriv_off, &rep, addDiag);
     try bnd_chk.checkBindingsAndLimits(gpa, toks, bnd_decls.items, fn_spans.items, rep.entry_points, &rep, addDiag);
     try perf_chk.checkFragmentPerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
     return rep;

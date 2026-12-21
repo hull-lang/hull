@@ -12,7 +12,7 @@ export interface HullPluginOptions {
   readonly check?: boolean;
   /** Validate imported `.wgsl` shaders with Hull's 5 ms offline WGSL checker (default: true). */
   readonly checkWgsl?: boolean;
-  /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
+  /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs|compute)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
   readonly dts?: string | false;
 }
 
@@ -63,6 +63,29 @@ export async function createProgramStreaming(url = wasmUrl, opts = {}) {
   return _hullCreateProgramStreaming(url ?? wasmUrl, opts);
 }
 `;
+}
+
+export function loadHullComputeJs(opts: {
+  readonly hullBin: string;
+  readonly root: string;
+  readonly entryFile: string;
+  readonly check: boolean;
+  readonly wgslComputePath: string | null;
+  readonly warn?: (msg: string) => void;
+}): string {
+  if (!opts.wgslComputePath) {
+    throw new Error(
+      `${opts.entryFile}: ?compute import requires at least one \`@compute fn\` declaration`,
+    );
+  }
+  const processed = processWgslFile({
+    hullBin: opts.hullBin,
+    root: opts.root,
+    wgslFile: opts.wgslComputePath,
+    checkHull: opts.check,
+    ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
+  });
+  return buildWgslModuleJs(processed);
 }
 
 export function hull(options: HullPluginOptions = {}): Plugin {
@@ -184,6 +207,17 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           ? readFileSync(compiled.wgslStructsPath, "utf8")
           : "";
         return `export default ${JSON.stringify(structsSrc)};\n`;
+      }
+
+      if (parsed.target === "compute") {
+        return loadHullComputeJs({
+          hullBin: hullBin || resolveHullBin(root, options.hullBin),
+          root,
+          entryFile: parsed.filePath,
+          check: options.check ?? false,
+          wgslComputePath: compiled.wgslComputePath,
+          warn: (msg) => (config ? config.logger.warn(msg) : console.warn(msg)),
+        });
       }
 
       const jsSrc = readFileSync(compiled.jsPath, "utf8");

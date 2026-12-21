@@ -159,7 +159,14 @@ pub fn parseDeclParams(
 ) !void {
     const tags = tokens.items(.tag);
     var i: usize = start_tok;
-    while (i < body_start_tok and tags[i] != .l_paren) : (i += 1) {}
+    while (i < body_start_tok and tags[i] != .l_paren) : (i += 1) {
+        if (tags[i] == .annotation) {
+            const nxt = scan.skipComments(tags, i + 1, body_start_tok);
+            if (nxt < body_start_tok and tags[nxt] == .l_paren) {
+                i = scan.findMatchingParen(tags, nxt, body_start_tok) orelse body_start_tok;
+            }
+        }
+    }
     if (i >= body_start_tok) return;
     const rp = scan.findMatchingParen(tags, i, body_start_tok) orelse return;
     i += 1;

@@ -213,7 +213,7 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
   }
 }
 
-export type HullQueryTarget = "wasm" | "gpu" | "sim" | "structs";
+export type HullQueryTarget = "wasm" | "gpu" | "sim" | "structs" | "compute";
 
 export interface ParsedHullId {
   readonly filePath: string;
@@ -229,6 +229,7 @@ export interface CompiledHullResult {
   readonly wasmPath: string | null;
   readonly wgslPath: string | null;
   readonly wgslStructsPath: string | null;
+  readonly wgslComputePath: string | null;
   readonly deps: readonly string[];
 }
 
@@ -243,6 +244,7 @@ export function parseHullImportId(id: string): ParsedHullId | null {
   if (params.has("gpu")) return { filePath, target: "gpu" };
   if (params.has("sim")) return { filePath, target: "sim" };
   if (params.has("structs")) return { filePath, target: "structs" };
+  if (params.has("compute")) return { filePath, target: "compute" };
   return null;
 }
 
@@ -418,7 +420,7 @@ export function compileHullFile(opts: {
   const deps = collectUseDeps(absEntry);
   const stem = basename(absEntry, extname(absEntry));
   const pathHash = createHash("sha256").update(absEntry).digest("hex").slice(0, 8);
-  const buildTarget = opts.target === "structs" ? "wasm" : opts.target;
+  const buildTarget = opts.target === "structs" || opts.target === "compute" ? "wasm" : opts.target;
   const contentHash = hashDeps(deps, buildTarget, opts.hullBin);
   const cacheBase = opts.cacheRoot ?? join(opts.root, ".hull-cache");
   const outDir = join(cacheBase, `${stem}-${pathHash}-${buildTarget}-${contentHash}`);
@@ -430,7 +432,9 @@ export function compileHullFile(opts: {
 
   // `hull-vite types` can populate the artifact cache before a checked Vite build.
   // Only a successful check of these exact inputs can satisfy check: true.
-  const cwd = dirname(absEntry);
+  // Run `hull` from the project root so `.hull/cas/` stays at `<root>/.hull/cas/`
+  // instead of polluting source directories like `src/.hull/cas/`.
+  const cwd = opts.root;
   const checked = join(outDir, ".checked");
   if (opts.check && !existsSync(checked)) {
     execFileSync(opts.hullBin, ["check", absEntry], {
@@ -477,6 +481,7 @@ export function compileHullFile(opts: {
         : join(outDir, "sim.d.ts");
   const wasmCandidate = join(outDir, "program.wasm");
   const structsCandidate = join(outDir, "structs.wgsl");
+  const computeCandidate = join(outDir, "compute.wgsl");
 
   return {
     target: opts.target,
@@ -487,6 +492,7 @@ export function compileHullFile(opts: {
     wasmPath: existsSync(wasmCandidate) ? wasmCandidate : null,
     wgslPath,
     wgslStructsPath: existsSync(structsCandidate) ? structsCandidate : null,
+    wgslComputePath: existsSync(computeCandidate) ? computeCandidate : null,
     deps,
   };
 }

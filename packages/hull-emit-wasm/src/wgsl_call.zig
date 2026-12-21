@@ -1,0 +1,286 @@
+//! Calls for the `.hull` -> WGSL lowerer: casts, vector constructors, `@shared fn`s, and WGSL
+//! builtins with checked arity and types. Scalar argument typing mirrors `wasm_compile_call.zig`.
+//! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
+
+const std = @import("std");
+const val = @import("wgsl_value.zig");
+const low_mod = @import("wgsl_lower.zig");
+const expr_mod = @import("wgsl_expr.zig");
+
+const CompileError = low_mod.CompileError;
+const Expr = val.Expr;
+const Lowerer = low_mod.Lowerer;
+const Ty = val.Ty;
+
+/// Argument and result shape of a WGSL builtin. `T` is f32 or a vector type.
+const Shape = enum {
+    /// `f(T) -> T`. The argument is parsed without a type hint, so `floor(5 / 2)` divides integers.
+    unary_unhinted,
+    /// `f(T, ...) -> T` with one to three arguments of the same type.
+    unary,
+    binary,
+    ternary,
+    /// `f(vecN) -> vecN`
+    vec_unary,
+    /// `f(vecN, vecN) -> vecN`
+    vec_binary,
+    /// `f(vec3, vec3) -> vec3`
+    vec3_binary,
+    /// `f(T) -> f32`
+    measure,
+    /// `f(T, T) -> f32`
+    measure_binary,
+    /// `f(vecN, vecN) -> f32`
+    dot,
+    abs,
+    min_max,
+    clamp,
+    mix,
+    smoothstep,
+    select,
+};
+
+const builtins = std.StaticStringMap(Shape).initComptime(.{
+    .{ "sqrt", .unary_unhinted },     .{ "floor", .unary_unhinted },
+    .{ "ceil", .unary_unhinted },     .{ "round", .unary_unhinted },
+    .{ "trunc", .unary_unhinted },    .{ "fract", .unary },
+    .{ "sign", .unary },              .{ "sin", .unary },
+    .{ "cos", .unary },               .{ "tan", .unary },
+    .{ "asin", .unary },              .{ "acos", .unary },
+    .{ "atan", .unary },              .{ "sinh", .unary },
+    .{ "cosh", .unary },              .{ "tanh", .unary },
+    .{ "exp", .unary },               .{ "exp2", .unary },
+    .{ "log", .unary },               .{ "log2", .unary },
+    .{ "inverseSqrt", .unary },       .{ "radians", .unary },
+    .{ "degrees", .unary },           .{ "saturate", .unary },
+    .{ "atan2", .binary },            .{ "pow", .binary },
+    .{ "step", .binary },             .{ "fma", .ternary },
+    .{ "normalize", .vec_unary },     .{ "reflect", .vec_binary },
+    .{ "cross", .vec3_binary },       .{ "length", .measure },
+    .{ "distance", .measure_binary }, .{ "dot", .dot },
+    .{ "abs", .abs },                 .{ "min", .min_max },
+    .{ "max", .min_max },             .{ "clamp", .clamp },
+    .{ "mix", .mix },                 .{ "smoothstep", .smoothstep },
+    .{ "select", .select },
+});
+
+/// Builtins that emitted code calls even when the `.hull` source does not name them.
+pub fn isGeneratedCallee(name: []const u8) bool {
+    return std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "select");
+}
+
+const arity_message = "wrong number of arguments";
+
+/// Parses a call. `name_tok` is the callee and the cursor is at `(`.
+pub fn parseCall(low: *Lowerer, name_tok: usize) CompileError!Expr {
+    low.pos += 1;
+    const name = low.sliceAt(name_tok);
+    if (low.findFn(name)) |f| return parseUserCall(low, name_tok, f);
+    if (Ty.fromHull(name)) |ty| {
+        if (ty.lanes() > 0 or ty == .mat4_t) return parseConstructor(low, name_tok, ty);
+        var e = try low.coerce(name_tok, try parseArg(low, ty), ty);
+        try closeCall(low);
+        e.int_lit = false;
+        e.place = .none;
+        return e;
+    }
+    const shape = builtins.get(name) orelse
+        return low.failWith(name_tok, error.UnknownFunction, "GPU functions can call only `@shared fn`s and WGSL math builtins", "Mark the callee with `@shared`, or inline its code.");
+    return parseBuiltin(low, name_tok, name, shape);
+}
+
+fn parseArg(low: *Lowerer, hint: ?Ty) CompileError!Expr {
+    if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+    const e = try expr_mod.parseExpr(low, hint);
+    if (e.ty == .void_t) return low.fail(low.pos, error.TypeMismatch, "argument has no value");
+    return e;
+}
+
+fn nextArg(low: *Lowerer, hint: ?Ty) CompileError!Expr {
+    try expectComma(low);
+    return parseArg(low, hint);
+}
+
+fn expectComma(low: *Lowerer) CompileError!void {
+    if (!low.accept(.comma)) return low.fail(low.pos, error.ArityMismatch, arity_message);
+}
+
+fn closeCall(low: *Lowerer) CompileError!void {
+    if (!low.accept(.r_paren)) return low.fail(low.pos, error.ArityMismatch, arity_message);
+}
+
+fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!Expr {
+    var args: std.ArrayList(Expr) = .empty;
+    for (f.params, 0..) |ty, i| {
+        if (i > 0) try expectComma(low);
+        if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+        try args.append(low.arena, try expr_mod.parseExprAs(low, ty));
+    }
+    try closeCall(low);
+    var call = try finish(low, name_tok, f.name, f.ret, args.items);
+    call.stable = false;
+    return call;
+}
+
+fn finish(low: *Lowerer, name_tok: usize, name: []const u8, ty: Ty, args: []const Expr) CompileError!Expr {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.print(low.arena, "{s}(", .{try low.callee(name_tok, name)});
+    var stable = true;
+    for (args, 0..) |arg, i| {
+        if (i > 0) try buf.appendSlice(low.arena, ", ");
+        try buf.appendSlice(low.arena, if (args.len > 1) try low.argument(arg) else arg.text);
+        stable = stable and arg.stable;
+    }
+    try buf.append(low.arena, ')');
+    return .{ .text = buf.items, .ty = ty, .stable = stable };
+}
+
+/// `Vec3(x, y, z)`, `Vec3(xy, z)`, `Vec3(s)`, `Mat4(c0, c1, c2, c3)`, or 16 matrix scalars.
+fn parseConstructor(low: *Lowerer, name_tok: usize, ty: Ty) CompileError!Expr {
+    var args: std.ArrayList(Expr) = .empty;
+    var components: u32 = 0;
+    while (low.peek() != .r_paren) {
+        if (args.items.len > 0) try expectComma(low);
+        low.skipComments();
+        const tok = low.pos;
+        var arg = try parseArg(low, .f32_t);
+        if (arg.ty.lanes() == 0) arg = try low.coerce(tok, arg, .f32_t);
+        components += @max(1, arg.ty.lanes());
+        try args.append(low.arena, arg);
+    }
+    try closeCall(low);
+    const is_splat = ty != .mat4_t and args.items.len == 1 and args.items[0].ty == .f32_t;
+    const all_columns = for (args.items) |a| {
+        if (a.ty != .vec4_t) break false;
+    } else true;
+    const all_scalars = for (args.items) |a| {
+        if (a.ty != .f32_t) break false;
+    } else true;
+    const needed = if (ty == .mat4_t) 16 else ty.lanes();
+    const shape_ok = ty != .mat4_t or all_columns or all_scalars;
+    if (!is_splat and (components != needed or !shape_ok)) {
+        return low.fail(name_tok, error.ArityMismatch, "constructor arguments do not fill the type exactly");
+    }
+    return finish(low, name_tok, ty.wgsl(), ty, args.items);
+}
+
+/// Parses a float argument. Scalars convert to f32 and vectors stay unchanged.
+fn floatArg(low: *Lowerer, e: Expr) CompileError!Expr {
+    return if (e.ty.lanes() > 0) e else low.coerce(low.pos, e, .f32_t);
+}
+
+fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) CompileError!Expr {
+    switch (shape) {
+        .abs => return parseAbs(low, tok),
+        .min_max => {
+            const a = try parseArg(low, null);
+            const b = try nextArg(low, adoptedHint(a));
+            try closeCall(low);
+            return minMax(low, tok, name, a, b);
+        },
+        .clamp => return parseClamp(low, tok),
+        .select => return parseSelect(low, tok),
+        else => {},
+    }
+
+    const arg_count: usize = switch (shape) {
+        .unary_unhinted, .unary, .vec_unary, .measure => 1,
+        .binary, .vec_binary, .vec3_binary, .measure_binary, .dot => 2,
+        else => 3,
+    };
+    var args: [3]Expr = undefined;
+    for (args[0..arg_count], 0..) |*arg, i| {
+        if (i > 0) try expectComma(low);
+        arg.* = try floatArg(low, try parseArg(low, if (shape == .unary_unhinted) null else .f32_t));
+    }
+    try closeCall(low);
+
+    const ty = args[0].ty;
+    // `mix(vecN, vecN, f32)` is the only builtin here that accepts different argument types.
+    const same_count = if (shape == .mix and args[2].ty == .f32_t) 2 else arg_count;
+    for (args[1..same_count]) |arg| if (arg.ty != ty) {
+        return low.fail(tok, error.TypeMismatch, "builtin arguments have different types");
+    };
+    const accepts = switch (shape) {
+        .vec_unary, .vec_binary, .dot => ty.lanes() > 0,
+        .vec3_binary => ty == .vec3_t,
+        else => true,
+    };
+    if (!accepts) return low.fail(tok, error.TypeMismatch, "builtin does not accept this argument type");
+    if (shape == .smoothstep) try checkSmoothstepEdges(low, tok, args[0], args[1]);
+
+    const ret: Ty = switch (shape) {
+        .measure, .measure_binary, .dot => .f32_t,
+        else => ty,
+    };
+    return finish(low, tok, name, ret, args[0..arg_count]);
+}
+
+fn checkSmoothstepEdges(low: *Lowerer, tok: usize, e0: Expr, e1: Expr) CompileError!void {
+    const a = e0.value orelse return;
+    const b = e1.value orelse return;
+    if (a.float < b.float) return;
+    return low.unsupported(tok, "`smoothstep` has constant edges that are not in ascending order", "Write `1.0 - smoothstep(low, high, x)` for a falling edge.");
+}
+
+fn parseAbs(low: *Lowerer, tok: usize) CompileError!Expr {
+    const e = try parseArg(low, null);
+    try closeCall(low);
+    if (e.ty == .bool_t or e.ty == .mat4_t) return low.fail(tok, error.TypeMismatch, "`abs` needs a number or a vector");
+    if (e.value) |v| switch (v) {
+        .int => |bits| return low.constant(.{ .int = if (e.isNegative()) 0 -% bits else bits }, e.ty),
+        else => {},
+    };
+    return finish(low, tok, "abs", e.ty, &.{e});
+}
+
+/// Like Wasm, a later argument takes the type of an earlier one unless that one is an integer literal.
+fn adoptedHint(e: Expr) ?Ty {
+    if (e.int_lit) return null;
+    return if (e.ty.lanes() > 0) .f32_t else e.ty;
+}
+
+fn minMax(low: *Lowerer, tok: usize, name: []const u8, a: Expr, b: Expr) CompileError!Expr {
+    const pair = try sameType(low, tok, a, b);
+    return finish(low, tok, name, pair[0].ty, &pair);
+}
+
+fn sameType(low: *Lowerer, tok: usize, a: Expr, b: Expr) CompileError![2]Expr {
+    if (a.ty == .bool_t or b.ty == .bool_t) return low.fail(tok, error.TypeMismatch, "builtin does not accept a bool argument");
+    if (a.ty.lanes() > 0 and a.ty == b.ty) return .{ a, b };
+    if (a.ty == .f32_t or b.ty == .f32_t) return .{ try low.coerce(tok, a, .f32_t), try low.coerce(tok, b, .f32_t) };
+    if (!a.ty.isInt() or !b.ty.isInt()) return low.fail(tok, error.TypeMismatch, "builtin arguments have different types");
+    const ty = try expr_mod.resolveIntPair(low, tok, a, b);
+    return .{ try low.coerce(tok, a, ty), try low.coerce(tok, b, ty) };
+}
+
+/// Wasm computes `min(max(x, lo), hi)`. WGSL `clamp` gives the same result only when `lo <= hi`.
+fn parseClamp(low: *Lowerer, tok: usize) CompileError!Expr {
+    const x = try parseArg(low, null);
+    const lo = try nextArg(low, adoptedHint(x));
+    const lower = try sameType(low, tok, x, lo);
+    // An int literal pair stays an i32 result here, but it is no longer a literal. This matches Wasm.
+    const hi = try nextArg(low, adoptedHint(.{ .text = "", .ty = lower[0].ty }));
+    try closeCall(low);
+    const upper = try sameType(low, tok, .{ .text = "", .ty = lower[0].ty }, hi);
+    const ty = upper[0].ty;
+    const args: [3]Expr = .{ try low.coerce(tok, lower[0], ty), try low.coerce(tok, lower[1], ty), upper[1] };
+
+    const is_ordered = if (args[1].value) |a| (if (args[2].value) |b| switch (a) {
+        .int => |bits| if (ty == .i32_t) @as(i32, @bitCast(bits)) <= @as(i32, @bitCast(b.int)) else bits <= b.int,
+        .float => |f| f <= b.float,
+        .boolean => false,
+    } else false) else false;
+    if (is_ordered or ty.lanes() > 0) return finish(low, tok, "clamp", ty, &args);
+    const at_least = try finish(low, tok, "max", ty, args[0..2]);
+    return finish(low, tok, "min", ty, &.{ at_least, args[2] });
+}
+
+fn parseSelect(low: *Lowerer, tok: usize) CompileError!Expr {
+    const on_false = try parseArg(low, null);
+    const on_true = try nextArg(low, adoptedHint(on_false));
+    const cond = try low.coerce(tok, try nextArg(low, null), .bool_t);
+    try closeCall(low);
+    const pair = if (on_false.ty == .bool_t and on_true.ty == .bool_t) [2]Expr{ on_false, on_true } else try sameType(low, tok, on_false, on_true);
+    return finish(low, tok, "select", pair[0].ty, &.{ pair[0], pair[1], cond });
+}

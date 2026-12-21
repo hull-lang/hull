@@ -9,6 +9,7 @@ pub const intern = @import("intern.zig");
 pub const lexer = @import("lexer.zig");
 pub const ast = @import("ast.zig");
 pub const syntax_hints = @import("syntax_hints.zig");
+pub const isContextualIdent = @import("keywords.zig").isContextualIdent;
 
 pub const ParsedUnit = struct {
     tokens: lexer.TokenList,
@@ -78,6 +79,7 @@ test {
     _ = syntax_hints;
     _ = @import("tests_syntax_stress.zig");
     _ = @import("tests_syntax_hints.zig");
+    _ = @import("tests_syntax_compute.zig");
 }
 
 test "applyFixes removes forbidden semicolons cleanly" {

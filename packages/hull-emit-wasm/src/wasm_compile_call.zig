@@ -256,9 +256,9 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
             if (pi >= callee.params.items.len) return error.ArityMismatch;
             const param = callee.params.items[pi];
             if (param.table_idx) |expected_ti| {
-                if (fc.peek() != .ident) return error.TypeMismatch;
-                const arg_tbl = fc.findTableRefIdx(fc.sliceAt(fc.pos)) orelse return error.TypeMismatch;
-                if (arg_tbl != expected_ti) return error.TypeMismatch;
+                if (!pir.isContextualIdentTag(fc.peek())) return fc.fail(error.TypeMismatch);
+                const arg_tbl = fc.findTableRefIdx(fc.sliceAt(fc.pos)) orelse return fc.fail(error.TypeMismatch);
+                if (arg_tbl != expected_ti) return fc.fail(error.TypeMismatch);
                 fc.pos += 1;
             } else {
                 try expr.compileExprAs(fc, param.scalar_type);
@@ -276,8 +276,8 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
 }
 
 fn compileInsert(fc: *FuncCompiler) CompileError!ExprVal {
-    if (fc.peek() != .ident) return error.ArityMismatch;
-    const tbl = fc.findTableRef(fc.sliceAt(fc.pos)) orelse return error.UnknownIdentifier;
+    if (!pir.isContextualIdentTag(fc.peek())) return fc.fail(error.ArityMismatch);
+    const tbl = fc.findTableRef(fc.sliceAt(fc.pos)) orelse return fc.fail(error.UnknownIdentifier);
     fc.pos += 1;
     try expectCloseParen(fc);
 

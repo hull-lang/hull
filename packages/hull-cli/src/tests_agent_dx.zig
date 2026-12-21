@@ -10,6 +10,7 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const cmd_fmt_check = @import("cmd_fmt_check.zig");
 const cmd_audit = @import("cmd_audit.zig");
+const cmd_build = @import("cmd_build.zig");
 const cmd_test_dev = @import("cmd_test_dev.zig");
 
 test "agent-dx: @embed traversal reports E_EMBED_PATH with exact line/col/tip in check and audit JSON" {
@@ -102,4 +103,63 @@ test "agent-dx: fmt --json and test --json multi-file emit strict valid JSON" {
     var pt = try std.json.parseFromSlice(std.json.Value, gpa, aw_t.written(), .{});
     defer pt.deinit();
     try std.testing.expectEqual(@as(usize, 2), pt.value.array.items.len);
+}
+
+test "agent-dx: fmt --write preserves shifts/effects/parens for wasm build, E_WASM_COMPILE has location, and check keeps CAS in cwd" {
+    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-dx-wasm-cas" };
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir ++ "/src");
+
+    // 1. fmt --write -> build --target=wasm roundtrip with << >> <<= >>= = ( (i+1)..8 and effects pure {
+    const fpath = dir ++ "/src/sim.hull";
+    try sys.writeFile(io, fpath,
+        \\hull Sim[8] {
+        \\  x: [8]u32
+        \\  vortex_on: u32
+        \\}
+        \\
+        \\pub action set_vortex(s: mut Sim, on: u32) effects pure {
+        \\  s.vortex_on = on
+        \\}
+        \\
+        \\pub action shift_step(s: mut Sim, a: u32, b: u32) effects pure {
+        \\  let mut h: u32 = ((a & 0xFF) ^ (b & 0xFF))
+        \\  h = ((h & 0xFF) ^ ((h & 0xFF) << 4)) ^ (h >> 2)
+        \\  h <<= 2
+        \\  h >>= 1
+        \\  for i in 0..8 {
+        \\    for j in (i + 1)..8 {
+        \\      s.x[j] = if s.vortex_on != 0 { h } else { 0 }
+        \\    }
+        \\  }
+        \\}
+        \\
+    );
+    var aw_f: Io.Writer.Allocating = .init(gpa);
+    defer aw_f.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runFmt(io, gpa, &.{ "--write", fpath }, &aw_f.writer, null));
+
+    var aw_b: Io.Writer.Allocating = .init(gpa);
+    defer aw_b.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ dir ++ "/dist" }, &aw_b.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_b.written(), "program.wasm=") != null);
+
+    // 2. hull check src/sim.hull MUST NOT create src/.hull/cas/ (writes under cwd .hull/cas/)
+    var aw_c: Io.Writer.Allocating = .init(gpa);
+    defer aw_c.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{fpath}, &aw_c.writer, null));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openDir(io, dir ++ "/src/.hull", .{}));
+
+    // 3. Broken Wasm build emits structured error[E_WASM_COMPILE] with file:line:col + token + fn (never bare error: InvalidSyntax)
+    const bad_path = dir ++ "/src/bad_wasm.hull";
+    try sys.writeFile(io, bad_path, "pub fn bad_target() -> i32 {\n  return missing_symbol\n}\n");
+    var aw_err: Io.Writer.Allocating = .init(gpa);
+    defer aw_err.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{ bad_path, "--target=wasm", "--out=" ++ dir ++ "/dist_bad" }, &aw_err.writer, null));
+    const err_out = aw_err.written();
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "error[E_WASM_COMPILE]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "bad_wasm.hull:2:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "near 'missing_symbol' in 'bad_target'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "\n  tip: ") != null);
 }

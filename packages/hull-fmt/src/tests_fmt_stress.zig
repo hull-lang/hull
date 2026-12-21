@@ -360,3 +360,82 @@ test "formatter formats @shared fn cleanly and idempotently" {
     try std.testing.expect(std.mem.indexOf(u8, f1, "@shared\nfn sheer(u: f32) -> f32 {") != null);
     try std.testing.expect(std.mem.indexOf(u8, f1, "pub @shared fn wave_mode(x: f32) -> f32 {") != null);
 }
+
+test "formatter preserves shifts (<< >> <<= >>=), bitwise |= &=, = (, (i + 1)..32, and inline effects pure {" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\hull Sim[32] {
+        \\  x: [32]u32
+        \\}
+        \\
+        \\pub action hash_step(s: mut Sim, a: u32, b: u32) effects pure {
+        \\  let mut h: u32 = (a ^ b)
+        \\  h = (h ^ (h << 13)) ^ (h >> 17)
+        \\  h <<= 4
+        \\  h >>= 2
+        \\  h |= 0xF0
+        \\  h &= 0xFF
+        \\  for i in 0..32 {
+        \\    for j in (i + 1)..32 {
+        \\      s.x[j] = (s.x[j] ^ h) + (a - (b + 1))
+        \\    }
+        \\  }
+        \\  for k in 0..=31 {
+        \\    s.x[k] |= 1
+        \\  }
+        \\}
+        \\
+        \\pub fn neg_val(x: f32) -> f32 {
+        \\  return if x >= 0.0 {
+        \\    1.0
+        \\  } else {
+        \\    -1.0
+        \\  }
+        \\}
+        \\
+    ;
+    const f1 = try fmt.formatSource(gpa, raw);
+    defer gpa.free(f1);
+    const f2 = try fmt.formatSource(gpa, f1);
+    defer gpa.free(f2);
+
+    try std.testing.expectEqualStrings(raw, f1);
+    try std.testing.expectEqualStrings(f1, f2);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "< <") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "> >") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "< <=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "> >=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "=(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "in(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f1, "pub action hash_step(s: mut Sim, a: u32, b: u32) effects pure {") != null);
+}
+
+test "formatter preserves @compute, @compute(64), and @compute(workgroup: 128) idempotently" {
+    const gpa = std.testing.allocator;
+    const raw =
+        \\hull Bodies[64] {
+        \\  x: [64]f32
+        \\}
+        \\
+        \\@compute fn k0(i: u32, b: mut Bodies) {
+        \\  b.x[i] += 1.0
+        \\}
+        \\
+        \\@compute(64)
+        \\fn k1(i: u32, b: mut Bodies) {
+        \\  b.x[i] += 2.0
+        \\}
+        \\
+        \\pub @compute(workgroup: 128) fn k2(i: u32, b: mut Bodies) {
+        \\  b.x[i] += 3.0
+        \\}
+        \\
+    ;
+    const f1 = try fmt.formatSource(gpa, raw);
+    defer gpa.free(f1);
+    const f2 = try fmt.formatSource(gpa, f1);
+    defer gpa.free(f2);
+
+    try std.testing.expectEqualStrings(raw, f1);
+    try std.testing.expectEqualStrings(f1, f2);
+}

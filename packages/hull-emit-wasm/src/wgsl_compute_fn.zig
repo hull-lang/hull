@@ -1,0 +1,179 @@
+//! `@compute fn` -> WGSL compute shader emitter. `compute.wgsl` contains:
+//!   1. all `struct <Table>Slab` definitions and `@shared fn` helpers (same text as `structs.wgsl`),
+//!   2. one `@group(0) @binding(k) var<storage, ...> _tbl_<Table>` for each table that a kernel uses,
+//!   3. one `@compute @workgroup_size(N)` entry point per kernel, with the same
+//!      `gid >= table._len` guard as the Wasm action (see `hull_ir.compute_sig.primaryTable`).
+//! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
+const pir = @import("wasm_prog_ir.zig");
+const ctx_mod = @import("wasm_compile_ctx.zig");
+const wgsl_structs = @import("wgsl_structs.zig");
+const shared_fn = @import("wgsl_shared_fn.zig");
+const low_mod = @import("wgsl_lower.zig");
+const stmt_mod = @import("wgsl_stmt.zig");
+const val = @import("wgsl_value.zig");
+
+const compute_sig = ir.compute_sig;
+const lexer = syntax.lexer;
+const CompileDiag = ctx_mod.CompileDiag;
+const CompileError = low_mod.CompileError;
+const Lowerer = low_mod.Lowerer;
+const TableAlias = low_mod.TableAlias;
+
+const Kernel = struct {
+    decl_idx: usize,
+    gid: compute_sig.Param,
+    aliases: []const TableAlias,
+};
+
+const Binding = struct {
+    table: *const pir.TableLayout,
+    is_written: bool,
+};
+
+/// Emits `compute.wgsl`, or returns null when `unit` declares no `@compute fn`.
+pub fn emitComputeWgsl(
+    gpa: std.mem.Allocator,
+    layout: *const pir.SlabLayout,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    diag_out: ?*CompileDiag,
+) CompileError!?[]u8 {
+    const is_compute = unit.parse.decls.items(.is_compute);
+    if (std.mem.indexOfScalar(bool, is_compute, true) == null) return null;
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const base = try wgsl_structs.emitWgslStructsWithShared(gpa, layout, source, unit, diag_out);
+    defer gpa.free(base);
+    const sigs = try shared_fn.collectSigs(arena, source, unit, diag_out);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, base);
+
+    var kernels: std.ArrayList(Kernel) = .empty;
+    var bindings: std.ArrayList(Binding) = .empty;
+    for (is_compute, 0..) |compute, di| {
+        if (!compute) continue;
+        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, di, sigs);
+        const kernel = parseKernel(&low, layout, unit, di, &bindings) catch |err| return low.report(diag_out, err, kernelName(unit, di));
+        try kernels.append(arena, kernel);
+    }
+
+    try out.append(gpa, '\n');
+    for (bindings.items, 0..) |b, i| {
+        try out.print(gpa, "@group(0) @binding({d}) var<storage, {s}> {s}{s}: {s}Slab;\n", .{
+            i, if (b.is_written) "read_write" else "read", ir.wgsl_names.TABLE_BINDING_PREFIX, b.table.name, b.table.name,
+        });
+    }
+    for (kernels.items) |k| {
+        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, k.decl_idx, sigs);
+        low.tables = k.aliases;
+        emitKernel(&low, layout, unit, k) catch |err| return low.report(diag_out, err, kernelName(unit, k.decl_idx));
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn kernelName(unit: *const syntax.ParsedUnit, decl_idx: usize) []const u8 {
+    return unit.pool.slice(unit.parse.decls.items(.name_id)[decl_idx]);
+}
+
+/// Checks the kernel signature, resolves its table names, and registers its bindings.
+fn parseKernel(
+    low: *Lowerer,
+    layout: *const pir.SlabLayout,
+    unit: *const syntax.ParsedUnit,
+    decl_idx: usize,
+    bindings: *std.ArrayList(Binding),
+) CompileError!Kernel {
+    const name_tok: usize = unit.parse.decls.items(.name_tok)[decl_idx];
+    const body_start: usize = unit.parse.decls.items(.body_start_tok)[decl_idx];
+    try shared_fn.checkFnName(low, unit, name_tok);
+    if (compute_sig.isCalledInGpuCode(low.source, unit, low.sliceAt(name_tok))) {
+        return low.unsupported(name_tok, "GPU code calls a function that has the kernel name", "Rename the kernel. A WGSL entry point cannot be called, and it hides a builtin with the same name.");
+    }
+    if (compute_sig.reservedColumnTok(low.source, unit)) |tok| {
+        return low.unsupported(tok, "column name is a WGSL reserved word", "Rename the column. Column names become WGSL struct members.");
+    }
+    if (shared_fn.returnTypeTok(low.tags, name_tok, body_start)) |tok| {
+        const ret = low.sliceAt(tok);
+        if (!std.mem.eql(u8, ret, "unit") and !std.mem.eql(u8, ret, "void")) {
+            return low.unsupported(tok, "`@compute fn` cannot return a value", "Write the result to a column of a `mut` table parameter.");
+        }
+    }
+
+    const tables = layout.tables.items;
+    var aliases: std.ArrayList(TableAlias) = .empty;
+    var gid: ?compute_sig.Param = null;
+    var it = compute_sig.params(unit, decl_idx);
+    while (it.next()) |p| {
+        const type_name = low.sliceAt(p.type_tok);
+        if (compute_sig.findTable(tables, type_name)) |ti| {
+            try bind(low.arena, bindings, &tables[ti], p.is_mut);
+            try aliases.append(low.arena, try tableAlias(low, low.sliceAt(p.name_tok), &tables[ti], p.is_mut));
+        } else if (compute_sig.isGidType(type_name) and !p.is_mut) {
+            if (gid != null) return low.unsupported(p.name_tok, "`@compute fn` has more than one invocation-id parameter", "Keep one `u32` or `i32` parameter. Read other numbers from a table.");
+            gid = p;
+        } else {
+            return low.unsupported(p.type_tok, "`@compute fn` parameter is not a table or an invocation id", "Use one immutable `u32` or `i32` parameter and `hull` table parameters.");
+        }
+    }
+
+    var refs = compute_sig.directRefs(tables, low.source, unit, decl_idx);
+    while (refs.next()) |r| {
+        const table = &tables[r.table_idx];
+        try bind(low.arena, bindings, table, r.is_write);
+        const is_known = for (aliases.items) |a| {
+            if (std.mem.eql(u8, a.name, table.name)) break true;
+        } else false;
+        if (!is_known) try aliases.append(low.arena, try tableAlias(low, table.name, table, true));
+    }
+    return .{
+        .decl_idx = decl_idx,
+        .gid = gid orelse return low.unsupported(name_tok, "`@compute fn` has no invocation-id parameter", "Add one `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`."),
+        .aliases = aliases.items,
+    };
+}
+
+fn tableAlias(low: *Lowerer, name: []const u8, table: *const pir.TableLayout, is_writable: bool) CompileError!TableAlias {
+    return .{ .name = name, .binding = try bindingName(low, table), .table = table, .is_writable = is_writable };
+}
+
+fn bindingName(low: *Lowerer, table: *const pir.TableLayout) CompileError![]const u8 {
+    return low.text("{s}{s}", .{ ir.wgsl_names.TABLE_BINDING_PREFIX, table.name });
+}
+
+fn bind(arena: std.mem.Allocator, bindings: *std.ArrayList(Binding), table: *const pir.TableLayout, is_written: bool) CompileError!void {
+    for (bindings.items) |*b| if (b.table == table) {
+        b.is_written = b.is_written or is_written;
+        return;
+    };
+    try bindings.append(arena, .{ .table = table, .is_written = is_written });
+}
+
+fn emitKernel(low: *Lowerer, layout: *const pir.SlabLayout, unit: *const syntax.ParsedUnit, k: Kernel) CompileError!void {
+    const gid = low.sliceAt(k.gid.name_tok);
+    const gid_ty = val.Ty.fromHull(low.sliceAt(k.gid.type_tok)).?;
+    try low.declareLocal(k.gid.name_tok, gid_ty, false);
+    try low.write("\n@compute @workgroup_size({d})\nfn {s}(@builtin(global_invocation_id) _hull_gid: vec3<u32>) {{\n", .{
+        unit.parse.decls.items(.workgroup_size)[k.decl_idx], kernelName(unit, k.decl_idx),
+    });
+
+    const tables = layout.tables.items;
+    if (compute_sig.primaryTable(tables, low.source, unit, k.decl_idx)) |ti| {
+        try low.write("  if (_hull_gid.x >= {s}._len) {{ return; }}\n", .{try bindingName(low, &tables[ti])});
+    }
+    if (gid_ty == .u32_t) {
+        try low.write("  let {s}: u32 = _hull_gid.x;\n", .{gid});
+    } else {
+        try low.write("  let {s}: i32 = i32(_hull_gid.x);\n", .{gid});
+    }
+    try stmt_mod.emitBody(low);
+    try low.write("}}\n", .{});
+}

@@ -16,14 +16,18 @@ const stmt = @import("wasm_compile_stmt.zig");
 const bridge = @import("wasm_prog_bridge.zig");
 const dts_mod = @import("wasm_prog_dts.zig");
 const wgsl_structs_mod = @import("wgsl_structs.zig");
+const wgsl_compute_mod = @import("wgsl_compute_fn.zig");
 
 const lexer = syntax.lexer;
+
+pub const CompileDiag = ctx_mod.CompileDiag;
 
 pub const ProgramWasmBundle = struct {
     wasm_bytes: []u8,
     bridge_js: []u8,
     dts: []u8,
     wgsl_structs: []u8,
+    compute_wgsl: ?[]u8 = null,
     func_count: u32,
     table_count: u32,
     total_hull_bytes: u32,
@@ -34,6 +38,7 @@ pub const ProgramWasmBundle = struct {
         gpa.free(self.bridge_js);
         gpa.free(self.dts);
         gpa.free(self.wgsl_structs);
+        if (self.compute_wgsl) |cw| gpa.free(cw);
     }
 };
 
@@ -45,12 +50,26 @@ const MathUsage = struct {
     uses_pow: bool = false,
 };
 
-fn validateFunctionNames(funcs: []const pir.ProgFunc) ctx_mod.CompileError!void {
+fn validateFunctionNames(
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    funcs: []const pir.ProgFunc,
+    diag_out: ?*CompileDiag,
+) ctx_mod.CompileError!void {
     for (funcs, 0..) |*f, i| {
-        if (std.mem.eql(u8, f.name, "memory")) return error.ReservedFunctionName;
-        if (pir.isBuiltinName(f.name)) return error.BuiltinShadowing;
-        for (funcs[0..i]) |*prev| {
-            if (std.mem.eql(u8, prev.name, f.name)) return error.DuplicateFunction;
+        const err_opt: ?ctx_mod.CompileError = if (std.mem.eql(u8, f.name, "memory"))
+            error.ReservedFunctionName
+        else if (pir.isBuiltinName(f.name))
+            error.BuiltinShadowing
+        else blk: {
+            for (funcs[0..i]) |*prev| {
+                if (std.mem.eql(u8, prev.name, f.name)) break :blk error.DuplicateFunction;
+            }
+            break :blk null;
+        };
+        if (err_opt) |e| {
+            if (diag_out) |d| ctx_mod.populateDiag(d, e, source, &unit.tokens, f.name, f.name_tok);
+            return e;
         }
     }
 }
@@ -89,8 +108,9 @@ fn pruneDeadFunctions(
     defer queue.deinit(gpa);
 
     for (funcs.items, 0..) |*f, idx| {
-        f.is_exported = f.is_pub;
-        if (f.is_pub) {
+        const export_fn = f.is_pub or f.is_compute;
+        f.is_exported = export_fn;
+        if (export_fn) {
             reachable[idx] = true;
             try queue.append(gpa, idx);
         }
@@ -167,13 +187,25 @@ pub fn compileProgramWasm(
     unit: *const syntax.ParsedUnit,
     ir_mod: *const ir.IrModule,
 ) !ProgramWasmBundle {
+    return compileProgramWasmWithDiag(gpa, source, unit, ir_mod, null);
+}
+
+/// Same as `compileProgramWasm`, populating `diag_out` with exact function name,
+/// line/col, token text, and message whenever compilation fails.
+pub fn compileProgramWasmWithDiag(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    ir_mod: *const ir.IrModule,
+    diag_out: ?*CompileDiag,
+) !ProgramWasmBundle {
     var funcs = try pir.collectFunctions(gpa, source, unit, ir_mod);
     defer {
         for (funcs.items) |*f| f.deinit(gpa);
         funcs.deinit(gpa);
     }
 
-    try validateFunctionNames(funcs.items);
+    try validateFunctionNames(source, unit, funcs.items, diag_out);
     // Filter out vector/matrix-signature `@shared fn`s (e.g. `Vec3`/`Mat4`) from scalar Wasm32
     // codegen; they are still emitted into `structs.wgsl` directly from `unit`.
     {
@@ -232,7 +264,11 @@ pub fn compileProgramWasm(
         param_types.clearRetainingCapacity();
         for (f.params.items) |p| {
             if (p.table_idx == null) {
-                try param_types.append(gpa, p.scalar_type.toWasm() orelse return error.TypeMismatch);
+                const vt = p.scalar_type.toWasm() orelse {
+                    if (diag_out) |d| ctx_mod.populateDiag(d, error.TypeMismatch, source, &unit.tokens, f.name, f.name_tok);
+                    return error.TypeMismatch;
+                };
+                try param_types.append(gpa, vt);
             }
         }
         const ret_arr: [1]enc.ValType = .{f.ret_type.toWasm() orelse .i32};
@@ -251,7 +287,10 @@ pub fn compileProgramWasm(
         );
         defer fc.deinit();
 
-        const body = try stmt.compileFuncBody(&fc);
+        const body = stmt.compileFuncBody(&fc) catch |err| {
+            if (diag_out) |d| ctx_mod.populateDiag(d, err, source, &unit.tokens, f.name, fc.err_tok orelse fc.pos);
+            return err;
+        };
         const fn_idx = try mod.addFunction(type_idx, body);
         std.debug.assert(fn_idx == f.wasm_func_idx);
         if (f.is_exported) {
@@ -301,14 +340,18 @@ pub fn compileProgramWasm(
     const dts = try dts_mod.emitProgramDts(gpa, &layout, funcs.items);
     errdefer gpa.free(dts);
 
-    const wgsl_structs = try wgsl_structs_mod.emitWgslStructsWithShared(gpa, &layout, source, unit);
+    const wgsl_structs = try wgsl_structs_mod.emitWgslStructsWithShared(gpa, &layout, source, unit, diag_out);
     errdefer gpa.free(wgsl_structs);
+
+    const compute_wgsl = try wgsl_compute_mod.emitComputeWgsl(gpa, &layout, source, unit, diag_out);
+    errdefer if (compute_wgsl) |cw| gpa.free(cw);
 
     return .{
         .wasm_bytes = wasm_bytes,
         .bridge_js = bridge_js,
         .dts = dts,
         .wgsl_structs = wgsl_structs,
+        .compute_wgsl = compute_wgsl,
         .func_count = @intCast(funcs.items.len),
         .table_count = @intCast(layout.tables.items.len),
         .total_hull_bytes = layout.total_bytes,

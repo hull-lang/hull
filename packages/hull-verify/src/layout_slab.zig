@@ -331,7 +331,6 @@ fn isSlabFieldIndexed(
     const tags = tokens.items(.tag);
     const decls = &unit.parse.decls;
     const kinds = decls.items(.kind);
-    const start_toks = decls.items(.start_tok);
     const body_starts = decls.items(.body_start_tok);
     const end_toks = decls.items(.end_tok);
 
@@ -345,7 +344,7 @@ fn isSlabFieldIndexed(
         if (b_start >= b_end) continue;
         // Direct `SlabName.field[` or param `p: [mut] SlabName` -> `p.field[`
         if (bodyIndexesField(source, tokens, b_start, b_end, slab_name, field_name)) return true;
-        var pi: usize = start_toks[di];
+        var pi: usize = decls.items(.name_tok)[di] + 1;
         while (pi < body_starts[di] and tags[pi] != .l_paren) : (pi += 1) {}
         if (pi >= body_starts[di]) continue;
         const rp = scan.findMatchingParen(tags, pi, body_starts[di]) orelse continue;

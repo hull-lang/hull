@@ -5,6 +5,8 @@
 //! Pure Layer 1: ZERO external deps, ZERO `slab_sys`.
 
 const std = @import("std");
+const ir = @import("hull_ir");
+const enc = @import("wasm_enc.zig");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
@@ -12,44 +14,11 @@ const lit_mod = @import("wasm_literal.zig");
 const binop_mod = @import("wasm_compile_binop.zig");
 const call_mod = @import("wasm_compile_call.zig");
 
+const compute_sig = ir.compute_sig;
 const SlabType = pir.SlabType;
 const FuncCompiler = ctx_mod.FuncCompiler;
 const CompileError = ctx_mod.CompileError;
-const BinOp = binop_mod.BinOp;
 pub const ExprVal = lit_mod.ExprVal;
-
-const PeekedOp = struct { op: BinOp, tok_count: usize };
-
-fn peekBinOp(fc: *FuncCompiler) ?PeekedOp {
-    fc.skipComments();
-    if (fc.pos >= fc.limit) return null;
-    const t = fc.tags[fc.pos];
-    return switch (t) {
-        .kw_or => .{ .op = .or_op, .tok_count = 1 },
-        .kw_and => .{ .op = .and_op, .tok_count = 1 },
-        .pipe => .{ .op = .bit_or, .tok_count = 1 },
-        .caret => .{ .op = .bit_xor, .tok_count = 1 },
-        .amp => .{ .op = .bit_and, .tok_count = 1 },
-        .eq_eq => .{ .op = .eq, .tok_count = 1 },
-        .bang_eq => .{ .op = .ne, .tok_count = 1 },
-        .lt_eq => .{ .op = .le, .tok_count = 1 },
-        .gt_eq => .{ .op = .ge, .tok_count = 1 },
-        .lt => if (fc.pos + 1 < fc.limit and fc.tags[fc.pos + 1] == .lt and fc.starts[fc.pos] + 1 == fc.starts[fc.pos + 1])
-            .{ .op = .shl, .tok_count = 2 }
-        else
-            .{ .op = .lt, .tok_count = 1 },
-        .gt => if (fc.pos + 1 < fc.limit and fc.tags[fc.pos + 1] == .gt and fc.starts[fc.pos] + 1 == fc.starts[fc.pos + 1])
-            .{ .op = .shr, .tok_count = 2 }
-        else
-            .{ .op = .gt, .tok_count = 1 },
-        .plus => .{ .op = .add, .tok_count = 1 },
-        .minus => .{ .op = .sub, .tok_count = 1 },
-        .star => .{ .op = .mul, .tok_count = 1 },
-        .slash => .{ .op = .div, .tok_count = 1 },
-        .percent => .{ .op = .rem, .tok_count = 1 },
-        else => null,
-    };
-}
 
 pub fn compileExprVal(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
     return compileExprPrec(fc, 1, hint);
@@ -70,7 +39,8 @@ fn compileExprPrec(fc: *FuncCompiler, min_prec: u8, hint: ?SlabType) CompileErro
     var lhs = try compileUnary(fc, hint);
 
     while (true) {
-        const peeked = peekBinOp(fc) orelse break;
+        fc.skipComments();
+        const peeked = binop_mod.binOpAt(fc.tags, fc.starts, fc.pos, fc.limit) orelse break;
         const p = peeked.op.prec();
         if (p < min_prec) break;
         if (lhs.ty == .void_t) return error.TypeMismatch;
@@ -185,29 +155,94 @@ fn compileUnary(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
     return val;
 }
 
+fn slabTypeToBlockType(ty: SlabType) enc.BlockType {
+    return switch (ty) {
+        .void_t => .void,
+        .i32_t, .u32_t, .bool_t => .i32,
+        .i64_t, .u64_t => .i64,
+        .f32_t => .f32,
+        .f64_t => .f64,
+    };
+}
+
+fn compileIfExpr(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
+    const if_pos = fc.pos;
+    fc.pos += 1; // consume `if`
+    const cond_ty = try compileExpr(fc);
+    try fc.coerce(cond_ty, .bool_t);
+
+    try fc.fb.ifBlock(.i32);
+    const bt_pos = fc.fb.code.items.len - 1;
+    fc.ctrl_depth += 1;
+
+    if (fc.peek() != .l_brace) return fc.fail(error.InvalidSyntax);
+    fc.pos += 1;
+    const then_val = try compileExprPrec(fc, 1, hint);
+    if (then_val.ty == .void_t) return fc.failAt(if_pos, error.TypeMismatch);
+    if (fc.peek() != .r_brace) return fc.fail(error.InvalidSyntax);
+    fc.pos += 1;
+
+    if (fc.peek() != .kw_else) return fc.fail(error.InvalidSyntax);
+    fc.pos += 1;
+    try fc.fb.elseBlock();
+
+    const else_hint: ?SlabType = if (hint != null) hint else if (!then_val.is_int_lit) then_val.ty else null;
+    const else_pos = fc.pos;
+    const else_val = if (fc.peek() == .kw_if)
+        try compileIfExpr(fc, else_hint)
+    else blk: {
+        if (fc.peek() != .l_brace) return fc.fail(error.InvalidSyntax);
+        fc.pos += 1;
+        const ev = try compileExprPrec(fc, 1, else_hint);
+        if (fc.peek() != .r_brace) return fc.fail(error.InvalidSyntax);
+        fc.pos += 1;
+        break :blk ev;
+    };
+    if (else_val.ty == .void_t) return fc.failAt(else_pos, error.TypeMismatch);
+
+    const res_ty: SlabType = if (then_val.ty == else_val.ty)
+        then_val.ty
+    else if (then_val.is_int_lit and then_val.is_nonneg_lit and then_val.ty == .i32_t and else_val.ty == .u32_t)
+        .u32_t
+    else if (else_val.is_int_lit and else_val.is_nonneg_lit and else_val.ty == .i32_t and then_val.ty == .u32_t)
+        .u32_t
+    else
+        return fc.failAt(else_pos, error.TypeMismatch);
+
+    fc.fb.code.items[bt_pos] = @intFromEnum(slabTypeToBlockType(res_ty));
+    try fc.fb.end();
+    fc.ctrl_depth -= 1;
+    return .{ .ty = res_ty, .is_handle = then_val.is_handle and else_val.is_handle };
+}
+
 fn compilePrimary(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
     const t = fc.peek();
     switch (t) {
         .number => return lit_mod.compileNumberLiteral(fc, false, hint),
         .kw_true => { fc.pos += 1; try fc.fb.i32Const(1); return .{ .ty = .bool_t }; },
         .kw_false, .kw_none => { fc.pos += 1; try fc.fb.i32Const(0); return .{ .ty = .bool_t }; },
+        .kw_if => return compileIfExpr(fc, hint),
         .l_paren => {
             fc.pos += 1;
             const val = try compileExprPrec(fc, 1, hint);
-            if (fc.peek() != .r_paren) return error.InvalidSyntax;
+            if (fc.peek() != .r_paren) return fc.fail(error.InvalidSyntax);
             fc.pos += 1;
             return val;
         },
         .ident => return compileIdentExpr(fc),
-        else => return error.InvalidSyntax,
+        else => if (pir.isContextualIdentTag(t)) return compileIdentExpr(fc) else return fc.fail(error.InvalidSyntax),
     }
 }
 
 fn compileIdentExpr(fc: *FuncCompiler) CompileError!ExprVal {
+    const name_pos = fc.pos;
     const name = fc.sliceAt(fc.pos);
     fc.pos += 1;
 
-    if (fc.peek() == .l_paren) return call_mod.compileCall(fc, name);
+    if (fc.peek() == .l_paren) return call_mod.compileCall(fc, name) catch |err| {
+        if (err == error.UnknownFunction) return fc.failAt(name_pos, err);
+        return err;
+    };
 
     if (fc.peek() == .dot) {
         if (fc.findTableRef(name)) |tbl| return compileTableAccess(fc, tbl);
@@ -216,31 +251,32 @@ fn compileIdentExpr(fc: *FuncCompiler) CompileError!ExprVal {
                 try fc.fb.localGet(loc.slot);
                 return .{ .ty = loc.ty, .is_handle = true };
             }
-            return error.UnknownIdentifier;
+            return fc.failAt(name_pos, error.UnknownIdentifier);
         }
         fc.pos += 1;
         fc.skipComments();
-        if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return error.InvalidSyntax;
+        if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return fc.fail(error.InvalidSyntax);
         const field = fc.sliceAt(fc.pos);
         fc.pos += 1;
         if (fc.findEnumVariant(name, field)) |val| {
             try fc.fb.i32Const(val);
             return .{ .ty = .u32_t };
         }
-        return error.UnknownIdentifier;
+        return fc.failAt(name_pos, error.UnknownIdentifier);
     }
 
     if (fc.findLocal(name)) |loc| {
         try fc.fb.localGet(loc.slot);
         return .{ .ty = loc.ty, .is_handle = loc.is_handle };
     }
-    return error.UnknownIdentifier;
+    return fc.failAt(name_pos, error.UnknownIdentifier);
 }
 
 fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileError!ExprVal {
     fc.pos += 1; // consume '.'
     fc.skipComments();
-    if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return error.InvalidSyntax;
+    if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return fc.fail(error.InvalidSyntax);
+    const field_pos = fc.pos;
     const field = fc.sliceAt(fc.pos);
     fc.pos += 1;
 
@@ -258,7 +294,7 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     const col: *const pir.ColLayout = if (std.mem.eql(u8, field, "order"))
         &order_col
     else
-        tbl.findColumn(field) orelse return error.UnknownColumn;
+        tbl.findColumn(field) orelse return fc.failAt(field_pos, error.UnknownColumn);
 
     var folded_off: u32 = 0;
     if (fc.peek() == .l_bracket) {
@@ -295,4 +331,20 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     }
     const ty = try fc.emitColLoad(col, col.abs_offset + folded_off + lane_off);
     return .{ .ty = ty, .is_handle = col.elem_type == .handle_t };
+}
+
+/// Emits `if (gid >= primary_table._len) { return; }` at the start of `@compute fn` Wasm bodies.
+/// `cur_func.guard_table_idx` comes from the resolver that the WGSL emitter and the prover also use.
+pub fn emitComputeBoundsGuard(fc: *FuncCompiler) CompileError!void {
+    const tbl = &fc.layout.tables.items[fc.cur_func.guard_table_idx orelse return];
+    const gid_slot = for (fc.cur_func.params.items) |p| {
+        if (p.table_idx == null and compute_sig.isGidType(p.type_name)) break p.wasm_param_idx;
+    } else return;
+    try fc.fb.localGet(gid_slot);
+    try fc.fb.i32Const(@intCast(tbl.base_offset));
+    try fc.fb.i32Load(2, 0);
+    try fc.fb.i32GeU();
+    try fc.fb.ifBlock(.void);
+    try fc.fb.ret();
+    try fc.fb.end();
 }

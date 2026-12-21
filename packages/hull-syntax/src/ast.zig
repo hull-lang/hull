@@ -58,7 +58,7 @@ pub const NodeKind = enum(u8) {
 /// Exactly 8 bytes -> 8 ParseNodes per 64-byte L1 cache line.
 pub const ParseNode = extern struct {
     kind: NodeKind,
-    flags: u8 = 0, // bit 0 = is_pub, bit 1 = is_mut, bit 2 = has_policy, bit 3 = persist, bit 4 = is_optimistic, bit 5 = is_shared
+    flags: u8 = 0, // bit 0 = is_pub, bit 1 = is_mut, bit 2 = has_policy, bit 3 = persist, bit 4 = is_optimistic, bit 5 = is_shared, bit 6 = is_compute
     extra: u16 = 0, // child count or policy tag
     payload: u32 = 0, // token index or InternId
 };
@@ -101,6 +101,8 @@ pub const Decl = struct {
     persist: bool = false,
     is_optimistic: bool = false,
     is_shared: bool = false,
+    is_compute: bool = false,
+    workgroup_size: u32 = 64,
     name_id: InternId,
     name_tok: u32,
     start_tok: u32,

@@ -184,49 +184,6 @@ test "wgsl_check: flags WGSL §15.3 reserved words, >8 storage buffers per stage
     try std.testing.expectEqualStrings("rw_r32", r_ok.binding_list.items[0].name);
 }
 
-test "wgsl_check: derivative_uniformity flags divergent textureSample/dpdx and respects diagnostic(off)" {
-    const gpa = std.testing.allocator;
-    const divergent =
-        \\@group(0) @binding(0) var tex: texture_2d<f32>;
-        \\@group(0) @binding(1) var smp: sampler;
-        \\@fragment fn fs_bad(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-        \\  if (uv.x > 0.5) {
-        \\    let s = textureSample(tex, smp, uv);
-        \\    let d = dpdx(uv.x);
-        \\    return s + vec4<f32>(d);
-        \\  }
-        \\  return vec4<f32>(0.0);
-        \\}
-    ;
-    var r1 = try wchk.check(gpa, divergent);
-    defer r1.deinit(gpa);
-    try std.testing.expect(!r1.isOk());
-    try std.testing.expect(r1.hasCode(.derivative_uniformity));
-    try std.testing.expectEqual(@as(usize, 2), r1.diagnostics.items.len);
-    try std.testing.expectEqual(@as(u32, 5), r1.diagnostics.items[0].line);
-    try std.testing.expectEqual(@as(u32, 6), r1.diagnostics.items[1].line);
-
-    const suppressed_mod = "diagnostic(off, derivative_uniformity);\n" ++ divergent;
-    var r2 = try wchk.check(gpa, suppressed_mod);
-    defer r2.deinit(gpa);
-    try std.testing.expect(r2.isOk());
-
-    const suppressed_fn =
-        \\@group(0) @binding(0) var tex: texture_2d<f32>;
-        \\@group(0) @binding(1) var smp: sampler;
-        \\@fragment @diagnostic(off, derivative_uniformity)
-        \\fn fs_ok(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-        \\  for (var i = 0; i < 4; i++) {
-        \\    let _w = fwidth(uv.y);
-        \\  }
-        \\  return vec4<f32>(0.0);
-        \\}
-    ;
-    var r3 = try wchk.check(gpa, suppressed_fn);
-    defer r3.deinit(gpa);
-    try std.testing.expect(r3.isOk());
-}
-
 test "wgsl_check: var<uniform> alignment verifies vec3 12B/16B & flags unaligned array<f32, N>" {
     const gpa = std.testing.allocator;
     const v3 = wchk.resolveTypeLayout("vec3<f32>", null, null).?;

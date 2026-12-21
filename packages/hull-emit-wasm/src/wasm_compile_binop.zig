@@ -3,6 +3,7 @@
 //! float-on-bitwise rejection, and native i32/u32/i64/u64/f32/f64 arithmetic & comparisons.
 //! Pure Layer 1: ZERO external deps, ZERO `slab_sys`.
 
+const syntax = @import("hull_syntax");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
@@ -48,6 +49,34 @@ pub const BinOp = enum {
         };
     }
 };
+
+pub const PeekedOp = struct { op: BinOp, tok_count: usize };
+
+/// Reads the binary operator at `pos`. `<<` and `>>` are two adjacent tokens.
+pub fn binOpAt(tags: []const syntax.lexer.Tag, starts: []const u32, pos: usize, limit: usize) ?PeekedOp {
+    if (pos >= limit) return null;
+    const t = tags[pos];
+    const doubled = pos + 1 < limit and tags[pos + 1] == t and starts[pos] + 1 == starts[pos + 1];
+    return switch (t) {
+        .kw_or => .{ .op = .or_op, .tok_count = 1 },
+        .kw_and => .{ .op = .and_op, .tok_count = 1 },
+        .pipe => .{ .op = .bit_or, .tok_count = 1 },
+        .caret => .{ .op = .bit_xor, .tok_count = 1 },
+        .amp => .{ .op = .bit_and, .tok_count = 1 },
+        .eq_eq => .{ .op = .eq, .tok_count = 1 },
+        .bang_eq => .{ .op = .ne, .tok_count = 1 },
+        .lt_eq => .{ .op = .le, .tok_count = 1 },
+        .gt_eq => .{ .op = .ge, .tok_count = 1 },
+        .lt => if (doubled) .{ .op = .shl, .tok_count = 2 } else .{ .op = .lt, .tok_count = 1 },
+        .gt => if (doubled) .{ .op = .shr, .tok_count = 2 } else .{ .op = .gt, .tok_count = 1 },
+        .plus => .{ .op = .add, .tok_count = 1 },
+        .minus => .{ .op = .sub, .tok_count = 1 },
+        .star => .{ .op = .mul, .tok_count = 1 },
+        .slash => .{ .op = .div, .tok_count = 1 },
+        .percent => .{ .op = .rem, .tok_count = 1 },
+        else => null,
+    };
+}
 
 fn promoteLhsTo(fc: *FuncCompiler, lhs_ty: SlabType, rhs_ty: SlabType, target: SlabType) CompileError!void {
     switch (rhs_ty) {

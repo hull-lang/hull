@@ -9,7 +9,7 @@ import {
 import { buildWgslModuleDtsBody, processWgslFile } from "./wgsl";
 
 const IMPORT_SPEC_RE =
-  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|gpu|sim|structs)[^"']*)["']/g;
+  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|gpu|sim|structs|compute)[^"']*)["']/g;
 const WGSL_SPEC_RE =
   /(?:from\s+|import\s*\(\s*)["']([^"']+\.wgsl)["']/g;
 
@@ -196,6 +196,21 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
       target: item.target,
       check: opts.check ?? false,
     });
+    if (item.target === "compute") {
+      if (!compiled.wgslComputePath) {
+        throw new Error(
+          `${item.absEntry}: ?compute import requires at least one \`@compute fn\` declaration`,
+        );
+      }
+      const processed = processWgslFile({
+        hullBin,
+        root,
+        wgslFile: compiled.wgslComputePath,
+        checkHull: opts.check ?? false,
+      });
+      blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed)));
+      continue;
+    }
     const rawDts = compiled.dtsPath
       ? readFileSync(compiled.dtsPath, "utf8")
       : "export const moduleReady: boolean;";

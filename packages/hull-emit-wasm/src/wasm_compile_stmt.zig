@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
@@ -14,13 +15,15 @@ const lit_mod = @import("wasm_literal.zig");
 const expr = @import("wasm_compile_expr.zig");
 
 const lexer = syntax.lexer;
+const tok_util = ir.tok_util;
+const AssignOp = tok_util.AssignOp;
 const SlabType = pir.SlabType;
 const FuncCompiler = ctx_mod.FuncCompiler;
 const CompileError = ctx_mod.CompileError;
 
-const AssignOp = enum { set, add, sub, mul, div, xor, bit_or, bit_and, shl, shr };
 
 pub fn compileFuncBody(fc: *FuncCompiler) CompileError![]u8 {
+    if (fc.cur_func.is_compute) try expr.emitComputeBoundsGuard(fc);
     var ended_with_ret = false;
     while (fc.peek() != .eof and fc.peek() != .r_brace) {
         ended_with_ret = try compileStmt(fc);
@@ -63,7 +66,7 @@ fn compileStmt(fc: *FuncCompiler) CompileError!bool {
             return false;
         },
         .l_brace => return compileBlock(fc),
-        else => return error.InvalidSyntax,
+        else => if (pir.isContextualIdentTag(t)) { try compileIdentStmt(fc); return false; } else return fc.fail(error.InvalidSyntax),
     }
 }
 
@@ -255,65 +258,33 @@ fn compileAssert(fc: *FuncCompiler) CompileError!void {
     try fc.fb.end();
 }
 
-fn peekAssignOp(fc: *FuncCompiler) ?struct { op: AssignOp, tok_count: usize } {
+fn peekAssignOp(fc: *FuncCompiler) ?tok_util.AssignTok {
     fc.skipComments();
-    if (fc.pos >= fc.limit) return null;
-    const p = fc.pos;
-    const has1 = p + 1 < fc.limit and fc.starts[p] + 1 == fc.starts[p + 1];
-    return switch (fc.tags[p]) {
-        .eq => .{ .op = .set, .tok_count = 1 },
-        .plus_eq => .{ .op = .add, .tok_count = 1 },
-        .minus_eq => .{ .op = .sub, .tok_count = 1 },
-        .caret_eq => .{ .op = .xor, .tok_count = 1 },
-        .star => if (has1 and fc.tags[p + 1] == .eq) .{ .op = .mul, .tok_count = 2 } else null,
-        .slash => if (has1 and fc.tags[p + 1] == .eq) .{ .op = .div, .tok_count = 2 } else null,
-        .pipe => if (has1 and fc.tags[p + 1] == .eq) .{ .op = .bit_or, .tok_count = 2 } else null,
-        .amp => if (has1 and fc.tags[p + 1] == .eq) .{ .op = .bit_and, .tok_count = 2 } else null,
-        // `<<=` lexes as `.lt` + `.lt_eq`; `>>=` lexes as `.gt` + `.gt_eq`
-        .lt => if (has1 and fc.tags[p + 1] == .lt_eq) .{ .op = .shl, .tok_count = 2 } else null,
-        .gt => if (has1 and fc.tags[p + 1] == .gt_eq) .{ .op = .shr, .tok_count = 2 } else null,
-        else => null,
-    };
+    return tok_util.assignOpAt(fc.tags, fc.starts, fc.pos, fc.limit);
 }
 
 fn emitCompoundOp(fc: *FuncCompiler, op: AssignOp, ty: SlabType) CompileError!void {
     switch (ty) {
         .f32_t => switch (op) {
-            .add => try fc.fb.f32Add(),
-            .sub => try fc.fb.f32Sub(),
-            .mul => try fc.fb.f32Mul(),
-            .div => try ext.f32Div(&fc.fb),
+            .add => try fc.fb.f32Add(), .sub => try fc.fb.f32Sub(), .mul => try fc.fb.f32Mul(), .div => try ext.f32Div(&fc.fb),
             else => return error.TypeMismatch,
         },
         .f64_t => switch (op) {
-            .add => try ext.f64Add(&fc.fb),
-            .sub => try ext.f64Sub(&fc.fb),
-            .mul => try ext.f64Mul(&fc.fb),
-            .div => try ext.f64Div(&fc.fb),
+            .add => try ext.f64Add(&fc.fb), .sub => try ext.f64Sub(&fc.fb), .mul => try ext.f64Mul(&fc.fb), .div => try ext.f64Div(&fc.fb),
             else => return error.TypeMismatch,
         },
         .i64_t, .u64_t => switch (op) {
-            .add => try ext.i64Add(&fc.fb),
-            .sub => try ext.i64Sub(&fc.fb),
-            .mul => try ext.i64Mul(&fc.fb),
+            .add => try ext.i64Add(&fc.fb), .sub => try ext.i64Sub(&fc.fb), .mul => try ext.i64Mul(&fc.fb),
             .div => if (ty == .u64_t) try ext.i64DivU(&fc.fb) else try ext.i64DivS(&fc.fb),
-            .xor => try ext.i64Xor(&fc.fb),
-            .bit_or => try ext.i64Or(&fc.fb),
-            .bit_and => try ext.i64And(&fc.fb),
-            .shl => try ext.i64Shl(&fc.fb),
-            .shr => if (ty == .u64_t) try ext.i64ShrU(&fc.fb) else try ext.i64ShrS(&fc.fb),
+            .xor => try ext.i64Xor(&fc.fb), .bit_or => try ext.i64Or(&fc.fb), .bit_and => try ext.i64And(&fc.fb),
+            .shl => try ext.i64Shl(&fc.fb), .shr => if (ty == .u64_t) try ext.i64ShrU(&fc.fb) else try ext.i64ShrS(&fc.fb),
             .set => {},
         },
         else => switch (op) {
-            .add => try fc.fb.i32Add(),
-            .sub => try fc.fb.i32Sub(),
-            .mul => try ext.i32Mul(&fc.fb),
+            .add => try fc.fb.i32Add(), .sub => try fc.fb.i32Sub(), .mul => try ext.i32Mul(&fc.fb),
             .div => if (ty == .u32_t) try ext.i32DivU(&fc.fb) else try ext.i32DivS(&fc.fb),
-            .xor => try ext.i32Xor(&fc.fb),
-            .bit_or => try ext.i32Or(&fc.fb),
-            .bit_and => try fc.fb.i32And(),
-            .shl => try fc.fb.i32Shl(),
-            .shr => if (ty == .u32_t) try fc.fb.i32ShrU() else try ext.i32ShrS(&fc.fb),
+            .xor => try ext.i32Xor(&fc.fb), .bit_or => try ext.i32Or(&fc.fb), .bit_and => try fc.fb.i32And(),
+            .shl => try fc.fb.i32Shl(), .shr => if (ty == .u32_t) try fc.fb.i32ShrU() else try ext.i32ShrS(&fc.fb),
             .set => {},
         },
     }
@@ -327,7 +298,7 @@ fn compileIdentStmt(fc: *FuncCompiler) CompileError!void {
     // 1. Local variable assignment: `x = expr` / `x += expr` / `x |= expr` etc.
     if (peekAssignOp(fc)) |aop| {
         fc.pos += aop.tok_count;
-        const loc = fc.findLocal(name) orelse return error.InvalidAssignTarget;
+        const loc = fc.findLocal(name) orelse return fc.failAt(start_pos, error.InvalidAssignTarget);
         if (aop.op == .set) {
             try expr.compileExprAs(fc, loc.ty);
         } else {
@@ -345,11 +316,11 @@ fn compileIdentStmt(fc: *FuncCompiler) CompileError!void {
             try compileTableAssign(fc, tbl);
             return;
         }
-        return error.InvalidAssignTarget;
+        return fc.failAt(start_pos, error.InvalidAssignTarget);
     }
 
     // 3. Expression statement (must be a call statement like `helper(a, b)`)
-    if (fc.peek() != .l_paren) return error.InvalidSyntax;
+    if (fc.peek() != .l_paren) return fc.failAt(start_pos, error.InvalidSyntax);
     fc.pos = start_pos;
     const ty = try expr.compileExpr(fc);
     if (ty != .void_t) try ext.drop(&fc.fb);
@@ -358,14 +329,15 @@ fn compileIdentStmt(fc: *FuncCompiler) CompileError!void {
 fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileError!void {
     fc.pos += 1; // consume '.'
     fc.skipComments();
-    if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return error.InvalidAssignTarget;
+    if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return fc.fail(error.InvalidAssignTarget);
+    const field_pos = fc.pos;
     const field = fc.sliceAt(fc.pos);
     fc.pos += 1;
 
-    if (std.mem.eql(u8, field, "cap")) return error.InvalidAssignTarget;
+    if (std.mem.eql(u8, field, "cap")) return fc.failAt(field_pos, error.InvalidAssignTarget);
 
     if (std.mem.eql(u8, field, "len") or std.mem.eql(u8, field, "count")) {
-        const aop = peekAssignOp(fc) orelse return error.InvalidAssignTarget;
+        const aop = peekAssignOp(fc) orelse return fc.fail(error.InvalidAssignTarget);
         fc.pos += aop.tok_count;
         try fc.fb.i32Const(@intCast(tbl.base_offset));
         if (aop.op == .set) {
@@ -384,7 +356,7 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     const col: *const pir.ColLayout = if (std.mem.eql(u8, field, "order"))
         &order_col
     else
-        tbl.findColumn(field) orelse return error.UnknownColumn;
+        tbl.findColumn(field) orelse return fc.failAt(field_pos, error.UnknownColumn);
 
     var is_dyn_indexed = false;
     var folded_off: u32 = 0;

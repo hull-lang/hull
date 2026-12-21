@@ -1,9 +1,12 @@
 //! Pure Layer 1 WGSL §13.3 Per-Entry-Point Binding Conflicts, Core Resource Limits,
 //! Core Storage-Texture `read_write` Format Validation, and §15.3 Reserved Word Checks.
-//! Zero external dependencies (imports ONLY `std` and local `wgsl_layout.zig`).
+//! Zero external dependencies (imports ONLY `std`, `hull_ir`, and local `wgsl_layout.zig`).
 
 const std = @import("std");
+const ir = @import("hull_ir");
 const layout = @import("wgsl_layout.zig");
+
+const wgsl_names = ir.wgsl_names;
 
 const Token = layout.Token;
 
@@ -53,6 +56,8 @@ pub const FuncSpan = struct {
     body_l: usize,
     body_r: usize,
     loc: layout.Loc,
+    /// `@diagnostic(off, derivative_uniformity)` applies to the function.
+    diag_off: bool = false,
 };
 
 pub const MAX_STORAGE_BUFFERS_PER_STAGE: u32 = 8;
@@ -112,53 +117,15 @@ pub fn checkStorageTextureAccess(
     );
 }
 
-pub fn isReservedWord(word: []const u8) bool {
-    const reserved = [_][]const u8{
-        "NULL", "Self", "abstract", "active", "alignas", "alignof", "as", "asm",
-        "assert", "async", "attribute", "auto", "await", "become", "cast", "catch",
-        "class", "coherent", "column_major", "common", "compile", "compile_fragment",
-        "concept", "const_cast", "consteval", "constexpr", "constinit", "crate",
-        "debugger", "decltype", "delete", "demote", "demote_to_helper", "do",
-        "dynamic_cast", "enum", "explicit", "export", "extends", "extern", "external",
-        "fallthrough", "filter", "final", "fixed", "friend", "from", "generic", "goto",
-        "groupshared", "highp", "impl", "implements", "import", "inline", "inout",
-        "instanceof", "interface", "layout", "lowp", "macro", "match", "mediump",
-        "meta", "mod", "module", "move", "mut", "namespace", "new", "noexcept",
-        "noinline", "nointerpolation", "non_coherent", "noncoherent", "noperspective",
-        "null", "nullptr", "of", "operator", "package", "partition", "pass", "patch",
-        "pixelfragment", "precise", "premerge", "priv", "protected", "pub", "public",
-        "range", "readonly", "ref", "register", "reinterpret_cast", "require",
-        "resource", "restrict", "row_major", "self", "shared", "signed", "sizeof",
-        "specialized", "static", "static_assert", "static_cast", "std", "subroutine",
-        "super", "synchronized", "target", "template", "this", "thread_local", "throw",
-        "trait", "try", "type", "typedef", "typeid", "typename", "typeof", "unchecked",
-        "union", "unless", "unsafe", "unsigned", "unsized", "use", "using", "varying",
-        "virtual", "volatile", "wgsl", "where", "with", "writeonly", "yield",
-    };
-    for (reserved) |r| if (std.mem.eql(u8, word, r)) return true;
-    return false;
-}
-
-pub fn isWgslKeyword(word: []const u8) bool {
-    const keywords = [_][]const u8{
-        "alias", "break", "case", "const", "const_assert", "continue", "continuing",
-        "default", "diagnostic", "discard", "else", "enable", "false", "fn", "for",
-        "if", "let", "loop", "override", "requires", "return", "struct", "switch",
-        "true", "var", "while",
-    };
-    for (keywords) |kw| if (std.mem.eql(u8, word, kw)) return true;
-    return false;
-}
-
 pub fn checkReservedIdent(
     gpa: std.mem.Allocator,
     tok: Token,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
-    if (tok.kind == .ident and isWgslKeyword(tok.text)) {
+    if (tok.kind == .ident and wgsl_names.isKeyword(tok.text)) {
         try addDiagFn(gpa, rep, .reserved_word, .err, tok.loc(), "'{s}' is a WGSL §15.2 keyword and cannot be used as an identifier", .{tok.text});
-    } else if (tok.kind == .ident and isReservedWord(tok.text)) {
+    } else if (tok.kind == .ident and wgsl_names.isReservedWord(tok.text)) {
         try addDiagFn(gpa, rep, .reserved_word, .err, tok.loc(), "'{s}' is a WGSL §15.3 reserved word and cannot be used as an identifier", .{tok.text});
     }
 }

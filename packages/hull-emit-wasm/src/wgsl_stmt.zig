@@ -1,0 +1,277 @@
+//! Statement lowering for the `.hull` -> WGSL lowerer: `let`, assignment, `if`, `for`, `while`,
+//! `break`, `continue`, `return`, blocks, and call statements.
+//! Every emit function returns true when control can reach the next statement.
+//! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
+const pir = @import("wasm_prog_ir.zig");
+const val = @import("wgsl_value.zig");
+const low_mod = @import("wgsl_lower.zig");
+const expr_mod = @import("wgsl_expr.zig");
+
+const lexer = syntax.lexer;
+const AssignTok = ir.tok_util.AssignTok;
+const CompileError = low_mod.CompileError;
+const Expr = val.Expr;
+const Lowerer = low_mod.Lowerer;
+const Ty = val.Ty;
+
+/// Lowers a complete function body. The function parameters are already in scope.
+pub fn emitBody(low: *Lowerer) CompileError!void {
+    const falls_through = try emitStmts(low, 1);
+    if (low.peek() != .eof) return low.fail(low.pos, error.InvalidSyntax, "unexpected `}` in function body");
+    if (falls_through and low.ret_ty != .void_t) {
+        return low.failWith(low.limit, error.InvalidSyntax, "function can end without returning a value", "Add a final `return`.");
+    }
+}
+
+fn emitStmts(low: *Lowerer, depth: usize) CompileError!bool {
+    var falls_through = true;
+    while (low.peek() != .eof and low.peek() != .r_brace) {
+        if (!try emitStmt(low, depth)) falls_through = false;
+    }
+    return falls_through;
+}
+
+/// Emits the contents of `{ ... }` and the closing brace line prefix, without a line break.
+fn emitBlock(low: *Lowerer, depth: usize) CompileError!bool {
+    try low.expect(.l_brace, "expected `{`");
+    try low.write("{{\n", .{});
+    low.pushScope();
+    const falls_through = try emitStmts(low, depth + 1);
+    low.popScope();
+    try low.expect(.r_brace, "expected `}`");
+    try low.writeIndent(depth);
+    try low.write("}}", .{});
+    return falls_through;
+}
+
+fn emitStmt(low: *Lowerer, depth: usize) CompileError!bool {
+    const tag = low.peek();
+    const tok = low.pos;
+    switch (tag) {
+        .kw_let => {
+            try emitLet(low, depth);
+            return true;
+        },
+        .kw_if => {
+            try low.writeIndent(depth);
+            const falls_through = try emitIf(low, depth);
+            try low.write("\n", .{});
+            return falls_through;
+        },
+        .kw_for => {
+            try emitFor(low, depth);
+            return true;
+        },
+        .kw_return => {
+            try emitReturn(low, depth);
+            return false;
+        },
+        .l_brace => {
+            try low.writeIndent(depth);
+            const falls_through = try emitBlock(low, depth);
+            try low.write("\n", .{});
+            return falls_through;
+        },
+        .kw_assert => return low.unsupported(tok, "`assert` is not available in GPU functions", "Assert in an `action`. A GPU invocation cannot trap."),
+        .kw_emit, .kw_dispatch => return low.unsupported(tok, "`emit` and `dispatch` are not available in GPU functions", "Move host effects to an `action`."),
+        else => {},
+    }
+    if (tag == .ident) {
+        const word = low.sliceAt(tok);
+        if (std.mem.eql(u8, word, "while")) {
+            try emitWhile(low, depth);
+            return true;
+        }
+        if (std.mem.eql(u8, word, "break") or std.mem.eql(u8, word, "continue")) {
+            low.pos += 1;
+            if (low.loop_depth == 0) return low.fail(tok, error.InvalidSyntax, "`break` and `continue` need an enclosing loop");
+            try low.writeIndent(depth);
+            try low.write("{s};\n", .{word});
+            return false;
+        }
+    }
+    if (!pir.isContextualIdentTag(tag)) return low.fail(tok, error.InvalidSyntax, "statement is not supported in a GPU function");
+    try emitAssignOrCall(low, depth);
+    return true;
+}
+
+fn emitLet(low: *Lowerer, depth: usize) CompileError!void {
+    low.pos += 1;
+    const is_mut = low.accept(.kw_mut);
+    const name_tok = try low.expectWord("expected a name after `let`");
+
+    var declared: ?Ty = null;
+    if (low.accept(.colon)) {
+        low.skipComments();
+        const ty_tok = low.pos;
+        declared = Ty.fromHull(low.sliceAt(ty_tok)) orelse
+            return low.unsupported(ty_tok, "local type does not exist in WGSL", "Use f32, i32, u32, bool, Vec2, Vec3, Vec4, Quat, or Mat4.");
+        low.pos += 1;
+    }
+
+    const keyword: []const u8 = if (is_mut) "var" else "let";
+    const name = low.sliceAt(name_tok);
+    if (!low.accept(.eq)) {
+        const ty = declared orelse .i32_t;
+        try low.declareLocal(name_tok, ty, is_mut);
+        try low.writeIndent(depth);
+        return low.write("{s} {s}: {s} = {s}();\n", .{ keyword, name, ty.wgsl(), ty.wgsl() });
+    }
+    const init = if (declared) |ty| try expr_mod.parseExprAs(low, ty) else try expr_mod.parseExpr(low, null);
+    if (init.ty == .void_t) return low.fail(name_tok, error.TypeMismatch, "initializer has no value");
+    try low.declareLocal(name_tok, init.ty, is_mut);
+    try low.writeIndent(depth);
+    if (declared) |ty| return low.write("{s} {s}: {s} = {s};\n", .{ keyword, name, ty.wgsl(), init.text });
+    return low.write("{s} {s} = {s};\n", .{ keyword, name, init.text });
+}
+
+fn parseCondition(low: *Lowerer) CompileError!Expr {
+    low.skipComments();
+    const tok = low.pos;
+    return low.coerce(tok, try expr_mod.parseExpr(low, null), .bool_t);
+}
+
+fn emitIf(low: *Lowerer, depth: usize) CompileError!bool {
+    low.pos += 1;
+    try low.write("if ({s}) ", .{(try parseCondition(low)).text});
+    const then_falls = try emitBlock(low, depth);
+    if (!low.accept(.kw_else)) return true;
+    try low.write(" else ", .{});
+    const else_falls = if (low.peek() == .kw_if) try emitIf(low, depth) else try emitBlock(low, depth);
+    return then_falls or else_falls;
+}
+
+fn emitWhile(low: *Lowerer, depth: usize) CompileError!void {
+    low.pos += 1;
+    const cond = try parseCondition(low);
+    try low.writeIndent(depth);
+    try low.write("while ({s}) ", .{cond.text});
+    try emitLoopBody(low, depth);
+}
+
+fn emitLoopBody(low: *Lowerer, depth: usize) CompileError!void {
+    low.loop_depth += 1;
+    _ = try emitBlock(low, depth);
+    low.loop_depth -= 1;
+    try low.write("\n", .{});
+}
+
+/// `for i in a..b`. The loop variable is i32 and Wasm evaluates `b` once, before the first pass.
+fn emitFor(low: *Lowerer, depth: usize) CompileError!void {
+    low.pos += 1;
+    const name_tok = try low.expectWord("expected a loop variable after `for`");
+    try low.expect(.kw_in, "expected `in` after the loop variable");
+    const first = try expr_mod.parseExprAs(low, .i32_t);
+
+    low.skipComments();
+    const range_tok = low.pos;
+    try low.expect(.dot_dot, "expected `..` or `..=` in the loop range");
+    const is_inclusive = low.pos < low.limit and low.tags[low.pos] == .eq and low.starts[range_tok] + 2 == low.starts[low.pos];
+    if (is_inclusive) low.pos += 1;
+
+    const last = try expr_mod.parseExprAs(low, .i32_t);
+    // The body can change an unstable bound, so evaluate that bound before the loop.
+    const bound = if (last.stable) try low.operand(last, 9) else blk: {
+        const hoisted = try low.text("_hull_end_{d}", .{low.loop_bound_count});
+        low.loop_bound_count += 1;
+        try low.writeIndent(depth);
+        try low.write("let {s}: i32 = {s};\n", .{ hoisted, last.text });
+        break :blk hoisted;
+    };
+
+    low.pushScope();
+    defer low.popScope();
+    try low.declareLocal(name_tok, .i32_t, true);
+    const name = low.sliceAt(name_tok);
+    try low.writeIndent(depth);
+    try low.write("for (var {s}: i32 = {s}; {s} {s} {s}; {s} += 1) ", .{
+        name, first.text, name, if (is_inclusive) "<=" else "<", bound, name,
+    });
+    try emitLoopBody(low, depth);
+}
+
+fn emitReturn(low: *Lowerer, depth: usize) CompileError!void {
+    const ret_tok = low.pos;
+    low.pos += 1;
+    const next = low.peek();
+    const has_value = next != .eof and next != .r_brace and !lexer.hasNewlineBetween(low.source, low.tokens, ret_tok, low.pos);
+    if (has_value != (low.ret_ty != .void_t)) {
+        return low.fail(ret_tok, error.TypeMismatch, if (has_value) "function has no return type but returns a value" else "`return` needs a value");
+    }
+    if (!has_value) {
+        try low.writeIndent(depth);
+        return low.write("return;\n", .{});
+    }
+    const e = try expr_mod.parseExprAs(low, low.ret_ty);
+    try low.writeIndent(depth);
+    return low.write("return {s};\n", .{e.text});
+}
+
+fn emitAssignOrCall(low: *Lowerer, depth: usize) CompileError!void {
+    const start_tok = low.pos;
+    const target = try expr_mod.parsePostfix(low, null);
+    low.skipComments();
+    const op_tok = low.pos;
+    if (ir.tok_util.assignOpAt(low.tags, low.starts, low.pos, low.limit)) |assign| {
+        low.pos += assign.tok_count;
+        return emitAssign(low, depth, start_tok, op_tok, target, assign);
+    }
+    const after_name = pir.skipComments(low.tags, start_tok + 1, low.limit);
+    if (after_name >= low.limit or low.tags[after_name] != .l_paren) {
+        return low.fail(start_tok, error.InvalidSyntax, "expression has no effect as a statement");
+    }
+    try low.writeIndent(depth);
+    try low.write("{s}{s};\n", .{ if (target.ty == .void_t) "" else "_ = ", target.text });
+}
+
+fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, target: Expr, assign: AssignTok) CompileError!void {
+    switch (target.place) {
+        .writable => {},
+        .none => return low.fail(target_tok, error.InvalidAssignTarget, "expression is not assignable in a GPU function"),
+        .immutable_local => return low.failWith(target_tok, error.InvalidAssignTarget, "assignment to an immutable local or parameter", "Declare the local with `let mut`, or copy the parameter into one."),
+        .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "assignment to a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
+    }
+
+    const op: []const u8 = switch (assign.op) {
+        .set => "=",
+        .add => "+=",
+        .sub => "-=",
+        .mul => "*=",
+        .div => "/=",
+        .xor => "^=",
+        .bit_or => "|=",
+        .bit_and => "&=",
+        .shl => "<<=",
+        .shr => ">>=",
+    };
+    const is_arithmetic = switch (assign.op) {
+        .add, .sub, .mul, .div => true,
+        else => false,
+    };
+    const accepts = assign.op == .set or target.ty.isInt() or (is_arithmetic and (target.ty == .f32_t or target.ty.lanes() > 0));
+    if (!accepts) return low.fail(op_tok, error.TypeMismatch, "compound assignment does not accept this target type");
+
+    const rhs = if (is_arithmetic and target.ty.lanes() > 0)
+        try vectorOperand(low, target.ty)
+    else
+        try expr_mod.parseExprAs(low, target.ty);
+    const is_shift = assign.op == .shl or assign.op == .shr;
+    if (assign.op == .div and target.ty.isInt()) if (rhs.value) |v| if (v.int == 0) {
+        return expr_mod.failFold(low, op_tok, error.DivideByZero);
+    };
+    const amount = if (is_shift) try expr_mod.shiftAmount(low, op_tok, rhs) else rhs;
+    try low.writeIndent(depth);
+    try low.write("{s} {s} {s};\n", .{ target.text, op, amount.text });
+}
+
+/// Right side of `v *= x` for a vector `v`: the same vector type or an f32.
+fn vectorOperand(low: *Lowerer, ty: Ty) CompileError!Expr {
+    low.skipComments();
+    const tok = low.pos;
+    const e = try expr_mod.parseExpr(low, .f32_t);
+    return if (e.ty == ty) e else low.coerce(tok, e, .f32_t);
+}

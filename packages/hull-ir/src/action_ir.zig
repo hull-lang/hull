@@ -59,7 +59,12 @@ pub fn analyzeAction(
 
     var hi: usize = start_tok;
     while (hi < body_start) : (hi += 1) {
-        if (tags[hi] == .l_paren) {
+        if (tags[hi] == .annotation) {
+            const nxt = tu.skipComments(tags, hi + 1, body_start);
+            if (nxt < body_start and tags[nxt] == .l_paren) {
+                hi = tu.findMatchingParen(tags, nxt, body_start) orelse body_start;
+            }
+        } else if (tags[hi] == .l_paren) {
             const rp = tu.findMatchingParen(tags, hi, body_start) orelse body_start;
             try tu.parseParams(gpa, source, tokens, hi + 1, rp, &act.params);
             hi = rp;

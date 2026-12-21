@@ -81,6 +81,19 @@ pub const ActionView = struct {
             act.scanHeaderParams(source, tokens, ir_mod, name_tok + 1, body_start);
         }
 
+        // `@compute` functions emit an automatic `if (gid >= primary_table._len) { return; }`
+        // guard on both WGSL and Wasm32, soundly bounding `gid` to `[0, primary_cap - 1]`.
+        if (decls.items(.is_compute)[decl_idx]) {
+            if (slab_ir.compute_sig.primaryTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
+                const cap = ir_mod.tables.items[ti].capacity;
+                for (0..act.var_count) |vi| {
+                    if (act.var_types[vi] == null) continue;
+                    act.param_inits[vi] = iv.AbsVal.fromInterval(iv.Interval.range(0, @as(i64, cap) - 1));
+                    break;
+                }
+            }
+        }
+
         var hi = ts.skipComments(tags, name_tok + 1, body_start);
         if (hi < body_start and tags[hi] == .l_paren) {
             hi = (tu.findMatchingParen(tags, hi, body_start) orelse body_start) + 1;

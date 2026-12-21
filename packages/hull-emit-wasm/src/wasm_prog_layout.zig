@@ -67,7 +67,7 @@ pub fn buildSlabLayout(
         } else {
             var rel: u32 = pir.alignUp(@max(tbl.header_bytes, 16), 16);
             for (tbl.columns.items) |*c| {
-                const is_indexed = c.kind == .array or isColIndexed(source, unit, @intCast(ti), c.name, funcs);
+                const is_indexed = c.kind == .array or isColIndexed(source, unit, tbl.name, @intCast(ti), c.name, funcs);
                 const eff_len: u32 = if (c.kind == .array) @max(@as(u32, 1), c.len) else if (is_indexed) tlay.capacity else 1;
                 const bsize: u32 = if (c.kind == .array or is_indexed) eff_len *| c.elem_size else c.byte_size;
                 rel = pir.alignUp(rel, @max(c.alignment, 16));
@@ -104,7 +104,7 @@ fn tableHasIndexedScalarCol(
     funcs: []const pir.ProgFunc,
 ) bool {
     for (tbl.columns.items) |*c| {
-        if (c.kind == .scalar and isColIndexed(source, unit, tbl_idx, c.name, funcs)) return true;
+        if (c.kind == .scalar and isColIndexed(source, unit, tbl.name, tbl_idx, c.name, funcs)) return true;
     }
     return false;
 }
@@ -112,6 +112,7 @@ fn tableHasIndexedScalarCol(
 fn isColIndexed(
     source: []const u8,
     unit: *const syntax.ParsedUnit,
+    tbl_name: []const u8,
     tbl_idx: u32,
     col_name: []const u8,
     funcs: []const pir.ProgFunc,
@@ -119,21 +120,28 @@ fn isColIndexed(
     const tokens = &unit.tokens;
     const tags = tokens.items(.tag);
     for (funcs) |*f| {
-        for (f.params.items) |p| {
-            if (p.table_idx != tbl_idx) continue;
-            var i: usize = f.body_start_tok + 1;
-            const limit: usize = f.end_tok -| 1;
-            while (i + 3 < limit) : (i += 1) {
-                if (tags[i] != .ident) continue;
-                if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, i), p.name)) continue;
-                const dot_i = pir.skipComments(tags, i + 1, limit);
-                if (dot_i >= limit or tags[dot_i] != .dot) continue;
-                const col_i = pir.skipComments(tags, dot_i + 1, limit);
-                if (col_i >= limit or !pir.isWordTag(tags[col_i])) continue;
-                if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, col_i), col_name)) continue;
-                const lb_i = pir.skipComments(tags, col_i + 1, limit);
-                if (lb_i < limit and tags[lb_i] == .l_bracket) return true;
+        var i: usize = f.body_start_tok + 1;
+        const limit: usize = f.end_tok -| 1;
+        while (i + 3 < limit) : (i += 1) {
+            if (!pir.isContextualIdentTag(tags[i])) continue;
+            const ref_name = lexer.sliceOf(source, tokens, i);
+            var matches_tbl = std.mem.eql(u8, ref_name, tbl_name);
+            if (!matches_tbl) {
+                for (f.params.items) |p| {
+                    if (p.table_idx == tbl_idx and std.mem.eql(u8, ref_name, p.name)) {
+                        matches_tbl = true;
+                        break;
+                    }
+                }
             }
+            if (!matches_tbl) continue;
+            const dot_i = pir.skipComments(tags, i + 1, limit);
+            if (dot_i >= limit or tags[dot_i] != .dot) continue;
+            const col_i = pir.skipComments(tags, dot_i + 1, limit);
+            if (col_i >= limit or !pir.isWordTag(tags[col_i])) continue;
+            if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, col_i), col_name)) continue;
+            const lb_i = pir.skipComments(tags, col_i + 1, limit);
+            if (lb_i < limit and tags[lb_i] == .l_bracket) return true;
         }
     }
     return false;

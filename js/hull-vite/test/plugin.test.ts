@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { compileHullFile, resolveHullBin } from "../src/compiler.ts";
+import { compileHullFile, parseHullImportId, resolveHullBin } from "../src/compiler.ts";
 import { generateHullTypes } from "../src/dts.ts";
 import { scaffoldHullViteSite } from "../src/init.ts";
-import { rewriteHullWasmJs } from "../src/plugin.ts";
+import { loadHullComputeJs, rewriteHullWasmJs } from "../src/plugin.ts";
 import {
   createRenderBindGroup,
   createShaderBindGroup,
@@ -633,12 +633,118 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
       root: pkgRoot,
       entryFile: entryMod,
       target: "wasm",
-      check: false,
+      check: true,
     });
     expect(second.cacheKey).not.toBe(first.cacheKey);
+    expect(existsSync(join(pkgRoot, "src", ".hull"))).toBe(false);
+    expect(existsSync(join(pkgRoot, ".hull", "cas"))).toBe(true);
 
     rmSync(tmp, { recursive: true, force: true });
     rmSync(colRoot, { recursive: true, force: true });
     rmSync(pkgRoot, { recursive: true, force: true });
+  });
+
+  test("supports .hull?compute virtual module import with WGSL validation, ENTRY_BINDINGS, STRUCT_SIZES, and .d.ts generation", async () => {
+    const tmp = "/tmp/hull-vite-test-hull-compute";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+
+    const simPath = join(tmp, "src", "sim.hull");
+    writeFileSync(
+      simPath,
+      `hull Params[1] {
+  dt: f32
+  damping: f32
+}
+
+hull Bodies[64] {
+  x: [64]f32
+  vx: [64]f32
+}
+
+@shared
+fn damp(v: f32, k: f32) -> f32 {
+  return v * k
+}
+
+@compute(64)
+fn integrate(i: u32, b: mut Bodies, p: Params) {
+  let v = damp(b.vx[i], p.damping)
+  b.vx[i] = v
+  b.x[i] += v * p.dt
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "app.ts"),
+      `import computeWgsl, { ENTRY_BINDINGS, ENTRY_POINTS, STRUCT_SIZES } from "./sim.hull?compute";
+export { computeWgsl, ENTRY_BINDINGS, ENTRY_POINTS, STRUCT_SIZES };
+`,
+      "utf8",
+    );
+
+    expect(parseHullImportId("./sim.hull?compute")).toEqual({
+      filePath: "./sim.hull",
+      target: "compute",
+    });
+
+    const compiled = compileHullFile({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: simPath,
+      target: "compute",
+      check: true,
+    });
+    expect(compiled.wgslComputePath).not.toBeNull();
+
+    // Exercise the exact `.hull?compute` module loader used by the Vite plugin
+    const loaded = loadHullComputeJs({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: simPath,
+      check: true,
+      wgslComputePath: compiled.wgslComputePath,
+    });
+    expect(() =>
+      loadHullComputeJs({
+        hullBin: HULL_BIN,
+        root: tmp,
+        entryFile: simPath,
+        check: true,
+        wgslComputePath: null,
+      }),
+    ).toThrow("@compute fn");
+
+    const modFile = join(tmp, "compute-virtual.mjs");
+    writeFileSync(modFile, loaded, "utf8");
+    const mod: {
+      default: string;
+      ENTRY_POINTS: { readonly integrate: string };
+      ENTRY_BINDINGS: { readonly integrate: ShaderBindingMap };
+      STRUCT_SIZES: { readonly BodiesSlab: number; readonly ParamsSlab: number };
+    } = await import(`${modFile}?t=${Date.now()}`);
+
+    expect(mod.default).toContain("@compute @workgroup_size(64)");
+    expect(mod.default).toContain("if (_hull_gid.x >= _tbl_Bodies._len) { return; }");
+    expect(mod.ENTRY_POINTS.integrate).toBe("integrate");
+    expect(mod.ENTRY_BINDINGS.integrate).toEqual({
+      _tbl_Bodies: { group: 0, binding: 0, kind: "storage" },
+      _tbl_Params: { group: 0, binding: 1, kind: "storage" },
+    });
+    expect(mod.STRUCT_SIZES.ParamsSlab).toBeGreaterThan(0);
+    expect(mod.STRUCT_SIZES.BodiesSlab).toBeGreaterThan(0);
+
+    // Ambient .d.ts generation for .hull?compute
+    const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    expect(dtsRes.count).toBe(1);
+    const dtsText = readFileSync(dtsRes.outFile, "utf8");
+    expect(dtsText).toContain('declare module "*sim.hull?compute"');
+    expect(dtsText).toContain("export const ENTRY_BINDINGS:");
+    expect(dtsText).toContain('readonly "integrate":');
+    expect(dtsText).toContain('readonly "_tbl_Bodies": { readonly group: 0; readonly binding: 0; readonly kind: "storage" };');
+    expect(dtsText).toContain('readonly "_tbl_Params": { readonly group: 0; readonly binding: 1; readonly kind: "storage" };');
+
+    rmSync(tmp, { recursive: true, force: true });
   });
 });

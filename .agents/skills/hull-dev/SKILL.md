@@ -58,6 +58,14 @@ Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or Type
       return clamp(acc, -1.0, 1.0)
     }
     ```
+  - Write a data-parallel kernel once with `@compute(N) fn` — compiles into a Wasm action and a `compute.wgsl` entry point with the same `len` guard:
+    ```hull
+    @compute(64)
+    fn integrate(i: u32, b: mut Bodies, p: Params) {
+      b.x[i] += wave_mode(b.x[i], 0.0, p.time) * p.dt
+    }
+    ```
+    Use exactly one `u32`/`i32` id plus `hull` table parameters, no return value, and calls to scalar `@shared fn`s or math builtins only. Columns must be `f32`, `i32`, `u32`, `Handle`, or single components of `Vec2`/`Vec3`/`Vec4`/`Quat`. `u8`/`u16`/`bool`/enum, 64-bit, `Mat4`, `Aabb`, `Utf8`, and `Arena` columns fail with `E_COMPUTE_FN_COLUMN_TYPE`. Loop variables are `i32`: write `u32(j) != i`. Do not read rows that other invocations write; the GPU order is undefined.
   - Tag physical quantities with zero-cost `@unit(Meters)`, `@unit(Seconds)`, `@unit(Rad)`, `@unit(Ratio)`.
   - State invariants with `requires(...)` / `ensures(...)` (checked in `<5 ms` by `preventer` + `hull-prover`) and `@budget(hull_kb: ..., hull_bytes: ..., tables: ..., machines: ...)`.
 - **Static verification:** Run `hull check --budget <entry.hull>` and `hull test <file.hull>` before compiling.
@@ -94,6 +102,7 @@ export default defineConfig({
 | `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
+| `./sim.hull?compute` | `--target=wasm` (`compute.wgsl`) | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`; bindings are named `_tbl_<Table>` |
 | `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` (when `@fragment` entry points exist); `./shader.wgsl?raw` exports only `default` |
 
 - **Built-in zero-copy `prog.simd`:** Every `HullProgram` returned by `createProgram` / `createProgramFromBytes` / `createProgramStreaming` exposes `prog.simd` (`HullSimdKernels`), lazily instantiated over the exact same `prog.memory` `WebAssembly.Memory` (zero-alloc on the hot path, nulled on `prog.dispose()`). Never alias `soa_simd.js` in `vite.config.ts` — call `prog.simd.simd_integrate_pos_f32(...)`, `prog.simd.simd_radius_mask_f32(...)`, `prog.simd.simd_count_zero_u8(...)`, `prog.simd.simd_minmax_f32(...)`, `prog.simd.simd_filter_u16_le(...)`, `prog.simd.simd_filter_u8_eq(...)`, or `prog.simd.simd_sum_minmax_f32(...)` directly with offsets from `HULL_LAYOUT`.

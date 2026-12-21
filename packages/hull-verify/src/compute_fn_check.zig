@@ -1,0 +1,227 @@
+//! Pass 19: Fail-closed static verifier for `@compute fn` kernels (Wasm action + `compute.wgsl`).
+//! - `E_COMPUTE_FN_SIGNATURE`: needs exactly one immutable `u32`/`i32` invocation id, hull tables for
+//!   all other parameters, and no return value or host effects.
+//! - `E_COMPUTE_FN_CALL`: a kernel can call only scalar `@shared fn`s and builtins that Wasm and WGSL
+//!   both implement. `insert`, `emit`, `dispatch`, and `assert` are rejected.
+//! - `E_COMPUTE_FN_NAME`: kernel, local, and column names that WGSL reserves.
+//! - `E_COMPUTE_FN_COLUMN_TYPE`: columns that have no exact 32-bit WGSL storage form.
+//! - `E_COMPUTE_FN_WRITE`: assignment to a table parameter that is not `mut`, or to `len`.
+//! Pure Layer 1: imports ONLY `std`, `hull_syntax`, `hull_ir`, `layout.zig`, `scan.zig`.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
+const layout = @import("layout.zig");
+const scan = @import("scan.zig");
+
+const compute_sig = ir.compute_sig;
+const lexer = syntax.lexer;
+const DiagSink = layout.DiagSink;
+const SlabLayout = layout.SlabLayout;
+
+/// Casts and math builtins that `hull-emit-wasm` and WGSL both implement for scalars.
+const KERNEL_BUILTINS = [_][]const u8{
+    "f32", "i32", "u32",  "bool",  "sqrt",       "floor", "ceil", "round", "trunc",
+    "sin", "cos", "exp",  "atan2", "pow",        "abs",   "min",  "max",   "clamp",
+    "fma", "mix", "sign", "fract", "smoothstep",
+};
+
+const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4" };
+
+fn inList(list: []const []const u8, name: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, name)) return true;
+    return false;
+}
+
+fn fieldScalarType(type_name: []const u8) ir.schema.ScalarType {
+    if (ir.schema.scalarFromName(type_name)) |t| return t;
+    if (std.mem.endsWith(u8, type_name, "Handle")) return .handle_t;
+    if (std.mem.eql(u8, type_name, "Utf8")) return .utf8_t;
+    if (std.mem.eql(u8, type_name, "Arena")) return .arena_t;
+    return if (inList(&.{ "index", "Result", "" }, type_name)) .unit_t else .enum_t;
+}
+
+const Checker = struct {
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    tags: []const lexer.Tag,
+    slabs: []const SlabLayout,
+    sink: DiagSink,
+    decl_idx: usize,
+    fn_name: []const u8,
+
+    fn word(self: *const Checker, tok: usize) []const u8 {
+        return lexer.sliceOf(self.source, &self.unit.tokens, tok);
+    }
+
+    fn emit(self: *const Checker, tok: usize, code: []const u8, msg: []const u8, tip: []const u8) !void {
+        const start = self.unit.tokens.items(.start)[tok];
+        const end: u32 = @intCast(lexer.tokenEnd(self.source, self.tags[tok], start));
+        const detail = try self.sink.allocPrint(self.gpa, "`{s}` in @compute fn '{s}'", .{ self.word(tok), self.fn_name });
+        try self.sink.emit(self.gpa, self.source, start, end, code, msg, detail, tip, null);
+    }
+
+    fn checkName(self: *const Checker, tok: usize) !void {
+        const reason = ir.wgsl_names.rejectReason(self.word(tok)) orelse return;
+        try self.emit(tok, "E_COMPUTE_FN_NAME", reason, "Rename it. Kernel and local names are emitted into WGSL unchanged.");
+    }
+
+    fn checkHeader(self: *const Checker) !void {
+        const decls = &self.unit.parse.decls;
+        const name_tok: usize = decls.items(.name_tok)[self.decl_idx];
+        const body_start: usize = decls.items(.body_start_tok)[self.decl_idx];
+        try self.checkName(name_tok);
+        if (self.tags[name_tok] != .ident or inList(&KERNEL_BUILTINS, self.fn_name)) {
+            try self.emit(name_tok, "E_COMPUTE_FN_NAME", "kernel name is a Hull keyword or builtin", "Rename the kernel.");
+        } else if (compute_sig.isCalledInGpuCode(self.source, self.unit, self.fn_name)) {
+            try self.emit(name_tok, "E_COMPUTE_FN_NAME", "GPU code calls a function that has the kernel name", "Rename the kernel. A WGSL entry point cannot be called, and it hides a builtin with the same name.");
+        }
+
+        var gid_tok: ?usize = null;
+        var it = compute_sig.params(self.unit, self.decl_idx);
+        while (it.next()) |p| {
+            const type_name = self.word(p.type_tok);
+            if (compute_sig.findTable(self.slabs, type_name) != null) continue;
+            if (!compute_sig.isGidType(type_name) or p.is_mut) {
+                try self.emit(p.type_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` parameter is not a hull table or an invocation id", "Use one immutable `u32` or `i32` parameter and hull table parameters. Read other numbers from a table.");
+            } else if (gid_tok != null) {
+                try self.emit(p.name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has more than one invocation-id parameter", "Keep one `u32` or `i32` parameter. Read other numbers from a table.");
+            } else {
+                gid_tok = p.name_tok;
+                try self.checkName(p.name_tok);
+            }
+        }
+        if (gid_tok == null) {
+            try self.emit(name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has no invocation-id parameter", "Add one immutable `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`.");
+        }
+
+        for (name_tok..body_start) |tok| switch (self.tags[tok]) {
+            .arrow => {
+                const ret = scan.skipComments(self.tags, tok + 1, body_start);
+                if (ret >= body_start or std.mem.eql(u8, self.word(ret), "unit") or std.mem.eql(u8, self.word(ret), "void")) continue;
+                try self.emit(ret, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` cannot return a value", "Write the result to a column of a `mut` table parameter.");
+            },
+            .kw_effects => {
+                const effect = scan.skipComments(self.tags, tok + 1, body_start);
+                if (effect < body_start and self.tags[effect] == .kw_pure) continue;
+                try self.emit(tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` cannot declare host effects", "Remove the `effects` clause or use `effects pure`.");
+            },
+            else => {},
+        };
+    }
+
+    fn checkBody(self: *const Checker) !void {
+        const decls = &self.unit.parse.decls;
+        const start = @as(usize, decls.items(.body_start_tok)[self.decl_idx]) + 1;
+        const end = @as(usize, decls.items(.end_tok)[self.decl_idx]) -| 1;
+        for (start..end) |tok| {
+            const tag = self.tags[tok];
+            const next = scan.skipComments(self.tags, tok + 1, end);
+            switch (tag) {
+                .kw_let => {
+                    const name = if (next < end and self.tags[next] == .kw_mut) scan.skipComments(self.tags, next + 1, end) else next;
+                    if (name < end and scan.isWordTag(self.tags[name])) try self.checkName(name);
+                    continue;
+                },
+                .kw_for => {
+                    if (next < end and scan.isWordTag(self.tags[next])) try self.checkName(next);
+                    continue;
+                },
+                .kw_emit, .kw_dispatch, .kw_assert => {
+                    try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` cannot emit, dispatch, or assert", "Move host effects and assertions to an `action`.");
+                    continue;
+                },
+                else => {},
+            }
+            if (!syntax.isContextualIdent(tag) or next >= end) continue;
+            if (scan.prevNonComment(self.tags, tok, start)) |prev| if (self.tags[prev] == .dot) continue;
+            if (self.tags[next] == .l_paren) try self.checkCall(tok);
+            if (self.tags[next] == .dot) try self.checkTableRef(tok, next, end);
+        }
+    }
+
+    fn checkCall(self: *const Checker, tok: usize) !void {
+        const callee = self.word(tok);
+        const decls = &self.unit.parse.decls;
+        for (decls.items(.name_id), decls.items(.is_shared), 0..) |name_id, is_shared, di| {
+            if (!is_shared or !std.mem.eql(u8, self.unit.pool.slice(name_id), callee)) continue;
+            if (self.hasVectorSignature(di)) {
+                try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` calls a `@shared fn` that has a vector signature", "Pass and return scalars. The Wasm action has no vector parameters.");
+            }
+            return;
+        }
+        if (inList(&KERNEL_BUILTINS, callee)) return;
+        try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` can call only `@shared fn`s and scalar math builtins", "Mark the callee with `@shared`, or inline its code.");
+    }
+
+    fn hasVectorSignature(self: *const Checker, decl_idx: usize) bool {
+        const decls = &self.unit.parse.decls;
+        for (decls.items(.name_tok)[decl_idx]..decls.items(.body_start_tok)[decl_idx]) |tok| {
+            if (self.tags[tok] == .ident and inList(&VECTOR_TYPES, self.word(tok))) return true;
+        }
+        return false;
+    }
+
+    /// Checks `name.column` when `name` is a table or a table parameter.
+    fn checkTableRef(self: *const Checker, tok: usize, dot: usize, end: usize) !void {
+        const name = self.word(tok);
+        var type_name = name;
+        var is_writable = true;
+        var it = compute_sig.params(self.unit, self.decl_idx);
+        while (it.next()) |p| if (std.mem.eql(u8, self.word(p.name_tok), name)) {
+            type_name = self.word(p.type_tok);
+            is_writable = p.is_mut;
+        };
+        const slab = &self.slabs[compute_sig.findTable(self.slabs, type_name) orelse return];
+        const field_tok = scan.skipComments(self.tags, dot + 1, end);
+        if (field_tok >= end) return;
+        const field_name = self.word(field_tok);
+
+        const is_write = compute_sig.isWrite(self.tags, self.unit.tokens.items(.start), dot, end);
+        const is_len = std.mem.eql(u8, field_name, "len") or std.mem.eql(u8, field_name, "count");
+        if (is_write and is_len) {
+            try self.emit(field_tok, "E_COMPUTE_FN_WRITE", "`@compute fn` cannot change the length of a table", "Change `len` in an `action`. Kernel invocations run in parallel.");
+        } else if (is_write and !is_writable) {
+            try self.emit(tok, "E_COMPUTE_FN_WRITE", "assignment to a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`.");
+        }
+        if (std.mem.eql(u8, field_name, "order")) {
+            return self.emit(field_tok, "E_COMPUTE_FN_COLUMN_TYPE", "`order` is not available in `@compute fn`", "Copy the order into a u32 column from an `action`.");
+        }
+        const field = slab.findField(field_name) orelse return;
+        const issue = compute_sig.unsupportedColumn(fieldScalarType(field.type_name)) orelse return;
+        try self.emit(field_tok, "E_COMPUTE_FN_COLUMN_TYPE", issue.message, issue.hint);
+    }
+};
+
+pub fn check(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    slabs: []const SlabLayout,
+    sink: DiagSink,
+) !void {
+    const decls = &unit.parse.decls;
+    var checked_columns = false;
+    for (decls.items(.is_compute), 0..) |is_compute, di| {
+        if (!is_compute) continue;
+        const checker: Checker = .{
+            .gpa = gpa,
+            .source = source,
+            .unit = unit,
+            .tags = unit.tokens.items(.tag),
+            .slabs = slabs,
+            .sink = sink,
+            .decl_idx = di,
+            .fn_name = unit.pool.slice(decls.items(.name_id)[di]),
+        };
+        if (!checked_columns) {
+            checked_columns = true;
+            if (compute_sig.reservedColumnTok(source, unit)) |tok| {
+                try checker.emit(tok, "E_COMPUTE_FN_NAME", "column name is a WGSL reserved word", "Rename the column. Column names become WGSL struct members.");
+            }
+        }
+        try checker.checkHeader();
+        try checker.checkBody();
+    }
+}

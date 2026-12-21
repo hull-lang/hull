@@ -120,7 +120,7 @@ test "exact Wasm32 parity: round ties-even, unfused fma bits, NaN min/max, polym
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
     defer bundle.deinit(gpa);
 
     var wprog = try emit_wasm.compileProgramWasm(gpa, src, &unit, &ir);
@@ -246,7 +246,7 @@ test "u32 for-loop bound (3_000_000_000u32) and Rust keyword escaping (self/Self
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
     defer bundle.deinit(gpa);
 
     try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub self_: u32,") != null);
@@ -308,7 +308,7 @@ test "sub-32-bit u16/i16/u8/i8/bool column offsets match 1-for-1 across SlabLayo
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
     defer bundle.deinit(gpa);
 
     var layout = try emit_wasm.wasm_prog_ir.buildSlabLayout(gpa, src, &unit, &ir, &.{});
@@ -358,7 +358,7 @@ test "sub-32-bit u16/i16/u8/i8/bool column offsets match 1-for-1 across SlabLayo
     defer gpa.free(run_out);
 }
 
-test "fail-closed: unsupported syntax token in @shared fn returns error.UnsupportedSyntax" {
+test "fail-closed: unsupported syntax token in @shared fn fails with a source location" {
     const gpa = std.testing.allocator;
     const src =
         \\pub @shared fn bad_tok(x: f32) -> f32 {
@@ -372,7 +372,11 @@ test "fail-closed: unsupported syntax token in @shared fn returns error.Unsuppor
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    try std.testing.expectError(error.UnsupportedSyntax, root.emitRustBundle(gpa, src, &unit, &ir));
+    var diag: emit_wasm.CompileDiag = .{};
+    try std.testing.expectError(error.InvalidSyntax, root.emitRustBundle(gpa, src, &unit, &ir, &diag));
+    try std.testing.expectEqualStrings("\"not_a_float\"", diag.token_text);
+    try std.testing.expectEqual(@as(u32, 2), diag.line);
+    try std.testing.expect(diag.hint.len > 0);
 }
 
 test "fail-closed: SCREAMING_SNAKE binding collision in WGSL returns error.RustBindingNameCollision" {
