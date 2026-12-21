@@ -45,7 +45,7 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 
 | Repository | Paths / Surface | Role |
 | :--- | :--- | :--- |
-| **[`hull-lang/hull`](https://github.com/hull-lang/hull)** | `packages/` (`hull` CLI, Zig 0.16)<br>`js/hull-sdk` (`@hull-lang/sdk`)<br>`js/hull-vite` (`@hull-lang/vite` & `hull-vite` CLI)<br>`libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts` | Single-binary compiler (`preventer` + `hull-prover`, `<5 ms` offline WGSL checker, `hull vqa`, LSP, dev server, 8 build targets), zero-dep WebGPU & host SDK (`createShaderBindGroup` / `createRenderBindGroup`, Solid 2 & React hooks), Vite 8 plugin & CLI (with automatic SHA-256-verified `hull` binary fetch and `ENTRY_BINDINGS`), and 100% pure `.hull` user-space 3D/CAD, XPBD physics, and WebGPU chart libraries |
+| **[`hull-lang/hull`](https://github.com/hull-lang/hull)** | `packages/` (`hull` CLI, Zig 0.16)<br>`js/hull-sdk` (`@hull-lang/sdk`)<br>`js/hull-vite` (`@hull-lang/vite` & `hull-vite` CLI)<br>`libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts` | Single-binary compiler (`preventer` + `hull-prover`, `<5 ms` offline WGSL checker, `hull vqa`, LSP, dev server, 9 build targets incl. `--target=rust`), zero-dep WebGPU & host SDK (`createShaderBindGroup` / `createRenderBindGroup`, Solid 2 & React hooks), Vite 8 plugin & CLI (with automatic SHA-256-verified `hull` binary fetch and `ENTRY_BINDINGS`), and 100% pure `.hull` user-space 3D/CAD (with dimensioned SVG blueprints & stdio MCP), XPBD physics, and WebGPU chart libraries |
 | **[`hull-lang/skills`](https://github.com/hull-lang/skills)** | `npx skills add hull-lang/skills` | Portable agent skills (`hull-dev`, `hull-verify-gpu`) for authoring and 3-tier verification |
 | **[`hull-lang/hull-site`](https://github.com/hull-lang/hull-site)** | [`hull-lang.org`](https://hull-lang.org) | Live WebGPU landing page, interactive demos, installer (`install.sh`), and visual `/docs` |
 
@@ -56,6 +56,7 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 3. **1-for-1 CPU ↔ Wasm ↔ GPU Memory & Typed Host Interop.** Flat SoA `hull` tables compile to:
    - **Wasm 2.0 + SIMD128 (`--target=wasm`):** `program.wasm`, `program.js` (`createProgram`, `createProgramFromBytes`, `createProgramStreaming`, zero-copy `prog.simd` bound to `prog.memory`, zero-alloc `prog.createFixedLoop`, idempotent `dispose()`), strict zero-`any` `program.d.ts`, and byte-exact `structs.wgsl` (`// @hull-structs`) including pure `@shared fn` math (with deterministic, trap-free `pow`, `exp`, `sin`, `cos`, `sqrt`, `atan2`, and zero JS `Math` imports) compiled identically to both Wasm32 and WGSL.
    - **WebGPU Compute & Render (`--target=gpu`):** tree-shaken WGSL (`@gpu ComputePass`, `ShaderPass`, `Camera2D`, workspace-jailed `@embed("relative/path.wgsl")`, SDF marks, `MediaQuad`), offline `<5 ms` WGSL verifier + fragment-cost analyzer (`hull check --wgsl --json`), leak-free `mountHullGpu` / `createHullHost`, and strict zero-`any` `gpu.d.ts`.
+   - **Rust / `wgpu` / GPUI Native Layout (`--target=rust`):** `hull_layout.rs` (`#[repr(C, align(16))]` structs with compile-time `size_of` / `offset_of!` assertions, zero-dep `as_bytes(&self)` views, and Rust-lowered `@shared fn` math) + byte-identical `structs.wgsl`, plus `hull check --wgsl --rust-out=bindings.rs` for zero-drift Rust bind-group constants.
    - **Apple Silicon Metal (`--target=native`):** native `kernel void` shaders (`MTLStorageModeShared`) with bit-exact IEEE-754 parity.
 4. **Deterministic Multiplayer Simulation (`--target=sim`).** Zero-DOM `sim.mjs`, quantized fixed-byte delta codecs (`16–26 B/entity`), fixed-timestep `stepFrame`, FNV-1a `stateHash`, spatial hash grid (`queryRadius`/`queryCone`/`packAoiDelta`), and 64-tick client-prediction rollback.
 5. **Headless geometry proofs + BLAKE3 capability lockfile.** `hull check --layout` proves absence of horizontal overflow, undersized tap targets, collapsed leaves, open-overlay mobile overflow, and focus-ring clipping across `375px` / `768px` / `1280px` without a browser. `hull lock --seal=pure|ui|charts|full` pins module BLAKE3 hashes and capability bits in `hull.lock`.
@@ -74,11 +75,11 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 ```text
 hull --version
 hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>
-hull check [--budget] [--layout] [--wgsl] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
+hull check [--budget] [--layout] [--wgsl] [--rust-out=<file.rs>] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
 hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
 hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
 hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
-hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim] [--debug] [--trace=f.json]
+hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|rust|arm64|x64|sim] [--debug] [--trace=f.json]
 hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
 hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
 hull verify [--debug] <file.hull...>
@@ -89,7 +90,7 @@ hull trace diff <baseline.json> <current.json>
 
 Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `perf_tips`) and `--trace=<file.json>` (Chrome Trace / Perfetto export). `hull audit` runs all 5 release gates (`fmt`, Passes 1–17f `check --budget`, headless `--layout`, and capability `--seal`) in one command; `--fix` applies 17 synthesized safe auto-fixes mirrored in `hull lsp`.
 
-## All 8 Build Targets (`hull build --target=...`)
+## All 9 Build Targets (`hull build --target=...`)
 
 | Target | Emitted Artifacts | Description |
 | :--- | :--- | :--- |
@@ -98,6 +99,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
 | `gpu-media` | `index.html` (`app`), `media.wgsl`, `media.js`, `media.d.ts` | Multi-feed hardware video wall (`importExternalTexture`, 0 layout reflows, 1:1 `VideoFrame.close()`) |
 | `native` | `shaders.metal`, `native_app.m`, `native-manifest.json` | Native Apple Metal render & `@gpu ComputePass` (`kernel void`) shaders + Objective-C host bundle |
 | `wasm` | `soa_simd.wasm`, `soa_simd.js`, `program.wasm`, `program.js`, `program.d.ts`, `structs.wgsl` | Direct WebAssembly 2.0 + SIMD128 emitter, built-in zero-copy `prog.simd`, zero-`any` `.d.ts`, streaming loader, idempotent `dispose()`, 1-for-1 WGSL structs |
+| `rust` | `hull_layout.rs`, `structs.wgsl` | Zero-dep `#[repr(C, align(16))]` Rust SoA structs with compile-time `size_of`/`offset_of!` proofs, `as_bytes()` slices, `@shared fn` Rust math, and byte-identical `structs.wgsl` for `wgpu`/GPUI/native Tauri |
 | `arm64` | `hull_native` (`16,400 B` raw Mach-O) | Direct Apple Silicon ARM64 & 128-bit NEON SIMD Mach-O machine-code emitter (zero LLVM, zero C, zero linker) |
 | `x64` | `hull_linux_x64` (`992–1,208 B` ELF64) | Direct Linux x86-64 ELF64 machine-code emitter (SSE2/POPCNT SIMD + System V AMD64 Core, zero LLVM/GCC/linker) |
 | `sim` | `sim.mjs` | Zero-DOM deterministic simulation, 16–26 B/entity binary delta codec, spatial hash grid, FNV-1a `stateHash`, 64-tick rollback |
@@ -116,7 +118,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    └── hull-cas           (lock-free mmap content-addressed proof cache)
          │
          ▼
-  Layer 1 (15 Pure Compiler Packages — ZERO OS I/O imports enforced by Zig)
+  Layer 1 (16 Pure Compiler Packages — ZERO OS I/O imports enforced by Zig)
    ├── hull-syntax        (SIMD-friendly SoA lexer, 8B flat postorder AST, InternPool)
    ├── hull-ir            (canonical SoA memory offsets, WGSL math types, views, themes, machines, routes, wires)
    ├── hull-fmt           (zero-config canonical alphabetizing formatter)
@@ -128,6 +130,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    ├── hull-emit-gpu      (tree-shaken WGSL, static WGSL/perf verifier, WebGPU/WebGL2 render & compute, mountHullGpu/createHullHost, gpu.d.ts)
    ├── hull-emit-native   (Metal render + ComputePass MSL shaders & Objective-C native host emitter)
    ├── hull-emit-wasm     (direct Wasm 2.0 + SIMD128 emitter, built-in prog.simd, program.js/program.d.ts, structs.wgsl)
+   ├── hull-emit-rust     (zero-dep #[repr(C)] Rust SoA layout, @shared fn, and WGSL binding constants emitter)
    ├── hull-emit-arm64    (direct Apple Silicon ARM64 & 128-bit NEON Mach-O machine-code emitter)
    ├── hull-emit-x64      (direct Linux x86-64 ELF64 SSE2/POPCNT & System V AMD64 Core emitter)
    ├── hull-emit-sim      (headless deterministic sim.mjs + quantized binary delta codec + spatial grid)

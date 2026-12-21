@@ -150,6 +150,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mod_emit_rust = b.createModule(.{
+        .root_source_file = b.path("packages/hull-emit-rust/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "hull_syntax", .module = mod_syntax },
+            .{ .name = "hull_ir", .module = mod_ir },
+            .{ .name = "hull_emit_wasm", .module = mod_emit_wasm },
+            .{ .name = "hull_emit_gpu", .module = mod_emit_gpu },
+        },
+    });
+
     const mod_lock = b.createModule(.{
         .root_source_file = b.path("packages/hull-lock/src/root.zig"),
         .target = target,
@@ -234,6 +246,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hull_emit_arm64", .module = mod_emit_arm64 },
             .{ .name = "hull_emit_x64", .module = mod_emit_x64 },
             .{ .name = "hull_emit_sim", .module = mod_emit_sim },
+            .{ .name = "hull_emit_rust", .module = mod_emit_rust },
             .{ .name = "hull_lock", .module = mod_lock },
             .{ .name = "hull_dev", .module = mod_dev },
             .{ .name = "hull_lsp", .module = mod_lsp },
@@ -271,6 +284,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-emit-arm64", .mod = mod_emit_arm64 },
         .{ .name = "test-emit-x64", .mod = mod_emit_x64 },
         .{ .name = "test-emit-sim", .mod = mod_emit_sim },
+        .{ .name = "test-emit-rust", .mod = mod_emit_rust },
         .{ .name = "test-lock", .mod = mod_lock },
         .{ .name = "test-prover", .mod = mod_prover },
         .{ .name = "test-vqa", .mod = mod_vqa },

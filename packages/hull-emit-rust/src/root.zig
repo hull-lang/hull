@@ -1,0 +1,76 @@
+//! Pure Layer 1 `hull-emit-rust` package.
+//! Emits zero-dependency Rust `#[repr(C, align(16))]` SoA slab structs with compile-time
+//! `size_of` / `offset_of!` proofs, `@shared fn` pure math, and `wgpu` / native host
+//! WGSL binding reflection (`bindings.rs`).
+//! Enforced by `build.zig`: ZERO `hull_sys` imports, ZERO external dependencies.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
+const emit_wasm = @import("hull_emit_wasm");
+const emit_gpu = @import("hull_emit_gpu");
+
+pub const rust_layout = @import("rust_layout.zig");
+pub const rust_shared_fn = @import("rust_shared_fn.zig");
+pub const rust_wgsl_bindings = @import("rust_wgsl_bindings.zig");
+
+pub const RustBundle = struct {
+    layout_rs: []u8,
+    structs_wgsl: []u8,
+    table_count: u32 = 0,
+    shared_fn_count: u32 = 0,
+
+    pub fn deinit(self: *RustBundle, gpa: std.mem.Allocator) void {
+        gpa.free(self.layout_rs);
+        gpa.free(self.structs_wgsl);
+    }
+};
+
+/// Emits zero-drift `hull_layout.rs` (matching `HULL_LAYOUT` & `structs.wgsl` byte-for-byte)
+/// alongside `structs.wgsl` (tables + `@shared fn`s) from one canonical `SlabLayout`.
+pub fn emitRustBundle(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    ir_mod: *const ir.IrModule,
+) !RustBundle {
+    var funcs = try emit_wasm.wasm_prog_ir.collectFunctions(gpa, source, unit, ir_mod);
+    defer {
+        for (funcs.items) |*f| f.deinit(gpa);
+        funcs.deinit(gpa);
+    }
+
+    var layout = try emit_wasm.wasm_prog_ir.buildSlabLayout(gpa, source, unit, ir_mod, funcs.items);
+    defer layout.deinit(gpa);
+
+    var rs_out: std.ArrayList(u8) = .empty;
+    errdefer rs_out.deinit(gpa);
+
+    try rust_layout.appendRustLayout(gpa, &rs_out, &layout);
+    const shared_fn_count = try rust_shared_fn.appendSharedFnsRust(gpa, &rs_out, source, unit);
+    const layout_rs = try rs_out.toOwnedSlice(gpa);
+    errdefer gpa.free(layout_rs);
+
+    const structs_wgsl = try emit_wasm.emitWgslStructsWithShared(gpa, &layout, source, unit);
+    errdefer gpa.free(structs_wgsl);
+
+    return .{
+        .layout_rs = layout_rs,
+        .structs_wgsl = structs_wgsl,
+        .table_count = @intCast(layout.tables.items.len),
+        .shared_fn_count = shared_fn_count,
+    };
+}
+
+/// Converts a verified `wgsl_check.CheckReport` into zero-dependency Rust `bindings.rs`
+/// with per-entry-point submodules and `(group, binding, kind)` slot constants.
+pub fn emitWgslRustBindings(
+    gpa: std.mem.Allocator,
+    report: *const emit_gpu.wgsl_check.CheckReport,
+) ![]u8 {
+    return rust_wgsl_bindings.emitWgslRustBindings(gpa, report);
+}
+
+test {
+    _ = @import("tests.zig");
+}

@@ -1,12 +1,13 @@
-//! Offline `5 ms` Static WGSL Checker CLI (`hull check --wgsl [--json] <file.wgsl|dir>...`).
-//! Invokes pure Layer 1 `slab_emit_gpu.wgsl_check.check` on individual `.wgsl` files
-//! or recursively across directories, emitting structured `E_WGSL_*` diagnostics.
+//! Offline `5 ms` Static WGSL Checker CLI (`hull check --wgsl [--json] [--rust-out=<path>] <file.wgsl|dir>...`).
+//! Invokes pure Layer 1 `hull_emit_gpu.wgsl_check.check` on individual `.wgsl` files
+//! or recursively across directories, emitting structured `E_WGSL_*` diagnostics and optional Rust `bindings.rs`.
 
 const std = @import("std");
 const Io = std.Io;
 const sys = @import("hull_sys");
 const trace = @import("hull_trace");
 const emit_gpu = @import("hull_emit_gpu");
+const emit_rust = @import("hull_emit_rust");
 const cli = @import("main.zig");
 const json_out = @import("json_out.zig");
 
@@ -89,6 +90,7 @@ pub fn runWgslCheck(
     tracer: ?*trace.Tracer,
 ) !u8 {
     const json_mode = json_out.hasFlag(args, "--json");
+    var rust_out_path: ?[]const u8 = null;
     var inputs: std.ArrayList([]const u8) = .empty;
     defer inputs.deinit(gpa);
 
@@ -101,8 +103,15 @@ pub fn runWgslCheck(
                 return 1;
             }
             try inputs.append(gpa, val);
+        } else if (std.mem.startsWith(u8, a, "--rust-out=")) {
+            const val = a["--rust-out=".len..];
+            if (val.len == 0) {
+                try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--rust-out=` requires a non-empty output `.rs` path", "Run: `hull check --wgsl --rust-out=bindings.rs shader.wgsl`.");
+                return 1;
+            }
+            rust_out_path = val;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull check --wgsl`", "Use `--wgsl`, `--json`, or `--debug`.");
+            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull check --wgsl`", "Use `--wgsl`, `--rust-out=<path>`, `--json`, or `--debug`.");
             return 1;
         } else {
             try inputs.append(gpa, a);
@@ -121,6 +130,10 @@ pub fn runWgslCheck(
     for (inputs.items) |inp| try collectWgslPaths(io, gpa, inp, &files);
     if (files.items.len == 0) {
         try json_out.writeCliError(stdout, json_mode, "E_WGSL_NO_FILES", inputs.items[0], 1, 1, "no `.wgsl` files found in target directory", "Pass a `.wgsl` file or a directory containing `.wgsl` shaders.");
+        return 1;
+    }
+    if (rust_out_path != null and files.items.len > 1) {
+        try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", rust_out_path.?, 1, 1, "`--rust-out=` requires a single `.wgsl` input file", "Pass one `.wgsl` file when emitting Rust bindings.");
         return 1;
     }
 
@@ -154,6 +167,17 @@ pub fn runWgslCheck(
         const elapsed_us = sys.elapsedUs(io, t0);
         const ok = rep.isOk();
         if (!ok) any_err = true;
+
+        if (ok) {
+            if (rust_out_path) |rp| {
+                const bindings_rs = try emit_rust.emitWgslRustBindings(gpa, &rep);
+                defer gpa.free(bindings_rs);
+                if (std.fs.path.dirname(rp)) |parent| {
+                    if (parent.len > 0) try sys.ensureDir(io, parent);
+                }
+                try sys.writeFile(io, rp, bindings_rs);
+            }
+        }
 
         if (json_mode) {
             if (fi > 0) try stdout.writeAll(",\n");

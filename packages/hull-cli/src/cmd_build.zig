@@ -1,4 +1,4 @@
-//! CLI subcommand: `build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim]`.
+//! CLI subcommand: `build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim|rust]`.
 //! Emits CSS, JS, manifest.json, content-hashed route chunks (enforcing route & cold_bytes budgets
 //! in memory BEFORE any filesystem mutation), resumable SSR `index.html`, or standalone bundles.
 
@@ -16,7 +16,7 @@ const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
 const cmd_targets = @import("cmd_targets.zig");
 
-const BuildTarget = enum { web, gpu, gpu_media, native, wasm, arm64, x64, sim };
+const BuildTarget = enum { web, gpu, gpu_media, native, wasm, arm64, x64, sim, rust };
 
 fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, bytes: []const u8) !void {
     const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir, name });
@@ -110,8 +110,8 @@ pub fn runBuild(
             }
         } else if (std.mem.startsWith(u8, a, "--target=")) {
             const val = a["--target=".len..];
-            if (std.mem.eql(u8, val, "web")) target = .web else if (std.mem.eql(u8, val, "gpu")) target = .gpu else if (std.mem.eql(u8, val, "gpu-media")) target = .gpu_media else if (std.mem.eql(u8, val, "native")) target = .native else if (std.mem.eql(u8, val, "wasm")) target = .wasm else if (std.mem.eql(u8, val, "arm64")) target = .arm64 else if (std.mem.eql(u8, val, "x64")) target = .x64 else if (std.mem.eql(u8, val, "sim")) target = .sim else {
-                try stdout.print("error[E_CLI_ARGS]: unknown --target=`{s}` (expected `web`, `gpu`, `gpu-media`, `native`, `wasm`, `arm64`, `x64`, or `sim`)\n", .{val});
+            if (std.mem.eql(u8, val, "web")) target = .web else if (std.mem.eql(u8, val, "gpu")) target = .gpu else if (std.mem.eql(u8, val, "gpu-media")) target = .gpu_media else if (std.mem.eql(u8, val, "native")) target = .native else if (std.mem.eql(u8, val, "wasm")) target = .wasm else if (std.mem.eql(u8, val, "arm64")) target = .arm64 else if (std.mem.eql(u8, val, "x64")) target = .x64 else if (std.mem.eql(u8, val, "sim")) target = .sim else if (std.mem.eql(u8, val, "rust")) target = .rust else {
+                try stdout.print("error[E_CLI_ARGS]: unknown --target=`{s}` (expected `web`, `gpu`, `gpu-media`, `native`, `wasm`, `arm64`, `x64`, `sim`, or `rust`)\n", .{val});
                 return 1;
             }
         } else if (std.mem.startsWith(u8, a, "--format=")) {
@@ -190,6 +190,7 @@ pub fn runBuild(
     if (target == .arm64) return cmd_targets.runExtraTarget(io, gpa, .arm64, path, out_dir, src, &unit, t0, stdout, tracer);
     if (target == .x64) return cmd_targets.runExtraTarget(io, gpa, .x64, path, out_dir, src, &unit, t0, stdout, tracer);
     if (target == .sim) return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, src, &unit, t0, stdout, tracer);
+    if (target == .rust) return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, src, &unit, t0, stdout, tracer);
 
     if (target == .gpu or target == .gpu_media) {
         const is_media = target == .gpu_media;

@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import { renderEngineeringBlueprintSvg } from "./blueprint.mjs";
 import { createProgram, HULL_LAYOUT, WASM_MODULE } from "./dist/wasm/program.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -69,7 +70,31 @@ const PART_NAMES = {
   37: "foil_loft",
   38: "plate_4holes",
   39: "bored_boss_web",
+  40: "chamfered_prism",
+  41: "enclosure_body",
+  42: "enclosure_lid",
+  43: "mounting_ear_bow",
+  44: "mounting_ear_stern",
+  45: "bulkhead_boss",
+  46: "hollow_enclosure",
+  47: "extruded_profile",
+  48: "pocketed_block",
 };
+
+export const UNIT_BUILDERS = [
+  "build_unit_box",
+  "build_unit_beveled_box",
+  "build_unit_shell",
+  "build_unit_cylinder",
+  "build_unit_ellipsoid",
+  "build_unit_foil",
+  "build_unit_plate_4holes",
+  "build_unit_bored_boss",
+  "build_unit_chamfered_prism",
+  "build_unit_hollow_enclosure",
+  "build_unit_extruded_profile",
+  "build_unit_pocketed_block",
+];
 
 const GATE_NAMES = {
   1: "GATE_MANIFOLD",
@@ -138,6 +163,23 @@ export const SCENES = {
     unitScale: 1000.0,
     views: null,
   },
+  enclosure_clean: {
+    action: "build_enclosure_clean",
+    unit: "mm",
+    unitScale: 1000.0,
+    views: [
+      { title: "01 FRONT ELEVATION (-Y)", dir: [0, -1, 0], up: [0, 0, 1] },
+      { title: "02 SIDE ELEVATION (+X)", dir: [1, 0, 0], up: [0, 0, 1] },
+      { title: "03 TOP PLAN (+Z)", dir: [0, 0, 1], up: [0, 1, 0] },
+      { title: "04 ISOMETRIC", dir: [1.0, -1.0, 0.82], up: [0, 0, 1] },
+    ],
+  },
+  enclosure_detached_lid: {
+    action: "build_enclosure_detached_lid",
+    unit: "mm",
+    unitScale: 1000.0,
+    views: null,
+  },
 };
 
 SCENES.vessel_floating_mast.views = SCENES.vessel_clean.views;
@@ -145,6 +187,7 @@ SCENES.vessel_overlapping_parts.views = SCENES.vessel_clean.views;
 SCENES.vessel_open_face.views = SCENES.vessel_clean.views;
 SCENES.bracket_open_face.views = SCENES.bracket_clean.views;
 SCENES.bracket_overlapping_parts.views = SCENES.bracket_clean.views;
+SCENES.enclosure_detached_lid.views = SCENES.enclosure_clean.views;
 
 // ============================================================================
 // Deterministic SHA-256 directly over active SoA vertex & triangle regions
@@ -179,6 +222,19 @@ export function readFnv64Hex(prog) {
   const hi = (ks.hash_hi[0] >>> 0).toString(16).padStart(8, "0");
   const lo = (ks.hash_lo[0] >>> 0).toString(16).padStart(8, "0");
   return hi + lo;
+}
+
+export function computeSemanticTagCounts(prog) {
+  const tc = prog.tables.KernelState.tri_count[0] >>> 0;
+  const faceTag = prog.tables.Triangles.face_tag;
+  const counts = {};
+  for (const tag of SEMANTIC_TAGS) counts[tag.name] = 0;
+  for (let ti = 0; ti < tc; ti++) {
+    const idx = faceTag[ti] >>> 0;
+    const tag = SEMANTIC_TAGS[idx];
+    if (tag) counts[tag.name] += 1;
+  }
+  return counts;
 }
 
 export function readPartName(prog, partIdx) {
@@ -868,6 +924,7 @@ export function runScene(sceneName, outDir, { writeFiles = true } = {}) {
   let glbBytes = null;
   let stlBytes = null;
   let svgStr = null;
+  let blueprintSvgStr = null;
   let pngBytes = null;
 
   if (writeFiles) {
@@ -888,35 +945,79 @@ export function runScene(sceneName, outDir, { writeFiles = true } = {}) {
 
     const r0 = performance.now();
     svgStr = buildSvgBlueprint(prog, report, cfg);
+    blueprintSvgStr = renderEngineeringBlueprintSvg(prog, report, cfg, MATERIALS);
     pngBytes = renderContactSheetPng(prog, report, cfg);
     const renderMs = performance.now() - r0;
     report = readGateReport(prog, sceneName, cfg.unit, evalMs, renderMs);
 
     writeFileSync(join(outDir, `${sceneName}.svg`), svgStr, "utf8");
+    writeFileSync(join(outDir, `${sceneName}.blueprint.svg`), blueprintSvgStr, "utf8");
     writeFileSync(join(outDir, `${sceneName}.png`), pngBytes);
     writeFileSync(join(outDir, `${sceneName}.json`), JSON.stringify(report, null, 2) + "\n", "utf8");
   }
 
-  return { prog, report, glbBytes, stlBytes, svgStr, pngBytes };
+  return { prog, report, glbBytes, stlBytes, svgStr, blueprintSvgStr, pngBytes };
+}
+
+export function generateSceneBlueprint(sceneName) {
+  const cfg = SCENES[sceneName];
+  if (!cfg) throw new Error(`Unknown scene '${sceneName}'. Available: ${Object.keys(SCENES).join(", ")}`);
+  const prog = createProgram();
+  const t0 = performance.now();
+  prog.actions[cfg.action]();
+  const evalMs = performance.now() - t0;
+  const report = readGateReport(prog, sceneName, cfg.unit, evalMs, 0);
+  const svg = renderEngineeringBlueprintSvg(prog, report, cfg, MATERIALS);
+  return { prog, report, svg };
 }
 
 function main() {
   const args = process.argv.slice(2);
   const cmd = args[0] ?? "verify-all";
-  let outDir = join(ROOT, "out");
+  let outArg = null;
   const outIdx = args.indexOf("--out");
-  if (outIdx >= 0 && args[outIdx + 1]) outDir = args[outIdx + 1];
+  if (outIdx >= 0 && args[outIdx + 1]) outArg = args[outIdx + 1];
+  const outDir = outArg ?? join(ROOT, "out");
 
   const wasmBytes = readFileSync(WASM_PATH);
   const imports = WebAssembly.Module.imports(WASM_MODULE);
+
+  if (cmd === "blueprint") {
+    const sceneName = args[1];
+    if (!sceneName || !SCENES[sceneName]) {
+      console.error(`Usage: node cli.mjs blueprint <scene> --out <file.svg>\nAvailable scenes: ${Object.keys(SCENES).join(", ")}`);
+      process.exit(1);
+    }
+    const outFile = outArg ?? join(ROOT, "out", `${sceneName}.blueprint.svg`);
+    const { report, svg } = generateSceneBlueprint(sceneName);
+    mkdirSync(dirname(outFile), { recursive: true });
+    writeFileSync(outFile, svg, "utf8");
+    console.log(
+      JSON.stringify(
+        {
+          scene: sceneName,
+          out_file: outFile,
+          bytes: Buffer.byteLength(svg, "utf8"),
+          export_allowed: report.export_allowed,
+          gate_status: report.gate_status,
+          sha256_mesh: report.sha256_mesh,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
 
   if (cmd === "verify-all") {
     const targets = [
       "vessel_clean",
       "bracket_clean",
+      "enclosure_clean",
       "vessel_floating_mast",
       "vessel_overlapping_parts",
       "bracket_open_face",
+      "enclosure_detached_lid",
     ];
     const summary = {
       kernel: "pure-hull-wasm32",
@@ -949,7 +1050,7 @@ function main() {
     return;
   }
 
-  console.error(`Usage: node cli.mjs [verify-all|${Object.keys(SCENES).join("|")}] [--out <dir>]`);
+  console.error(`Usage: node cli.mjs [verify-all|blueprint <scene> --out <file.svg>|${Object.keys(SCENES).join("|")}] [--out <dir>]`);
   process.exit(1);
 }
 

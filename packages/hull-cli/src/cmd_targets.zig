@@ -1,4 +1,4 @@
-//! Extended build targets for `hull build --target=native|wasm|arm64|x64|sim`.
+//! Extended build targets for `hull build --target=native|wasm|arm64|x64|sim|rust`.
 //! Keeps `cmd_build.zig` focused on the core web/gpu pipeline while exposing
 //! every pure Layer 1 emitter through one unified CLI.
 
@@ -13,8 +13,9 @@ const emit_wasm = @import("hull_emit_wasm");
 const emit_arm64 = @import("hull_emit_arm64");
 const emit_x64 = @import("hull_emit_x64");
 const emit_sim = @import("hull_emit_sim");
+const emit_rust = @import("hull_emit_rust");
 
-pub const ExtraTarget = enum { native, wasm, arm64, x64, sim };
+pub const ExtraTarget = enum { native, wasm, arm64, x64, sim, rust };
 
 fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, bytes: []const u8) !void {
     const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir, name });
@@ -163,6 +164,23 @@ pub fn runExtraTarget(
             try stdout.print(
                 "built {s} -> {s}/ [sim] (sim.mjs={d}B, slot={d}B, tables={d}, machines={d}, {d} us)\n",
                 .{ path, out_dir, sbundle.js.len, sbundle.primary_slot_bytes, sbundle.table_count, sbundle.machine_count, elapsed_us },
+            );
+            return 0;
+        },
+        .rust => {
+            const tok = if (tracer) |tr| tr.begin("emit_rust", "be") else undefined;
+            var ir = try ir_mod.lower(gpa, src, unit);
+            defer ir.deinit(gpa);
+            var rbundle = try emit_rust.emitRustBundle(gpa, src, unit, &ir);
+            defer rbundle.deinit(gpa);
+            if (tracer) |tr| try tr.end(gpa, tok);
+
+            try writeOutFile(io, gpa, out_dir, "hull_layout.rs", rbundle.layout_rs);
+            try writeOutFile(io, gpa, out_dir, "structs.wgsl", rbundle.structs_wgsl);
+            const elapsed_us = sys.elapsedUs(io, t0);
+            try stdout.print(
+                "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
+                .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
             );
             return 0;
         },

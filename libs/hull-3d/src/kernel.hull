@@ -975,6 +975,314 @@ action make_shelled_box_part(name_id: u32, grounded: u32, dx: f32, dy: f32, dz: 
   return pid
 }
 
+action add_oct_ring_to_buf(off: i32, hx: f32, hy: f32, cr: f32, z: f32) effects pure {
+  RingBuf.idx[off + 0] = add_vert(-hx + cr, -hy, z)
+  RingBuf.idx[off + 1] = add_vert(hx - cr, -hy, z)
+  RingBuf.idx[off + 2] = add_vert(hx, -hy + cr, z)
+  RingBuf.idx[off + 3] = add_vert(hx, hy - cr, z)
+  RingBuf.idx[off + 4] = add_vert(hx - cr, hy, z)
+  RingBuf.idx[off + 5] = add_vert(-hx + cr, hy, z)
+  RingBuf.idx[off + 6] = add_vert(-hx, hy - cr, z)
+  RingBuf.idx[off + 7] = add_vert(-hx, -hy + cr, z)
+}
+
+// Parametric rectangular prism with semantic-tag-addressed bevel/chamfer width on outer edges.
+// edge_tag: 0=Top only, 1=Bottom only, 6=OuterRim (all 12 outer edges: top, bottom, and vertical corners).
+action make_chamfered_prism_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  chamfer: f32,
+  edge_tag: u32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let c = min(chamfer, min(dx, min(dy, dz)) * 0.22)
+  if c <= 0.000001 {
+    return make_box_part(name_id, grounded, dx, dy, dz, mat_id)
+  }
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+
+  if edge_tag == u32(0) {
+    add_rect_ring_to_buf(0, hx, hy, -hz)
+    add_rect_ring_to_buf(4, hx, hy, hz - c)
+    add_rect_ring_to_buf(8, hx - c, hy - c, hz)
+    add_quad(pid, RingBuf.idx[0], RingBuf.idx[3], RingBuf.idx[2], RingBuf.idx[1], u32(1), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[0], RingBuf.idx[1], RingBuf.idx[5], RingBuf.idx[4], u32(2), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[1], RingBuf.idx[2], RingBuf.idx[6], RingBuf.idx[5], u32(4), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[2], RingBuf.idx[3], RingBuf.idx[7], RingBuf.idx[6], u32(3), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[3], RingBuf.idx[0], RingBuf.idx[4], RingBuf.idx[7], u32(5), u32(0), mat_id)
+    stitch_rings(pid, 4, 8, 4, u32(6), u32(5), mat_id, 0)
+    add_quad(pid, RingBuf.idx[8], RingBuf.idx[9], RingBuf.idx[10], RingBuf.idx[11], u32(0), u32(0), mat_id)
+  } else if edge_tag == u32(1) {
+    add_rect_ring_to_buf(0, hx - c, hy - c, -hz)
+    add_rect_ring_to_buf(4, hx, hy, -hz + c)
+    add_rect_ring_to_buf(8, hx, hy, hz)
+    add_quad(pid, RingBuf.idx[0], RingBuf.idx[3], RingBuf.idx[2], RingBuf.idx[1], u32(1), u32(0), mat_id)
+    stitch_rings(pid, 0, 4, 4, u32(6), u32(5), mat_id, 0)
+    add_quad(pid, RingBuf.idx[4], RingBuf.idx[5], RingBuf.idx[9], RingBuf.idx[8], u32(2), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[5], RingBuf.idx[6], RingBuf.idx[10], RingBuf.idx[9], u32(4), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[6], RingBuf.idx[7], RingBuf.idx[11], RingBuf.idx[10], u32(3), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[7], RingBuf.idx[4], RingBuf.idx[8], RingBuf.idx[11], u32(5), u32(0), mat_id)
+    add_quad(pid, RingBuf.idx[8], RingBuf.idx[9], RingBuf.idx[10], RingBuf.idx[11], u32(0), u32(0), mat_id)
+  } else {
+    add_oct_ring_to_buf(0, hx - c, hy - c, c, -hz)
+    add_oct_ring_to_buf(8, hx, hy, c, -hz + c)
+    add_oct_ring_to_buf(16, hx, hy, c, hz - c)
+    add_oct_ring_to_buf(24, hx - c, hy - c, c, hz)
+
+    let c_bot = add_vert(0.0, 0.0, -hz)
+    let c_top = add_vert(0.0, 0.0, hz)
+    cap_fan(pid, c_bot, 0, 8, u32(1), u32(0), mat_id, 1)
+    stitch_rings(pid, 0, 8, 8, u32(6), u32(5), mat_id, 0)
+
+    for i in 0..8 {
+      let mut j = i + 1
+      if j >= 8 {
+        j = 0
+      }
+      let mut tag = u32(6)
+      let mut role = u32(5)
+      if i == 0 {
+        tag = u32(2)
+        role = u32(0)
+      } else if i == 2 {
+        tag = u32(4)
+        role = u32(0)
+      } else if i == 4 {
+        tag = u32(3)
+        role = u32(0)
+      } else if i == 6 {
+        tag = u32(5)
+        role = u32(0)
+      }
+      add_quad(pid, RingBuf.idx[8 + i], RingBuf.idx[8 + j], RingBuf.idx[16 + j], RingBuf.idx[16 + i], tag, role, mat_id)
+    }
+
+    stitch_rings(pid, 16, 24, 8, u32(6), u32(5), mat_id, 0)
+    cap_fan(pid, c_top, 24, 8, u32(0), u32(0), mat_id, 0)
+  }
+
+  add_box_frames(pid, hx, hy, hz)
+  add_frame(pid, u32(6), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+// Parametric hollow shelled enclosure with open top cavity (genus-0, Euler chi = 2).
+// Semantic tags: Bottom (outer base), OuterRim (outer walls), Top (rim lip), InnerBore (cavity walls & floor).
+action make_hollow_enclosure_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  wall_thick: f32,
+  base_thick: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let w = min(wall_thick, min(hx, hy) * 0.45)
+  let bt = min(base_thick, dz * 0.45)
+
+  add_rect_ring_to_buf(0, hx, hy, -hz)
+  add_rect_ring_to_buf(4, hx, hy, hz)
+  add_rect_ring_to_buf(8, hx - w, hy - w, hz)
+  add_rect_ring_to_buf(12, hx - w, hy - w, -hz + bt)
+
+  add_quad(pid, RingBuf.idx[0], RingBuf.idx[3], RingBuf.idx[2], RingBuf.idx[1], u32(1), u32(0), mat_id)
+  stitch_rings(pid, 0, 4, 4, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 4, 8, 4, u32(0), u32(1), mat_id, 0)
+  stitch_rings(pid, 8, 12, 4, u32(7), u32(6), mat_id, 0)
+  add_quad(pid, RingBuf.idx[12], RingBuf.idx[13], RingBuf.idx[14], RingBuf.idx[15], u32(7), u32(6), mat_id)
+
+  add_box_frames(pid, hx, hy, hz)
+  add_frame(pid, u32(6), 0.0, 0.0, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(7), 0.0, 0.0, -hz + bt, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+// Watertight parametric extrusion of a 9-sided chamfered/notched L-bracket flange profile along Z.
+// Exact analytical volume = dz * (dx * arm_y + arm_x * (dy - arm_y) - 1.5 * ch^2), Euler chi = 2.
+action make_extruded_profile_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  arm_x: f32,
+  arm_y: f32,
+  chamfer: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let ax = clamp(arm_x, dx * 0.15, dx * 0.85)
+  let ay = clamp(arm_y, dy * 0.15, dy * 0.85)
+  let ch = min(chamfer, min(ax, ay) * 0.38)
+  let hz = dz * 0.5
+
+  // Bottom ring (off = 0, z = -hz)
+  RingBuf.idx[0] = add_vert(ch, 0.0, -hz)
+  RingBuf.idx[1] = add_vert(dx - ch, 0.0, -hz)
+  RingBuf.idx[2] = add_vert(dx, ch, -hz)
+  RingBuf.idx[3] = add_vert(dx, ay, -hz)
+  RingBuf.idx[4] = add_vert(ax, ay, -hz)
+  RingBuf.idx[5] = add_vert(ax, dy, -hz)
+  RingBuf.idx[6] = add_vert(ch, dy, -hz)
+  RingBuf.idx[7] = add_vert(0.0, dy - ch, -hz)
+  RingBuf.idx[8] = add_vert(0.0, ch, -hz)
+
+  // Top ring (off = 16, z = +hz)
+  RingBuf.idx[16] = add_vert(ch, 0.0, hz)
+  RingBuf.idx[17] = add_vert(dx - ch, 0.0, hz)
+  RingBuf.idx[18] = add_vert(dx, ch, hz)
+  RingBuf.idx[19] = add_vert(dx, ay, hz)
+  RingBuf.idx[20] = add_vert(ax, ay, hz)
+  RingBuf.idx[21] = add_vert(ax, dy, hz)
+  RingBuf.idx[22] = add_vert(ch, dy, hz)
+  RingBuf.idx[23] = add_vert(0.0, dy - ch, hz)
+  RingBuf.idx[24] = add_vert(0.0, ch, hz)
+
+  // Kernel point (0.5 * ax, 0.5 * ay) has strict visibility to all 9 edges
+  let kx = 0.5 * ax
+  let ky = 0.5 * ay
+  let c_bot = add_vert(kx, ky, -hz)
+  let c_top = add_vert(kx, ky, hz)
+
+  cap_fan(pid, c_bot, 0, 9, u32(1), u32(0), mat_id, 1)
+  stitch_rings(pid, 0, 16, 9, u32(6), u32(1), mat_id, 0)
+  cap_fan(pid, c_top, 16, 9, u32(0), u32(0), mat_id, 0)
+
+  add_frame(pid, u32(0), kx, ky, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), kx, ky, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(5), 0.0, 0.5 * dy, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(2), 0.5 * dx, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(6), 0.0, 0.5 * dy, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  finish_part(pid)
+  return pid
+}
+
+// Helper: sample vertex i on an exact chamfered octagon perimeter with half-extents (ax, ay) and corner cut cr.
+// Stores coordinates in Scratch.cp_qx, Scratch.cp_qy.
+action sample_chamfered_oct_perim(i: i32, s_straight: i32, s_corner: i32, ax: f32, ay: f32, cr: f32) effects pure {
+  let per = s_straight + s_corner
+  let q = i / per
+  let rem = i - q * per
+  let mut px = 0.0
+  let mut py = 0.0
+  if rem < s_straight {
+    let t = f32(rem) / f32(s_straight)
+    if q == 0 {
+      px = (-ax + cr) + 2.0 * (ax - cr) * t
+      py = -ay
+    } else if q == 1 {
+      px = ax
+      py = (-ay + cr) + 2.0 * (ay - cr) * t
+    } else if q == 2 {
+      px = (ax - cr) - 2.0 * (ax - cr) * t
+      py = ay
+    } else {
+      px = -ax
+      py = (ay - cr) - 2.0 * (ay - cr) * t
+    }
+  } else {
+    let t = f32(rem - s_straight) / f32(s_corner)
+    if q == 0 {
+      px = (ax - cr) + cr * t
+      py = -ay + cr * t
+    } else if q == 1 {
+      px = ax - cr * t
+      py = (ay - cr) + cr * t
+    } else if q == 2 {
+      px = (-ax + cr) - cr * t
+      py = ay - cr * t
+    } else {
+      px = -ax + cr * t
+      py = (-ay + cr) - cr * t
+    }
+  }
+  Scratch.cp_qx = px
+  Scratch.cp_qy = py
+}
+
+// Watertight genus-1 (Euler chi = 0) parametric mounting block with chamfered outer rim,
+// centered through-bore (InnerBore), and recessed counterbore ledge along Z.
+action make_pocketed_block_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  chamfer: f32,
+  bore_r: f32,
+  cbore_r: f32,
+  cbore_depth: f32,
+  segs: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let c = min(chamfer, min(dx, min(dy, dz)) * 0.20)
+  let rb = min(bore_r, min(hx, hy) * 0.65)
+  let rc = clamp(cbore_r, rb + 0.0005, min(hx, hy) - c - 0.0005)
+  let cd = clamp(cbore_depth, 0.0005, dz * 0.65)
+
+  let scale = clamp(segs / 16, 2, 8)
+  let s_straight = 3 * scale
+  let s_corner = scale
+  let n = 16 * scale
+
+  // 8 closed-loop rings in RingBuf with stride 128 (8 * 128 = 1024 <= 2560):
+  // 0: bot outer inset (-hz), 1: bot outer bevel (-hz+c), 2: top outer bevel (hz-c), 3: top outer inset (hz),
+  // 4: cbore top (rc, hz), 5: cbore floor outer (rc, hz-cd), 6: cbore floor inner (rb, hz-cd), 7: bore bot (rb, -hz)
+  for i in 0..n {
+    sample_chamfered_oct_perim(i, s_straight, s_corner, hx - c, hy - c, c)
+    let ix = Scratch.cp_qx
+    let iy = Scratch.cp_qy
+    sample_chamfered_oct_perim(i, s_straight, s_corner, hx, hy, c)
+    let ox = Scratch.cp_qx
+    let oy = Scratch.cp_qy
+
+    let ang = atan2(oy, ox)
+    let ca = cos(ang)
+    let sa = sin(ang)
+
+    RingBuf.idx[0 * 128 + i] = add_vert(ix, iy, -hz)
+    RingBuf.idx[1 * 128 + i] = add_vert(ox, oy, -hz + c)
+    RingBuf.idx[2 * 128 + i] = add_vert(ox, oy, hz - c)
+    RingBuf.idx[3 * 128 + i] = add_vert(ix, iy, hz)
+    RingBuf.idx[4 * 128 + i] = add_vert(rc * ca, rc * sa, hz)
+    RingBuf.idx[5 * 128 + i] = add_vert(rc * ca, rc * sa, hz - cd)
+    RingBuf.idx[6 * 128 + i] = add_vert(rb * ca, rb * sa, hz - cd)
+    RingBuf.idx[7 * 128 + i] = add_vert(rb * ca, rb * sa, -hz)
+  }
+
+  stitch_rings(pid, 0 * 128, 1 * 128, n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 1 * 128, 2 * 128, n, u32(6), u32(1), mat_id, 0)
+  stitch_rings(pid, 2 * 128, 3 * 128, n, u32(6), u32(5), mat_id, 0)
+  stitch_rings(pid, 3 * 128, 4 * 128, n, u32(0), u32(0), mat_id, 0)
+  stitch_rings(pid, 4 * 128, 5 * 128, n, u32(7), u32(2), mat_id, 0)
+  stitch_rings(pid, 5 * 128, 6 * 128, n, u32(7), u32(7), mat_id, 0)
+  stitch_rings(pid, 6 * 128, 7 * 128, n, u32(7), u32(2), mat_id, 0)
+  stitch_rings(pid, 7 * 128, 0 * 128, n, u32(1), u32(0), mat_id, 0)
+
+  add_box_frames(pid, hx, hy, hz)
+  add_frame(pid, u32(6), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(7), 0.0, 0.0, hz - cd, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
 action make_frustum_part(
   name_id: u32,
   grounded: u32,
@@ -3354,6 +3662,37 @@ action build_bracket_scene(scene_id: u32, defect_mode: i32) -> u32 effects pure 
   return verify_all_gates()
 }
 
+// defect_mode: 0=clean, 1=detached_lid
+action build_enclosure_scene(scene_id: u32, defect_mode: i32) -> u32 effects pure {
+  init_kernel(scene_id, 0.0001, 0.001, 0.0001, 0.0005)
+
+  // 1. Hollow shelled instrument enclosure body: 160 x 110 x 64 mm, wall=8 mm, base=8 mm
+  let body_id = make_hollow_enclosure_part(u32(41), u32(1), 0.160, 0.110, 0.064, 0.008, 0.008, u32(1))
+
+  // 2. Mated chamfered lid/flange: 164 x 114 x 12 mm, chamfer=2.5 mm on OuterRim
+  let lid_id = make_chamfered_prism_part(u32(42), u32(0), 0.164, 0.114, 0.012, 0.0025, u32(6), u32(6))
+  let mut lid_gap = 0.0
+  if defect_mode == 1 {
+    lid_gap = 0.024
+  }
+  add_mate_constraint(body_id, u32(0), lid_id, u32(1), u32(0), 0.0, 0.0, lid_gap, 0.0, 0.0, 0.0)
+
+  // 3. Twin extruded notched L-bracket mounting ears mated flush to Bow (+X) and Stern (-X) walls
+  let ear_bow_id = make_extruded_profile_part(u32(43), u32(0), 0.028, 0.046, 0.014, 0.012, 0.014, 0.003, u32(7))
+  add_mate_constraint(body_id, u32(4), ear_bow_id, u32(5), u32(0), -0.025, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  let ear_stern_id = make_extruded_profile_part(u32(44), u32(0), 0.028, 0.046, 0.014, 0.012, 0.014, 0.003, u32(7))
+  add_mate_constraint(body_id, u32(5), ear_stern_id, u32(5), u32(0), -0.025, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  // 4. Pocketed / through-bored bulkhead mounting boss (genus-1, chi=0) mated flush to lid.Top
+  //    44 x 44 x 18 mm, chamfer=3 mm, through-bore dia=16 mm, counterbore dia=28 mm x 7 mm deep
+  let boss_id = make_pocketed_block_part(u32(45), u32(0), 0.044, 0.044, 0.018, 0.003, 0.008, 0.014, 0.007, 64, u32(9))
+  add_mate_constraint(lid_id, u32(0), boss_id, u32(1), u32(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+  solve_mates()
+  return verify_all_gates()
+}
+
 // Public named presets (clean + fault-injected fail-closed scenarios)
 action build_vessel_clean() -> u32 effects pure {
   return build_vessel_scene(u32(1), 0)
@@ -3381,6 +3720,14 @@ action build_vessel_open_face() -> u32 effects pure {
 
 action build_bracket_overlapping_parts() -> u32 effects pure {
   return build_bracket_scene(u32(7), 2)
+}
+
+action build_enclosure_clean() -> u32 effects pure {
+  return build_enclosure_scene(u32(8), 0)
+}
+
+action build_enclosure_detached_lid() -> u32 effects pure {
+  return build_enclosure_scene(u32(9), 1)
 }
 
 // ============================================================================
@@ -3439,6 +3786,34 @@ action build_unit_plate_4holes() -> u32 effects pure {
 action build_unit_bored_boss() -> u32 effects pure {
   init_kernel(u32(108), 0.00001, 0.001, 0.00001, 0.00005)
   make_bored_boss_web_part(u32(39), u32(1), 0.104, 0.014, 0.116, 0.019, 0.035, 0.014, 0.076, 0.032, 0.001, 0.039, 0.015, 64, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_chamfered_prism() -> u32 effects pure {
+  init_kernel(u32(109), 0.001, 0.001, 0.001, 0.002)
+  make_chamfered_prism_part(u32(40), u32(1), 2.0, 1.5, 1.0, 0.1, u32(6), u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_hollow_enclosure() -> u32 effects pure {
+  init_kernel(u32(110), 0.001, 0.001, 0.001, 0.002)
+  make_hollow_enclosure_part(u32(46), u32(1), 2.0, 1.5, 1.0, 0.15, 0.12, u32(8))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_extruded_profile() -> u32 effects pure {
+  init_kernel(u32(111), 0.001, 0.001, 0.001, 0.002)
+  make_extruded_profile_part(u32(47), u32(1), 1.6, 1.2, 0.4, 0.5, 0.4, 0.1, u32(7))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_pocketed_block() -> u32 effects pure {
+  init_kernel(u32(112), 0.0001, 0.001, 0.0001, 0.0005)
+  make_pocketed_block_part(u32(48), u32(1), 0.100, 0.080, 0.040, 0.004, 0.012, 0.020, 0.014, 64, u32(9))
   solve_mates()
   return verify_all_gates()
 }

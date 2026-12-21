@@ -128,11 +128,11 @@ pub fn printUsage(w: anytype) !void {
         \\
         \\Usage:
         \\  hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>
-        \\  hull check [--budget] [--layout] [--wgsl] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
+        \\  hull check [--budget] [--layout] [--wgsl] [--rust-out=<path>] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
         \\  hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
         \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
-        \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim] [--debug] [--trace=f.json]
+        \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim|rust] [--debug] [--trace=f.json]
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
         \\  hull verify [--debug] <file.hull...>
@@ -162,4 +162,5 @@ test {
     _ = @import("tests_vqa.zig");
     _ = @import("tests_wave1e.zig");
     _ = @import("tests_shared_fn_cli.zig");
+    _ = @import("tests_rust_cli.zig");
 }
