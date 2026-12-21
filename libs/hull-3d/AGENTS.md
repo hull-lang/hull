@@ -20,6 +20,8 @@
 ## Verification
 
 ```sh
+hull check --budget src/primitives.hull src/mates.hull src/verify.hull examples/vessel.hull examples/bracket.hull
+hull test src/primitives.hull src/verify.hull examples/vessel.hull examples/bracket.hull
 hull build src/kernel.hull --target=wasm --out=dist/wasm
 node test.mjs
 node cli.mjs verify-all --out /tmp/hull3d-out

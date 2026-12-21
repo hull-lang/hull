@@ -43,22 +43,27 @@ pub fn buildSlabLayout(
         errdefer tlay.deinit(gpa);
 
         if (!need_expand) {
+            var rel: u32 = pir.alignUp(tbl.header_bytes, 4);
             for (tbl.columns.items) |*c| {
                 const is_arr = c.kind == .array;
                 const eff_len: u32 = if (is_arr) @max(@as(u32, 1), c.len) else 1;
+                const eff_align = @max(c.alignment, 4);
+                const col_off = pir.alignUp(@max(rel, c.byte_offset), eff_align);
                 try tlay.columns.append(gpa, .{
                     .name = c.name,
                     .elem_type = c.elem_type,
                     .elem_size = c.elem_size,
-                    .alignment = c.alignment,
+                    .alignment = eff_align,
                     .len = eff_len,
-                    .rel_offset = c.byte_offset,
-                    .abs_offset = base + c.byte_offset,
+                    .rel_offset = col_off,
+                    .abs_offset = base + col_off,
                     .byte_size = c.byte_size,
                     .is_array = is_arr,
                 });
+                const padded_size: u32 = if (c.byte_size == 0) 0 else pir.alignUp(c.byte_size, 4);
+                rel = col_off +| padded_size;
             }
-            tlay.total_bytes = pir.alignUp(@max(tbl.total_bytes, 16), 16);
+            tlay.total_bytes = pir.alignUp(@max(@max(tbl.total_bytes, rel +| 4), 16), 16);
         } else {
             var rel: u32 = pir.alignUp(@max(tbl.header_bytes, 16), 16);
             for (tbl.columns.items) |*c| {

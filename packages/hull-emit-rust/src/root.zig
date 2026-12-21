@@ -1,6 +1,6 @@
 //! Pure Layer 1 `hull-emit-rust` package.
 //! Emits zero-dependency Rust `#[repr(C, align(16))]` SoA slab structs with compile-time
-//! `size_of` / `offset_of!` proofs, `@shared fn` pure math, and `wgpu` / native host
+//! `size_of` / `offset_of!` proofs, `@shared fn` pure math, and native Rust GPU hosts
 //! WGSL binding reflection (`bindings.rs`).
 //! Enforced by `build.zig`: ZERO `hull_sys` imports, ZERO external dependencies.
 
@@ -73,4 +73,5 @@ pub fn emitWgslRustBindings(
 
 test {
     _ = @import("tests.zig");
+    _ = @import("tests_parity.zig");
 }

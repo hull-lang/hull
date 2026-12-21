@@ -145,6 +145,7 @@ pub fn runWgslCheck(
         const t0 = sys.nowMonotonic(io);
         const src = sys.readFileAlloc(io, gpa, path) catch |err| {
             any_err = true;
+            if (rust_out_path) |rp| sys.deleteFileBestEffort(io, rp);
             if (json_mode) {
                 if (fi > 0) try stdout.writeAll(",\n");
                 if (multi_json) try stdout.writeAll("  ");
@@ -165,19 +166,32 @@ pub fn runWgslCheck(
         if (tracer) |tr| try tr.end(gpa, tok);
 
         const elapsed_us = sys.elapsedUs(io, t0);
-        const ok = rep.isOk();
-        if (!ok) any_err = true;
+        var ok = rep.isOk();
+        var rust_collision = false;
 
         if (ok) {
             if (rust_out_path) |rp| {
-                const bindings_rs = try emit_rust.emitWgslRustBindings(gpa, &rep);
-                defer gpa.free(bindings_rs);
-                if (std.fs.path.dirname(rp)) |parent| {
-                    if (parent.len > 0) try sys.ensureDir(io, parent);
+                const bindings_rs = emit_rust.emitWgslRustBindings(gpa, &rep) catch |err| switch (err) {
+                    error.RustBindingNameCollision => blk: {
+                        rust_collision = true;
+                        ok = false;
+                        sys.deleteFileBestEffort(io, rp);
+                        break :blk null;
+                    },
+                    else => return err,
+                };
+                if (bindings_rs) |rs_bytes| {
+                    defer gpa.free(rs_bytes);
+                    if (std.fs.path.dirname(rp)) |parent| {
+                        if (parent.len > 0) try sys.ensureDir(io, parent);
+                    }
+                    try sys.writeFile(io, rp, rs_bytes);
                 }
-                try sys.writeFile(io, rp, bindings_rs);
             }
+        } else if (rust_out_path) |rp| {
+            sys.deleteFileBestEffort(io, rp);
         }
+        if (!ok) any_err = true;
 
         if (json_mode) {
             if (fi > 0) try stdout.writeAll(",\n");
@@ -234,6 +248,10 @@ pub fn runWgslCheck(
                 try json_out.writeJsonStr(stdout, d.message);
                 try stdout.writeByte('}');
             }
+            if (rust_collision) {
+                if (rep.diagnostics.items.len > 0) try stdout.writeByte(',');
+                try stdout.writeAll("{\"code\":\"E_WGSL_RUST_NAME_COLLISION\",\"severity\":\"error\",\"line\":1,\"col\":1,\"message\":\"distinct WGSL bindings collide on the same Rust SCREAMING_SNAKE constant name\"}");
+            }
             try stdout.writeAll("]}");
             if (!multi_json) try stdout.writeByte('\n');
         } else if (ok) {
@@ -248,6 +266,12 @@ pub fn runWgslCheck(
             for (rep.diagnostics.items) |d| {
                 const sev = if (d.severity == .err) "error" else "warning";
                 try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, wgslCodeName(d.code), path, d.line, d.col, d.message });
+            }
+            if (rust_collision) {
+                try stdout.print(
+                    "error[E_WGSL_RUST_NAME_COLLISION] {s}:1:1: distinct WGSL bindings collide on the same Rust SCREAMING_SNAKE constant name\n",
+                    .{path},
+                );
             }
         }
     }

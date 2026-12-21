@@ -48,24 +48,42 @@ fn sub32NativeType(st: schema.ScalarType) struct { ty: []const u8, stride: u32 }
     };
 }
 
+pub fn nonRawKeywordRename(word: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, word, "self")) return "self_";
+    if (std.mem.eql(u8, word, "Self")) return "Self_";
+    if (std.mem.eql(u8, word, "super")) return "super_";
+    if (std.mem.eql(u8, word, "crate")) return "crate_";
+    return null;
+}
+
 pub fn isRustKeyword(word: []const u8) bool {
     const kws = [_][]const u8{
         "as",       "async",  "await", "break",  "const",  "continue", "dyn",    "else",
-        "enum",     "extern", "false", "fn",     "for",    "if",       "impl",   "in",
-        "let",      "loop",   "match", "mod",    "move",   "mut",      "pub",    "ref",
-        "return",   "static", "struct","trait",  "true",   "type",     "unsafe", "use",
-        "where",    "while",  "abstract", "become", "box", "do",       "final",  "macro",
-        "override", "priv",   "try",   "typeof", "unsized","virtual",  "yield",
+        "enum",     "extern", "false", "fn",     "for",    "gen",      "if",     "impl",
+        "in",       "let",    "loop",  "match",  "mod",    "move",     "mut",    "pub",
+        "ref",      "return", "static","struct", "trait",  "true",     "type",   "unsafe",
+        "use",      "where",  "while", "abstract", "become", "box",    "do",     "final",
+        "macro",    "override", "priv", "try",   "typeof", "unsized",  "virtual","yield",
     };
     for (kws) |k| if (std.mem.eql(u8, word, k)) return true;
     return false;
 }
 
 pub fn writeRustIdent(gpa: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8) !void {
+    if (nonRawKeywordRename(name)) |renamed| {
+        try out.appendSlice(gpa, renamed);
+        return;
+    }
     if (isRustKeyword(name)) {
         try out.appendSlice(gpa, "r#");
     }
     try out.appendSlice(gpa, name);
+}
+
+pub fn fmtRustIdent(alloc: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (nonRawKeywordRename(name)) |renamed| return renamed;
+    if (isRustKeyword(name)) return std.fmt.allocPrint(alloc, "r#{s}", .{name});
+    return name;
 }
 
 fn emitPadTo(
@@ -155,7 +173,6 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
     }
 
     for (layout.tables.items) |*tbl| {
-        const hdr2: []const u8 = if (tbl.policy == .ring) "_head" else "_gen";
         try out.print(gpa,
             \\
             \\// Table `{s}`: capacity={d}, baseOffset={d}, totalBytes={d}
@@ -163,7 +180,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             \\#[derive(Clone, Copy)]
             \\pub struct {s}Slab {{
             \\    pub _len: u32, // relOffset: 0, absOffset: {d}, bytes: 4
-            \\    pub {s}: u32, // relOffset: 4, absOffset: {d}, bytes: 4
+            \\    pub _gen: u32, // relOffset: 4, absOffset: {d}, bytes: 4
             \\
         , .{
             tbl.name,
@@ -172,7 +189,6 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             tbl.total_bytes,
             tbl.name,
             tbl.base_offset,
-            hdr2,
             tbl.base_offset + 4,
         });
 
@@ -256,7 +272,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             \\}}
             \\const _: () = assert!(core::mem::size_of::<{s}Slab>() == {d});
             \\const _: () = assert!(core::mem::offset_of!({s}Slab, _len) == 0);
-            \\const _: () = assert!(core::mem::offset_of!({s}Slab, {s}) == 4);
+            \\const _: () = assert!(core::mem::offset_of!({s}Slab, _gen) == 4);
             \\
         , .{
             tbl.name,
@@ -267,7 +283,6 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             tbl.total_bytes,
             tbl.name,
             tbl.name,
-            hdr2,
         });
 
         for (tbl.columns.items) |*c| {

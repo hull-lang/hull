@@ -2,8 +2,8 @@
 // Zero-dependency headless stdio MCP server for hull-3d (JSON-RPC 2.0 over newline-delimited stdin/stdout).
 // Exposes Wasm32 parametric solid evaluation, dimensioned blueprint rendering, and fail-closed GLB/STL export.
 
-import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, parse, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import {
@@ -27,6 +27,7 @@ const SERVER_INFO = {
 };
 
 const PROTOCOL_VERSION = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 
 const TOOLS = [
   {
@@ -114,36 +115,146 @@ const TOOLS = [
   },
 ];
 
+function isWithinRoot(targetPath, rootPath) {
+  if (targetPath === rootPath) return true;
+  const prefix = rootPath.endsWith(sep) ? rootPath : rootPath + sep;
+  return targetPath.startsWith(prefix);
+}
+
+function assertCleanPathString(value, label) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`InvalidPath: ${label} must be a non-empty string`);
+  }
+  if (value.includes("\0")) {
+    throw new Error(`InvalidPath: null bytes are not permitted in ${label}`);
+  }
+  if (value.split(/[\\/]+/).includes("..")) {
+    throw new Error(`PathTraversalRejected: ${label} '${value}' contains forbidden '..' traversal segment`);
+  }
+}
+
+function resolveCanonicalPath(absPath) {
+  const tail = [];
+  let cur = absPath;
+  while (true) {
+    try {
+      lstatSync(cur);
+      break;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw err;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) {
+        break;
+      }
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+
+  let realAncestor;
+  try {
+    realAncestor = realpathSync(cur);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ELOOP") {
+      throw new Error(`PathTraversalRejected: cannot resolve symlink '${cur}'`);
+    }
+    throw err;
+  }
+
+  return tail.length > 0 ? join(realAncestor, ...tail.reverse()) : realAncestor;
+}
+
+function assertEveryComponentWithinRoot(absPath, canonicalRoot) {
+  const parsed = parse(absPath);
+  const relFromFsRoot = absPath.slice(parsed.root.length);
+  const parts = relFromFsRoot.split(/[\\/]+/).filter(Boolean);
+
+  let cur = parsed.root;
+  let enteredRoot = false;
+  try {
+    if (realpathSync(cur) === canonicalRoot) {
+      enteredRoot = true;
+    }
+  } catch {
+    // Root filesystem prefix is not canonicalRoot
+  }
+
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      lstatSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        break;
+      }
+      throw err;
+    }
+    let realCur;
+    try {
+      realCur = realpathSync(cur);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ELOOP") {
+        throw new Error(`PathTraversalRejected: cannot resolve symlink '${cur}'`);
+      }
+      throw err;
+    }
+    if (!enteredRoot) {
+      if (realCur === canonicalRoot) {
+        enteredRoot = true;
+      }
+    } else if (!isWithinRoot(realCur, canonicalRoot)) {
+      throw new Error(`PathTraversalRejected: symlink '${cur}' escapes allowed root '${canonicalRoot}'`);
+    }
+  }
+}
+
 function validateOutputPath(rawPath, baseDir) {
-  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
-    throw new Error("InvalidPath: output path must be a non-empty string");
+  assertCleanPathString(rawPath, "output path");
+
+  const rawOperatorRoot = process.env.HULL3D_MCP_ROOT || process.cwd();
+  if (typeof rawOperatorRoot !== "string" || rawOperatorRoot.trim().length === 0 || rawOperatorRoot.includes("\0")) {
+    throw new Error("InvalidPath: invalid HULL3D_MCP_ROOT");
   }
-  if (rawPath.includes("\0")) {
-    throw new Error("InvalidPath: null bytes are not permitted in output path");
-  }
-  const segments = rawPath.split(/[\\/]+/);
-  if (segments.includes("..")) {
-    throw new Error(`PathTraversalRejected: path '${rawPath}' contains forbidden '..' traversal segment`);
-  }
-  const resolved = resolve(rawPath);
-  const rootEnv = baseDir ?? process.env.HULL3D_MCP_ROOT;
-  if (rootEnv) {
-    if (typeof rootEnv !== "string" || rootEnv.includes("\0") || rootEnv.split(/[\\/]+/).includes("..")) {
-      throw new Error("InvalidPath: invalid baseDir boundary");
+  const canonicalOperatorRoot = resolveCanonicalPath(resolve(rawOperatorRoot));
+
+  let effectiveBase = canonicalOperatorRoot;
+  if (baseDir !== undefined) {
+    assertCleanPathString(baseDir, "baseDir");
+    const absBase = resolve(canonicalOperatorRoot, baseDir);
+    const canonicalBase = resolveCanonicalPath(absBase);
+    assertEveryComponentWithinRoot(absBase, canonicalOperatorRoot);
+    if (!isWithinRoot(canonicalBase, canonicalOperatorRoot)) {
+      throw new Error(
+        `PathTraversalRejected: baseDir '${canonicalBase}' escapes allowed root '${canonicalOperatorRoot}'`,
+      );
     }
-    const resolvedBase = resolve(rootEnv);
-    if (resolved !== resolvedBase && !resolved.startsWith(resolvedBase + sep)) {
-      throw new Error(`PathTraversalRejected: '${resolved}' escapes allowed baseDir '${resolvedBase}'`);
-    }
+    effectiveBase = canonicalBase;
   }
-  return resolved;
+
+  const absTarget = resolve(effectiveBase, rawPath);
+  const canonicalTarget = resolveCanonicalPath(absTarget);
+  assertEveryComponentWithinRoot(absTarget, canonicalOperatorRoot);
+  if (effectiveBase !== canonicalOperatorRoot) {
+    assertEveryComponentWithinRoot(absTarget, effectiveBase);
+  }
+  if (!isWithinRoot(canonicalTarget, effectiveBase)) {
+    throw new Error(`PathTraversalRejected: '${canonicalTarget}' escapes allowed baseDir '${effectiveBase}'`);
+  }
+  if (!isWithinRoot(canonicalTarget, canonicalOperatorRoot)) {
+    throw new Error(
+      `PathTraversalRejected: '${canonicalTarget}' escapes allowed root '${canonicalOperatorRoot}'`,
+    );
+  }
+  return canonicalTarget;
 }
 
 function evaluateScene(sceneName) {
-  const cfg = SCENES[sceneName];
-  if (!cfg) {
+  if (typeof sceneName !== "string" || !Object.hasOwn(SCENES, sceneName)) {
     throw new Error(`UnknownScene: '${sceneName}'. Available scenes: ${Object.keys(SCENES).join(", ")}`);
   }
+  const cfg = SCENES[sceneName];
   const prog = createProgram();
   const t0 = performance.now();
   prog.actions[cfg.action]();
@@ -280,8 +391,6 @@ function handleToolCall(name, args = {}) {
 
     // Strictly fail-closed: refuse export and return gate receipts whenever any Wasm32 gate fails
     if (!report.export_allowed) {
-      if (existsSync(glbPath)) unlinkSync(glbPath);
-      if (existsSync(stlPath)) unlinkSync(stlPath);
       return toolErr({
         error: "VerificationGateBlocked",
         message: `Refusing to export '${scene}': one or more Wasm32 verification gates failed.`,
@@ -296,16 +405,18 @@ function handleToolCall(name, args = {}) {
     mkdirSync(resolvedDir, { recursive: true });
     const files = [];
     if (formats.includes("glb")) {
+      const safeGlbPath = validateOutputPath(glbPath, baseDir);
       const glbBuf = exportGlbBuffer(prog, scene);
       if (!verifyGlbBuffer(glbBuf)) throw new Error("ExportVerificationFailed: invalid GLB buffer");
-      writeFileSync(glbPath, glbBuf);
-      files.push({ format: "glb", path: glbPath, bytes: glbBuf.byteLength });
+      writeFileSync(safeGlbPath, glbBuf);
+      files.push({ format: "glb", path: safeGlbPath, bytes: glbBuf.byteLength });
     }
     if (formats.includes("stl")) {
+      const safeStlPath = validateOutputPath(stlPath, baseDir);
       const stlBuf = exportStlBuffer(prog);
       if (!verifyStlBuffer(stlBuf)) throw new Error("ExportVerificationFailed: invalid STL buffer");
-      writeFileSync(stlPath, stlBuf);
-      files.push({ format: "stl", path: stlPath, bytes: stlBuf.byteLength });
+      writeFileSync(safeStlPath, stlBuf);
+      files.push({ format: "stl", path: safeStlPath, bytes: stlBuf.byteLength });
     }
 
     return toolOk({
@@ -342,8 +453,17 @@ function handleMessage(rawLine) {
     return;
   }
 
-  const hasId = Object.prototype.hasOwnProperty.call(req, "id") && req.id !== undefined;
-  const method = req?.method;
+  if (typeof req !== "object" || req === null || Array.isArray(req)) {
+    sendJson({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request" },
+    });
+    return;
+  }
+
+  const hasId = Object.hasOwn(req, "id") && req.id !== undefined;
+  const method = req.method;
 
   if (method === "notifications/initialized" || method === "notifications/cancelled") {
     return;
@@ -354,11 +474,16 @@ function handleMessage(rawLine) {
   }
 
   if (method === "initialize") {
+    const requestedVersion = req.params?.protocolVersion;
+    const protocolVersion =
+      typeof requestedVersion === "string" && SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
+        ? requestedVersion
+        : PROTOCOL_VERSION;
     sendJson({
       jsonrpc: "2.0",
       id: req.id,
       result: {
-        protocolVersion: req.params?.protocolVersion || PROTOCOL_VERSION,
+        protocolVersion,
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
       },

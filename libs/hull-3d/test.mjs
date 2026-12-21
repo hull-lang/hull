@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -405,6 +405,7 @@ try {
   await test("Live stdio MCP server (mcp.mjs): initialize, tools/list, eval_inspect, blueprint, path traversal guard, fail-closed export", async () => {
     const child = spawn(process.execPath, [join(ROOT, "mcp.mjs")], {
       cwd: ROOT,
+      env: { ...process.env, HULL3D_MCP_ROOT: OUT_DIR },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const rl = createInterface({ input: child.stdout });
@@ -525,6 +526,157 @@ try {
       assert.ok(expFault.error_receipts.some((r) => r.code === "E_DETACHED_COMPONENT"));
       assert.equal(existsSync(join(mcpExportDir, "enclosure_detached_lid.glb")), false);
       assert.equal(existsSync(join(mcpExportDir, "enclosure_detached_lid.stl")), false);
+    } finally {
+      rl.close();
+      child.stdin.end();
+      child.kill();
+    }
+  });
+
+  await test("Live stdio MCP server hardening: baseDir confinement, symlink escape, JSON-RPC null/-32600, protocol negotiation, prototype key, sentinel preservation", async () => {
+    const mcpRoot = join(OUT_DIR, "mcp-hardening-root");
+    const mcpOutside = join(OUT_DIR, "mcp-hardening-outside");
+    mkdirSync(mcpRoot, { recursive: true });
+    mkdirSync(mcpOutside, { recursive: true });
+
+    const dirSymlink = join(mcpRoot, "escape-dir-link");
+    symlinkSync(mcpOutside, dirSymlink);
+    const danglingSymlink = join(mcpRoot, "escape-dangling-link.svg");
+    symlinkSync(join(mcpOutside, "dangling-written.svg"), danglingSymlink);
+
+    const child = spawn(process.execPath, [join(ROOT, "mcp.mjs")], {
+      cwd: ROOT,
+      env: { ...process.env, HULL3D_MCP_ROOT: mcpRoot },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = createInterface({ input: child.stdout });
+    const queuedLines = [];
+    const lineWaiters = [];
+
+    rl.on("line", (line) => {
+      const msg = JSON.parse(line);
+      if (lineWaiters.length > 0) {
+        const resolveNext = lineWaiters.shift();
+        resolveNext(msg);
+      } else {
+        queuedLines.push(msg);
+      }
+    });
+
+    const nextMsg = (label) =>
+      new Promise((resolveMsg, rejectMsg) => {
+        if (queuedLines.length > 0) {
+          resolveMsg(queuedLines.shift());
+          return;
+        }
+        const timer = setTimeout(() => rejectMsg(new Error(`MCP timeout waiting for ${label}`)), 8000);
+        lineWaiters.push((msg) => {
+          clearTimeout(timer);
+          resolveMsg(msg);
+        });
+      });
+
+    let nextId = 1;
+    const rpc = async (method, params) => {
+      const id = nextId++;
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      const msg = await nextMsg(method);
+      assert.equal(msg.id, id, `unexpected response id for ${method}`);
+      return msg;
+    };
+
+    try {
+      // 1. Unsupported protocolVersion negotiates back to PROTOCOL_VERSION (2024-11-05)
+      const initRes = await rpc("initialize", {
+        protocolVersion: "1999-01-01",
+        capabilities: {},
+        clientInfo: { name: "hull3d-hardening-test", version: "1.0.0" },
+      });
+      assert.equal(initRes.result.protocolVersion, "2024-11-05");
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+      // 2. JSON-RPC null message returns -32600 (id: null) AND subsequent ping (id: 99) still succeeds
+      child.stdin.write('null\n{"jsonrpc":"2.0","id":99,"method":"ping"}\n');
+      const nullErr = await nextMsg("null-invalid-request");
+      assert.equal(nullErr.id, null);
+      assert.equal(nullErr.error.code, -32600);
+      const pingRes = await nextMsg("ping-after-null");
+      assert.equal(pingRes.id, 99);
+      assert.deepEqual(pingRes.result, {});
+
+      // 3. Prototype key scene: "constructor" rejected cleanly as UnknownScene (no crash)
+      const protoRes = await rpc("tools/call", {
+        name: "hull3d_eval_inspect",
+        arguments: { scene: "constructor" },
+      });
+      assert.equal(protoRes.result.isError, true);
+      assert.ok(protoRes.result.content[0].text.includes("UnknownScene"));
+
+      // 4. Caller baseDir CANNOT escape HULL3D_MCP_ROOT
+      const escapedBpPath = join(mcpOutside, "escaped-via-basedir.svg");
+      const escapeBaseRes = await rpc("tools/call", {
+        name: "hull3d_blueprint",
+        arguments: { scene: "enclosure_clean", outPath: escapedBpPath, baseDir: mcpOutside },
+      });
+      assert.equal(escapeBaseRes.result.isError, true);
+      assert.ok(escapeBaseRes.result.content[0].text.includes("PathTraversalRejected"));
+      assert.equal(existsSync(escapedBpPath), false);
+
+      const escapedExpDir = join(mcpOutside, "escaped-export-dir");
+      const escapeExpBaseRes = await rpc("tools/call", {
+        name: "hull3d_export",
+        arguments: { scene: "enclosure_clean", outDir: escapedExpDir, baseDir: mcpOutside },
+      });
+      assert.equal(escapeExpBaseRes.result.isError, true);
+      assert.ok(escapeExpBaseRes.result.content[0].text.includes("PathTraversalRejected"));
+      assert.equal(existsSync(escapedExpDir), false);
+
+      // 5. Symlink inside HULL3D_MCP_ROOT pointing outside CANNOT be written through
+      const symlinkBpTarget = join(dirSymlink, "via-dir-symlink.svg");
+      const symBpRes = await rpc("tools/call", {
+        name: "hull3d_blueprint",
+        arguments: { scene: "enclosure_clean", outPath: symlinkBpTarget },
+      });
+      assert.equal(symBpRes.result.isError, true);
+      assert.ok(symBpRes.result.content[0].text.includes("PathTraversalRejected"));
+      assert.equal(existsSync(join(mcpOutside, "via-dir-symlink.svg")), false);
+
+      const symlinkExpDir = join(dirSymlink, "via-dir-symlink-export");
+      const symExpRes = await rpc("tools/call", {
+        name: "hull3d_export",
+        arguments: { scene: "enclosure_clean", outDir: symlinkExpDir },
+      });
+      assert.equal(symExpRes.result.isError, true);
+      assert.ok(symExpRes.result.content[0].text.includes("PathTraversalRejected"));
+      assert.equal(existsSync(join(mcpOutside, "via-dir-symlink-export")), false);
+
+      const danglingRes = await rpc("tools/call", {
+        name: "hull3d_blueprint",
+        arguments: { scene: "enclosure_clean", outPath: danglingSymlink },
+      });
+      assert.equal(danglingRes.result.isError, true);
+      assert.ok(danglingRes.result.content[0].text.includes("PathTraversalRejected"));
+      assert.equal(existsSync(join(mcpOutside, "dangling-written.svg")), false);
+
+      // 6. Refused fail-closed hull3d_export on enclosure_detached_lid MUST NOT delete pre-existing sentinel files
+      const sentinelDir = join(mcpRoot, "sentinel-export");
+      mkdirSync(sentinelDir, { recursive: true });
+      const sentinelGlb = join(sentinelDir, "enclosure_detached_lid.glb");
+      const sentinelStl = join(sentinelDir, "enclosure_detached_lid.stl");
+      writeFileSync(sentinelGlb, "SENTINEL_GLB_DO_NOT_DELETE", "utf8");
+      writeFileSync(sentinelStl, "SENTINEL_STL_DO_NOT_DELETE", "utf8");
+
+      const refusedRes = await rpc("tools/call", {
+        name: "hull3d_export",
+        arguments: { scene: "enclosure_detached_lid", outDir: sentinelDir },
+      });
+      assert.equal(refusedRes.result.isError, true);
+      const refusedPayload = JSON.parse(refusedRes.result.content[0].text);
+      assert.equal(refusedPayload.error, "VerificationGateBlocked");
+      assert.equal(existsSync(sentinelGlb), true, "refused export must not delete pre-existing .glb sentinel");
+      assert.equal(existsSync(sentinelStl), true, "refused export must not delete pre-existing .stl sentinel");
+      assert.equal(readFileSync(sentinelGlb, "utf8"), "SENTINEL_GLB_DO_NOT_DELETE");
+      assert.equal(readFileSync(sentinelStl, "utf8"), "SENTINEL_STL_DO_NOT_DELETE");
     } finally {
       rl.close();
       child.stdin.end();

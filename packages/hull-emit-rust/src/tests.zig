@@ -144,7 +144,8 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
     try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub struct SlabAabb {") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub struct SceneSlab {") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub struct TelemetrySlab {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub _head: u32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub _gen: u32,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub _head: u32,") == null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub fn as_bytes(&self) -> &[u8]") != null);
 
     // 1. Verify structs.wgsl passes static wgsl_check with 0 diagnostics

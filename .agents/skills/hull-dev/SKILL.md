@@ -49,7 +49,7 @@ Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or Type
   Supported eviction policies: `reject` (default), `ring` (power-of-2), `lru`, `drop_newest`.
 - **Exports, `@shared fn`, dimensional units & proofs:**
   - Export Wasm entry points with `pub action step(dt: f32) effects pure { ... }` (or `pub fn`).
-  - Write pure CPU + GPU math once with `@shared fn` — compiles into `program.wasm` (Wasm32, including deterministic trap-free `pow(x, y)`, `exp`, `sin`, `cos`, `sqrt`, `atan2` with zero JS `Math` imports), `structs.wgsl` (WGSL) for zero-drift `// @hull-structs` shader injection, and `hull_layout.rs` (`--target=rust`, zero-dep `#[repr(C, align(16))]` structs with compile-time `size_of`/`offset_of!` proofs + `hull check --wgsl --rust-out=bindings.rs` for `wgpu`/GPUI/native hosts):
+  - Write pure CPU + GPU math once with `@shared fn` — compiles into `program.wasm` (Wasm32, including deterministic trap-free `pow(x, y)`, `exp`, `sin`, `cos`, `sqrt`, `atan2` with zero JS `Math` imports), `structs.wgsl` (WGSL) for zero-drift `// @hull-structs` shader injection, and `hull_layout.rs` (`--target=rust`, zero-dep `#[repr(C, align(16))]` structs with compile-time `size_of`/`offset_of!` proofs + `hull check --wgsl --rust-out=bindings.rs` for native Rust GPU hosts):
     ```hull
     @shared
     fn wave_mode(x: f32, z: f32, t: f32) -> f32 {

@@ -171,7 +171,16 @@ pub fn runExtraTarget(
             const tok = if (tracer) |tr| tr.begin("emit_rust", "be") else undefined;
             var ir = try ir_mod.lower(gpa, src, unit);
             defer ir.deinit(gpa);
-            var rbundle = try emit_rust.emitRustBundle(gpa, src, unit, &ir);
+            var rbundle = emit_rust.emitRustBundle(gpa, src, unit, &ir) catch |err| switch (err) {
+                error.UnsupportedSyntax => {
+                    try stdout.print(
+                        "error[E_RUST_UNSUPPORTED_SYNTAX] {s}: unsupported syntax in `@shared fn` for `--target=rust`\n",
+                        .{path},
+                    );
+                    return 1;
+                },
+                else => return err,
+            };
             defer rbundle.deinit(gpa);
             if (tracer) |tr| try tr.end(gpa, tok);
 

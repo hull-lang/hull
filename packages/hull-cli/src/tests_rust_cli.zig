@@ -86,9 +86,10 @@ test "CLI end-to-end: hull build --target=rust and hull check --wgsl --rust-out"
     try std.testing.expect(std.mem.indexOf(u8, bindings_rs, "pub const PARTICLES: BindingSlot = BindingSlot { group: 0, binding: 0, kind: BindingKind::Storage };") != null);
     try std.testing.expect(std.mem.indexOf(u8, bindings_rs, "pub const DT: BindingSlot = BindingSlot { group: 0, binding: 1, kind: BindingKind::Uniform };") != null);
 
-    // 3. Invalid WGSL must NOT emit `--rust-out` file
+    // 3. Invalid WGSL must delete any pre-existing stale `--rust-out` file
     const bad_wgsl_path = dir ++ "/bad.wgsl";
     const bad_out_path = dir ++ "/gen/bad_bindings.rs";
+    try sys.writeFile(io, bad_out_path, "// stale bindings\n");
     try sys.writeFile(io, bad_wgsl_path, "@compute fn missing_wg() {}\n");
     var aw_bad: Io.Writer.Allocating = .init(gpa);
     defer aw_bad.deinit();
@@ -96,4 +97,40 @@ test "CLI end-to-end: hull build --target=rust and hull check --wgsl --rust-out"
         "--wgsl", "--rust-out=" ++ bad_out_path, bad_wgsl_path,
     }, &aw_bad.writer, null));
     try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, bad_out_path));
+
+    // 4. WGSL SCREAMING_SNAKE collision fails closed with E_WGSL_RUST_NAME_COLLISION and deletes stale output
+    const col_wgsl_path = dir ++ "/collide.wgsl";
+    const col_out_path = dir ++ "/gen/col_bindings.rs";
+    try sys.writeFile(io, col_out_path, "// stale collision bindings\n");
+    try sys.writeFile(io, col_wgsl_path,
+        \\@group(0) @binding(0) var<storage, read_write> fooBar: array<f32>;
+        \\@group(0) @binding(1) var<storage, read_write> foo_bar: array<f32>;
+        \\@compute @workgroup_size(64)
+        \\fn cs_col(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  fooBar[gid.x] = foo_bar[gid.x];
+        \\}
+        \\
+    );
+    var aw_col: Io.Writer.Allocating = .init(gpa);
+    defer aw_col.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_fmt_check.runCheck(io, gpa, &.{
+        "--wgsl", "--rust-out=" ++ col_out_path, col_wgsl_path,
+    }, &aw_col.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_col.written(), "E_WGSL_RUST_NAME_COLLISION") != null);
+    try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, col_out_path));
+
+    // 5. Unsupported `@shared fn` syntax fails closed with E_RUST_UNSUPPORTED_SYNTAX and non-zero exit
+    const unsup_hull_path = dir ++ "/unsup.hull";
+    try sys.writeFile(io, unsup_hull_path,
+        \\pub @shared fn bad_shared(x: f32) -> f32 {
+        \\  return "bad"
+        \\}
+        \\
+    );
+    var aw_unsup: Io.Writer.Allocating = .init(gpa);
+    defer aw_unsup.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{
+        unsup_hull_path, "--target=rust", "--out=" ++ dir ++ "/out_unsup",
+    }, &aw_unsup.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_unsup.written(), "E_RUST_UNSUPPORTED_SYNTAX") != null);
 }

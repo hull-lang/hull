@@ -1,5 +1,7 @@
 //! Pure Layer 1 Rust math-helper catalog & type/call lowering for `@shared fn` -> Rust.
-//! Emits only the tiny inline `#[inline] fn _hull_*` helpers actually referenced by a module.
+//! Emits only the tiny inline `#[inline] fn _hull_*` helpers actually referenced by a module,
+//! matching Wasm32 IEEE-754 semantics (`round_ties_even`, unfused `fma`, NaN-propagating
+//! `min`/`max`/`clamp`, and polymorphic `i32`/`u32`/`f32` dispatch).
 //! Pure Layer 1: imports ONLY `std` and `rust_layout.zig` (ZERO `hull_sys`).
 
 const std = @import("std");
@@ -7,8 +9,15 @@ const rust_layout = @import("rust_layout.zig");
 
 const Oom = std.mem.Allocator.Error;
 
-pub const ExprType = enum(u8) { unknown, f32_t, i32_t, u32_t, bool_t, vec2_t, vec3_t, vec4_t, mat4_t };
-pub const ExprOut = struct { text: []const u8, prec: u8, ty: ExprType = .unknown };
+pub const ExprType = enum(u8) {
+    unknown, int_lit, f32_t, i32_t, u32_t, bool_t, vec2_t, vec3_t, vec4_t, mat4_t,
+};
+
+pub const ExprOut = struct {
+    text: []const u8,
+    prec: u8,
+    ty: ExprType = .unknown,
+};
 
 pub const HelperId = enum(u6) {
     sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh,
@@ -46,11 +55,53 @@ pub fn isIntType(t: ExprType) bool {
     return t == .i32_t or t == .u32_t;
 }
 
+pub fn isIntOrLit(t: ExprType) bool {
+    return t == .i32_t or t == .u32_t or t == .int_lit;
+}
+
+pub fn rustIntName(t: ExprType) []const u8 {
+    return if (t == .u32_t) "u32" else "i32";
+}
+
+pub fn resolveIntOpType(a: ExprType, b: ExprType, expected: ?ExprType) ?ExprType {
+    if (a == .f32_t or b == .f32_t) return null;
+    if (a == .i32_t or a == .u32_t) return a;
+    if (b == .i32_t or b == .u32_t) return b;
+    if (a == .int_lit and b == .int_lit) {
+        if (expected) |e| {
+            if (isIntType(e)) return e;
+        }
+        return .i32_t;
+    }
+    return null;
+}
+
 pub fn cleanNumber(arena: std.mem.Allocator, raw: []const u8) Oom![]const u8 {
     if (std.mem.indexOfScalar(u8, raw, '_') == null) return raw;
     var buf: std.ArrayList(u8) = .empty;
-    for (raw) |c| if (c != '_') try buf.append(arena, c);
+    for (raw) |c| {
+        if (c != '_') try buf.append(arena, c);
+    }
     return buf.items;
+}
+
+pub fn isFloatNumber(num: []const u8) bool {
+    if (num.len >= 2 and num[0] == '0' and
+        (num[1] == 'x' or num[1] == 'X' or num[1] == 'b' or num[1] == 'B'))
+    {
+        return false;
+    }
+    return std.mem.indexOfAny(u8, num, ".eE") != null;
+}
+
+pub fn parseIntValue(num: []const u8) ?u64 {
+    if (num.len >= 2 and num[0] == '0' and (num[1] == 'x' or num[1] == 'X')) {
+        return std.fmt.parseInt(u64, num[2..], 16) catch null;
+    }
+    if (num.len >= 2 and num[0] == '0' and (num[1] == 'b' or num[1] == 'B')) {
+        return std.fmt.parseInt(u64, num[2..], 2) catch null;
+    }
+    return std.fmt.parseInt(u64, num, 10) catch null;
 }
 
 pub fn lookupHelper(name: []const u8) ?HelperId {
@@ -70,7 +121,9 @@ pub fn lookupHelper(name: []const u8) ?HelperId {
         .{ "saturate", HelperId.saturate }, .{ "inverseSqrt", HelperId.inverse_sqrt },
         .{ "radians", HelperId.radians }, .{ "degrees", HelperId.degrees },
     };
-    inline for (map) |e| if (std.mem.eql(u8, name, e[0])) return e[1];
+    inline for (map) |e| {
+        if (std.mem.eql(u8, name, e[0])) return e[1];
+    }
     return null;
 }
 
@@ -108,18 +161,18 @@ fn helperDef(id: HelperId) []const u8 {
         .abs => "#[inline] fn _hull_abs(x: f32) -> f32 { x.abs() }\n",
         .floor => "#[inline] fn _hull_floor(x: f32) -> f32 { x.floor() }\n",
         .ceil => "#[inline] fn _hull_ceil(x: f32) -> f32 { x.ceil() }\n",
-        .round => "#[inline] fn _hull_round(x: f32) -> f32 { x.round() }\n",
+        .round => "#[inline] fn _hull_round(x: f32) -> f32 { x.round_ties_even() }\n",
         .trunc => "#[inline] fn _hull_trunc(x: f32) -> f32 { x.trunc() }\n",
-        .min => "#[inline] fn _hull_min(a: f32, b: f32) -> f32 { a.min(b) }\n",
-        .max => "#[inline] fn _hull_max(a: f32, b: f32) -> f32 { a.max(b) }\n",
-        .clamp => "#[inline] fn _hull_clamp(x: f32, lo: f32, hi: f32) -> f32 { x.max(lo).min(hi) }\n",
+        .min => "#[inline] fn _hull_min(a: f32, b: f32) -> f32 { if a.is_nan() || b.is_nan() { f32::NAN } else if a < b { a } else if b < a { b } else if a.is_sign_negative() { a } else { b } }\n",
+        .max => "#[inline] fn _hull_max(a: f32, b: f32) -> f32 { if a.is_nan() || b.is_nan() { f32::NAN } else if a > b { a } else if b > a { b } else if a.is_sign_positive() { a } else { b } }\n",
+        .clamp => "#[inline] fn _hull_clamp(x: f32, lo: f32, hi: f32) -> f32 { let a = if x.is_nan() || lo.is_nan() { f32::NAN } else if x > lo { x } else if lo > x { lo } else if x.is_sign_positive() { x } else { lo }; if a.is_nan() || hi.is_nan() { f32::NAN } else if a < hi { a } else if hi < a { hi } else if a.is_sign_negative() { a } else { hi } }\n",
         .exp => "#[inline] fn _hull_exp(x: f32) -> f32 { x.exp() }\n",
         .exp2 => "#[inline] fn _hull_exp2(x: f32) -> f32 { x.exp2() }\n",
         .log => "#[inline] fn _hull_log(x: f32) -> f32 { x.ln() }\n",
         .log2 => "#[inline] fn _hull_log2(x: f32) -> f32 { x.log2() }\n",
         .pow => "#[inline] fn _hull_pow(x: f32, y: f32) -> f32 { x.powf(y) }\n",
         .mix => "#[inline] fn _hull_mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }\n",
-        .smoothstep => "#[inline] fn _hull_smoothstep(e0: f32, e1: f32, x: f32) -> f32 { let t = ((x - e0) / (e1 - e0)).max(0.0).min(1.0); t * t * (3.0 - 2.0 * t) }\n",
+        .smoothstep => "#[inline] fn _hull_smoothstep(e0: f32, e1: f32, x: f32) -> f32 { let raw = (x - e0) / (e1 - e0); let t = if raw.is_nan() { f32::NAN } else if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }; t * t * (3.0 - 2.0 * t) }\n",
         .step => "#[inline] fn _hull_step(edge: f32, x: f32) -> f32 { if x < edge { 0.0 } else { 1.0 } }\n",
         .dot => "#[inline] fn _hull_dot<const N: usize>(a: [f32; N], b: [f32; N]) -> f32 { let mut s = 0.0_f32; let mut i = 0; while i < N { s += a[i] * b[i]; i += 1; } s }\n",
         .cross => "#[inline] fn _hull_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]] }\n",
@@ -129,8 +182,8 @@ fn helperDef(id: HelperId) []const u8 {
         .reflect => "#[inline] fn _hull_reflect<const N: usize>(e1: [f32; N], e2: [f32; N]) -> [f32; N] { let mut d = 0.0_f32; let mut i = 0; while i < N { d += e1[i] * e2[i]; i += 1; } let mut o = [0.0_f32; N]; let mut j = 0; while j < N { o[j] = e1[j] - 2.0 * d * e2[j]; j += 1; } o }\n",
         .fract => "#[inline] fn _hull_fract(x: f32) -> f32 { x - x.floor() }\n",
         .sign => "#[inline] fn _hull_sign(x: f32) -> f32 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }\n",
-        .fma => "#[inline] fn _hull_fma(a: f32, b: f32, c: f32) -> f32 { a.mul_add(b, c) }\n",
-        .saturate => "#[inline] fn _hull_saturate(x: f32) -> f32 { x.max(0.0).min(1.0) }\n",
+        .fma => "#[inline] fn _hull_fma(a: f32, b: f32, c: f32) -> f32 { (a * b) + c }\n",
+        .saturate => "#[inline] fn _hull_saturate(x: f32) -> f32 { if x.is_nan() { f32::NAN } else if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }\n",
         .inverse_sqrt => "#[inline] fn _hull_inverse_sqrt(x: f32) -> f32 { 1.0 / x.sqrt() }\n",
         .radians => "#[inline] fn _hull_radians(x: f32) -> f32 { x.to_radians() }\n",
         .degrees => "#[inline] fn _hull_degrees(x: f32) -> f32 { x.to_degrees() }\n",
@@ -146,21 +199,76 @@ pub fn emitUsedHelpers(gpa: std.mem.Allocator, out: *std.ArrayList(u8), used: He
     }
 }
 
+fn lowerPolyMath(arena: std.mem.Allocator, name: []const u8, args: []const ExprOut, expected: ?ExprType) Oom!?ExprOut {
+    if (std.mem.eql(u8, name, "abs") and args.len == 1) {
+        if (args[0].ty == .i32_t) {
+            return .{ .text = try std.fmt.allocPrint(arena, "({s}).wrapping_abs()", .{args[0].text}), .prec = 20, .ty = .i32_t };
+        }
+        if (args[0].ty == .int_lit) {
+            if (expected == .u32_t) {
+                return .{ .text = try std.fmt.allocPrint(arena, "(({s}) as u32)", .{args[0].text}), .prec = 20, .ty = .u32_t };
+            }
+            return .{ .text = try std.fmt.allocPrint(arena, "(({s}) as i32).wrapping_abs()", .{args[0].text}), .prec = 20, .ty = .i32_t };
+        }
+        if (args[0].ty == .u32_t) {
+            return .{ .text = try std.fmt.allocPrint(arena, "({s})", .{args[0].text}), .prec = 20, .ty = .u32_t };
+        }
+    }
+    if ((std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max")) and args.len == 2 and
+        isIntOrLit(args[0].ty) and isIntOrLit(args[1].ty))
+    {
+        const it = resolveIntOpType(args[0].ty, args[1].ty, expected) orelse .i32_t;
+        const op = if (name[1] == 'i') "min" else "max";
+        const a0 = if (args[0].ty == .int_lit and args[1].ty == .int_lit)
+            try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, rustIntName(it) })
+        else
+            args[0].text;
+        return .{ .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::{s}({s}, {s})", .{ op, a0, args[1].text }), .prec = 20, .ty = it };
+    }
+    if (std.mem.eql(u8, name, "clamp") and args.len == 3 and
+        isIntOrLit(args[0].ty) and isIntOrLit(args[1].ty) and isIntOrLit(args[2].ty))
+    {
+        const it = resolveIntOpType(args[0].ty, args[1].ty, expected) orelse
+            resolveIntOpType(args[0].ty, args[2].ty, expected) orelse .i32_t;
+        const all_lit = args[0].ty == .int_lit and args[1].ty == .int_lit and args[2].ty == .int_lit;
+        const a0 = if (all_lit)
+            try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, rustIntName(it) })
+        else
+            args[0].text;
+        return .{
+            .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::min(core::cmp::Ord::max({s}, {s}), {s})", .{ a0, args[1].text, args[2].text }),
+            .prec = 20,
+            .ty = it,
+        };
+    }
+    return null;
+}
+
 pub fn lowerCallExpr(
     arena: std.mem.Allocator,
     helpers: *HelperSet,
+    fn_ret_types: *const std.StringHashMapUnmanaged(ExprType),
     name: []const u8,
     args: []const ExprOut,
+    expected: ?ExprType,
 ) Oom!ExprOut {
     if (args.len == 1) {
         if (std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "u32")) {
             return .{ .text = try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, name }), .prec = 20, .ty = parseExprType(name) };
         }
         if (std.mem.eql(u8, name, "bool")) {
-            return .{ .text = try std.fmt.allocPrint(arena, "(({s}) != 0)", .{args[0].text}), .prec = 20, .ty = .bool_t };
+            const txt = if (args[0].ty == .f32_t)
+                try std.fmt.allocPrint(arena, "(({s}) != 0.0)", .{args[0].text})
+            else if (args[0].ty == .bool_t)
+                try std.fmt.allocPrint(arena, "({s})", .{args[0].text})
+            else
+                try std.fmt.allocPrint(arena, "(({s}) != 0)", .{args[0].text});
+            return .{ .text = txt, .prec = 20, .ty = .bool_t };
         }
     }
-    if (std.mem.eql(u8, name, "Vec2") or std.mem.eql(u8, name, "Vec3") or std.mem.eql(u8, name, "Vec4") or std.mem.eql(u8, name, "Quat")) {
+    if (std.mem.eql(u8, name, "Vec2") or std.mem.eql(u8, name, "Vec3") or
+        std.mem.eql(u8, name, "Vec4") or std.mem.eql(u8, name, "Quat"))
+    {
         const dim: usize = if (std.mem.eql(u8, name, "Vec2")) 2 else if (std.mem.eql(u8, name, "Vec3")) 3 else 4;
         if (args.len == 1) {
             return .{ .text = try std.fmt.allocPrint(arena, "[{s}; {d}]", .{ args[0].text, dim }), .prec = 20, .ty = parseExprType(name) };
@@ -194,23 +302,30 @@ pub fn lowerCallExpr(
     if (std.mem.eql(u8, name, "select") and args.len == 3) {
         return .{ .text = try std.fmt.allocPrint(arena, "(if {s} {{ {s} }} else {{ {s} }})", .{ args[2].text, args[1].text, args[0].text }), .prec = 20, .ty = args[0].ty };
     }
+    if (try lowerPolyMath(arena, name, args, expected)) |poly| return poly;
 
-    const callee: []const u8 = if (lookupHelper(name)) |hid| blk: {
+    const hid_opt = lookupHelper(name);
+    const callee: []const u8 = if (hid_opt) |hid| blk: {
         helpers.insert(hid);
         break :blk helperFnName(hid);
-    } else if (rust_layout.isRustKeyword(name))
-        try std.fmt.allocPrint(arena, "r#{s}", .{name})
-    else
-        name;
+    } else try rust_layout.fmtRustIdent(arena, name);
 
     var buf: std.ArrayList(u8) = .empty;
     try buf.appendSlice(arena, callee);
     try buf.append(arena, '(');
     for (args, 0..) |a, ai| {
         if (ai > 0) try buf.appendSlice(arena, ", ");
-        try buf.appendSlice(arena, a.text);
+        if (hid_opt != null and a.ty == .int_lit) {
+            try buf.print(arena, "(({s}) as f32)", .{a.text});
+        } else {
+            try buf.appendSlice(arena, a.text);
+        }
     }
     try buf.append(arena, ')');
-    const ret_ty: ExprType = if (lookupHelper(name) != null) .f32_t else .unknown;
+    const ret_ty: ExprType = if (hid_opt) |hid| switch (hid) {
+        .cross => .vec3_t,
+        .normalize, .reflect => if (args.len > 0) args[0].ty else .unknown,
+        else => .f32_t,
+    } else fn_ret_types.get(name) orelse .unknown;
     return .{ .text = buf.items, .prec = 20, .ty = ret_ty };
 }
