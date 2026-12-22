@@ -15,6 +15,20 @@ const Ty = val.Ty;
 
 pub fn parseComponent(low: *Lowerer, field_tok: usize, base: Expr) CompileError!Expr {
     const field = low.sliceAt(field_tok);
+    if (base.ty == .struct_t) {
+        const v = low.varyings[base.struct_idx.?];
+        for (v.fields) |f| {
+            if (std.mem.eql(u8, f.name, field)) {
+                return .{
+                    .text = try low.text("{s}.{s}", .{ try low.operand(base, val.PREC_PRIMARY), field }),
+                    .ty = f.ty,
+                    .stable = base.stable,
+                    .place = base.place,
+                };
+            }
+        }
+        return low.fail(field_tok, error.UnknownIdentifier, "varying struct has no field with this name");
+    }
     const lanes = base.ty.lanes();
     const ty = Ty.ofLanes(field.len);
     const set: []const u8 = if (std.mem.indexOfScalar(u8, "rgba", field[0]) != null) "rgba" else "xyzw";
@@ -56,13 +70,16 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         return cap;
     }
     if (std.mem.eql(u8, field, "len") or std.mem.eql(u8, field, "count")) {
+        if (alias.table.is_uniform) return low.unsupported(field_tok, "`uniform hull` has no runtime `.len`", "Uniform buffers have fixed std140 fields.");
         return .{ .text = try low.text("i32({s}._len)", .{alias.binding}), .ty = .i32_t, .stable = true };
     }
     if (std.mem.eql(u8, field, "order")) {
         return low.unsupported(field_tok, "`order` is not available in GPU functions", "Copy the order into a u32 column from an `action`.");
     }
     const col = alias.table.findColumn(field) orelse return low.fail(field_tok, error.UnknownColumn, "unknown table column");
-    if (ir.compute_sig.unsupportedColumn(col.elem_type)) |why| return low.unsupported(field_tok, why.message, why.hint);
+    if (!(low.isRenderStage() and col.elem_type == .mat4_t)) {
+        if (ir.compute_sig.unsupportedColumn(col.elem_type)) |why| return low.unsupported(field_tok, why.message, why.hint);
+    }
 
     const is_array = col.is_array or col.len > 1;
     var place = try low.text("{s}.{s}", .{ alias.binding, col.name });
@@ -83,16 +100,17 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         .vec2_t => .vec2_t,
         .vec3_t => .vec3_t,
         .vec4_t, .quat_t => .vec4_t,
+        .mat4_t => .mat4_t,
         else => .u32_t,
     };
     const e: Expr = .{ .text = place, .ty = ty, .place = if (alias.is_writable) .writable else .immutable_table };
-    if (col.is_atomic) return .{
+    if (col.is_atomic and !low.isRenderStage()) return .{
         .text = try low.text("{s}(&{s})", .{ try low.callee(field_tok, "atomicLoad"), place }),
         .ty = ty,
         .place = e.place,
         .atomic_place = place,
     };
-    if (ty.lanes() == 0) return e;
+    if (ty.lanes() == 0 or low.isRenderStage()) return e;
     if (!low.accept(.dot)) {
         return low.unsupported(field_tok, "vector column is used without a component", "Select one component, for example `.x`.");
     }

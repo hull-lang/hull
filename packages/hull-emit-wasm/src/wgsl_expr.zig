@@ -272,21 +272,25 @@ fn parseNumber(low: *Lowerer, negated: bool, hint: ?Ty) CompileError!Expr {
     const is_binary = std.ascii.startsWithIgnoreCase(raw, "0b");
     if (!is_hex and !is_binary and std.mem.indexOfAny(u8, raw, ".eE") != null) return parseFloat(low, tok, raw, negated);
 
-    const digits = if (is_hex or is_binary) raw[2..] else raw;
+    const force_u32 = !is_hex and !is_binary and raw.len > 1 and raw[raw.len - 1] == 'u';
+    const force_i32 = !is_hex and !is_binary and raw.len > 1 and raw[raw.len - 1] == 'i';
+    const body = if (force_u32 or force_i32) raw[0 .. raw.len - 1] else raw;
+    const digits = if (is_hex or is_binary) body[2..] else body;
     const magnitude = lit_mod.parseIntRadix(digits, if (is_hex) 16 else if (is_binary) 2 else 10) catch |err|
         return low.fail(tok, err, "malformed integer literal");
-    if (hint == .f32_t) {
+    const eff_hint: ?Ty = if (force_u32) .u32_t else if (force_i32) .i32_t else hint;
+    if (eff_hint == .f32_t) {
         const f: f32 = @floatFromInt(magnitude);
         return low.constant(.{ .float = if (negated) -f else f }, .f32_t);
     }
-    if (negated and hint == .u32_t) return low.fail(tok, error.TypeMismatch, "negative literal used as u32");
+    if (negated and eff_hint == .u32_t) return low.fail(tok, error.TypeMismatch, "negative literal used as u32");
 
-    const max: u64 = if (negated) 1 << 31 else if (hint == .i32_t) std.math.maxInt(i32) else std.math.maxInt(u32);
+    const max: u64 = if (negated) 1 << 31 else if (eff_hint == .i32_t) std.math.maxInt(i32) else std.math.maxInt(u32);
     if (magnitude > max) return low.fail(tok, error.InvalidLiteral, "integer literal does not fit 32 bits");
     const bits: u32 = @intCast(magnitude);
-    const ty: Ty = if (!negated and (hint == .u32_t or bits > std.math.maxInt(i32))) .u32_t else .i32_t;
+    const ty: Ty = if (!negated and (eff_hint == .u32_t or bits > std.math.maxInt(i32))) .u32_t else .i32_t;
     var e = try low.constant(.{ .int = if (negated) 0 -% bits else bits }, ty);
-    e.int_lit = true;
+    e.int_lit = !force_u32 and !force_i32;
     return e;
 }
 
@@ -328,8 +332,8 @@ fn parseIfExpr(low: *Lowerer, hint: ?Ty) CompileError!Expr {
     if (then_val.ty == .void_t or (then_val.ty != else_val.ty and !adopts_u32)) {
         return low.fail(if_tok, error.TypeMismatch, "arms of the `if` expression have different types");
     }
-    if (then_val.ty == .mat4_t) {
-        return low.unsupported(if_tok, "`if` expression cannot select a matrix in WGSL", "Use an `if` statement that assigns a `let mut` local.");
+    if (then_val.ty == .mat4_t or then_val.ty == .struct_t) {
+        return low.unsupported(if_tok, "`if` expression cannot select a matrix or struct in WGSL", "Use an `if` statement that assigns a `let mut` local.");
     }
     const ty: Ty = if (then_val.ty == else_val.ty) then_val.ty else .u32_t;
     return .{
@@ -374,5 +378,6 @@ fn parseName(low: *Lowerer) CompileError!Expr {
         .ty = local.ty,
         .stable = !local.is_mut,
         .place = if (local.is_mut) .writable else .immutable_local,
+        .struct_idx = local.struct_idx,
     };
 }

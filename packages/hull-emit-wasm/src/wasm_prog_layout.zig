@@ -36,15 +36,41 @@ pub fn buildSlabLayout(
             .capacity = cap,
             .policy = tbl.policy,
             .base_offset = base,
-            .header_bytes = tbl.header_bytes,
-            .order_offset = base + 8,
-            .gens_offset = base + 8 + (2 *| cap),
+            .header_bytes = if (tbl.is_uniform) 0 else tbl.header_bytes,
+            .order_offset = if (tbl.is_uniform) 0 else base + 8,
+            .gens_offset = if (tbl.is_uniform) 0 else base + 8 + (2 *| cap),
             .total_bytes = 0,
-            .is_gpu_only = tbl.is_gpu_only,
+            .is_gpu_only = tbl.is_gpu_only or tbl.is_uniform,
+            .is_uniform = tbl.is_uniform,
+            .is_ephemeral = tbl.is_ephemeral,
         };
         errdefer tlay.deinit(gpa);
 
-        if (!need_expand) {
+        if (tbl.is_uniform) {
+            var rel: u32 = 0;
+            for (tbl.columns.items) |*c| {
+                const is_arr = c.kind == .array;
+                const eff_len: u32 = if (is_arr) @max(@as(u32, 1), c.len) else 1;
+                const eff_align = @max(c.alignment, 4);
+                const col_off = pir.alignUp(rel, eff_align);
+                const bsize: u32 = if (is_arr) eff_len *| c.elem_size else c.elem_size;
+                try tlay.columns.append(gpa, .{
+                    .name = c.name,
+                    .elem_type = c.elem_type,
+                    .elem_size = c.elem_size,
+                    .alignment = eff_align,
+                    .len = eff_len,
+                    .rel_offset = col_off,
+                    .abs_offset = col_off,
+                    .byte_size = bsize,
+                    .is_array = is_arr,
+                    .handle_target = c.handle_target,
+                    .enum_name = if (c.elem_type == .enum_t) c.type_name else null,
+                });
+                rel = col_off +| bsize;
+            }
+            tlay.total_bytes = pir.alignUp(@max(rel, 16), 16);
+        } else if (!need_expand) {
             var rel: u32 = pir.alignUp(tbl.header_bytes, 4);
             for (tbl.columns.items) |*c| {
                 const is_arr = c.kind == .array;
@@ -61,6 +87,8 @@ pub fn buildSlabLayout(
                     .abs_offset = base + col_off,
                     .byte_size = c.byte_size,
                     .is_array = is_arr,
+                    .handle_target = c.handle_target,
+                    .enum_name = if (c.elem_type == .enum_t) c.type_name else null,
                 });
                 const padded_size: u32 = if (c.byte_size == 0) 0 else pir.alignUp(c.byte_size, 4);
                 rel = col_off +| padded_size;
@@ -83,6 +111,8 @@ pub fn buildSlabLayout(
                     .abs_offset = base + rel,
                     .byte_size = bsize,
                     .is_array = is_indexed,
+                    .handle_target = c.handle_target,
+                    .enum_name = if (c.elem_type == .enum_t) c.type_name else null,
                 });
                 rel +|= bsize;
             }
@@ -97,9 +127,84 @@ pub fn buildSlabLayout(
         try layout.tables.append(gpa, tlay);
     }
 
+    for (ir_mod.enums.items) |*e| {
+        const variants = try gpa.dupe([]const u8, e.variants.items);
+        errdefer gpa.free(variants);
+        try layout.enums.append(gpa, .{ .name = e.name, .variants = variants });
+    }
+
     layout.total_bytes = cursor;
     layout.min_pages = ((cursor + 65535) / 65536) + 1;
+    layout.layout_hash = computeLayoutHash(&layout);
     return layout;
+}
+
+fn fnvMixByte(h: *u64, b: u8) void {
+    h.* ^= b;
+    h.* *%= 0x00000100000001B3;
+}
+
+fn fnvMixU32(h: *u64, v: u32) void {
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, v, .little);
+    for (bytes) |b| fnvMixByte(h, b);
+}
+
+fn fnvMixStr(h: *u64, s: []const u8) void {
+    fnvMixU32(h, @intCast(s.len));
+    for (s) |b| fnvMixByte(h, b);
+}
+
+fn fnvMixOptStr(h: *u64, opt: ?[]const u8) void {
+    if (opt) |s| {
+        fnvMixByte(h, 1);
+        fnvMixStr(h, s);
+    } else {
+        fnvMixByte(h, 0);
+    }
+}
+
+/// Deterministic 64-bit FNV-1a hex digest over all table, column, offset, handle, and enum schema metadata.
+pub fn computeLayoutHash(layout: *const pir.SlabLayout) [16]u8 {
+    var h: u64 = 0xcbf29ce484222325;
+    fnvMixU32(&h, layout.total_bytes);
+    fnvMixU32(&h, layout.gpuBytes());
+    fnvMixU32(&h, layout.min_pages);
+    fnvMixU32(&h, @intCast(layout.tables.items.len));
+    for (layout.tables.items) |*t| {
+        fnvMixStr(&h, t.name);
+        fnvMixU32(&h, t.capacity);
+        fnvMixStr(&h, pir.policyName(t.policy));
+        fnvMixU32(&h, t.base_offset);
+        fnvMixU32(&h, t.order_offset);
+        fnvMixU32(&h, t.gens_offset);
+        fnvMixU32(&h, t.total_bytes);
+        fnvMixByte(&h, @intFromBool(t.is_gpu_only));
+        fnvMixByte(&h, @intFromBool(t.is_uniform));
+        fnvMixByte(&h, @intFromBool(t.is_ephemeral));
+        fnvMixU32(&h, @intCast(t.columns.items.len));
+        for (t.columns.items) |*c| {
+            fnvMixStr(&h, c.name);
+            fnvMixStr(&h, pir.scalarTypeName(c.elem_type));
+            fnvMixU32(&h, c.abs_offset);
+            fnvMixU32(&h, c.rel_offset);
+            fnvMixU32(&h, c.byte_size);
+            fnvMixU32(&h, c.elem_size);
+            fnvMixU32(&h, c.len);
+            fnvMixU32(&h, pir.colLanes(c.elem_type));
+            fnvMixOptStr(&h, c.handle_target);
+            fnvMixOptStr(&h, c.enum_name);
+        }
+    }
+    fnvMixU32(&h, @intCast(layout.enums.items.len));
+    for (layout.enums.items) |*e| {
+        fnvMixStr(&h, e.name);
+        fnvMixU32(&h, @intCast(e.variants.len));
+        for (e.variants) |v| fnvMixStr(&h, v);
+    }
+    var out: [16]u8 = undefined;
+    _ = std.fmt.bufPrint(&out, "{x:0>16}", .{h}) catch unreachable;
+    return out;
 }
 
 fn tableHasIndexedScalarCol(

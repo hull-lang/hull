@@ -61,6 +61,13 @@ pub const ColLayout = struct {
     is_array: bool,
     /// A kernel calls `atomic_add` on this column, so WGSL declares it as `atomic<T>`.
     is_atomic: bool = false,
+    handle_target: ?[]const u8 = null,
+    enum_name: ?[]const u8 = null,
+};
+
+pub const EnumLayout = struct {
+    name: []const u8,
+    variants: []const []const u8,
 };
 
 pub const TableLayout = struct {
@@ -72,8 +79,12 @@ pub const TableLayout = struct {
     order_offset: u32 = 0,
     gens_offset: u32 = 0,
     total_bytes: u32,
-    /// `gpu hull`: no linear memory. `base_offset` is 0, so absolute offsets equal relative ones.
+    /// `gpu hull` / `uniform hull`: no linear memory. `base_offset` is 0, so absolute offsets equal relative ones.
     is_gpu_only: bool = false,
+    /// `uniform hull`: 16-byte std140 WGSL uniform struct (no `_len`/`_gen` header).
+    is_uniform: bool = false,
+    /// `@ephemeral hull`: transient CPU table excluded from `hull_slab_hash` and `hull_reset_authoritative`.
+    is_ephemeral: bool = false,
     columns: std.ArrayList(ColLayout) = .empty,
 
     pub fn deinit(self: *TableLayout, gpa: std.mem.Allocator) void {
@@ -105,12 +116,16 @@ pub const TableLayout = struct {
 
 pub const SlabLayout = struct {
     tables: std.ArrayList(TableLayout) = .empty,
+    enums: std.ArrayList(EnumLayout) = .empty,
     total_bytes: u32 = SLAB_BASE_OFFSET,
     min_pages: u32 = 1,
+    layout_hash: [16]u8 = "0000000000000000".*,
 
     pub fn deinit(self: *SlabLayout, gpa: std.mem.Allocator) void {
         for (self.tables.items) |*t| t.deinit(gpa);
         self.tables.deinit(gpa);
+        for (self.enums.items) |*e| gpa.free(e.variants);
+        self.enums.deinit(gpa);
     }
 
     /// GPU buffer bytes of all `gpu hull` tables. `total_bytes` does not include them.
@@ -135,6 +150,8 @@ pub const ProgParam = struct {
     type_name: []const u8,
     is_mut: bool,
     is_handle: bool = false,
+    handle_target: ?[]const u8 = null,
+    enum_name: ?[]const u8 = null,
     table_idx: ?u32,
     scalar_type: SlabType,
     wasm_param_idx: u32,
@@ -151,6 +168,8 @@ pub const ProgFunc = struct {
     has_vec_sig: bool = false,
     is_exported: bool = true,
     ret_is_handle: bool = false,
+    ret_handle_target: ?[]const u8 = null,
+    ret_enum_name: ?[]const u8 = null,
     wasm_func_idx: u32,
     params: std.ArrayList(ProgParam) = .empty,
     scalar_param_count: u32 = 0,
@@ -247,12 +266,42 @@ pub fn isWordTag(t: Tag) bool {
 
 pub const isContextualIdentTag = syntax.isContextualIdent;
 
+pub fn scalarTypeName(st: schema.ScalarType) []const u8 {
+    return switch (st) {
+        .u8_t => "u8",       .i8_t => "i8",       .u16_t => "u16",     .i16_t => "i16",
+        .u32_t => "u32",     .i32_t => "i32",     .u64_t => "u64",     .i64_t => "i64",
+        .f32_t => "f32",     .f64_t => "f64",     .bool_t => "bool",   .handle_t => "handle",
+        .enum_t => "enum",   .utf8_t => "utf8",   .arena_t => "arena", .unit_t => "unit",
+        .vec2_t => "vec2",   .vec3_t => "vec3",   .vec4_t => "vec4",   .quat_t => "quat",
+        .mat4_t => "mat4",   .aabb_t => "aabb",
+    };
+}
+
+pub fn policyName(p: syntax.ast.OverflowPolicy) []const u8 {
+    return switch (p) {
+        .reject => "reject",
+        .ring => "ring",
+        .lru => "lru",
+        .drop_newest => "drop_newest",
+    };
+}
+
+pub fn colLanes(st: schema.ScalarType) u32 {
+    return switch (st) {
+        .vec2_t => 2,
+        .vec3_t, .vec4_t, .quat_t => 4,
+        .aabb_t => 8,
+        .mat4_t => 16,
+        else => 1,
+    };
+}
+
 pub fn isBuiltinName(name: []const u8) bool {
     const builtins = [_][]const u8{
         "f32",   "f64",  "i32",  "u32",   "i64",  "u64",   "bool", "some",
         "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2", "pow",
         "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep", "select",
-        "insert", "atomic_add", "hash_u32", "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
+        "insert", "alive", "delete", "atomic_add", "hash_u32", "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
     };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;
     return false;

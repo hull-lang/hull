@@ -242,8 +242,8 @@ pub fn reservedColumnTok(source: []const u8, unit: *const syntax.ParsedUnit) ?us
 pub fn isCalledInGpuCode(source: []const u8, unit: *const syntax.ParsedUnit, name: []const u8) bool {
     const tags = unit.tokens.items(.tag);
     const decls = &unit.parse.decls;
-    for (decls.items(.is_shared), decls.items(.is_compute), decls.items(.body_start_tok), decls.items(.end_tok)) |is_shared, is_compute, start, end| {
-        if (!is_shared and !is_compute) continue;
+    for (decls.items(.is_shared), decls.items(.is_compute), decls.items(.is_vertex), decls.items(.is_fragment), decls.items(.body_start_tok), decls.items(.end_tok)) |is_shared, is_compute, is_vertex, is_fragment, start, end| {
+        if (!is_shared and !is_compute and !is_vertex and !is_fragment) continue;
         for (start..end) |i| {
             if (!tu.isWordTag(tags[i])) continue;
             const next = tu.skipComments(tags, i + 1, end);

@@ -86,6 +86,15 @@ fn emitStmt(low: *Lowerer, depth: usize) CompileError!bool {
             try emitWhile(low, depth);
             return true;
         }
+        if (std.mem.eql(u8, word, "discard")) {
+            low.pos += 1;
+            if (low.stage != .fragment) {
+                return low.unsupported(tok, "`discard` is only valid inside a `@fragment fn`", "Remove `discard` or move it into a `@fragment fn`.");
+            }
+            try low.writeIndent(depth);
+            try low.write("discard;\n", .{});
+            return true;
+        }
         if (std.mem.eql(u8, word, "break") or std.mem.eql(u8, word, "continue")) {
             low.pos += 1;
             if (low.loop_depth == 0) return low.fail(tok, error.InvalidSyntax, "`break` and `continue` need an enclosing loop");
@@ -105,11 +114,19 @@ fn emitLet(low: *Lowerer, depth: usize) CompileError!void {
     const name_tok = try low.expectWord("expected a name after `let`");
 
     var declared: ?Ty = null;
+    var declared_struct: ?u16 = null;
     if (low.accept(.colon)) {
         low.skipComments();
         const ty_tok = low.pos;
-        declared = Ty.fromHull(low.sliceAt(ty_tok)) orelse
-            return low.unsupported(ty_tok, "local type does not exist in WGSL", "Use f32, i32, u32, bool, Vec2, Vec3, Vec4, Quat, or Mat4.");
+        const ty_name = low.sliceAt(ty_tok);
+        if (Ty.fromHull(ty_name)) |ty| {
+            declared = ty;
+        } else if (low.findVarying(ty_name)) |vi| {
+            declared = .struct_t;
+            declared_struct = vi;
+        } else {
+            return low.unsupported(ty_tok, "local type does not exist in WGSL", "Use f32, i32, u32, bool, Vec2, Vec3, Vec4, Quat, Mat4, or a `@varying struct`.");
+        }
         low.pos += 1;
     }
 
@@ -117,15 +134,20 @@ fn emitLet(low: *Lowerer, depth: usize) CompileError!void {
     const name = low.sliceAt(name_tok);
     if (!low.accept(.eq)) {
         const ty = declared orelse .i32_t;
-        try low.declareLocal(name_tok, ty, is_mut);
+        const wgsl_ty = if (declared_struct) |vi| low.varyings[vi].name else ty.wgsl();
+        try low.declareLocalStruct(name_tok, ty, declared_struct, is_mut);
         try low.writeIndent(depth);
-        return low.write("{s} {s}: {s} = {s}();\n", .{ keyword, name, ty.wgsl(), ty.wgsl() });
+        return low.write("{s} {s}: {s} = {s}();\n", .{ keyword, name, wgsl_ty, wgsl_ty });
     }
     const init = if (declared) |ty| try expr_mod.parseExprAs(low, ty) else try expr_mod.parseExpr(low, null);
     if (init.ty == .void_t) return low.fail(name_tok, error.TypeMismatch, "initializer has no value");
-    try low.declareLocal(name_tok, init.ty, is_mut);
+    if (declared_struct) |vi| if (init.struct_idx != vi) return low.fail(name_tok, error.TypeMismatch, "initializer struct type does not match annotation");
+    try low.declareLocalStruct(name_tok, init.ty, init.struct_idx orelse declared_struct, is_mut);
     try low.writeIndent(depth);
-    if (declared) |ty| return low.write("{s} {s}: {s} = {s};\n", .{ keyword, name, ty.wgsl(), init.text });
+    if (declared) |ty| {
+        const wgsl_ty = if (declared_struct) |vi| low.varyings[vi].name else ty.wgsl();
+        return low.write("{s} {s}: {s} = {s};\n", .{ keyword, name, wgsl_ty, init.text });
+    }
     return low.write("{s} {s} = {s};\n", .{ keyword, name, init.text });
 }
 
@@ -207,6 +229,9 @@ fn emitReturn(low: *Lowerer, depth: usize) CompileError!void {
         return low.write("return;\n", .{});
     }
     const e = try expr_mod.parseExprAs(low, low.ret_ty);
+    if (low.ret_ty == .struct_t and e.struct_idx != low.ret_struct) {
+        return low.fail(ret_tok, error.TypeMismatch, "return struct does not match function return type");
+    }
     try low.writeIndent(depth);
     return low.write("return {s};\n", .{e.text});
 }
@@ -261,6 +286,9 @@ fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, tar
         try vectorOperand(low, target.ty)
     else
         try expr_mod.parseExprAs(low, target.ty);
+    if (target.ty == .struct_t and rhs.struct_idx != target.struct_idx) {
+        return low.fail(op_tok, error.TypeMismatch, "struct assignment types do not match");
+    }
     const is_shift = assign.op == .shl or assign.op == .shr;
     if (assign.op == .div and target.ty.isInt()) if (rhs.value) |v| if (v.int == 0) {
         return expr_mod.failFold(low, op_tok, error.DivideByZero);

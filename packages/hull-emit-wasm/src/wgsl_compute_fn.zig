@@ -68,12 +68,19 @@ pub fn emitComputeWgsl(
 
     try out.append(gpa, '\n');
     for (bindings.items, 0..) |b, i| {
-        try out.print(gpa, "@group(0) @binding({d}) var<storage, {s}> {s}{s}: {s}Slab;\n", .{
-            i, if (b.is_written) "read_write" else "read", ir.wgsl_names.TABLE_BINDING_PREFIX, b.table.name, b.table.name,
-        });
+        if (b.table.is_uniform) {
+            try out.print(gpa, "@group(0) @binding({d}) var<uniform> {s}{s}: {s}Uniform;\n", .{
+                i, ir.wgsl_names.TABLE_BINDING_PREFIX, b.table.name, b.table.name,
+            });
+        } else {
+            try out.print(gpa, "@group(0) @binding({d}) var<storage, {s}> {s}{s}: {s}Slab;\n", .{
+                i, if (b.is_written) "read_write" else "read", ir.wgsl_names.TABLE_BINDING_PREFIX, b.table.name, b.table.name,
+            });
+        }
     }
     for (kernels.items) |k| {
         var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, k.decl_idx, sigs);
+        low.stage = .compute;
         low.tables = k.aliases;
         emitKernel(&low, layout, unit, k) catch |err| return low.report(diag_out, err, kernelName(unit, k.decl_idx));
     }

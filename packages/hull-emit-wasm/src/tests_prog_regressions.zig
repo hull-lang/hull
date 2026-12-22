@@ -266,13 +266,13 @@ test "P0 #7 & P1 #8: Handle(T) .slot/.gen, insert(t) .len + order, and |= &= <<=
         \\assert.equal(T.order[0], 1);
         \\assert.equal(T.order[1], 0);
         \\
-        \\// Ring overflow wraps slot 0 and increments gen to 2
+        \\// Ring overflow wraps slot 0 and bumps odd live generation from 1 to 3
         \\const h0 = prog.exports.ring_push() >>> 0;
         \\const h1 = prog.exports.ring_push() >>> 0;
         \\const h2 = prog.exports.ring_push() >>> 0;
         \\assert.equal(h0 & 0xFFFF, 0); assert.equal(h0 >>> 16, 1);
         \\assert.equal(h1 & 0xFFFF, 1); assert.equal(h1 >>> 16, 1);
-        \\assert.equal(h2 & 0xFFFF, 0); assert.equal(h2 >>> 16, 2);
+        \\assert.equal(h2 & 0xFFFF, 0); assert.equal(h2 >>> 16, 3);
         \\
         \\// Compound bitwise/shift assignments: ((0x15 | 0xF0) & 0xFF) << 4 >> 2 = (0xF5 << 4) >>> 2 = 0x3D4
         \\assert.equal(prog.exports.bit_assign(0x15) >>> 0, 0x3D4);

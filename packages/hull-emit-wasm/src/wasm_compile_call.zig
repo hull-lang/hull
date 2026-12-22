@@ -12,6 +12,7 @@ const expr = @import("wasm_compile_expr.zig");
 const lit_mod = @import("wasm_literal.zig");
 const atomic = @import("wasm_compile_atomic.zig");
 const select_mod = @import("wasm_compile_select.zig");
+const handle_mod = @import("wasm_compile_handle.zig");
 const rng = @import("wasm_rng.zig");
 
 const SlabType = pir.SlabType;
@@ -47,10 +48,10 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         return .{ .ty = target };
     }
 
-    // Table row allocator: `insert(tbl)` -> packed Handle `(gen << 16) | slot`, increments `tbl.len`
-    if (std.mem.eql(u8, name, "insert")) {
-        return compileInsert(fc);
-    }
+    // Table row lifecycle intrinsics: `insert(tbl)`, `alive(tbl, h)`, `delete(tbl, h)`
+    if (std.mem.eql(u8, name, "insert")) return handle_mod.compileInsert(fc);
+    if (std.mem.eql(u8, name, "alive")) return handle_mod.compileAlive(fc);
+    if (std.mem.eql(u8, name, "delete")) return handle_mod.compileDelete(fc);
 
     if (std.mem.eql(u8, name, "atomic_add")) return atomic.compileAtomicAdd(fc);
     if (std.mem.eql(u8, name, "select")) return select_mod.compileSelect(fc);
@@ -268,7 +269,15 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
                 if (arg_tbl != expected_ti) return fc.fail(error.TypeMismatch);
                 fc.pos += 1;
             } else {
-                try expr.compileExprAs(fc, param.scalar_type);
+                const arg_pos = fc.pos;
+                const arg_val = try expr.compileExprVal(fc, param.scalar_type);
+                if (arg_val.ty == .void_t) return fc.failAt(arg_pos, error.TypeMismatch);
+                if (arg_val.is_int_lit and !arg_val.is_nonneg_lit and param.scalar_type.isUnsignedInt()) return fc.failAt(arg_pos, error.TypeMismatch);
+                if (param.is_handle) {
+                    handle_mod.checkHandleTarget(param.handle_target, arg_val.is_handle, arg_val.handle_target) catch |e| return fc.failAt(arg_pos, e);
+                }
+                handle_mod.checkEnumCompat(param.enum_name, arg_val.enum_name) catch |e| return fc.failAt(arg_pos, e);
+                try fc.coerce(arg_val.ty, param.scalar_type);
             }
             pi += 1;
             if (fc.peek() == .comma) fc.pos += 1 else break;
@@ -276,89 +285,15 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         if (pi != callee.params.items.len) return error.ArityMismatch;
         try expectCloseParen(fc);
         try ext.call(&fc.fb, callee.wasm_func_idx);
-        return .{ .ty = callee.ret_type, .is_handle = callee.ret_is_handle };
+        return .{
+            .ty = callee.ret_type,
+            .is_handle = callee.ret_is_handle,
+            .handle_target = callee.ret_handle_target,
+            .enum_name = callee.ret_enum_name,
+        };
     }
 
     return error.UnknownFunction;
-}
-
-fn compileInsert(fc: *FuncCompiler) CompileError!ExprVal {
-    if (!pir.isContextualIdentTag(fc.peek())) return fc.fail(error.ArityMismatch);
-    const tbl = fc.findTableRef(fc.sliceAt(fc.pos)) orelse return fc.fail(error.UnknownIdentifier);
-    fc.pos += 1;
-    try expectCloseParen(fc);
-
-    const l_slot = try fc.scratchI32A();
-    const l_gen = try fc.scratchI32B();
-
-    // l_slot = load_u32(base)
-    try fc.fb.i32Const(0);
-    try fc.fb.i32Load(2, tbl.base_offset);
-    try fc.fb.localTee(l_slot);
-    try fc.fb.i32Const(@bitCast(tbl.capacity));
-    try fc.fb.i32GeU();
-    try fc.fb.ifBlock(.void);
-    if (tbl.policy == .ring) {
-        // l_slot = ring_cursor; ring_cursor = (l_slot + 1) % cap
-        try fc.fb.i32Const(0);
-        try fc.fb.i32Load(2, tbl.base_offset + 4);
-        try fc.fb.localSet(l_slot);
-        try fc.fb.i32Const(0);
-        try fc.fb.localGet(l_slot);
-        try fc.fb.i32Const(1);
-        try fc.fb.i32Add();
-        try fc.fb.i32Const(@bitCast(tbl.capacity));
-        try ext.i32RemU(&fc.fb);
-        try fc.fb.i32Store(2, tbl.base_offset + 4);
-    } else {
-        try ext.unreachableOp(&fc.fb);
-    }
-    try fc.fb.elseBlock();
-    // tbl.len = l_slot + 1
-    try fc.fb.i32Const(0);
-    try fc.fb.localGet(l_slot);
-    try fc.fb.i32Const(1);
-    try fc.fb.i32Add();
-    try fc.fb.i32Store(2, tbl.base_offset);
-    // tbl.order[l_slot] = l_slot
-    try fc.fb.localGet(l_slot);
-    try fc.fb.i32Const(1);
-    try fc.fb.i32Shl();
-    try fc.fb.localGet(l_slot);
-    try ext.i32Store16(&fc.fb, 1, tbl.order_offset);
-    try fc.fb.end();
-
-    // l_gen = (gens[l_slot] + 1) & 0xFFFF; if (l_gen == 0) l_gen = 1; gens[l_slot] = l_gen
-    try fc.fb.localGet(l_slot);
-    try fc.fb.i32Const(1);
-    try fc.fb.i32Shl();
-    try fc.fb.i32Load16U(1, tbl.gens_offset);
-    try fc.fb.i32Const(1);
-    try fc.fb.i32Add();
-    try fc.fb.i32Const(0xFFFF);
-    try fc.fb.i32And();
-    try fc.fb.localTee(l_gen);
-    try fc.fb.i32Eqz();
-    try fc.fb.ifBlock(.void);
-    try fc.fb.i32Const(1);
-    try fc.fb.localSet(l_gen);
-    try fc.fb.end();
-
-    try fc.fb.localGet(l_slot);
-    try fc.fb.i32Const(1);
-    try fc.fb.i32Shl();
-    try fc.fb.localGet(l_gen);
-    try ext.i32Store16(&fc.fb, 1, tbl.gens_offset);
-
-    // Return packed handle: (l_gen << 16) | (l_slot & 0xFFFF)
-    try fc.fb.localGet(l_gen);
-    try fc.fb.i32Const(16);
-    try fc.fb.i32Shl();
-    try fc.fb.localGet(l_slot);
-    try fc.fb.i32Const(0xFFFF);
-    try fc.fb.i32And();
-    try ext.i32Or(&fc.fb);
-    return .{ .ty = .u32_t, .is_handle = true };
 }
 
 fn emitMinMax(fc: *FuncCompiler, is_min: bool, va: ExprVal, vb: ExprVal) CompileError!ExprVal {

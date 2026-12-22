@@ -2,8 +2,32 @@
 //! Pure Layer 1: imports ONLY `std`, `hull_ir`, and `wasm_compile_ctx.zig`.
 
 const std = @import("std");
+const syntax = @import("hull_syntax");
 const ir = @import("hull_ir");
-const CompileError = @import("wasm_compile_ctx.zig").CompileError;
+const ctx_mod = @import("wasm_compile_ctx.zig");
+const CompileError = ctx_mod.CompileError;
+const CompileDiag = ctx_mod.CompileDiag;
+const lexer = syntax.lexer;
+
+pub fn populateDiag(
+    diag: *CompileDiag,
+    err: CompileError,
+    source: []const u8,
+    tokens: *const lexer.TokenList,
+    func_name: []const u8,
+    tok_idx: usize,
+) void {
+    const len = tokens.len;
+    const idx = if (len == 0) 0 else @min(tok_idx, len - 1);
+    const byte_off: u32 = if (len > 0) tokens.items(.start)[idx] else 0;
+    const lc = lexer.lineCol(source, byte_off);
+    const raw = if (len > 0) lexer.sliceOf(source, tokens, idx) else "";
+    diag.* = .{
+        .err = err, .func_name = func_name, .tok_idx = idx, .byte_offset = byte_off,
+        .line = lc.line, .col = lc.col, .token_text = if (raw.len > 0) raw else "<eof>",
+        .message = errorMessage(err), .hint = errorHint(err),
+    };
+}
 
 pub fn errorMessage(err: CompileError) []const u8 {
     return switch (err) {
@@ -21,6 +45,9 @@ pub fn errorMessage(err: CompileError) []const u8 {
         error.UnsupportedWgsl => "construct has no exact WGSL equivalent",
         error.GpuOnlyTable => ir.gpu_only.MESSAGE,
         error.AtomicTarget => "`atomic_add` needs an indexed u32 or i32 table column inside a `@compute fn`",
+        error.UnsupportedEmitDispatch => "`emit` and `dispatch` are not supported in `--target=wasm`",
+        error.NonExhaustiveMatch => "match expression is not exhaustive",
+        error.HandleCapacityExceeded => "table capacity exceeds 16-bit Handle(T) maximum (65534 slots)",
         error.CompileFailed => "Wasm compilation failed",
         error.OutOfMemory => "out of memory",
     };
@@ -43,6 +70,9 @@ pub fn errorHint(err: CompileError) []const u8 {
         error.UnsupportedWgsl => "Move this code to an `action`, or rewrite it with f32, i32, u32, and bool values.",
         error.GpuOnlyTable => ir.gpu_only.HINT,
         error.AtomicTarget => "Write `atomic_add(Table.col[i], value)` in a kernel. In an `action`, use `Table.col[i] = wrapping_add(Table.col[i], value)`.",
+        error.UnsupportedEmitDispatch => "Use a typed event ring table (`hull Events[N, ring]`) with `insert(Events)` instead of `emit`/`dispatch`.",
+        error.NonExhaustiveMatch => "Handle every variant of the enum or add a trailing `_ => ...` wildcard arm.",
+        error.HandleCapacityExceeded => "Reduce the table capacity to at most 65534 slots when using generational Handle(T) operations.",
         error.CompileFailed => "Run `hull check` on this file to get more diagnostics.",
         error.OutOfMemory => "Free memory and run the build again.",
     };

@@ -80,6 +80,7 @@ pub const ColumnSpec = struct {
     kind: ColumnKind,
     elem_type: ScalarType,
     type_name: []const u8,
+    handle_target: ?[]const u8 = null,
     elem_size: u32,
     alignment: u32,
     len: u32 = 1,
@@ -122,6 +123,8 @@ pub const SlabTable = struct {
     persist: bool = false,
     /// `gpu hull`: the table has no bytes in CPU memory.
     is_gpu_only: bool = false,
+    is_uniform: bool = false,
+    is_ephemeral: bool = false,
     columns: std.ArrayList(ColumnSpec) = .empty,
     indexes: std.ArrayList(IndexSpec) = .empty,
     derived: std.ArrayList(DerivedSpec) = .empty,
@@ -175,6 +178,8 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
                 try tables.ensureUnusedCapacity(gpa, 1);
                 tables.appendAssumeCapacity(try extractTable(gpa, source, tokens, dname, caps[di], policies[di], persists[di], body_starts[di], end_toks[di], enums.items));
                 tables.items[tables.items.len - 1].is_gpu_only = decls.items(.is_gpu_only)[di];
+                tables.items[tables.items.len - 1].is_uniform = decls.items(.is_uniform)[di];
+                tables.items[tables.items.len - 1].is_ephemeral = decls.items(.is_ephemeral)[di];
             },
             .wire => {
                 try wires.ensureUnusedCapacity(gpa, 1);
@@ -401,8 +406,13 @@ fn parseColumnType(source: []const u8, tokens: *const TokenList, start: usize, l
     }
     if (std.mem.eql(u8, word, "Handle")) {
         var j = tu.skipComments(tags, i + 1, limit);
-        if (j < limit and tags[j] == .l_paren) j = tu.skipBalancedParens(tags, j, limit);
-        return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .handle_t, .type_name = "Handle", .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = j };
+        var target: ?[]const u8 = null;
+        if (j < limit and tags[j] == .l_paren) {
+            const inner = tu.skipComments(tags, j + 1, limit);
+            if (inner < limit and tu.isWordTag(tags[inner])) target = lexer.sliceOf(source, tokens, inner);
+            j = tu.skipBalancedParens(tags, j, limit);
+        }
+        return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .handle_t, .type_name = "Handle", .handle_target = target, .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = j };
     }
     if (scalarFromName(word)) |st| return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = st, .type_name = word, .elem_size = st.elemSize(), .alignment = st.elemAlign(), .byte_size = st.elemSize() }, .next_idx = i + 1 };
     for (enums) |e| {

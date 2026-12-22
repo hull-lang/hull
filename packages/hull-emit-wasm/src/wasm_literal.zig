@@ -17,6 +17,8 @@ pub const ExprVal = struct {
     is_int_lit: bool = false,
     is_nonneg_lit: bool = false,
     is_handle: bool = false,
+    handle_target: ?[]const u8 = null,
+    enum_name: ?[]const u8 = null,
 };
 
 pub fn compileNumberLiteral(fc: *FuncCompiler, negated: bool, hint: ?SlabType) CompileError!ExprVal {

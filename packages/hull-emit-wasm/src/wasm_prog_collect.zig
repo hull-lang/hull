@@ -36,7 +36,7 @@ pub fn hasProgramFunctions(source: []const u8, unit: *const syntax.ParsedUnit) b
     return false;
 }
 
-const FnPrefix = struct { is_pub: bool = false, is_shared: bool = false, is_compute: bool = false };
+const FnPrefix = struct { is_pub: bool = false, is_shared: bool = false, is_compute: bool = false, is_render: bool = false };
 
 fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPrefix {
     const tags = tokens.items(.tag);
@@ -68,6 +68,9 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
                 steps += 1;
             } else if (std.mem.eql(u8, ann, "@compute")) {
                 res.is_compute = true;
+                steps += 1;
+            } else if (std.mem.eql(u8, ann, "@vertex") or std.mem.eql(u8, ann, "@fragment")) {
+                res.is_render = true;
                 steps += 1;
             } else break;
         } else break;
@@ -109,6 +112,7 @@ pub fn collectFunctions(
         if (!is_action and !is_fn) continue;
 
         const prefix = scanFnPrefix(source, tokens, i);
+        if (prefix.is_render) continue;
         const name_i = pir.skipComments(tags, i + 1, tags.len);
         if (name_i >= tags.len or tags[name_i] != .ident) continue;
         const name = lexer.sliceOf(source, tokens, name_i);
@@ -119,6 +123,8 @@ pub fn collectFunctions(
         var has_parens = false;
         var ret_type: SlabType = .void_t;
         var ret_is_handle = false;
+        var ret_handle_target: ?[]const u8 = null;
+        var ret_enum_name: ?[]const u8 = null;
         var ret_is_vec = false;
         var body_open: ?usize = null;
 
@@ -134,12 +140,15 @@ pub fn collectFunctions(
                 if (rt < tags.len and tags[rt] == .question) rt = pir.skipComments(tags, rt + 1, tags.len);
                 if (rt < tags.len and pir.isWordTag(tags[rt])) {
                     const rt_name = lexer.sliceOf(source, tokens, rt);
-                    ret_type = pir.parseScalarTypeName(rt_name);
                     ret_is_handle = std.mem.eql(u8, rt_name, "Handle");
+                    ret_enum_name = findEnumName(ir_mod, rt_name);
+                    ret_type = if (ret_enum_name != null) .u32_t else pir.parseScalarTypeName(rt_name);
                     ret_is_vec = pir.isVectorTypeName(rt_name);
                     hi = rt;
                     const after_rt = pir.skipComments(tags, rt + 1, tags.len);
                     if (ret_is_handle and after_rt < tags.len and tags[after_rt] == .l_paren) {
+                        const inner = pir.skipComments(tags, after_rt + 1, tags.len);
+                        if (inner < tags.len and pir.isWordTag(tags[inner])) ret_handle_target = lexer.sliceOf(source, tokens, inner);
                         if (pir.findMatching(tags, after_rt, tags.len, .l_paren, .r_paren)) |rp| hi = rp;
                     }
                 }
@@ -160,6 +169,8 @@ pub fn collectFunctions(
             .guard_table_idx = if (prefix.is_compute) guardTableIdx(source, unit, ir_mod, name_i) else null,
             .has_vec_sig = ret_is_vec,
             .ret_is_handle = ret_is_handle,
+            .ret_handle_target = ret_handle_target,
+            .ret_enum_name = ret_enum_name,
             .wasm_func_idx = @intCast(funcs.items.len),
             .ret_type = ret_type,
             .name_tok = @intCast(name_i),
@@ -176,6 +187,13 @@ pub fn collectFunctions(
     }
 
     return funcs;
+}
+
+fn findEnumName(ir_mod: *const ir.IrModule, name: []const u8) ?[]const u8 {
+    for (ir_mod.enums.items) |*e| {
+        if (std.mem.eql(u8, e.name, name)) return e.name;
+    }
+    return null;
 }
 
 fn guardTableIdx(source: []const u8, unit: *const syntax.ParsedUnit, ir_mod: *const ir.IrModule, name_tok: usize) ?u32 {
@@ -231,26 +249,32 @@ fn parseFuncParams(
             }
         }
         const is_handle = tbl_idx == null and std.mem.eql(u8, tname, "Handle");
+        var handle_target: ?[]const u8 = null;
+        const enum_name: ?[]const u8 = if (tbl_idx == null and !is_handle) findEnumName(ir_mod, tname) else null;
         if (tbl_idx == null and pir.isVectorTypeName(tname)) pf.has_vec_sig = true;
-        const st: SlabType = if (tbl_idx != null) .i32_t else pir.parseScalarTypeName(tname);
+        const st: SlabType = if (tbl_idx != null) .i32_t else if (enum_name != null) .u32_t else pir.parseScalarTypeName(tname);
         const wp_idx: u32 = if (tbl_idx == null) pf.scalar_param_count else 0;
         if (tbl_idx == null) pf.scalar_param_count += 1;
 
+        i = t_i;
+        if (is_handle) {
+            const after = pir.skipComments(tags, t_i + 1, end);
+            if (after < end and tags[after] == .l_paren) {
+                const inner = pir.skipComments(tags, after + 1, end);
+                if (inner < end and pir.isWordTag(tags[inner])) handle_target = lexer.sliceOf(source, tokens, inner);
+                if (pir.findMatching(tags, after, end, .l_paren, .r_paren)) |rp| i = rp;
+            }
+        }
         try pf.params.append(gpa, .{
             .name = pname,
             .type_name = tname,
             .is_mut = is_mut,
             .is_handle = is_handle,
+            .handle_target = handle_target,
+            .enum_name = enum_name,
             .table_idx = tbl_idx,
             .scalar_type = st,
             .wasm_param_idx = wp_idx,
         });
-        i = t_i;
-        if (is_handle) {
-            const after = pir.skipComments(tags, t_i + 1, end);
-            if (after < end and tags[after] == .l_paren) {
-                if (pir.findMatching(tags, after, end, .l_paren, .r_paren)) |rp| i = rp;
-            }
-        }
     }
 }

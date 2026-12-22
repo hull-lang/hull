@@ -12,7 +12,10 @@ const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const lit_mod = @import("wasm_literal.zig");
+const binop_mod = @import("wasm_compile_binop.zig");
 const expr = @import("wasm_compile_expr.zig");
+const handle_mod = @import("wasm_compile_handle.zig");
+const match_mod = @import("wasm_compile_match.zig");
 const simd_emit = @import("wasm_simd_emit.zig");
 
 const lexer = syntax.lexer;
@@ -35,7 +38,7 @@ pub fn compileFuncBody(fc: *FuncCompiler) CompileError![]u8 {
     return fc.finishBody();
 }
 
-fn compileBlock(fc: *FuncCompiler) CompileError!bool {
+pub fn compileBlock(fc: *FuncCompiler) CompileError!bool {
     if (fc.peek() != .l_brace) return error.InvalidSyntax;
     fc.pos += 1;
     fc.pushScope();
@@ -49,15 +52,16 @@ fn compileBlock(fc: *FuncCompiler) CompileError!bool {
     return last_ret;
 }
 
-fn compileStmt(fc: *FuncCompiler) CompileError!bool {
+pub fn compileStmt(fc: *FuncCompiler) CompileError!bool {
     const t = fc.peek();
     switch (t) {
         .kw_let => { try compileLet(fc); return false; },
         .kw_if => { try compileIf(fc); return false; },
+        .kw_match => { try match_mod.compileMatchStmt(fc); return false; },
         .kw_for => { try compileFor(fc); return false; },
         .kw_return => { try compileReturn(fc); return true; },
         .kw_assert => { try compileAssert(fc); return false; },
-        .kw_emit, .kw_dispatch => { skipLineStmt(fc); return false; },
+        .kw_emit, .kw_dispatch => return fc.fail(error.UnsupportedEmitDispatch),
         .ident => {
             const w = fc.sliceAt(fc.pos);
             if (std.mem.eql(u8, w, "while")) { try compileWhile(fc); return false; }
@@ -81,16 +85,23 @@ fn compileLet(fc: *FuncCompiler) CompileError!void {
 
     var declared_ty: ?SlabType = null;
     var is_handle = false;
+    var handle_target: ?[]const u8 = null;
+    var enum_name: ?[]const u8 = null;
     if (fc.peek() == .colon) {
         fc.pos += 1;
         if (fc.peek() == .question) fc.pos += 1;
         fc.skipComments();
         if (fc.pos >= fc.limit or !pir.isWordTag(fc.tags[fc.pos])) return error.InvalidSyntax;
         const tname = fc.sliceAt(fc.pos);
-        declared_ty = pir.parseScalarTypeName(tname);
         is_handle = std.mem.eql(u8, tname, "Handle");
+        if (!is_handle) {
+            if (fc.findEnum(tname)) |en| enum_name = en.name;
+        }
+        declared_ty = if (enum_name != null) .u32_t else pir.parseScalarTypeName(tname);
         fc.pos += 1;
         if (is_handle and fc.peek() == .l_paren) {
+            const inner = pir.skipComments(fc.tags, fc.pos + 1, fc.limit);
+            if (inner < fc.limit and pir.isWordTag(fc.tags[inner])) handle_target = fc.sliceAt(inner);
             const rp = pir.findMatching(fc.tags, fc.pos, fc.limit, .l_paren, .r_paren) orelse return error.InvalidSyntax;
             fc.pos = rp + 1;
         }
@@ -99,20 +110,27 @@ fn compileLet(fc: *FuncCompiler) CompileError!void {
     var actual_ty: SlabType = declared_ty orelse .i32_t;
     if (fc.peek() == .eq) {
         fc.pos += 1;
+        const rhs_pos = fc.pos;
         if (declared_ty) |dt| {
-            try expr.compileExprAs(fc, dt);
+            const val = try expr.compileExprVal(fc, dt);
+            if (val.ty == .void_t or (val.is_int_lit and !val.is_nonneg_lit and dt.isUnsignedInt())) return fc.failAt(rhs_pos, error.TypeMismatch);
+            if (is_handle) handle_mod.checkHandleTarget(handle_target, val.is_handle, val.handle_target) catch |e| return fc.failAt(rhs_pos, e);
+            handle_mod.checkEnumCompat(enum_name, val.enum_name) catch |e| return fc.failAt(rhs_pos, e);
+            try fc.coerce(val.ty, dt);
             actual_ty = dt;
         } else {
             const val = try expr.compileExprVal(fc, null);
             if (val.ty == .void_t) return error.TypeMismatch;
             actual_ty = val.ty;
             is_handle = val.is_handle;
+            handle_target = val.handle_target;
+            enum_name = val.enum_name;
         }
     } else {
         try fc.emitZeroConst(actual_ty);
     }
 
-    const slot = try fc.defineLocal(name, actual_ty, is_handle);
+    const slot = try fc.defineLocalMeta(name, actual_ty, is_handle, handle_target, enum_name);
     try fc.fb.localSet(slot);
 }
 
@@ -258,7 +276,12 @@ fn compileReturn(fc: *FuncCompiler) CompileError!void {
         if (has_expr) return error.TypeMismatch;
     } else {
         if (!has_expr) return error.TypeMismatch;
-        try expr.compileExprAs(fc, fc.cur_func.ret_type);
+        const val_pos = fc.pos;
+        const val = try expr.compileExprVal(fc, fc.cur_func.ret_type);
+        if (val.ty == .void_t or (val.is_int_lit and !val.is_nonneg_lit and fc.cur_func.ret_type.isUnsignedInt())) return fc.failAt(val_pos, error.TypeMismatch);
+        if (fc.cur_func.ret_is_handle) handle_mod.checkHandleTarget(fc.cur_func.ret_handle_target, val.is_handle, val.handle_target) catch |e| return fc.failAt(val_pos, e);
+        handle_mod.checkEnumCompat(fc.cur_func.ret_enum_name, val.enum_name) catch |e| return fc.failAt(val_pos, e);
+        try fc.coerce(val.ty, fc.cur_func.ret_type);
     }
     try fc.fb.ret();
 }
@@ -278,33 +301,6 @@ fn peekAssignOp(fc: *FuncCompiler) ?tok_util.AssignTok {
     return tok_util.assignOpAt(fc.tags, fc.starts, fc.pos, fc.limit);
 }
 
-fn emitCompoundOp(fc: *FuncCompiler, op: AssignOp, ty: SlabType) CompileError!void {
-    switch (ty) {
-        .f32_t => switch (op) {
-            .add => try fc.fb.f32Add(), .sub => try fc.fb.f32Sub(), .mul => try fc.fb.f32Mul(), .div => try ext.f32Div(&fc.fb),
-            else => return error.TypeMismatch,
-        },
-        .f64_t => switch (op) {
-            .add => try ext.f64Add(&fc.fb), .sub => try ext.f64Sub(&fc.fb), .mul => try ext.f64Mul(&fc.fb), .div => try ext.f64Div(&fc.fb),
-            else => return error.TypeMismatch,
-        },
-        .i64_t, .u64_t => switch (op) {
-            .add => try ext.i64Add(&fc.fb), .sub => try ext.i64Sub(&fc.fb), .mul => try ext.i64Mul(&fc.fb),
-            .div => if (ty == .u64_t) try ext.i64DivU(&fc.fb) else try ext.i64DivS(&fc.fb),
-            .xor => try ext.i64Xor(&fc.fb), .bit_or => try ext.i64Or(&fc.fb), .bit_and => try ext.i64And(&fc.fb),
-            .shl => try ext.i64Shl(&fc.fb), .shr => if (ty == .u64_t) try ext.i64ShrU(&fc.fb) else try ext.i64ShrS(&fc.fb),
-            .set => {},
-        },
-        else => switch (op) {
-            .add => try fc.fb.i32Add(), .sub => try fc.fb.i32Sub(), .mul => try ext.i32Mul(&fc.fb),
-            .div => if (ty == .u32_t) try ext.i32DivU(&fc.fb) else try ext.i32DivS(&fc.fb),
-            .xor => try ext.i32Xor(&fc.fb), .bit_or => try ext.i32Or(&fc.fb), .bit_and => try fc.fb.i32And(),
-            .shl => try fc.fb.i32Shl(), .shr => if (ty == .u32_t) try fc.fb.i32ShrU() else try ext.i32ShrS(&fc.fb),
-            .set => {},
-        },
-    }
-}
-
 fn compileIdentStmt(fc: *FuncCompiler) CompileError!void {
     const start_pos = fc.pos;
     const name = fc.sliceAt(fc.pos);
@@ -315,11 +311,16 @@ fn compileIdentStmt(fc: *FuncCompiler) CompileError!void {
         fc.pos += aop.tok_count;
         const loc = fc.findLocal(name) orelse return fc.failAt(start_pos, error.InvalidAssignTarget);
         if (aop.op == .set) {
-            try expr.compileExprAs(fc, loc.ty);
+            const rhs_pos = fc.pos;
+            const val = try expr.compileExprVal(fc, loc.ty);
+            if (val.ty == .void_t or (val.is_int_lit and !val.is_nonneg_lit and loc.ty.isUnsignedInt())) return fc.failAt(rhs_pos, error.TypeMismatch);
+            if (loc.is_handle) handle_mod.checkHandleTarget(loc.handle_target, val.is_handle, val.handle_target) catch |e| return fc.failAt(rhs_pos, e);
+            handle_mod.checkEnumCompat(loc.enum_name, val.enum_name) catch |e| return fc.failAt(rhs_pos, e);
+            try fc.coerce(val.ty, loc.ty);
         } else {
             try fc.fb.localGet(loc.slot);
             try expr.compileExprAs(fc, loc.ty);
-            try emitCompoundOp(fc, aop.op, loc.ty);
+            try binop_mod.emitCompoundOp(fc, aop.op, loc.ty);
         }
         try fc.fb.localSet(loc.slot);
         return;
@@ -361,7 +362,7 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
             try fc.fb.i32Const(@intCast(tbl.base_offset));
             try fc.fb.i32Load(2, 0);
             try expr.compileExprAs(fc, .i32_t);
-            try emitCompoundOp(fc, aop.op, .i32_t);
+            try binop_mod.emitCompoundOp(fc, aop.op, .i32_t);
         }
         try fc.fb.i32Store(2, 0);
         return;
@@ -384,11 +385,18 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
             is_dyn_indexed = true;
             fc.skipComments();
             const idx_start = fc.pos;
-            try expr.compileExprAs(fc, .i32_t);
+            const idx_val = try expr.compileExprVal(fc, .i32_t);
             const idx_end = fc.pos;
             if (fc.peek() != .r_bracket) return error.InvalidSyntax;
             fc.pos += 1;
-            if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
+            if (idx_val.is_handle) {
+                handle_mod.checkHandleTarget(tbl.name, true, idx_val.handle_target) catch |e| return fc.failAt(idx_start, e);
+                try handle_mod.emitHandleCheckAndSlot(fc, tbl, col.len);
+            } else {
+                if (idx_val.ty == .void_t) return fc.failAt(idx_start, error.TypeMismatch);
+                try fc.coerce(idx_val.ty, .i32_t);
+                if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
+            }
             try fc.emitStrideScale(col.elem_size);
         }
     } else {
@@ -411,7 +419,12 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     const val_ty = pir.scalarColToSlabType(col.elem_type);
 
     if (aop.op == .set) {
-        try expr.compileExprAs(fc, val_ty);
+        const rhs_pos = fc.pos;
+        const val = try expr.compileExprVal(fc, val_ty);
+        if (val.ty == .void_t or (val.is_int_lit and !val.is_nonneg_lit and val_ty.isUnsignedInt())) return fc.failAt(rhs_pos, error.TypeMismatch);
+        if (col.elem_type == .handle_t) handle_mod.checkHandleTarget(col.handle_target, val.is_handle, val.handle_target) catch |e| return fc.failAt(rhs_pos, e);
+        handle_mod.checkEnumCompat(col.enum_name, val.enum_name) catch |e| return fc.failAt(rhs_pos, e);
+        try fc.coerce(val.ty, val_ty);
     } else {
         if (is_dyn_indexed) {
             const addr_slot = try fc.scratchAddr();
@@ -422,16 +435,7 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
         }
         const loaded_ty = try fc.emitColLoad(col, abs_off);
         try expr.compileExprAs(fc, loaded_ty);
-        try emitCompoundOp(fc, aop.op, loaded_ty);
+        try binop_mod.emitCompoundOp(fc, aop.op, loaded_ty);
     }
     try fc.emitColStore(col, abs_off);
-}
-
-fn skipLineStmt(fc: *FuncCompiler) void {
-    const start = fc.pos;
-    if (fc.pos < fc.limit) fc.pos += 1;
-    while (fc.pos < fc.limit and fc.tags[fc.pos] != .r_brace) {
-        if (fc.pos > start and lexer.hasNewlineBetween(fc.source, fc.tokens, fc.pos - 1, fc.pos)) break;
-        fc.pos += 1;
-    }
 }

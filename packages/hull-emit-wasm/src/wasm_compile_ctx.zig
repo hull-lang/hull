@@ -19,6 +19,8 @@ pub const LocalBinding = struct {
     slot: u32,
     ty: SlabType,
     is_handle: bool = false,
+    handle_target: ?[]const u8 = null,
+    enum_name: ?[]const u8 = null,
     scope_depth: u32,
 };
 
@@ -54,6 +56,9 @@ pub const CompileError = error{
     UnsupportedWgsl,
     GpuOnlyTable,
     AtomicTarget,
+    UnsupportedEmitDispatch,
+    NonExhaustiveMatch,
+    HandleCapacityExceeded,
 };
 
 pub const CompileDiag = struct {
@@ -68,17 +73,7 @@ pub const CompileDiag = struct {
     hint: []const u8 = "",
 };
 
-pub fn populateDiag(diag: *CompileDiag, err: CompileError, source: []const u8, tokens: *const lexer.TokenList, func_name: []const u8, tok_idx: usize) void {
-    const len = tokens.len;
-    const idx = if (len == 0) 0 else @min(tok_idx, len - 1);
-    const byte_off: u32 = if (len > 0) tokens.items(.start)[idx] else 0;
-    const lc = lexer.lineCol(source, byte_off);
-    const raw = if (len > 0) lexer.sliceOf(source, tokens, idx) else "";
-    diag.* = .{
-        .err = err, .func_name = func_name, .tok_idx = idx, .byte_offset = byte_off,
-        .line = lc.line, .col = lc.col, .token_text = if (raw.len > 0) raw else "<eof>", .message = diag_text.errorMessage(err), .hint = diag_text.errorHint(err),
-    };
-}
+pub const populateDiag = diag_text.populateDiag;
 
 pub const FuncCompiler = struct {
     gpa: std.mem.Allocator,
@@ -151,6 +146,8 @@ pub const FuncCompiler = struct {
                     .slot = p.wasm_param_idx,
                     .ty = p.scalar_type,
                     .is_handle = p.is_handle,
+                    .handle_target = p.handle_target,
+                    .enum_name = p.enum_name,
                     .scope_depth = 0,
                 });
             }
@@ -191,14 +188,15 @@ pub const FuncCompiler = struct {
     }
 
     pub fn defineLocal(self: *FuncCompiler, name: []const u8, ty: SlabType, is_handle: bool) !u32 {
+        return self.defineLocalMeta(name, ty, is_handle, null, null);
+    }
+
+    pub fn defineLocalMeta(self: *FuncCompiler, name: []const u8, ty: SlabType, is_handle: bool, handle_target: ?[]const u8, enum_name: ?[]const u8) !u32 {
         const vt = ty.toWasm() orelse return error.TypeMismatch;
         const slot = try self.allocLocal(vt);
         try self.bindings.append(self.gpa, .{
-            .name = name,
-            .slot = slot,
-            .ty = ty,
-            .is_handle = is_handle,
-            .scope_depth = self.scope_depth,
+            .name = name, .slot = slot, .ty = ty, .is_handle = is_handle,
+            .handle_target = handle_target, .enum_name = enum_name, .scope_depth = self.scope_depth,
         });
         return slot;
     }
@@ -247,12 +245,17 @@ pub const FuncCompiler = struct {
         return null;
     }
 
-    pub fn findEnumVariant(self: *const FuncCompiler, enum_name: []const u8, variant_name: []const u8) ?i32 {
+    pub fn findEnum(self: *const FuncCompiler, enum_name: []const u8) ?*const ir.schema.EnumSpec {
         for (self.ir_mod.enums.items) |*e| {
-            if (!std.mem.eql(u8, e.name, enum_name)) continue;
-            for (e.variants.items, 0..) |v, vi| {
-                if (std.mem.eql(u8, v, variant_name)) return @intCast(vi);
-            }
+            if (std.mem.eql(u8, e.name, enum_name)) return e;
+        }
+        return null;
+    }
+
+    pub fn findEnumVariant(self: *const FuncCompiler, enum_name: []const u8, variant_name: []const u8) ?i32 {
+        const e = self.findEnum(enum_name) orelse return null;
+        for (e.variants.items, 0..) |v, vi| {
+            if (std.mem.eql(u8, v, variant_name)) return @intCast(vi);
         }
         return null;
     }

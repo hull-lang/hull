@@ -8,6 +8,7 @@ const std = @import("std");
 const ir = @import("hull_ir");
 const pir = @import("wasm_prog_ir.zig");
 const soa_kernels = @import("soa_kernels.zig");
+const hash_mod = @import("wasm_prog_hash.zig");
 
 fn appendFmt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {
     try out.print(gpa, fmt, args);
@@ -89,21 +90,36 @@ pub fn emitProgramBridgeJs(
         \\export const HULL_LAYOUT = Object.freeze({
         \\
     );
-    try appendFmt(gpa, &out, "  totalBytes: {d},\n  gpuBytes: {d},\n  minPages: {d},\n  tables: Object.freeze({{\n", .{
+    const build_hash = hash_mod.computeBuildHash(wasm_bytes);
+    try appendFmt(gpa, &out, "  layoutHash: \"{s}\",\n  buildHash: \"{s}\",\n  totalBytes: {d},\n  gpuBytes: {d},\n  minPages: {d},\n  enums: Object.freeze({{", .{
+        layout.layout_hash,
+        build_hash,
         layout.total_bytes,
         layout.gpuBytes(),
         layout.min_pages,
     });
+    for (layout.enums.items, 0..) |*e, ei| {
+        if (ei > 0) try out.appendSlice(gpa, ", ");
+        try appendFmt(gpa, &out, "{s}: Object.freeze([", .{e.name});
+        for (e.variants, 0..) |v, vi| {
+            if (vi > 0) try out.appendSlice(gpa, ", ");
+            try appendFmt(gpa, &out, "\"{s}\"", .{v});
+        }
+        try out.appendSlice(gpa, "])");
+    }
+    try out.appendSlice(gpa, "}),\n  tables: Object.freeze({\n");
 
     for (layout.tables.items, 0..) |*tbl, ti| {
         if (ti > 0) try out.appendSlice(gpa, ",\n");
         try appendFmt(
             gpa,
             &out,
-            "    {s}: Object.freeze({{ baseOffset: {d}, lenOffset: {d}, orderOffset: {d}, capacity: {d}, totalBytes: {d}, ",
-            .{ tbl.name, tbl.base_offset, tbl.base_offset, tbl.order_offset, tbl.capacity, tbl.total_bytes },
+            "    {s}: Object.freeze({{ baseOffset: {d}, lenOffset: {d}, orderOffset: {d}, gensOffset: {d}, policy: \"{s}\", capacity: {d}, totalBytes: {d}, ",
+            .{ tbl.name, tbl.base_offset, tbl.base_offset, tbl.order_offset, tbl.gens_offset, pir.policyName(tbl.policy), tbl.capacity, tbl.total_bytes },
         );
         if (tbl.is_gpu_only) try appendFmt(gpa, &out, "gpuOnly: true, byteLength: {d}, ", .{tbl.total_bytes});
+        if (tbl.is_uniform) try out.appendSlice(gpa, "uniform: true, ");
+        if (tbl.is_ephemeral) try out.appendSlice(gpa, "ephemeral: true, ");
         try out.appendSlice(gpa, "columns: Object.freeze({");
         for (tbl.columns.items, 0..) |*c, ci| {
             if (ci > 0) try out.appendSlice(gpa, ", ");
@@ -111,9 +127,12 @@ pub fn emitProgramBridgeJs(
             try appendFmt(
                 gpa,
                 &out,
-                "{s}: Object.freeze({{ offset: {d}, relOffset: {d}, bytes: {d}, elemSize: {d}, len: {d}, lanes: {d} }})",
-                .{ c.name, c.abs_offset, c.rel_offset, c.byte_size, c.elem_size, c.len, ta.lanes },
+                "{s}: Object.freeze({{ offset: {d}, relOffset: {d}, bytes: {d}, elemSize: {d}, len: {d}, lanes: {d}, elemType: \"{s}\"",
+                .{ c.name, c.abs_offset, c.rel_offset, c.byte_size, c.elem_size, c.len, ta.lanes, pir.scalarTypeName(c.elem_type) },
             );
+            if (c.handle_target) |ht| try appendFmt(gpa, &out, ", handleTarget: \"{s}\"", .{ht});
+            if (c.enum_name) |en| try appendFmt(gpa, &out, ", enumName: \"{s}\"", .{en});
+            try out.appendSlice(gpa, " })");
         }
         try out.appendSlice(gpa, "}) })");
     }
@@ -169,6 +188,14 @@ pub fn emitProgramBridgeJs(
         }
         if (pir.hasBatchDispatch(f, funcs)) {
             try appendFmt(gpa, &out, "    {s}_dispatch: _ex.{s}_dispatch,\n", .{ f.name, f.name });
+        }
+    }
+    if (hash_mod.hasStateHelpers(layout)) {
+        if (!hash_mod.hasUserFunc(funcs, "hull_slab_hash")) {
+            try out.appendSlice(gpa, "    hull_slab_hash: () => _ex.hull_slab_hash() >>> 0,\n");
+        }
+        if (!hash_mod.hasUserFunc(funcs, "hull_reset_authoritative")) {
+            try out.appendSlice(gpa, "    hull_reset_authoritative: _ex.hull_reset_authoritative,\n");
         }
     }
     try out.appendSlice(gpa,

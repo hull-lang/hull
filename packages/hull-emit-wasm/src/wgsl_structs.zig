@@ -111,6 +111,10 @@ fn appendWgslStructs(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout: *c
     }
 
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_uniform) {
+            try appendUniformStruct(gpa, out, tbl);
+            continue;
+        }
         try appendTableStruct(gpa, out, tbl, .kernel);
         for (tbl.columns.items) |*c| if (c.is_atomic) {
             try out.appendSlice(gpa, "\n// Same bytes without `atomic<T>`, for `var<storage, read>` bindings in render shaders.");
@@ -118,6 +122,46 @@ fn appendWgslStructs(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout: *c
             break;
         };
     }
+}
+
+fn appendUniformStruct(gpa: std.mem.Allocator, out: *std.ArrayList(u8), tbl: *const pir.TableLayout) std.mem.Allocator.Error!void {
+    try out.print(gpa, "\n// Uniform `{s}`: std140 totalBytes={d}\nstruct {s}Uniform {{\n", .{ tbl.name, tbl.total_bytes, tbl.name });
+    var cursor: u32 = 0;
+    var pad_idx: u32 = 0;
+    for (tbl.columns.items) |*c| {
+        if (c.byte_size == 0) continue;
+        const info = wgslElemInfo(c.elem_type);
+        const eff_align = @max(info.align_bytes, 4);
+        const aligned = pir.alignUp(cursor, eff_align);
+        while (c.rel_offset > aligned and cursor < c.rel_offset) : (cursor += 4) {
+            try out.print(gpa, "  _pad{d}: u32, // relOffset: {d}, bytes: 4\n", .{ pad_idx, cursor });
+            pad_idx += 1;
+        }
+        cursor = pir.alignUp(cursor, eff_align);
+        if (c.is_array or c.len > 1) {
+            const arr_len = @max(@as(u32, 1), c.len);
+            if (eff_align >= 16) {
+                try out.print(gpa, "  @align({d}) {s}: array<{s}, {d}>, // relOffset: {d}, bytes: {d}\n", .{ eff_align, c.name, info.wgsl_type, arr_len, c.rel_offset, c.byte_size });
+            } else {
+                try out.print(gpa, "  {s}: array<{s}, {d}>, // relOffset: {d}, bytes: {d}\n", .{ c.name, info.wgsl_type, arr_len, c.rel_offset, c.byte_size });
+            }
+            cursor += arr_len *| info.elem_stride;
+        } else if (c.elem_type == .vec3_t) {
+            try out.print(gpa, "  @align(16) @size(16) {s}: vec3<f32>, // relOffset: {d}, bytes: 16\n", .{ c.name, c.rel_offset });
+            cursor += 16;
+        } else if (eff_align >= 16) {
+            try out.print(gpa, "  @align({d}) {s}: {s}, // relOffset: {d}, bytes: {d}\n", .{ eff_align, c.name, info.wgsl_type, c.rel_offset, c.byte_size });
+            cursor += info.elem_stride;
+        } else {
+            try out.print(gpa, "  {s}: {s}, // relOffset: {d}, bytes: {d}\n", .{ c.name, info.wgsl_type, c.rel_offset, c.byte_size });
+            cursor += info.elem_stride;
+        }
+    }
+    while (cursor < tbl.total_bytes) : (cursor += 4) {
+        try out.print(gpa, "  _pad{d}: u32, // relOffset: {d}, totalBytes: {d}\n", .{ pad_idx, cursor, tbl.total_bytes });
+        pad_idx += 1;
+    }
+    try out.appendSlice(gpa, "};\n");
 }
 
 const StructView = enum { kernel, render };
