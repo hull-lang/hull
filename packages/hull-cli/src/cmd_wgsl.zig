@@ -9,6 +9,8 @@ const trace = @import("hull_trace");
 const emit_gpu = @import("hull_emit_gpu");
 const emit_rust = @import("hull_emit_rust");
 const cli = @import("main.zig");
+const config_loader = @import("config_loader.zig");
+const layer_check = @import("layer_check.zig");
 const json_out = @import("json_out.zig");
 
 const wgsl_check = emit_gpu.wgsl_check;
@@ -165,13 +167,27 @@ pub fn runWgslCheck(
         };
         defer gpa.free(src);
 
+        var layer_diags: std.ArrayList(layer_check.WgslLayerDiag) = .empty;
+        defer {
+            for (layer_diags.items) |ld| ld.deinit(gpa);
+            layer_diags.deinit(gpa);
+        }
+        var cfg = config_loader.loadNearestConfig(io, gpa, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => config_loader.SlabConfig{},
+        };
+        defer cfg.deinit(gpa);
+        if (cfg.layers.items.len > 0) if (cfg.config_dir) |cdir| {
+            try layer_check.checkWgslStructsLayers(io, gpa, cfg.layers.items, cdir, path, src, &layer_diags);
+        };
+
         const tok = if (tracer) |tr| tr.begin("wgsl_check", "gpu") else undefined;
         var rep = try wgsl_check.check(gpa, src);
         defer rep.deinit(gpa);
         if (tracer) |tr| try tr.end(gpa, tok);
 
         const elapsed_us = sys.elapsedUs(io, t0);
-        var ok = rep.isOk();
+        var ok = rep.isOk() and layer_diags.items.len == 0;
         var rust_collision = false;
 
         if (ok) {
@@ -252,17 +268,28 @@ pub fn runWgslCheck(
                 });
             }
             try stdout.writeAll("],\"diagnostics\":[");
-            for (rep.diagnostics.items, 0..) |d, di| {
-                if (di > 0) try stdout.writeByte(',');
+            var diag_emitted: usize = 0;
+            for (rep.diagnostics.items) |d| {
+                if (diag_emitted > 0) try stdout.writeByte(',');
                 try json_out.writeJsonKv(stdout, "{\"code\":", wgslCodeName(d.code));
                 try stdout.print(",\"severity\":\"{s}\",\"line\":{d},\"col\":{d},\"message\":", .{
                     if (d.severity == .err) "error" else "warning", d.line, d.col,
                 });
                 try json_out.writeJsonStr(stdout, d.message);
                 try stdout.writeByte('}');
+                diag_emitted += 1;
+            }
+            for (layer_diags.items) |ld| {
+                if (diag_emitted > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"code\":", ld.code);
+                try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ ld.line, ld.col });
+                try json_out.writeJsonStr(stdout, ld.message);
+                try json_out.writeJsonKv(stdout, ",\"tip\":", ld.tip);
+                try stdout.writeByte('}');
+                diag_emitted += 1;
             }
             if (rust_collision) {
-                if (rep.diagnostics.items.len > 0) try stdout.writeByte(',');
+                if (diag_emitted > 0) try stdout.writeByte(',');
                 try stdout.writeAll("{\"code\":\"E_WGSL_RUST_NAME_COLLISION\",\"severity\":\"error\",\"line\":1,\"col\":1,\"message\":\"distinct WGSL bindings collide on the same Rust SCREAMING_SNAKE constant name\"}");
             }
             try stdout.writeAll("]}");
@@ -279,6 +306,9 @@ pub fn runWgslCheck(
             for (rep.diagnostics.items) |d| {
                 const sev = if (d.severity == .err) "error" else "warning";
                 try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, wgslCodeName(d.code), path, d.line, d.col, d.message });
+            }
+            for (layer_diags.items) |ld| {
+                try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ ld.code, path, ld.line, ld.col, ld.message, ld.tip });
             }
             if (rust_collision) {
                 try stdout.print(

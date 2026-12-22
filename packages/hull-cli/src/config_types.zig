@@ -1,0 +1,120 @@
+//! Data types for parsed `.config.hull` workspace configuration (Layer 2).
+
+const std = @import("std");
+const verify_mod = @import("hull_verify");
+const layer_check = @import("layer_check.zig");
+
+pub const LayerRule = layer_check.LayerRule;
+
+pub const ConfigErrorInfo = struct {
+    path: ?[]u8 = null,
+    message: ?[]u8 = null,
+    line: u32 = 1,
+    col: u32 = 1,
+
+    pub fn deinit(self: *ConfigErrorInfo, gpa: std.mem.Allocator) void {
+        if (self.path) |p| gpa.free(p);
+        if (self.message) |m| gpa.free(m);
+        self.* = .{};
+    }
+
+    pub fn set(self: *ConfigErrorInfo, gpa: std.mem.Allocator, path: []const u8, line: u32, col: u32, msg: []u8) void {
+        if (self.path) |p| gpa.free(p);
+        if (self.message) |m| gpa.free(m);
+        self.path = gpa.dupe(u8, path) catch null;
+        self.message = msg;
+        self.line = line;
+        self.col = col;
+    }
+};
+
+pub const A11yConfig = struct {
+    contrast: ?[]u8 = null,
+    min_font_px: ?u32 = null,
+    min_tap_px: ?u32 = null,
+    focus_ring: ?[]u8 = null,
+    heading_order: ?bool = null,
+
+    pub fn deinit(self: *A11yConfig, gpa: std.mem.Allocator) void {
+        if (self.contrast) |s| gpa.free(s);
+        if (self.focus_ring) |s| gpa.free(s);
+        self.* = .{};
+    }
+};
+
+pub const MotionConfig = struct { gpu_only: bool = true, max_duration_ms: ?u32 = null };
+
+pub const BudgetConfig = struct {
+    cold_bytes: ?u64 = null,
+    hull_bytes: ?u64 = null,
+    hull_kb: ?u64 = null,
+    tables: ?u32 = null,
+    gpu_canvases: ?u32 = null,
+    view_nodes: ?u32 = null,
+    machines: ?u32 = null,
+    max_dom_nodes: ?u32 = null,
+    max_dirty_ops: ?u32 = null,
+
+    pub fn effectiveSlabBytes(self: BudgetConfig) ?u64 {
+        const kb_bytes: ?u64 = if (self.hull_kb) |kb| std.math.mul(u64, kb, 1024) catch null else null;
+        if (self.hull_bytes) |sb| {
+            if (kb_bytes) |kb| return @min(sb, kb);
+            return sb;
+        }
+        return kb_bytes;
+    }
+
+    pub fn toVerifyBudget(self: BudgetConfig) verify_mod.budget_proof.BudgetConfig {
+        return .{
+            .hull_bytes = self.effectiveSlabBytes(),
+            .cold_bytes = self.cold_bytes,
+            .tables = self.tables,
+            .gpu_canvases = self.gpu_canvases,
+            .view_nodes = self.view_nodes,
+            .machines = self.machines,
+        };
+    }
+};
+
+pub const SlabConfig = struct {
+    config_dir: ?[]u8 = null,
+    packages: std.StringHashMapUnmanaged([]u8) = .empty,
+    layers: std.ArrayList(LayerRule) = .empty,
+    a11y: A11yConfig = .{},
+    motion: MotionConfig = .{},
+    budget: BudgetConfig = .{},
+    strict: bool = false,
+    strict_lint: bool = true,
+
+    pub fn deinit(self: *SlabConfig, gpa: std.mem.Allocator) void {
+        if (self.config_dir) |d| gpa.free(d);
+        var it = self.packages.iterator();
+        while (it.next()) |e| {
+            gpa.free(e.key_ptr.*);
+            gpa.free(e.value_ptr.*);
+        }
+        self.packages.deinit(gpa);
+        for (self.layers.items) |*l| l.deinit(gpa);
+        self.layers.deinit(gpa);
+        self.a11y.deinit(gpa);
+        self.* = .{};
+    }
+
+    pub fn toVerifyOptions(self: *const SlabConfig) verify_mod.VerifyOptions {
+        var opts: verify_mod.VerifyOptions = .{
+            .gpu_only_motion = self.motion.gpu_only,
+            .strict_lint = self.strict_lint,
+        };
+        if (self.a11y.contrast) |c| {
+            if (std.ascii.eqlIgnoreCase(c, "off") or std.ascii.eqlIgnoreCase(c, "none")) opts.a11y.contrast = .off else if (std.ascii.eqlIgnoreCase(c, "warn")) opts.a11y.contrast = .warn else if (std.ascii.eqlIgnoreCase(c, "aaa")) opts.a11y.contrast = .aaa else if (std.ascii.eqlIgnoreCase(c, "aa")) opts.a11y.contrast = .aa;
+        }
+        if (self.a11y.min_font_px) |v| opts.a11y.min_font_px = @floatFromInt(v);
+        if (self.a11y.min_tap_px) |v| opts.a11y.min_tap_px = @floatFromInt(v);
+        if (self.a11y.focus_ring) |fr| {
+            if (std.ascii.eqlIgnoreCase(fr, "off") or std.ascii.eqlIgnoreCase(fr, "none")) opts.a11y.focus_ring = .off else if (std.ascii.eqlIgnoreCase(fr, "warn")) opts.a11y.focus_ring = .warn else if (std.ascii.eqlIgnoreCase(fr, "error")) opts.a11y.focus_ring = .error_level;
+        }
+        if (self.a11y.heading_order) |ho| opts.a11y.heading_order = ho;
+        opts.budget = self.budget.toVerifyBudget();
+        return opts;
+    }
+};

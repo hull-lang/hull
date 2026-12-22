@@ -10,6 +10,7 @@ const sys = @import("hull_sys");
 const syntax = @import("hull_syntax");
 const config_loader = @import("config_loader.zig");
 const embed_loader = @import("embed_loader.zig");
+const layer_check = @import("layer_check.zig");
 const mt = @import("module_types.zig");
 
 pub const EmbeddedFile = mt.EmbeddedFile;
@@ -176,15 +177,24 @@ const Loader = struct {
         var moved_raw = false;
         defer if (!moved_raw) self.gpa.free(raw);
 
-        // Parse each imported module independently first so unclosed `{` / stray `}` /
-        // malformed `use` can NEVER link across file boundaries or blame main.hull!
-        if (!is_entry) {
+        const imp_layer = if (self.config.layers.items.len > 0)
+            layer_check.matchLayerCanon(self.config.layers.items, self.ws_root_canon, key)
+        else
+            null;
+        const is_data_only = imp_layer != null and imp_layer.?.rule.data_only;
+
+        // Parse each imported module (and any data_only module) independently first so unclosed `{`
+        // can NEVER link across file boundaries and data_only rules apply even on single-file entries.
+        if (!is_entry or is_data_only) {
             var mod_unit = try syntax.parseUnit(self.gpa, raw);
             defer mod_unit.deinit(self.gpa);
-            if (mod_unit.parse.diagnostics.items.len > 0) {
+            if (!is_entry and mod_unit.parse.diagnostics.items.len > 0) {
                 const d = mod_unit.parse.diagnostics.items[0];
                 if (self.err_info) |info| info.setFull(self.gpa, d.code, display_path, d.line, d.col, d.message, d.tip);
                 return error.ModuleSyntaxError;
+            }
+            if (is_data_only and mod_unit.parse.diagnostics.items.len == 0) {
+                try layer_check.checkDataOnly(self.gpa, raw, &mod_unit, imp_layer.?.rule.name, display_path, self.err_info);
             }
         }
 
@@ -205,7 +215,7 @@ const Loader = struct {
             if (depth == 0) {
                 switch (mt.parseUseLineStrict(line)) {
                     .ok => |spec| {
-                        try imports.append(self.gpa, .{ .spec = spec, .line = line_no, .col = 1 });
+                        try imports.append(self.gpa, .{ .spec = spec, .line = line_no, .col = mt.specColumn(line, spec) });
                         if (nl != null) stripped.appendAssumeCapacity('\n');
                         pos = next_pos;
                         continue;
@@ -250,6 +260,9 @@ const Loader = struct {
                 return err;
             };
             defer if (dep.owned) self.gpa.free(dep.path);
+            if (self.config.layers.items.len > 0) {
+                try layer_check.checkImport(self.io, self.gpa, self.config.layers.items, self.ws_root_canon, key, dep.path, display_path, imp.spec, imp.line, imp.col, self.err_info);
+            }
             const dep_disp = try self.displayPathFor(dep.path);
             defer self.gpa.free(dep_disp);
             try self.visit(dep.path, dep_disp, false, imp.line);

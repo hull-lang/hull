@@ -285,3 +285,90 @@ test "zero-empty-tip & valid-span self-consistency audit across all verifier pas
     }
     try std.testing.expect(total_diags >= 25);
 }
+
+test "W_BOOL_STATE_SOUP warns on multi-row hull tables with >= 3 bool columns and allows Cap==1, <= 2 bools, or enums" {
+    const gpa = std.testing.allocator;
+
+    const bad_cases = [_][]const u8{
+        \\hull Units[64] {
+        \\  hp: f32
+        \\  alive: bool
+        \\  stunned: bool
+        \\  burning: bool
+        \\}
+        ,
+        \\hull Actors[16] {
+        \\  alive: [16]bool
+        \\  jumping: [16]bool
+        \\  invulnerable: [16]bool
+        \\  grounded: [16]bool
+        \\}
+        ,
+    };
+    for (bad_cases) |src| {
+        var u = try syntax.parseUnit(gpa, src);
+        defer u.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), u.parse.diagnostics.items.len);
+
+        var r = try root.verify(gpa, src, &u);
+        defer r.deinit(gpa);
+        try assertAllDiagsWellFormed(src, r.diagnostics.items);
+        try std.testing.expect(r.hasCode("W_BOOL_STATE_SOUP"));
+        var found = false;
+        for (r.diagnostics.items) |d| {
+            if (std.mem.eql(u8, d.code, "W_BOOL_STATE_SOUP")) {
+                try std.testing.expect(d.isWarning());
+                try std.testing.expect(std.mem.indexOf(u8, d.tip, "enum") != null);
+                try std.testing.expect(std.mem.indexOf(u8, d.tip, "match") != null);
+                found = true;
+            }
+        }
+        try std.testing.expect(found);
+
+        var r_off = try root.verifyWithOptions(gpa, src, &u, .{ .strict_lint = false });
+        defer r_off.deinit(gpa);
+        try std.testing.expect(!r_off.hasCode("W_BOOL_STATE_SOUP"));
+    }
+
+    const clean_cases = [_][]const u8{
+        // Single-row config table (default Cap == 1) with 4 bool flags -> allowed
+        \\hull Settings {
+        \\  muted: bool
+        \\  vsync: bool
+        \\  fullscreen: bool
+        \\  debug_hud: bool
+        \\}
+        ,
+        // Explicit Cap == 1 config table with 3 bool flags -> allowed
+        \\hull Config[1] {
+        \\  a: bool
+        \\  b: bool
+        \\  c: bool
+        \\}
+        ,
+        // Multi-row table with 2 bool columns + derived bool -> allowed
+        \\hull Entities[32] {
+        \\  alive: bool
+        \\  visible: bool
+        \\  derived any_alive: bool = false
+        \\}
+        ,
+        // Multi-row table using explicit enum state instead of bool flags -> allowed
+        \\enum UnitState { Idle, Moving, Stunned, Dead }
+        \\hull Units[64] {
+        \\  hp: f32
+        \\  state: UnitState
+        \\  alive: bool
+        \\}
+        ,
+    };
+    for (clean_cases) |src| {
+        var u = try syntax.parseUnit(gpa, src);
+        defer u.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), u.parse.diagnostics.items.len);
+        var r = try root.verify(gpa, src, &u);
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.hasCode("W_BOOL_STATE_SOUP"));
+        try std.testing.expectEqual(@as(usize, 0), r.diagnostics.items.len);
+    }
+}

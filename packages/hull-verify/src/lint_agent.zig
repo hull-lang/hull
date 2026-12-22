@@ -6,6 +6,7 @@
 //! - `E_FIXED_MOBILE_WIDTH`: `w:` / `min_w:` > 340px in `style` without responsive clamp
 //! - `E_HARDCODED_COLOR`: raw `#hex`/`rgb`/`rgba`/`hsl` on `bg`/`fg`/`color`/`border` in `style`
 //! - `E_MAX_NESTING`: brace nesting depth > 10 inside a `view` or `action` block
+//! - `W_BOOL_STATE_SOUP`: multi-row `hull` table (Cap > 1) with >= 3 `bool` columns
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, `layout.zig`, `scan.zig`.
 
 const std = @import("std");
@@ -13,6 +14,7 @@ const syntax = @import("hull_syntax");
 const layout = @import("layout.zig");
 const scan = @import("scan.zig");
 const float_ty = @import("lint_float_type.zig");
+const bool_soup = @import("lint_bool_soup.zig");
 
 const lexer = syntax.lexer;
 const Tag = lexer.Tag;
@@ -58,6 +60,7 @@ pub fn check(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.Par
         if (has_body and (kind == .action or kind == .view or kind == .test_block or kind == .fuzz_block or kind == .bench_block or kind == .spec or kind == .machine or kind == .hull)) {
             try checkConditions(gpa, source, unit, di, b_start, b_end, sink);
         }
+        if (has_body and kind == .hull) try bool_soup.checkHull(gpa, source, tokens, dname, decls.items(.capacity)[di], name_toks[di], b_start, b_end, sink);
         if (has_body and kind == .style) try checkStyleLints(gpa, source, tokens, dname, b_start, b_end, sink);
         if (has_body and (kind == .view or kind == .action)) try checkMaxNesting(gpa, source, tokens, kind, dname, b_start, b_end, sink);
     }

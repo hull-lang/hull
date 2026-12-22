@@ -248,3 +248,121 @@ test "hull run frees everything on each allocation failure" {
         }
     }
 }
+
+test "hull run --rollback-check and --reset-leak-check pass on deterministic sims and fail on drift or reset leaks" {
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    const dir = ".hull/test-cli-run-det";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    // 1. Deterministic clean simulation: passes both --rollback-check and --reset-leak-check
+    const clean_path = dir ++ "/clean_sim.hull";
+    try sys.writeFile(io, clean_path,
+        \\hull Sim[4] {
+        \\  tick: i32
+        \\  acc: i32
+        \\}
+        \\action reset() {
+        \\  Sim.tick[0] = 0
+        \\  Sim.acc[0] = 1
+        \\}
+        \\action step() {
+        \\  Sim.tick[0] = Sim.tick[0] + 1
+        \\  Sim.acc[0] = Sim.acc[0] + Sim.tick[0] * 3
+        \\}
+    );
+    var aw_ok: Io.Writer.Allocating = .init(gpa);
+    defer aw_ok.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_run.runWasm(io, gpa, &.{
+        clean_path,
+        "--rollback-check=reset:step:20:8",
+        "--reset-leak-check=reset:step",
+        "--json",
+    }, &aw_ok.writer, null));
+    var p_ok = try std.json.parseFromSlice(std.json.Value, gpa, aw_ok.written(), .{});
+    defer p_ok.deinit();
+    const ok_obj = p_ok.value.object;
+    try std.testing.expect(ok_obj.get("ok").?.bool);
+    const rb_ok = ok_obj.get("rollback_check").?.object;
+    try std.testing.expect(rb_ok.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), rb_ok.get("diff_bytes").?.integer);
+    try std.testing.expectEqualStrings(rb_ok.get("expected_sha256").?.string, rb_ok.get("actual_sha256").?.string);
+    const rl_ok = ok_obj.get("reset_leak_check").?.object;
+    try std.testing.expect(rl_ok.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), rl_ok.get("diff_bytes").?.integer);
+
+    // 2. Reset leak simulation: `reset` forgets to clear `Sim.leaked[0]` -> --reset-leak-check fails non-zero
+    const leak_path = dir ++ "/leak_sim.hull";
+    try sys.writeFile(io, leak_path,
+        \\hull Sim[4] {
+        \\  tick: i32
+        \\  leaked: i32
+        \\}
+        \\action reset() {
+        \\  Sim.tick[0] = 0
+        \\}
+        \\action step() {
+        \\  Sim.tick[0] = Sim.tick[0] + 1
+        \\  Sim.leaked[0] = Sim.leaked[0] + 7
+        \\}
+    );
+    var aw_leak: Io.Writer.Allocating = .init(gpa);
+    defer aw_leak.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        leak_path,
+        "--reset-leak-check=reset:step",
+        "--json",
+    }, &aw_leak.writer, null));
+    var p_leak = try std.json.parseFromSlice(std.json.Value, gpa, aw_leak.written(), .{});
+    defer p_leak.deinit();
+    const leak_obj = p_leak.value.object;
+    try std.testing.expect(!leak_obj.get("ok").?.bool);
+    try std.testing.expectEqualStrings("E_RUN_RESET_LEAK", leak_obj.get("code").?.string);
+    const rl_bad = leak_obj.get("reset_leak_check").?.object;
+    try std.testing.expect(!rl_bad.get("ok").?.bool);
+    try std.testing.expect(rl_bad.get("diff_bytes").?.integer >= 1);
+    try std.testing.expect(rl_bad.get("first_diff_offset").? != .null);
+
+    // 3. Rollback mismatch: minimal Wasm module with mutable Wasm global `g` outside linear memory
+    const drift_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+        0x03, 0x03, 0x02, 0x00, 0x00, // 2 funcs (reset=0, step=1)
+        0x05, 0x03, 0x01, 0x00, 0x01, // 1 memory, min 1 page
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, // global 0: mut i32 = 0
+        0x07, 0x19, 0x03, // exports: memory, reset, step
+        0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x00,
+        0x05, 'r', 'e', 's', 'e', 't', 0x00, 0x00,
+        0x04, 's', 't', 'e', 'p', 0x00, 0x01,
+        0x0a, 0x20, 0x02, // code section: 2 bodies
+        0x0d, 0x00, 0x41, 0x00, 0x24, 0x00, 0x41, 0x00, 0x41, 0x00, 0x36, 0x02, 0x00, 0x0b, // reset: g=0; mem[0]=0
+        0x10, 0x00, 0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00, 0x41, 0x00, 0x23, 0x00, 0x36, 0x02, 0x00, 0x0b, // step: g+=1; mem[0]=g
+    };
+    const drift_path = dir ++ "/drift.wasm";
+    try sys.writeFile(io, drift_path, &drift_wasm);
+    var aw_rb: Io.Writer.Allocating = .init(gpa);
+    defer aw_rb.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        drift_path,
+        "--rollback-check=reset:step:10:4",
+        "--json",
+    }, &aw_rb.writer, null));
+    var p_rb = try std.json.parseFromSlice(std.json.Value, gpa, aw_rb.written(), .{});
+    defer p_rb.deinit();
+    const rb_obj = p_rb.value.object;
+    try std.testing.expect(!rb_obj.get("ok").?.bool);
+    try std.testing.expectEqualStrings("E_RUN_ROLLBACK_MISMATCH", rb_obj.get("code").?.string);
+    const rb_bad = rb_obj.get("rollback_check").?.object;
+    try std.testing.expect(!rb_bad.get("ok").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), rb_bad.get("first_diff_offset").?.integer);
+    try std.testing.expect(rb_bad.get("diff_bytes").?.integer >= 1);
+
+    // 4. Invalid spec fails closed with E_CLI_ARGS
+    var aw_bad_arg: Io.Writer.Allocating = .init(gpa);
+    defer aw_bad_arg.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        clean_path, "--rollback-check=reset:step:4:10", "--json",
+    }, &aw_bad_arg.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad_arg.written(), "E_CLI_ARGS") != null);
+}

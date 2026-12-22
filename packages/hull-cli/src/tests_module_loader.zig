@@ -7,6 +7,7 @@ const std = @import("std");
 const sys = @import("hull_sys");
 const syntax = @import("hull_syntax");
 const ml = @import("module_loader.zig");
+const cmd_wgsl = @import("cmd_wgsl.zig");
 
 test "single-file passthrough preserves exact source" {
     const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-mod-single" };
@@ -172,4 +173,187 @@ test "Finding #36/#37: per-module parse rejects unclosed brace & malformed use, 
     const mapped = linked.mapLine(root ++ "/ws/main_map.hull", linked_lc.line);
     try std.testing.expect(std.mem.endsWith(u8, mapped.file, "lib.hull"));
     try std.testing.expectEqual(@as(u32, 8), mapped.line);
+}
+
+test "layers DAG, self-subtree isolation, deny_libs, data_only, and WGSL @hull-structs enforcement" {
+    const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-layers-dag" };
+    sys.deleteTreeBestEffort(io, root);
+    defer sys.deleteTreeBestEffort(io, root);
+    try sys.ensureDir(io, root ++ "/core");
+    try sys.ensureDir(io, root ++ "/parts");
+    try sys.ensureDir(io, root ++ "/libs/hull-3d");
+    try sys.ensureDir(io, root ++ "/games/alpha/content");
+    try sys.ensureDir(io, root ++ "/games/beta/content");
+
+    try sys.writeFile(io, root ++ "/.config.hull",
+        \\config {
+        \\  packages { "hull-3d": "./libs/hull-3d" }
+        \\  layers {
+        \\    layer core { dir: "core", allow: ["core"], deny_libs: ["libs/hull-3d"] }
+        \\    layer parts { dir: "parts", allow: ["core", "parts"] }
+        \\    layer content { dir: "games/*/content", allow: ["core", "parts"], data_only: true }
+        \\    layer games { dir: "games/*", allow: ["core", "parts", "self"], deny_libs: ["libs/hull-3d"] }
+        \\  }
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/core/types.hull", "hull CoreTypes { tick: u32 }\n");
+    try sys.writeFile(io, root ++ "/parts/move.hull", "use \"../core/types\"\nhull Mover { speed: f32 }\n");
+    try sys.writeFile(io, root ++ "/libs/hull-3d/mesh.hull", "hull Mesh3D { verts: u32 }\n");
+    try sys.writeFile(io, root ++ "/games/alpha/helper.hull", "hull AlphaHelper { score: u32 }\n");
+    try sys.writeFile(io, root ++ "/games/beta/sim.hull", "hull BetaSim { x: u32 }\n");
+    try sys.writeFile(io, root ++ "/games/beta/content/defs.hull", "hull BetaDefs[4] { hp: f32 }\n");
+    try sys.writeFile(io, root ++ "/games/alpha/content/defs.hull",
+        \\use "../../../core/types"
+        \\use "../../../parts/move"
+        \\enum Kind { Grunt, Boss }
+        \\hull UnitDefs[4] { hp: f32, kind: Kind }
+        \\action populate_defs() effects pure {
+        \\  UnitDefs.hp[0] = 100.0
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/games/alpha/sim.hull",
+        \\use "../../core/types"
+        \\use "../../parts/move"
+        \\use "./helper"
+        \\use "./content/defs"
+        \\hull AlphaWorld { active: u32 }
+    );
+
+    // 1. Positive: games/alpha/sim imports core, parts, same-game helper, and same-game data_only content
+    var ok_linked = try ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/sim.hull", null);
+    defer ok_linked.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 5), ok_linked.module_count);
+
+    // 2. Negative: core importing parts -> E_LAYER_IMPORT
+    try sys.writeFile(io, root ++ "/core/bad_upward.hull", "use \"../parts/move\"\nhull Bad { x: u32 }\n");
+    var ei1: ml.LoadErrorInfo = .{};
+    defer ei1.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/core/bad_upward.hull", &ei1));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei1.code.?);
+    try std.testing.expectEqual(@as(u32, 1), ei1.line);
+    try std.testing.expect(std.mem.indexOf(u8, ei1.message.?, "parts") != null);
+
+    // 3. Negative: cross-game import (alpha -> beta) forbidden despite `allow: ["self"]` -> E_LAYER_IMPORT
+    try sys.writeFile(io, root ++ "/games/alpha/bad_cross.hull", "use \"../beta/sim\"\nhull Cross { x: u32 }\n");
+    var ei2: ml.LoadErrorInfo = .{};
+    defer ei2.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/bad_cross.hull", &ei2));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei2.code.?);
+
+    try sys.writeFile(io, root ++ "/games/alpha/bad_cross_content.hull", "use \"../beta/content/defs\"\nhull Cross2 { x: u32 }\n");
+    var ei2b: ml.LoadErrorInfo = .{};
+    defer ei2b.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/bad_cross_content.hull", &ei2b));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei2b.code.?);
+
+    // 4. Negative: deny_libs catches both relative and package-aliased imports -> E_LAYER_DENY_LIB
+    try sys.writeFile(io, root ++ "/games/alpha/bad_lib_rel.hull", "use \"../../libs/hull-3d/mesh\"\nhull BadLib { x: u32 }\n");
+    var ei3: ml.LoadErrorInfo = .{};
+    defer ei3.deinit(gpa);
+    try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/bad_lib_rel.hull", &ei3));
+    try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei3.code.?);
+
+    try sys.writeFile(io, root ++ "/games/alpha/bad_lib_pkg.hull", "use \"hull-3d/mesh\"\nhull BadLibPkg { x: u32 }\n");
+    var ei3b: ml.LoadErrorInfo = .{};
+    defer ei3b.deinit(gpa);
+    try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/bad_lib_pkg.hull", &ei3b));
+    try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei3b.code.?);
+
+    // 5. Negative: data_only rejects if, for, while, match, non-populate_defs actions, and host effects -> E_CONTENT_DATA_ONLY
+    const bad_content_cases = [_][]const u8{
+        "hull D[4] { x: u32 }\naction populate_defs(n: u32) effects pure { if n > 0 { D.x[0] = 1 } }\n",
+        "hull D[4] { x: u32 }\naction populate_defs() effects pure { for i in 0..4 { D.x[i] = 1 } }\n",
+        "hull D[4] { x: u32 }\naction populate_defs(n: u32) effects pure { while n > 0 { D.x[0] = 1 } }\n",
+        "hull D[4] { x: u32 }\naction populate_defs(n: u32) effects pure { match n { 0 => { D.x[0] = 1 } _ => { D.x[0] = 2 } } }\n",
+        "hull D[4] { x: u32 }\naction tick() effects pure { D.x[0] = 1 }\n",
+        "hull D[4] { x: u32 }\naction populate_defs() effects Host.audio { D.x[0] = 1 }\n",
+    };
+    for (bad_content_cases, 0..) |src, ci| {
+        const p = try std.fmt.allocPrint(gpa, "{s}/games/alpha/content/bad_{d}.hull", .{ root, ci });
+        defer gpa.free(p);
+        try sys.writeFile(io, p, src);
+        var ei_c: ml.LoadErrorInfo = .{};
+        defer ei_c.deinit(gpa);
+        try std.testing.expectError(error.ContentDataOnlyViolation, ml.loadLinkedSource(io, gpa, p, &ei_c));
+        try std.testing.expectEqualStrings("E_CONTENT_DATA_ONLY", ei_c.code.?);
+    }
+
+    // 6. WGSL `// @hull-structs "..."` layer check in `cmd_wgsl`:
+    try sys.writeFile(io, root ++ "/core/ok.wgsl",
+        \\// @hull-structs "./types.hull"
+        \\@compute @workgroup_size(1) fn main() {}
+    );
+    var aw_ok: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_ok.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/core/ok.wgsl" }, &aw_ok.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_ok.written(), "\"ok\":true") != null);
+
+    try sys.writeFile(io, root ++ "/core/bad_layer.wgsl",
+        \\// @hull-structs "../games/alpha/sim.hull"
+        \\@compute @workgroup_size(1) fn main() {}
+    );
+    var aw_bad: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_bad.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/core/bad_layer.wgsl" }, &aw_bad.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad.written(), "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad.written(), "E_LAYER_IMPORT") != null);
+
+    try sys.writeFile(io, root ++ "/core/bad_deny.wgsl",
+        \\// @hull-structs "../libs/hull-3d/mesh.hull"
+        \\@compute @workgroup_size(1) fn main() {}
+    );
+    var aw_deny: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_deny.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/core/bad_deny.wgsl" }, &aw_deny.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_deny.written(), "E_LAYER_DENY_LIB") != null);
+
+    // 7. data_only rejects arbitrary function calls in populate_defs while allowing scalar/vector constructors
+    try sys.writeFile(io, root ++ "/games/alpha/content/ok_ctors.hull",
+        \\hull VecDefs[4] { hp: f32, pos: Vec3 }
+        \\action populate_defs() effects pure {
+        \\  VecDefs.hp[0] = f32(10)
+        \\  VecDefs.pos[0] = Vec3(1.0, 2.0, 3.0)
+        \\}
+    );
+    var ok_ctors = try ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/content/ok_ctors.hull", null);
+    defer ok_ctors.deinit(gpa);
+
+    try sys.writeFile(io, root ++ "/games/alpha/content/bad_call.hull",
+        \\hull BadDefs[4] { hp: f32 }
+        \\action populate_defs() effects pure {
+        \\  BadDefs.hp[0] = compute_hp(10.0)
+        \\}
+    );
+    var ei_call: ml.LoadErrorInfo = .{};
+    defer ei_call.deinit(gpa);
+    try std.testing.expectError(error.ContentDataOnlyViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/content/bad_call.hull", &ei_call));
+    try std.testing.expectEqualStrings("E_CONTENT_DATA_ONLY", ei_call.code.?);
+
+    // 8. data_only enforces deny_libs (inherited from enclosing layer and explicit)
+    try sys.writeFile(io, root ++ "/games/alpha/content/bad_deny_lib.hull",
+        \\use "hull-3d/mesh"
+        \\hull DeniedDefs[4] { hp: f32 }
+        \\action populate_defs() effects pure {
+        \\  DeniedDefs.hp[0] = 1.0
+        \\}
+    );
+    var ei_cdeny: ml.LoadErrorInfo = .{};
+    defer ei_cdeny.deinit(gpa);
+    try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, root ++ "/games/alpha/content/bad_deny_lib.hull", &ei_cdeny));
+    try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei_cdeny.code.?);
+
+    // 9. Unclassified importer cannot import classified layer; classified importer cannot import unclassified target outside subtree
+    try sys.ensureDir(io, root ++ "/scratch");
+    try sys.writeFile(io, root ++ "/scratch/util.hull", "hull ScratchUtil { x: u32 }\n");
+    try sys.writeFile(io, root ++ "/scratch/sneak.hull", "use \"../core/types\"\nhull Sneak { x: u32 }\n");
+    var ei_unclass_imp: ml.LoadErrorInfo = .{};
+    defer ei_unclass_imp.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/scratch/sneak.hull", &ei_unclass_imp));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei_unclass_imp.code.?);
+
+    try sys.writeFile(io, root ++ "/parts/sneak_unclass.hull", "use \"../scratch/util\"\nhull BadUnclass { x: u32 }\n");
+    var ei_unclass_tgt: ml.LoadErrorInfo = .{};
+    defer ei_unclass_tgt.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/parts/sneak_unclass.hull", &ei_unclass_tgt));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei_unclass_tgt.code.?);
 }

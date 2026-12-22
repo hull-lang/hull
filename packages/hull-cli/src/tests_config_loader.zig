@@ -74,3 +74,61 @@ test "loadNearestConfig walks upward from nested entry file and maps toVerifyOpt
     try std.testing.expectEqual(@as(?u64, 12 * 1024), opts.budget.cold_bytes);
     try std.testing.expectEqual(@as(?u32, 4), opts.budget.tables);
 }
+
+test "parseConfig supports [layers] and layers {} definitions with allow, deny_libs, data_only and rejects bad layer configs" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\config {
+        \\  layers {
+        \\    layer core { dir: "core", allow: ["core"], deny_libs: ["libs/hull-3d", "libs/hull-physics"] }
+        \\    layer parts { dir: "parts", allow: ["core", "parts"] }
+        \\    layer content { dir: "games/*/content", allow: ["core", "parts"], data_only: true }
+        \\    layer games { dir: "games/*", allow: ["core", "parts", "self"], deny_libs: ["libs/hull-3d", "libs/hull-physics"] }
+        \\  }
+        \\}
+    ;
+    var cfg = try cl.parseConfig(gpa, src, "/ws/studio");
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), cfg.layers.items.len);
+    try std.testing.expectEqualStrings("core", cfg.layers.items[0].name);
+    try std.testing.expectEqualStrings("core", cfg.layers.items[0].dir);
+    try std.testing.expectEqual(@as(usize, 1), cfg.layers.items[0].allow.len);
+    try std.testing.expectEqual(@as(usize, 2), cfg.layers.items[0].deny_libs.len);
+    try std.testing.expectEqualStrings("libs/hull-3d", cfg.layers.items[0].deny_libs[0]);
+    try std.testing.expect(!cfg.layers.items[0].data_only);
+
+    try std.testing.expectEqualStrings("content", cfg.layers.items[2].name);
+    try std.testing.expectEqualStrings("games/*/content", cfg.layers.items[2].dir);
+    try std.testing.expect(cfg.layers.items[2].data_only);
+
+    try std.testing.expectEqualStrings("games", cfg.layers.items[3].name);
+    try std.testing.expectEqualStrings("self", cfg.layers.items[3].allow[2]);
+
+    // Also accept `[layers]` header + top-level `layer ...` syntax (unwrapped)
+    const bracket_src =
+        \\[layers]
+        \\layer core { dir: "core", allow: ["core"] }
+        \\layer parts { dir: "parts", allow: ["core", "parts"] }
+    ;
+    var cfg2 = try cl.parseConfig(gpa, bracket_src, "/ws/studio");
+    defer cfg2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), cfg2.layers.items.len);
+    try std.testing.expectEqualStrings("parts", cfg2.layers.items[1].name);
+
+    // Invalid layer definitions must fail closed with error.InvalidConfig
+    const bad_layers = [_][]const u8{
+        "config { layers { layer core { allow: [\"core\"] } } }", // missing dir
+        "config { layers { layer core { dir: \"core\", bogus: true } } }", // unknown key
+        "config { layers { layer core { dir: \"core\", data_only: maybe } } }", // bad bool
+        "config { layers { layer core { dir: \"core\", allow: \"core\" } } }", // non-array
+        "config { layers { layer core { dir: \"core\", allow: [\"core\" } } }", // unclosed [
+        "config { layers { layer core { dir: \"core\" }\n layer core { dir: \"core2\" } } }", // duplicate
+        "[unknown]\nlayer core { dir: \"core\" }",
+    };
+    for (bad_layers) |bad| {
+        var ei: cl.ConfigErrorInfo = .{};
+        defer ei.deinit(gpa);
+        try std.testing.expectError(error.InvalidConfig, cl.parseConfigWithError(gpa, bad, "/ws", ".config.hull", &ei));
+        try std.testing.expect(ei.message != null and ei.message.?.len > 0);
+    }
+}
