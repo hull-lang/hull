@@ -12,24 +12,27 @@ pub const GENERATED_PREFIX = "_hull_";
 /// WGSL §15.3 reserved words.
 pub fn isReservedWord(word: []const u8) bool {
     const reserved = [_][]const u8{
-        "NULL",             "Self",         "abstract",      "active",        "alignas",       "alignof",          "as",       "asm",
-        "assert",           "async",        "attribute",     "auto",          "await",         "become",           "cast",     "catch",
-        "class",            "coherent",     "column_major",  "common",        "compile",       "compile_fragment", "concept",  "const_cast",
-        "consteval",        "constexpr",    "constinit",     "crate",         "debugger",      "decltype",         "delete",   "demote",
-        "demote_to_helper", "do",           "dynamic_cast",  "enum",          "explicit",      "export",           "extends",  "extern",
-        "external",         "fallthrough",  "filter",        "final",         "fixed",         "friend",           "from",     "generic",
-        "goto",             "groupshared",  "highp",         "impl",          "implements",    "import",           "inline",   "inout",
-        "instanceof",       "interface",    "layout",        "lowp",          "macro",         "match",            "mediump",  "meta",
-        "mod",              "module",       "move",          "mut",           "namespace",     "new",              "noexcept", "noinline",
-        "nointerpolation",  "non_coherent", "noncoherent",   "noperspective", "null",          "nullptr",          "of",       "operator",
-        "package",          "partition",    "pass",          "patch",         "pixelfragment", "precise",          "premerge", "priv",
-        "protected",        "pub",          "public",        "range",         "readonly",      "ref",              "register", "reinterpret_cast",
-        "require",          "resource",     "restrict",      "row_major",     "self",          "shared",           "signed",   "sizeof",
-        "specialized",      "static",       "static_assert", "static_cast",   "std",           "subroutine",       "super",    "synchronized",
-        "target",           "template",     "this",          "thread_local",  "throw",         "trait",            "try",      "type",
-        "typedef",          "typeid",       "typename",      "typeof",        "unchecked",     "union",            "unless",   "unsafe",
-        "unsigned",         "unsized",      "use",           "using",         "varying",       "virtual",          "volatile", "wgsl",
-        "where",            "with",         "writeonly",     "yield",
+        "CompileShader",    "ComputeShader", "DomainShader",  "GeometryShader", "Hullshader",    "NULL",             "Self",     "abstract",
+        "active",           "alignas",       "alignof",       "as",             "asm",           "asm_fragment",     "assert",   "async",
+        "attribute",        "auto",          "await",         "become",         "cast",          "catch",            "class",    "co_await",
+        "co_return",        "co_yield",      "coherent",      "column_major",   "common",        "compile",          "compile_fragment", "concept",
+        "const_cast",       "consteval",     "constexpr",     "constinit",      "crate",         "debugger",         "decltype", "delete",
+        "demote",           "demote_to_helper", "do",         "dynamic_cast",   "enum",          "explicit",         "export",   "extends",
+        "extern",           "external",      "fallthrough",   "filter",         "final",         "finally",          "fixed",    "friend",
+        "from",             "fxgroup",       "generic",       "get",            "goto",          "groupshared",      "handle",   "highp",
+        "impl",             "implements",    "import",        "inline",         "inout",         "instanceof",       "interface", "layout",
+        "lowp",             "macro",         "macro_rules",   "match",          "mediump",       "meta",             "mod",      "module",
+        "move",             "mut",           "mutable",       "namespace",      "new",           "nil",              "noexcept", "noinline",
+        "nointerpolation",  "non_coherent",  "noncoherent",   "noperspective",  "null",          "nullptr",          "of",       "operator",
+        "package",          "packoffset",    "partition",     "pass",           "patch",         "pixelfragment",    "precise",  "precision",
+        "premerge",         "priv",          "protected",     "pub",            "public",        "range",            "readonly", "ref",
+        "regardless",       "register",      "reinterpret_cast", "require",     "resource",      "restrict",         "row_major", "self",
+        "set",              "shared",        "signed",        "sizeof",         "smooth",        "snorm",            "specialized", "static",
+        "static_assert",    "static_cast",   "std",           "subroutine",     "super",         "synchronized",     "target",   "template",
+        "this",             "thread_local",  "throw",         "trait",          "try",           "type",             "typedef",  "typeid",
+        "typename",         "typeof",        "unchecked",     "union",          "unless",        "unorm",            "unsafe",   "unsigned",
+        "unsized",          "use",           "using",         "varying",        "virtual",       "volatile",         "wgsl",     "where",
+        "with",             "writeonly",     "yield",
     };
     for (reserved) |r| if (std.mem.eql(u8, word, r)) return true;
     return false;
@@ -69,7 +72,7 @@ pub fn rejectReason(name: []const u8) ?[]const u8 {
 }
 
 test "rejectReason rejects keywords, reserved words, shadowed types, and generated prefixes" {
-    const bad = [_][]const u8{ "var", "loop", "move", "target", "pass", "f32", "select", "_", "__x", "_tbl_Bodies", "_hull_gid" };
+    const bad = [_][]const u8{ "var", "loop", "move", "target", "pass", "handle", "get", "set", "nil", "smooth", "f32", "select", "_", "__x", "_tbl_Bodies", "_hull_gid" };
     for (bad) |name| try std.testing.expect(rejectReason(name) != null);
     const ok = [_][]const u8{ "integrate", "p", "mix", "on", "_k", "params", "targets" };
     for (ok) |name| try std.testing.expectEqual(@as(?[]const u8, null), rejectReason(name));
