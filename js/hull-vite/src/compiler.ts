@@ -172,7 +172,11 @@ export function validateReleaseBaseUrl(
       `Invalid HULL_RELEASE_BASE_URL ${JSON.stringify(rawUrl)}: only https:// URLs are permitted.`,
     );
   }
-  return rawUrl.replace(/\/+$/, "");
+  let end = rawUrl.length;
+  while (end > 0 && rawUrl.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return rawUrl.slice(0, end);
 }
 
 function isInstalledPackageDir(dirPath: string = __dirname): boolean {
