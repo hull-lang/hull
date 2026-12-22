@@ -102,11 +102,11 @@ fn appendCanvasFn(gpa: std.mem.Allocator, out: *std.ArrayList(u8), feat: GpuFeat
     }
     if (feat.uses_media_quad) {
         try out.appendSlice(gpa,
-            \\if(tb&&pls.mP){let q=tb.cap;mS=mx(dv.limits?.minUniformBufferOffsetAlignment||0,256);mF=mS>>2;mB=dv.createBuffer({size:q*mS,usage:72});mH=new F32(q*mF);mD=U32.from({length:q},(_,i)=>i*mS);mE=[{buffer:mB,offset:0,size:96},0,pls.mSmp].map((resource,binding)=>({binding,resource}));mL={layout:pls.mBgl,entries:mE};}
+            \\if(tb&&pls.mP){let q=tb.cap;mS=mx(dv.limits?.minUniformBufferOffsetAlignment||0,256);mF=mS>>2;mB=dv.createBuffer({size:q*mS,usage:72});mH=new F32(q*mF);mD=U32.from({length:q},(_,i)=>i*mS);mE=[{buffer:mB,offset:0,size:96},0,pls.mSmp].map((resource,binding)=>({binding,resource}));mL={layout:pls.mBgl,entries:mE}}
             \\
         );
     }
-    try out.appendSlice(gpa, "bk=\"webgpu\";return!0;};\nlet tF=()=>");
+    try out.appendSlice(gpa, "bk=\"webgpu\";return!0};\nlet tF=()=>");
     if (pure_media) try out.appendSlice(gpa, "(glM=gM(cv))?(bk=\"webgl2\",1):")
     else if (feat.uses_media_quad) try out.appendSlice(gpa, "hM&&(glM=gM(cv))?(bk=\"webgl2\",1):");
     if (has_sp) try out.appendSlice(gpa, "hSP&&!(f&63)&&(glSP=gSP(cv))?(bk=\"webgl2\",1):");
@@ -116,7 +116,7 @@ fn appendCanvasFn(gpa: std.mem.Allocator, out: *std.ArrayList(u8), feat: GpuFeat
     }
     try out.appendSlice(gpa,
         \\(c2=cv.getContext("2d"))?(bk=C2,1):0;
-        \\let fb=()=>{if(!cv||tF())return;let p=cv.parentNode,n=p&&cv.cloneNode?.(!1);n&&(p.replaceChild(n,cv),cv=n,tF())||(bk=C2);};
+        \\let fb=()=>{if(dp||!cv||tF())return;let p=cv.parentNode,n=p&&cv.cloneNode?.(!1);n&&(p.replaceChild(n,cv),cv=n,tF())||(bk=C2)};
         \\
     );
     if (pure_media) {
@@ -191,15 +191,15 @@ fn appendCanvasFn(gpa: std.mem.Allocator, out: *std.ArrayList(u8), feat: GpuFeat
     if (feat.uses_path) try out.appendSlice(gpa, "if(hP&&pAct&&pAct.count>1&&pG){rp.setPipeline(pls.pP);rp.setBindGroup(0,pG);rp.draw(4,bc-1);}\n");
     if (feat.uses_circle) try out.appendSlice(gpa, "if(hC&&crN&&crG){rp.setPipeline(pls.kP);rp.setBindGroup(0,crG);rp.draw(4,crN);}\n");
     if (feat.uses_arc) try out.appendSlice(gpa, "if(hA&&arN&&arG){rp.setPipeline(pls.aP);rp.setBindGroup(0,arG);rp.draw(4,arN);}\n");
-    if (feat.uses_media_quad) try out.appendSlice(gpa, "if(tb&&mB&&pls.mP){rp.setPipeline(pls.mP);for(let i=0,vf;i<tc;i++)if(vf=fA[i])mE[1].resource=dv.importExternalTexture({source:vf}),xi++,rp.setBindGroup(0,dv.createBindGroup(mL),mD,i,1),rp.draw(4,1);mE[1].resource=0;}\n");
+    if (feat.uses_media_quad) try out.appendSlice(gpa, "if(tb&&mB&&pls.mP){rp.setPipeline(pls.mP);for(let i=0,vf;i<tc;i++)if(vf=fA[i])mE[1].resource=dv.importExternalTexture({source:vf}),xi++,rp.setBindGroup(0,dv.createBindGroup(mL),mD,i,1),rp.draw(4,1);mE[1].resource=0}\n");
     try out.appendSlice(gpa, "rp.end();dv.queue.submit([en.finish()]);\n");
-    if (feat.uses_media_quad) try out.appendSlice(gpa, "if(tb){for(let i=0;i<tc;i++)fA[i]=0,uS&&cS(i);while(ow.length)clF(ow.pop());}\n");
+    if (feat.uses_media_quad) try out.appendSlice(gpa, "if(tb){for(let i=0;i<tc;i++)fA[i]=0,uS&&cS(i);while(ow.length)clF(ow.pop())}\n");
 
     if (feat.uses_media_quad) try out.appendSlice(gpa, JS_GL_MEDIA_DRAW);
     if (has_sp) try out.appendSlice(gpa, "}else if(glSP&&camU){const{gl:g,pr:gp,u}=glSP;g.clearColor(...th.bg);g.clear(g.COLOR_BUFFER_BIT);g.useProgram(gp);g.uniform4f(u[0],camU[0],camU[1],camU[2],camU[3]);g.uniform4f(u[1],(now()-spT0)*1e-3,w,h,dk);g.uniform4f(u[2],...th.bg);g.uniform4f(u[3],...(th.pr||th.ac));g.drawArrays(g.TRIANGLE_STRIP,0,4);\n");
     if (feat.uses_rect) try appendGlGeoDraw(gpa, out);
     try appendC2dBranch(gpa, out, feat, any_scene, has_sp);
-    try out.appendSlice(gpa, "fr++;ms=now()-t0;return ms;};\n");
+    try out.appendSlice(gpa, "fr++;return ms=now()-t0};\n");
     try appendApiObject(gpa, out, feat, any_scene, has_sp, has_cp);
 }
 
@@ -259,7 +259,7 @@ fn appendApiObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), feat: GpuFea
     if (feat.uses_rect) try out.appendSlice(gpa, "glG=0;");
     if (feat.uses_media_quad) try out.appendSlice(gpa, "sPl(0);cA();while(ow.length)clF(ow.pop());fA?.fill(0);sr=glM=0;");
     if (has_sp) try out.appendSlice(gpa, "glSP=0;");
-    try out.appendSlice(gpa, "cx?.unconfigure?.();sh=cx=c2=0;};\n");
+    try out.appendSlice(gpa, "cx?.unconfigure?.();sh=cx=c2=0};\n");
     try out.appendSlice(gpa, "let sf=(fi=fr,ef)=>rf(fi,ef,0),sD=v=>(dk=iD(v),th=sc.th[dk]),aT=()=>{if(!V()){pn=2;return;}");
     const any_inst = feat.uses_rect or feat.uses_segment or feat.uses_circle or feat.uses_arc;
     if (any_inst) try out.appendSlice(gpa, "let rT=0;");
@@ -313,9 +313,9 @@ fn appendApiObject(gpa: std.mem.Allocator, out: *std.ArrayList(u8), feat: GpuFea
     if (has_sp) try out.appendSlice(gpa, ",camera:gCam(),storageUploads:spUp");
     if (has_cp) try out.appendSlice(gpa, ",computeUploads:cpUp,computeDispatches:cpDsp");
     if (feat.uses_media_quad) {
-        try out.appendSlice(gpa, "})};\nV()?(sy(),sF(0,0),ok&&rf(0)):pn=1;o.autoPlay!==!1&&rF&&(hM&&sPl(1));");
+        try out.appendSlice(gpa, "})};\ntry{V()?(sy(),sF(0,0),ok&&rf(0)):pn=1}catch(e){_D();throw e}o.autoPlay!==!1&&hM&&sPl(1);");
     } else {
-        try out.appendSlice(gpa, "})};\nV()?(sy(),sF(0,0),rf(0)):pn=1;");
+        try out.appendSlice(gpa, "})};\ntry{V()?(sy(),sF(0,0),rf(0)):pn=1}catch(e){_D();throw e}");
     }
     try out.appendSlice(gpa, "return api;}\n");
 }
@@ -339,7 +339,7 @@ const JS_INST_UTILS =
 const JS_MEDIA_VARS =
     \\let hM=!!(f&32),mm=sc.marks.find(m=>m.k=="media"),tb=hM&&(o.table||createMediaTable(sc.cap)),tC=tb?.cap||0,{tileRects:rc,glow:gA,dim:dA}=tb||{},ext=!!o.external,ok=!hM||!ext,hVF=G.VideoFrame,xs=o.frameSource,glM,mB,mH,mS=256,mF=64,mD,mE,mL,tc=0,pO=0,rI=0,xi=0,cf=0,pcc=0,hs=0,ly=0,sr,A=()=>Array(tC),slt=tb&&A(),fA=tb&&A(),ow=[];
     \\tb&&(tc=cl(o.tileCount||mn(16,tC),1,tC));
-    \\let gS=i=>(sr||=A())[i]||(pcc++,sr[i]=mkP(i)),clF=v=>v?.close&&(v.close(),cf++),cS=i=>{let v=slt[i];v&&(slt[i]=0,hs--,clF(v));},cA=()=>{for(let i=0;i<tC;i++)cS(i);},pF=(i,v)=>{if(!v||!tC)return;if((i|=0)<0||i>=tc)return clF(v);let p=slt[i];p&&p!==v?clF(p):!p&&hs++;slt[i]=v;},pE=a=>a?.map((v,i)=>v&&pF(i,v)),lay=()=>tb&&(ly=-now(),computeGridLayout(tc,w,h,rc),ly+=now()),fO=(i,fi,ef,uS,mc,asV)=>{let v=uS?slt[i]:ef?ef[i]:xs?.(i,fi),s;if(!uS&&!v&&!ext&&(!asV||hVF)){pP(s=gS(i),i,fi,gA[i],dA[i],mc?.gx||th.hx[3]);v=asV?s.cv&&(ow.push(v=new hVF(s.cv,{timestamp:fi*33333})),v):s.cv;}return v;};
+    \\let gS=i=>(sr||=A())[i]||(pcc++,sr[i]=mkP(i)),clF=v=>v?.close&&(v.close(),cf++),cS=i=>{let v=slt[i];v&&(slt[i]=0,hs--,clF(v))},cA=()=>{for(let i=tC;i--;)cS(i)},pF=(i,v)=>{if(dp||!v||(i|=0)<0||i>=tc)return clF(v);let p=slt[i];p?p!=v&&clF(p):hs++;slt[i]=v},pE=a=>a?.map((v,i)=>pF(i,v)),lay=()=>tb&&(ly=-now(),computeGridLayout(tc,w,h,rc),ly+=now()),fO=(i,fi,ef,uS,mc,asV)=>{let v=uS?slt[i]:ef?ef[i]:xs?.(i,fi),s;if(!uS&&!v&&!ext&&(!asV||hVF)){pP(s=gS(i),i,fi,gA[i],dA[i],mc?.gx||th.hx[3]);v=asV?s.cv&&(ow.push(v=new hVF(s.cv,{timestamp:fi*33333})),v):s.cv;}return v;};
     \\
 ;
 
@@ -369,7 +369,7 @@ const JS_PACK_ARCS =
 
 const JS_GPU_MEDIA_UPLOAD =
     \\if(tb&&mB){let ts=fi/60;ow.length=0;for(let i=0;i<tc;i++){let o=i*4,a=mx(rc[o+2],1),b=mx(rc[o+3],1),t=a/b,u=i*mF,v=fO(i,fi,ef,uS,mC,1),r=aO(v),q=t>r;
-    \\mH.set([rc[o],rc[o+1],a,b,w,h,rM,+!!gA[i],q?1:t/r,q?r/t:1,+!!dA[i],ts,...bM,...gL,...th.bg],u);fA[i]=iE(v)?v:0;}
+    \\mH.set([rc[o],rc[o+1],a,b,w,h,rM,+!!gA[i],q?1:t/r,q?r/t:1,+!!dA[i],ts,...bM,...gL,...th.bg],u);fA[i]=iE(v)?v:0}
     \\dv.queue.writeBuffer(mB,0,mH.buffer,0,tc*mS);}
     \\
 ;
@@ -378,11 +378,11 @@ const JS_GL_MEDIA_DRAW =
     \\}else if(glM&&tb){let{gl:g,pr:gp,tx:gt,u}=glM,ts=fi/60,uf=(k,...a)=>g.uniform4f(u[k],...a);
     \\g.clearColor(...th.bg);g.clear(16384);g.useProgram(gp);g.bindTexture(3553,gt);uf(3,...bM);uf(4,...gL);uf(5,...th.bg);
     \\for(let i=0;i<tc;i++){let o=i*4,a=mx(rc[o+2],1),b=mx(rc[o+3],1),t=a/b,s=fO(i,fi,ef,uS,mC,0),r;
-    \\s&&(r=aO(s),g.texImage2D(3553,0,6408,6408,5121,s),uf(0,rc[o],rc[o+1],a,b),uf(1,w,h,rM,+!!gA[i]),uf(2,t>r?1:t/r,t>r?r/t:1,+!!dA[i],ts),g.drawArrays(5,0,4));uS&&cS(i);}
+    \\s&&(r=aO(s),g.texImage2D(3553,0,6408,6408,5121,s),uf(0,rc[o],rc[o+1],a,b),uf(1,w,h,rM,+!!gA[i]),uf(2,t>r?1:t/r,t>r?r/t:1,+!!dA[i],ts),g.drawArrays(5,0,4));uS&&cS(i)}
     \\
 ;
 
 const JS_MEDIA_CONTROLS =
-    \\let sI=(a,i,v)=>tC&&(a[cl(i|0,0,tC-1)]=+!!v),ref=(a,fi=fr)=>dp?0:(a&&pE(a),rf(fi,0,1)),sTC=n=>{if(!tC)return;for(let i=tc=cl(n|0,1,tC);i<tC;i++)cS(i);lay();},sGl=(i,v)=>sI(gA,i,v),sDm=(i,v)=>sI(dA,i,v),tk=()=>!dp&&pO&&(V()&&sf(fr),rI=rF(tk)),sPl=v=>{pO=dp?0:+!!v;pO&&rF?rI=rF(tk):(rI&&G.cancelAnimationFrame?.(rI),rI=0);};
+    \\let sI=(a,i,v)=>tC&&(a[cl(i|0,0,tC-1)]=+!!v),ref=(a,fi=fr)=>(pE(a),rf(fi,0,1)),sTC=n=>{if(tC){for(let i=tc=cl(n|0,1,tC);i<tC;i++)cS(i);lay()}},sGl=(i,v)=>sI(gA,i,v),sDm=(i,v)=>sI(dA,i,v),tk=()=>!dp&&pO&&(rI=rF(tk),V()&&sf()),sPl=v=>{pO=dp?0:+!!v;G.cancelAnimationFrame?.(rI);rI=pO&&rF?rF(tk):0};
     \\
 ;

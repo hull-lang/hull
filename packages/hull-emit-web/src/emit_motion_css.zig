@@ -171,7 +171,8 @@ fn recordMotionValue(gpa: std.mem.Allocator, val: []const u8, mask: *MotionMask,
     if (std.mem.eql(u8, val, "spin")) { mask.spin = true; return; }
     if (parseCustomSpring(val)) |sp| {
         for (springs.items) |existing| if (std.mem.eql(u8, existing.attr_val, val)) return;
-        try springs.append(gpa, .{ .attr_val = try gpa.dupe(u8, val), .stiffness = sp.k, .damping = sp.d, .mass = sp.m });
+        try springs.ensureUnusedCapacity(gpa, 1);
+        springs.appendAssumeCapacity(.{ .attr_val = try gpa.dupe(u8, val), .stiffness = sp.k, .damping = sp.d, .mass = sp.m });
     }
 }
 

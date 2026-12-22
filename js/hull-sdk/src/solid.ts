@@ -61,8 +61,10 @@ export function createHullStage(
       updateStatus("fallback");
     };
 
+    // An unmount or retry can abort before this microtask runs. Mounting then
+    // would leak: an "abort" listener added to an aborted signal never fires.
     void Promise.resolve()
-      .then(() => mount(canvas, { signal, fallback }))
+      .then(() => (signal.aborted ? undefined : mount(canvas, { signal, fallback })))
       .then((cleanup) => {
         if (typeof cleanup === "function") {
           if (signal.aborted) {

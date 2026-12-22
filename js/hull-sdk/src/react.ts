@@ -71,8 +71,10 @@ export function useHullStage(
 
     updateStatus("loading");
 
+    // StrictMode and fast unmounts abort before this microtask runs. Mounting then
+    // would leak: an "abort" listener added to an aborted signal never fires.
     void Promise.resolve()
-      .then(() => mountRef.current(canvas, { signal, fallback }))
+      .then(() => (signal.aborted ? undefined : mountRef.current(canvas, { signal, fallback })))
       .then((cleanup) => {
         if (typeof cleanup === "function") {
           if (signal.aborted) {

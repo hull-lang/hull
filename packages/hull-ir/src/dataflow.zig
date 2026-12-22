@@ -82,8 +82,8 @@ pub fn analyze(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
     var action_id: u32 = 0;
     for (kinds, 0..) |k, di| {
         if (k != .action) continue;
-        const ir = try action_ir.analyzeAction(gpa, source, &unit.tokens, action_id, unit.pool.slice(name_ids[di]), start_toks[di], body_starts[di], end_toks[di], is_opts[di], tables);
-        try out_actions.append(gpa, ir);
+        try out_actions.ensureUnusedCapacity(gpa, 1);
+        out_actions.appendAssumeCapacity(try action_ir.analyzeAction(gpa, source, &unit.tokens, action_id, unit.pool.slice(name_ids[di]), start_toks[di], body_starts[di], end_toks[di], is_opts[di], tables));
         action_id += 1;
     }
 

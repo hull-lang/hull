@@ -79,7 +79,8 @@ pub fn readManifestInDir(io: Io, gpa: std.mem.Allocator, dir: Io.Dir) !std.Array
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (!isValidSstName(trimmed)) continue;
         if (containsName(names.items, trimmed)) continue;
-        try names.append(gpa, try gpa.dupe(u8, trimmed));
+        try names.ensureUnusedCapacity(gpa, 1);
+        names.appendAssumeCapacity(try gpa.dupe(u8, trimmed));
     }
     return names;
 }
@@ -118,7 +119,10 @@ pub fn appendToManifestInDir(io: Io, gpa: std.mem.Allocator, dir: Io.Dir, new_na
     if (!isValidSstName(new_name)) return error.InvalidCasPath;
     var names = try readManifestInDir(io, gpa, dir);
     defer freeNameList(gpa, &names);
-    if (!containsName(names.items, new_name)) try names.append(gpa, try gpa.dupe(u8, new_name));
+    if (!containsName(names.items, new_name)) {
+        try names.ensureUnusedCapacity(gpa, 1);
+        names.appendAssumeCapacity(try gpa.dupe(u8, new_name));
+    }
     try writeManifestAtomicInDir(io, gpa, dir, names.items);
 }
 
@@ -224,7 +228,11 @@ pub fn compactWithStats(
     defer gpa.free(old_names);
     for (tables.items, 0..) |t, i| old_names[i] = t.name;
 
-    try replaceInManifestInDir(io, gpa, dir, old_names, new_name_opt);
+    // A table that no manifest lists is invisible to compaction: delete it when publishing fails.
+    replaceInManifestInDir(io, gpa, dir, old_names, new_name_opt) catch |err| {
+        if (new_name_opt) |nn| dir.deleteFile(io, nn) catch {};
+        return err;
+    };
 
     // Close all old handles BEFORE best-effort unlink (required on Windows!).
     var to_unlink: std.ArrayList([]u8) = .empty;

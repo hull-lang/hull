@@ -106,6 +106,7 @@ test {
     _ = @import("tests_ir_lower.zig");
     _ = @import("tests_ir_stress.zig");
     _ = @import("tests_math_types.zig");
+    _ = @import("tests_alloc_failure.zig");
 }
 
 test "lower lowers full-stack app syntax into exact IR with zero leaks" {

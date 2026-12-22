@@ -254,6 +254,7 @@ fn planRouted(
         }
         if (outlets.items.len > 0) {
             const entries = try gpa.alloc(RootEntry, 1);
+            errdefer gpa.free(entries);
             entries[0] = .{
                 .kind = .layout_shell,
                 .view_idx = svi,

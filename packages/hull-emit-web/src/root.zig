@@ -172,4 +172,6 @@ test {
     _ = @import("tests_canary.zig");
     _ = @import("tests_outlet.zig");
     _ = @import("tests_wave1b.zig");
+    _ = @import("tests_alloc_failure.zig");
+    _ = @import("tests_net_runtime.zig");
 }

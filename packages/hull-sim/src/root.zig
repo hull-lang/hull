@@ -72,6 +72,7 @@ test {
     _ = machine_sim;
     _ = rollback_sim;
     _ = @import("tests_sim_stress.zig");
+    _ = @import("tests_alloc_failure.zig");
 }
 
 test "hull-sim end-to-end: SoA slab, ref oracle, inline runner, agent plane, and net_sim" {

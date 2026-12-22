@@ -114,12 +114,13 @@ pub fn emitWgslRustBindings(
                 names.deinit(gpa);
             }
             for (report.binding_list.items) |bd| {
+                try names.ensureUnusedCapacity(gpa, 1);
                 const cname = try toScreamingSnakeAlloc(gpa, bd.name);
                 checkCollision(names.items, cname) catch |err| {
                     gpa.free(cname);
                     return err;
                 };
-                try names.append(gpa, cname);
+                names.appendAssumeCapacity(cname);
                 try out.print(gpa,
                     "    pub const {s}: BindingSlot = BindingSlot {{ group: {d}, binding: {d}, kind: BindingKind::{s} }};\n",
                     .{ cname, bd.group, bd.binding, bindingKindVariant(bd.kind) },
@@ -156,12 +157,13 @@ pub fn emitWgslRustBindings(
 
         for (report.entry_point_bindings.items) |epb| {
             if (!std.mem.eql(u8, epb.entry_point, ep.name)) continue;
+            try names.ensureUnusedCapacity(gpa, 1);
             const cname = try toScreamingSnakeAlloc(gpa, epb.name);
             checkCollision(names.items, cname) catch |err| {
                 gpa.free(cname);
                 return err;
             };
-            try names.append(gpa, cname);
+            names.appendAssumeCapacity(cname);
             try raw_names.append(gpa, epb.name);
             try out.print(gpa,
                 "    pub const {s}: BindingSlot = BindingSlot {{ group: {d}, binding: {d}, kind: BindingKind::{s} }};\n",

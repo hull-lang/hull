@@ -238,7 +238,8 @@ pub fn resolveStylePropWithFrame(
             for (arg_rs.start..arg_rs.end) |k| {
                 if (tags[k] != .comment) try ab.appendSlice(gpa, lexer.sliceOf(source, tokens, k));
             }
-            if (ab.items.len > 0) try variants.append(gpa, try ab.toOwnedSlice(gpa));
+            try variants.ensureUnusedCapacity(gpa, 1);
+            if (ab.items.len > 0) variants.appendAssumeCapacity(try ab.toOwnedSlice(gpa));
             p = if (arg_end < rp and tags[arg_end] == .comma) arg_end + 1 else arg_end;
         }
     }

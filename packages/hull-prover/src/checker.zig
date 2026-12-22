@@ -57,9 +57,10 @@ pub fn proveAction(gpa: std.mem.Allocator, source: []const u8, unit: *const synt
     const owned_name = try report.dupeStr(gpa, act.name);
     var proof: ActionProof = .{ .name = owned_name };
     var ctx: Ctx = .{ .gpa = gpa, .source = source, .tokens = &unit.tokens, .act = act, .options = options, .report = report, .proof = &proof };
-    var env = Env.init(act.var_count, &act.param_inits, act.param_float_mask);
+    var env: Env = undefined;
+    env.reset(act.var_count, &act.param_inits, act.param_float_mask);
     for (act.requires[0..act.requires_len]) |req| {
-        env = ee.refineCond(&ctx, &env, req, true);
+        ee.refineCond(&ctx, &env, req, true);
         if (!env.reachable) break;
     }
     if (env.reachable) try ctx.execBlock(&env, act.body, true);
@@ -122,8 +123,7 @@ const Ctx = struct {
 
     fn verifyEnsures(self: *Ctx, env: *const Env, span: Span) !void {
         for (self.act.ensures[0..self.act.ensures_len]) |ens| {
-            const neg = ee.refineCond(self, env, ens, false);
-            if (!neg.reachable) {
+            if (!ee.mayHold(self, env, ens, false)) {
                 self.proof.invariants_proven += 1;
             } else {
                 const msg = try self.report.allocStr(self.gpa, "postcondition `ensures` not proven in action `{s}`", .{self.proof.name});
@@ -201,9 +201,11 @@ const Ctx = struct {
         const then_r: aw.TokRange = .{ .start = lb + 1, .end = rb };
         pos.* = ts.skipComments(tags, rb + 1, limit);
         if (emit_checks and env.reachable) try ee.checkCondExprs(self, env, cond_r);
-        var then_env = ee.refineCond(self, env, cond_r, true);
-        var else_env = ee.refineCond(self, env, cond_r, false);
-        if (then_env.reachable) try self.execBlock(&then_env, then_r, emit_checks);
+        var else_env: Env = undefined;
+        else_env.copyFrom(env);
+        ee.refineCond(self, env, cond_r, true);
+        ee.refineCond(self, &else_env, cond_r, false);
+        if (env.reachable) try self.execBlock(env, then_r, emit_checks);
         if (pos.* < limit and tags[pos.*] == .kw_else) {
             pos.* = ts.skipComments(tags, pos.* + 1, limit);
             if (pos.* < limit and tags[pos.*] == .kw_if) {
@@ -215,10 +217,12 @@ const Ctx = struct {
                 if (else_env.reachable) try self.execBlock(&else_env, else_r, emit_checks);
             }
         }
-        if (env.reachable) env.* = then_env.join(&else_env);
+        env.joinWith(&else_env);
     }
 
     fn runLoopBody(self: *Ctx, body_env: *Env, body_r: aw.TokRange, out_break: *Env, out_cont: *Env, emit_checks: bool) anyerror!void {
+        out_break.resetUnreachable(body_env.len);
+        out_cont.resetUnreachable(body_env.len);
         self.break_env = out_break;
         self.continue_env = out_cont;
         try self.execBlock(body_env, body_r, emit_checks);
@@ -247,8 +251,10 @@ const Ctx = struct {
         const iter_abs = iv.AbsVal.fromInterval(iter_iv);
         const iter_vid = self.act.findVar(iter_name) orelse return;
         const may_skip = if (inclusive) s_val.iv.hi > e_val.iv.lo else s_val.iv.hi >= e_val.iv.lo;
-        const entry_env = env.clone();
-        var inv = entry_env.clone();
+        var inv: Env = undefined;
+        inv.copyFrom(env);
+        var body_env: Env = undefined;
+        var ib: Env, var ic: Env = .{ undefined, undefined };
         const prev_break, const prev_cont = .{ self.break_env, self.continue_env };
         defer { self.break_env = prev_break; self.continue_env = prev_cont; }
 
@@ -256,50 +262,53 @@ const Ctx = struct {
             const cap: u32 = if (is_widen) MAX_WIDEN_STEPS else MAX_NARROW_STEPS;
             var steps: u32 = 0;
             while (steps < cap) : (steps += 1) {
-                var body_env = inv.clone();
+                body_env.copyFrom(&inv);
                 body_env.vars[iter_vid] = iter_abs;
-                var ib, var ic = .{ Env.unreachableEnv(env.len), Env.unreachableEnv(env.len) };
                 try self.runLoopBody(&body_env, body_r, &ib, &ic, false);
-                const joined = entry_env.join(&body_env.join(&ic));
-                const next_inv = if (is_widen) inv.widen(&joined) else inv.narrow(&joined);
-                if (next_inv.eql(&inv)) break;
-                inv = next_inv;
+                body_env.joinWith(&ic);
+                body_env.joinWith(env);
+                if (!(if (is_widen) inv.widenWith(&body_env) else inv.narrowWith(&body_env))) break;
             }
             if (emit_checks) if (is_widen) { self.proof.widen_iterations += steps; } else { self.proof.narrow_iterations += steps; };
         }
-        var final_body = inv.clone();
-        final_body.vars[iter_vid] = iter_abs;
-        var fb, var fc = .{ Env.unreachableEnv(env.len), Env.unreachableEnv(env.len) };
-        try self.runLoopBody(&final_body, body_r, &fb, &fc, emit_checks);
-        const after_body = final_body.join(&fc);
-        env.* = (if (may_skip) entry_env.join(&after_body) else after_body).join(&fb);
+        body_env.copyFrom(&inv);
+        body_env.vars[iter_vid] = iter_abs;
+        try self.runLoopBody(&body_env, body_r, &ib, &ic, emit_checks);
+        env.reachable = env.reachable and may_skip;
+        env.joinWith(&body_env);
+        env.joinWith(&ic);
+        env.joinWith(&ib);
     }
 
     fn execWhile(self: *Ctx, env: *Env, cond_r: aw.TokRange, body_r: aw.TokRange, emit_checks: bool) anyerror!void {
-        const entry_env = env.clone();
-        var inv = entry_env.clone();
+        var inv: Env = undefined;
+        inv.copyFrom(env);
+        var body_env: Env = undefined;
+        var ib: Env, var ic: Env = .{ undefined, undefined };
         const prev_break, const prev_cont = .{ self.break_env, self.continue_env };
         defer { self.break_env = prev_break; self.continue_env = prev_cont; }
         for ([2]bool{ true, false }) |is_widen| {
             const cap: u32 = if (is_widen) MAX_WIDEN_STEPS else MAX_NARROW_STEPS;
             var steps: u32 = 0;
             while (steps < cap) : (steps += 1) {
-                var body_env = ee.refineCond(self, &inv, cond_r, true);
+                body_env.copyFrom(&inv);
+                ee.refineCond(self, &body_env, cond_r, true);
                 if (!body_env.reachable) break;
-                var ib, var ic = .{ Env.unreachableEnv(env.len), Env.unreachableEnv(env.len) };
                 try self.runLoopBody(&body_env, body_r, &ib, &ic, false);
-                const joined = entry_env.join(&body_env.join(&ic));
-                const next_inv = if (is_widen) inv.widen(&joined) else inv.narrow(&joined);
-                if (next_inv.eql(&inv)) break;
-                inv = next_inv;
+                body_env.joinWith(&ic);
+                body_env.joinWith(env);
+                if (!(if (is_widen) inv.widenWith(&body_env) else inv.narrowWith(&body_env))) break;
             }
             if (emit_checks) if (is_widen) { self.proof.widen_iterations += steps; } else { self.proof.narrow_iterations += steps; };
         }
         if (emit_checks) try ee.checkCondExprs(self, &inv, cond_r);
-        var fb, var fc = .{ Env.unreachableEnv(env.len), Env.unreachableEnv(env.len) };
-        var body_env = ee.refineCond(self, &inv, cond_r, true);
-        if (body_env.reachable) try self.runLoopBody(&body_env, body_r, &fb, &fc, emit_checks);
-        env.* = ee.refineCond(self, &inv, cond_r, false).join(&fb);
+        body_env.copyFrom(&inv);
+        ee.refineCond(self, &body_env, cond_r, true);
+        ib.resetUnreachable(env.len);
+        if (body_env.reachable) try self.runLoopBody(&body_env, body_r, &ib, &ic, emit_checks);
+        env.copyFrom(&inv);
+        ee.refineCond(self, env, cond_r, false);
+        env.joinWith(&ib);
     }
 
     fn execReturn(self: *Ctx, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
@@ -317,9 +326,8 @@ const Ctx = struct {
             self.proof.return_interval = self.proof.return_interval.join(ev.val.iv);
             if (self.act.ret_type) |rt| try self.checkOverflow(rt, "return", ev.val.iv, ev.span);
             if (self.act.ensures_len > 0) {
-                var ret_env = env.clone();
-                ret_env.vars[self.act.result_var] = ev.val;
-                try self.verifyEnsures(&ret_env, ev.span);
+                env.vars[self.act.result_var] = ev.val;
+                try self.verifyEnsures(env, ev.span);
             }
         }
         env.reachable = false;
@@ -334,14 +342,14 @@ const Ctx = struct {
         pos.* = ts.skipComments(tags, line_end, limit);
         if (emit_checks) {
             try ee.checkCondExprs(self, env, cond_r);
-            if (!ee.refineCond(self, env, cond_r, false).reachable) {
+            if (!ee.mayHold(self, env, cond_r, false)) {
                 self.proof.invariants_proven += 1;
             } else {
                 const msg = try self.report.allocStr(self.gpa, "assertion not proven in action `{s}`", .{self.proof.name});
                 try self.report.emitDiag(self.gpa, self.source, self.proof, sp, "E_PROVER_INVARIANT", msg, "negated assertion remains reachable", "Strengthen `requires` or clamp inputs before `assert`.");
             }
         }
-        env.* = ee.refineCond(self, env, cond_r, true);
+        ee.refineCond(self, env, cond_r, true);
     }
 
     fn applyAssign(self: *Ctx, kind: ts.AssignKind, cur: iv.AbsVal, cur_flt: bool, rhs: aw.ExprVal, emit_checks: bool) !iv.AbsVal {
@@ -363,8 +371,8 @@ const Ctx = struct {
         const n1_is_assign = ts.matchAssignOp(self.source, self.tokens, n1, limit) != null;
 
         if (!n1_is_assign and (n1 >= limit or (tags[n1] != .dot and tags[n1] != .l_paren))) {
-            if (std.mem.eql(u8, name, "break")) { if (self.break_env) |be| be.* = be.join(env); env.reachable = false; pos.* = n1; return; }
-            if (std.mem.eql(u8, name, "continue")) { if (self.continue_env) |ce| ce.* = ce.join(env); env.reachable = false; pos.* = n1; return; }
+            if (std.mem.eql(u8, name, "break")) { if (self.break_env) |be| be.joinWith(env); env.reachable = false; pos.* = n1; return; }
+            if (std.mem.eql(u8, name, "continue")) { if (self.continue_env) |ce| ce.joinWith(env); env.reachable = false; pos.* = n1; return; }
         }
         if (std.mem.eql(u8, name, "while") and n1 < limit and !n1_is_assign and tags[n1] != .dot) {
             if (ts.findBraceAtDepth0(tags, n1, limit)) |lb| {

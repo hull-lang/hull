@@ -1,0 +1,416 @@
+//! CLI subcommand:
+//! `hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--json]`
+//! Domain-neutral Wasm 2.0 + SIMD128 execution engine backed by pure Layer-1 `hull-wasm-vm`.
+
+const std = @import("std");
+const Io = std.Io;
+const sys = @import("hull_sys");
+const trace = @import("hull_trace");
+const syntax = @import("hull_syntax");
+const ir_mod = @import("hull_ir");
+const verify_mod = @import("hull_verify");
+const emit_wasm = @import("hull_emit_wasm");
+const vm = @import("hull_wasm_vm");
+const cli = @import("main.zig");
+const config_loader = @import("config_loader.zig");
+const module_loader = @import("module_loader.zig");
+const json_out = @import("json_out.zig");
+
+const CallSpec = struct {
+    name: []const u8,
+    raw_args: []const u8,
+    repeat: u32,
+};
+
+const ResolvedCall = struct {
+    name: []const u8,
+    repeat: u32,
+    args: []vm.Value,
+};
+
+const CallResult = struct {
+    name: []const u8,
+    repeat: u32,
+    result: ?vm.Value,
+    elapsed_us: u64,
+};
+
+const ByteRange = struct { offset: usize, len: usize };
+
+const RunOpts = struct {
+    file_path: ?[]const u8 = null,
+    json_mode: bool = false,
+    no_reset: bool = false,
+    repeat_seq: u32 = 1,
+    bench_iters: u32 = 0,
+    min_pages: u32 = 0,
+    want_hash: bool = false,
+    hash_range: ?ByteRange = null,
+    dump_range: ?ByteRange = null,
+    out_path: ?[]const u8 = null,
+};
+
+fn parseRange(spec: []const u8) ?ByteRange {
+    const colon = std.mem.indexOfScalar(u8, spec, ':') orelse return null;
+    const off = std.fmt.parseInt(usize, spec[0..colon], 0) catch return null;
+    const len = std.fmt.parseInt(usize, spec[colon + 1 ..], 0) catch return null;
+    return .{ .offset = off, .len = len };
+}
+
+fn parseCallSpec(raw: []const u8) ?CallSpec {
+    if (raw.len == 0) return null;
+    var base = raw;
+    var repeat: u32 = 1;
+    if (std.mem.lastIndexOfScalar(u8, raw, '*')) |star| {
+        const after = raw[star + 1 ..];
+        if (after.len == 0) return null;
+        repeat = std.fmt.parseInt(u32, after, 10) catch return null;
+        if (repeat == 0) return null;
+        base = raw[0..star];
+    }
+    if (std.mem.indexOfScalar(u8, base, '(')) |lp| {
+        if (lp == 0 or base[base.len - 1] != ')') return null;
+        return .{ .name = base[0..lp], .raw_args = base[lp + 1 .. base.len - 1], .repeat = repeat };
+    }
+    if (base.len == 0) return null;
+    return .{ .name = base, .raw_args = "", .repeat = repeat };
+}
+
+fn parseArgsForType(gpa: std.mem.Allocator, raw_args: []const u8, params: []const vm.ValType) ![]vm.Value {
+    const trimmed = std.mem.trim(u8, raw_args, " \t");
+    if (trimmed.len == 0) {
+        if (params.len != 0) return error.ArityMismatch;
+        return try gpa.alloc(vm.Value, 0);
+    }
+    var vals: std.ArrayList(vm.Value) = .empty;
+    errdefer vals.deinit(gpa);
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    var idx: usize = 0;
+    while (it.next()) |part| : (idx += 1) {
+        if (idx >= params.len) return error.ArityMismatch;
+        const tok = std.mem.trim(u8, part, " \t");
+        if (tok.len == 0) return error.InvalidArgValue;
+        const v: vm.Value = switch (params[idx]) {
+            .i32 => .{ .i32 = std.fmt.parseInt(i32, tok, 0) catch return error.InvalidArgValue },
+            .i64 => .{ .i64 = std.fmt.parseInt(i64, tok, 0) catch return error.InvalidArgValue },
+            .f32 => .{ .f32 = std.fmt.parseFloat(f32, tok) catch return error.InvalidArgValue },
+            .f64 => .{ .f64 = std.fmt.parseFloat(f64, tok) catch return error.InvalidArgValue },
+            .v128 => return error.InvalidArgValue,
+        };
+        try vals.append(gpa, v);
+    }
+    if (vals.items.len != params.len) return error.ArityMismatch;
+    return vals.toOwnedSlice(gpa);
+}
+
+fn loadWasmBytes(
+    io: Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    json_mode: bool,
+    stdout: anytype,
+    tracer: ?*trace.Tracer,
+) !?[]u8 {
+    if (std.mem.endsWith(u8, path, ".wasm")) {
+        const tok = if (tracer) |tr| tr.begin("read_wasm", "io") else undefined;
+        const bytes = sys.readFileAlloc(io, gpa, path) catch |err| {
+            try json_out.writeCliError(stdout, json_mode, "E_RUN_IO", path, 1, 1, @errorName(err), "Verify the `.wasm` path exists and is readable.");
+            return null;
+        };
+        if (tracer) |tr| try tr.end(gpa, tok);
+        return bytes;
+    }
+
+    const read_tok = if (tracer) |tr| tr.begin("read_hull", "io") else undefined;
+    var load_err: module_loader.LoadErrorInfo = .{};
+    defer load_err.deinit(gpa);
+    var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+        const meta = json_out.resolveLoadError(err, &load_err);
+        try json_out.writeCliError(stdout, json_mode, meta.code, meta.file orelse path, meta.line, meta.col, meta.message, meta.tip);
+        return null;
+    };
+    defer linked.deinit(gpa);
+    if (tracer) |tr| try tr.end(gpa, read_tok);
+
+    const parse_tok = if (tracer) |tr| tr.begin("parse", "fe") else undefined;
+    var unit = try syntax.parseUnit(gpa, linked.source);
+    defer unit.deinit(gpa);
+    if (tracer) |tr| try tr.end(gpa, parse_tok);
+
+    var cfg_err: config_loader.ConfigErrorInfo = .{};
+    defer cfg_err.deinit(gpa);
+    var cfg = config_loader.loadNearestConfigWithError(io, gpa, path, &cfg_err) catch |err| {
+        if (err == error.InvalidConfig) {
+            try json_out.writeCliError(stdout, json_mode, "E_CONFIG", cfg_err.path orelse ".config.hull", cfg_err.line, cfg_err.col, cfg_err.message orelse "invalid .config.hull", "Fix `.config.hull`.");
+            return null;
+        }
+        return err;
+    };
+    defer cfg.deinit(gpa);
+
+    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, cfg.toVerifyOptions());
+    defer vrep.deinit(gpa);
+    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0) {
+        const d = if (unit.parse.diagnostics.items.len > 0) unit.parse.diagnostics.items[0] else vrep.diagnostics.items[0];
+        const loc = linked.mapLine(path, d.line);
+        try json_out.writeCliError(stdout, json_mode, d.code, loc.file, loc.line, d.col, d.message, d.tip);
+        return null;
+    }
+
+    if (!emit_wasm.hasProgramFunctions(linked.source, &unit)) {
+        try json_out.writeCliError(stdout, json_mode, "E_RUN_NO_FUNCS", path, 1, 1, "no compilable top-level `action` or `fn` declarations found", "Add an `action` or `fn` to the `.hull` file.");
+        return null;
+    }
+
+    const emit_tok = if (tracer) |tr| tr.begin("compile_wasm", "be") else undefined;
+    var ir = try ir_mod.lower(gpa, linked.source, &unit);
+    defer ir.deinit(gpa);
+    var diag: emit_wasm.CompileDiag = .{};
+    var prog = emit_wasm.compileProgramWasmWithDiag(gpa, linked.source, &unit, &ir, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            const loc = linked.mapLine(path, diag.line);
+            try json_out.writeCliError(stdout, json_mode, "E_WASM_COMPILE", loc.file, loc.line, diag.col, diag.message, diag.hint);
+            return null;
+        },
+    };
+    defer prog.deinit(gpa);
+    if (tracer) |tr| try tr.end(gpa, emit_tok);
+
+    return try gpa.dupe(u8, prog.wasm_bytes);
+}
+
+fn failArg(w: anytype, json_mode: bool, code: []const u8, file: []const u8, msg: []const u8, tip: []const u8) !u8 {
+    try json_out.writeCliError(w, json_mode, code, file, 1, 1, msg, tip);
+    return 1;
+}
+
+fn writeValue(w: anytype, val: ?vm.Value, comptime is_json: bool) !void {
+    const v = val orelse {
+        try w.writeAll(if (is_json) "null" else "void");
+        return;
+    };
+    switch (v) {
+        .i32 => |x| try w.print("{d}", .{x}),
+        .i64 => |x| try w.print("{d}", .{x}),
+        .f32 => |x| if (!is_json or std.math.isFinite(x)) try w.print("{d}", .{x}) else try w.writeAll("null"),
+        .f64 => |x| if (!is_json or std.math.isFinite(x)) try w.print("{d}", .{x}) else try w.writeAll("null"),
+        .v128 => try w.writeAll(if (is_json) "null" else "v128"),
+    }
+}
+
+fn execSequence(io: Io, inst: *vm.Instance, calls: []const ResolvedCall, repeat_seq: u32, results: []CallResult) vm.VmError!u64 {
+    const seq_t0 = sys.nowMonotonic(io);
+    for (0..repeat_seq) |_| {
+        for (calls, 0..) |c, ci| {
+            const ct0 = sys.nowMonotonic(io);
+            var last_val: ?vm.Value = null;
+            for (0..c.repeat) |_| last_val = try inst.call(c.name, c.args);
+            results[ci] = .{
+                .name = c.name,
+                .repeat = c.repeat,
+                .result = last_val,
+                .elapsed_us = sys.elapsedUs(io, ct0),
+            };
+        }
+    }
+    return sys.elapsedUs(io, seq_t0);
+}
+
+pub fn runWasm(
+    io: Io,
+    gpa: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    tracer: ?*trace.Tracer,
+) !u8 {
+    var opts: RunOpts = .{};
+    var call_specs: std.ArrayList(CallSpec) = .empty;
+    defer call_specs.deinit(gpa);
+
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--json")) opts.json_mode = true;
+    }
+
+    for (args) |a| {
+        if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
+        if (std.mem.eql(u8, a, "--no-reset")) {
+            opts.no_reset = true;
+        } else if (std.mem.eql(u8, a, "--hash")) {
+            opts.want_hash = true;
+        } else if (std.mem.startsWith(u8, a, "--hash=")) {
+            opts.want_hash = true;
+            opts.hash_range = parseRange(a["--hash=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--hash=<offset:len>` range", "Use `--hash` or `--hash=0:65536`.");
+        } else if (std.mem.startsWith(u8, a, "--call=")) {
+            const spec = parseCallSpec(a["--call=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--call=` specification", "Use `--call=fn` or `--call=fn(arg0,arg1)[*N]`.");
+            try call_specs.append(gpa, spec);
+        } else if (std.mem.startsWith(u8, a, "--repeat=")) {
+            opts.repeat_seq = std.fmt.parseInt(u32, a["--repeat=".len..], 10) catch 0;
+            if (opts.repeat_seq == 0) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`--repeat=<N>` requires N >= 1", "Pass a positive integer.");
+        } else if (std.mem.startsWith(u8, a, "--bench=")) {
+            opts.bench_iters = std.fmt.parseInt(u32, a["--bench=".len..], 10) catch 0;
+            if (opts.bench_iters == 0) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`--bench=<N>` requires N >= 1", "Pass a positive integer.");
+        } else if (std.mem.startsWith(u8, a, "--memory-pages=")) {
+            opts.min_pages = std.fmt.parseInt(u32, a["--memory-pages=".len..], 10) catch return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--memory-pages=<N>`", "Pass a non-negative integer page count.");
+        } else if (std.mem.startsWith(u8, a, "--dump=")) {
+            opts.dump_range = parseRange(a["--dump=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--dump=<offset:len>` range", "Use `--dump=offset:len --out=file`.");
+        } else if (std.mem.startsWith(u8, a, "--out=")) {
+            opts.out_path = a["--out=".len..];
+            if (opts.out_path.?.len == 0) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`--out=` requires a non-empty file path", "Specify an output path.");
+        } else if (std.mem.startsWith(u8, a, "-")) {
+            return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", a, "Unknown flag for `hull run`.");
+        } else if (opts.file_path == null) {
+            opts.file_path = a;
+        } else {
+            return failArg(stdout, opts.json_mode, "E_CLI_ARGS", a, "unexpected extra positional argument", "Pass a single `.hull` or `.wasm` input file.");
+        }
+    }
+
+    const path = opts.file_path orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`hull run` requires a `.hull` or `.wasm` file", "Usage: hull run <file.hull|file.wasm> --call=<fn>");
+    if (opts.dump_range != null and opts.out_path == null) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--dump=<offset:len>` requires `--out=<file>`", "Pass `--out=<file>` alongside `--dump=`.");
+
+    const wasm_bytes = (try loadWasmBytes(io, gpa, path, opts.json_mode, stdout, tracer)) orelse return 1;
+    defer gpa.free(wasm_bytes);
+
+    const parse_tok = if (tracer) |tr| tr.begin("vm_parse", "vm") else undefined;
+    var mod = vm.Module.parse(gpa, wasm_bytes) catch |err| {
+        try json_out.writeCliError(stdout, opts.json_mode, "E_WASM_INVALID", path, 1, 1, @errorName(err), "Ensure the input is a valid WebAssembly 2.0 binary.");
+        return 1;
+    };
+    defer mod.deinit(gpa);
+    if (tracer) |tr| try tr.end(gpa, parse_tok);
+
+    var inst = vm.Instance.initWithMinPages(gpa, &mod, opts.min_pages) catch |err| {
+        try json_out.writeCliError(stdout, opts.json_mode, "E_VM_INIT", path, 1, 1, @errorName(err), "Check module memory limits and data segments.");
+        return 1;
+    };
+    defer inst.deinit();
+
+    var resolved = try gpa.alloc(ResolvedCall, call_specs.items.len);
+    var resolved_count: usize = 0;
+    defer {
+        for (resolved[0..resolved_count]) |rc| gpa.free(rc.args);
+        gpa.free(resolved);
+    }
+    for (call_specs.items) |spec| {
+        const ft = mod.exportFuncType(spec.name) catch |err| {
+            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_EXPORT", path, 1, 1, @errorName(err), "Verify the exported function name exists in the module.");
+            return 1;
+        };
+        const parsed_args = parseArgsForType(gpa, spec.raw_args, ft.params) catch |err| {
+            const code = if (err == error.ArityMismatch) "E_RUN_ARITY" else "E_RUN_ARGS";
+            try json_out.writeCliError(stdout, opts.json_mode, code, path, 1, 1, @errorName(err), "Match the exported function's parameter count and types.");
+            return 1;
+        };
+        resolved[resolved_count] = .{ .name = spec.name, .repeat = spec.repeat, .args = parsed_args };
+        resolved_count += 1;
+    }
+
+    const results = try gpa.alloc(CallResult, resolved.len);
+    defer gpa.free(results);
+
+    const exec_tok = if (tracer) |tr| tr.begin("vm_exec", "vm") else undefined;
+    const total_us = execSequence(io, &inst, resolved, opts.repeat_seq, results) catch |err| {
+        try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped.");
+        return 1;
+    };
+
+    var bench_min: u64 = 0;
+    var bench_p50: u64 = 0;
+    var bench_p95: u64 = 0;
+    var bench_mean: f64 = 0;
+    if (opts.bench_iters > 0) {
+        const samples = try gpa.alloc(u64, opts.bench_iters);
+        defer gpa.free(samples);
+        var sum_us: u64 = 0;
+        for (0..opts.bench_iters) |bi| {
+            if (!opts.no_reset) try inst.resetState();
+            const dt = execSequence(io, &inst, resolved, opts.repeat_seq, results) catch |err| {
+                try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped during benchmark.");
+                return 1;
+            };
+            samples[bi] = dt;
+            sum_us += dt;
+        }
+        std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+        bench_min = samples[0];
+        bench_p50 = samples[samples.len / 2];
+        bench_p95 = samples[@min(samples.len - 1, (samples.len * 95) / 100)];
+        bench_mean = @as(f64, @floatFromInt(sum_us)) / @as(f64, @floatFromInt(opts.bench_iters));
+    }
+    if (tracer) |tr| try tr.end(gpa, exec_tok);
+
+    const mem = inst.memorySliceConst();
+    if (opts.dump_range) |dr| {
+        const end = std.math.add(usize, dr.offset, dr.len) catch {
+            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, 1, 1, "dump range overflow", "Keep offset+len within linear memory.");
+            return 1;
+        };
+        if (end > mem.len) {
+            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, 1, 1, "dump range exceeds linear memory", "Keep offset+len <= memory_bytes.");
+            return 1;
+        }
+        try sys.writeFile(io, opts.out_path.?, mem[dr.offset..end]);
+    }
+
+    var hash_off: usize = 0;
+    var hash_len: usize = mem.len;
+    var fnv_val: u64 = 0;
+    var sha_hex: [64]u8 = undefined;
+    if (opts.want_hash) {
+        if (opts.hash_range) |hr| {
+            hash_off = hr.offset;
+            hash_len = hr.len;
+        }
+        fnv_val = inst.fnv1aHash(hash_off, hash_len) catch {
+            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_HASH_OOB", path, 1, 1, "hash range exceeds linear memory", "Keep offset+len <= memory_bytes.");
+            return 1;
+        };
+        sha_hex = inst.sha256Hex(hash_off, hash_len) catch unreachable;
+    }
+
+    if (opts.json_mode) {
+        try json_out.writeJsonKv(stdout, "{\"ok\":true,\"file\":", path);
+        try stdout.print(",\"memory_bytes\":{d},\"calls\":[", .{mem.len});
+        for (results, 0..) |cr, i| {
+            if (i > 0) try stdout.writeByte(',');
+            try json_out.writeJsonKv(stdout, "{\"name\":", cr.name);
+            if (cr.repeat > 1) try stdout.print(",\"repeat\":{d}", .{cr.repeat});
+            try stdout.writeAll(",\"result\":");
+            try writeValue(stdout, cr.result, true);
+            try stdout.print(",\"elapsed_us\":{d}}}", .{cr.elapsed_us});
+        }
+        try stdout.print("],\"total_us\":{d}", .{total_us});
+        if (opts.bench_iters > 0) {
+            try stdout.print(",\"bench\":{{\"iters\":{d},\"min_us\":{d},\"p50_us\":{d},\"p95_us\":{d},\"mean_us\":{d:.2}}}", .{
+                opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean,
+            });
+        }
+        if (opts.want_hash) {
+            try stdout.print(",\"hash\":{{\"offset\":{d},\"len\":{d},\"fnv1a\":\"{x:0>16}\",\"sha256\":\"{s}\"}}", .{
+                hash_off, hash_len, fnv_val, &sha_hex,
+            });
+        }
+        try stdout.writeAll("}\n");
+    } else {
+        try stdout.print("ran {s} (memory={d}B, total={d} us)\n", .{ path, mem.len, total_us });
+        for (results) |cr| {
+            if (cr.repeat > 1) {
+                try stdout.print("  {s}*{d} -> ", .{ cr.name, cr.repeat });
+            } else {
+                try stdout.print("  {s} -> ", .{cr.name});
+            }
+            try writeValue(stdout, cr.result, false);
+            try stdout.print(" ({d} us)\n", .{cr.elapsed_us});
+        }
+        if (opts.bench_iters > 0) {
+            try stdout.print("  bench ({d} iters): min={d} us | p50={d} us | p95={d} us | mean={d:.2} us\n", .{
+                opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean,
+            });
+        }
+        if (opts.want_hash) {
+            try stdout.print("  hash [{d}..{d}]: fnv1a={x:0>16} sha256={s}\n", .{ hash_off, hash_off + hash_len, fnv_val, &sha_hex });
+        }
+    }
+    return 0;
+}

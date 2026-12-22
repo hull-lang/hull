@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Early beta — very unstable.** Hull is under active, rapid development. Kernel APIs, `.hull` syntax, and binary formats will change or break without notice. This repository is **not accepting external contributors or pull requests** yet.
 
-Pure `.hull` parametric 3D solid modeling kernel, rigid mate solver, zero-GPU dimensioned engineering blueprint renderer, headless stdio MCP server, and fail-closed mesh verifier compiling directly to a **50 KB WebAssembly 2.0 binary** (`50,095 B`, zero external CAD runtime, zero JS `Math` imports, zero `.zig` files). It solves silent non-manifold exports, broken face indices, and detached or intersecting assemblies by addressing geometry via semantic tags and blocking GLB/STL emission whenever any topological, clearance, or connectivity gate fails.
+Pure `.hull` parametric 3D solid modeling kernel, rigid mate solver, zero-GPU dimensioned engineering blueprint renderer, headless stdio MCP server, and fail-closed mesh verifier compiling directly to a **52 KB WebAssembly 2.0 binary** (`52,511 B`, zero external CAD runtime, zero JS `Math` imports, zero `.zig` files). It solves silent non-manifold exports, broken face indices, and detached or intersecting assemblies by addressing geometry via semantic tags and blocking GLB/STL emission whenever any topological, clearance, or connectivity gate fails.
 
 ```sh
 hull build src/kernel.hull --target=wasm --out=dist/wasm
@@ -18,7 +18,7 @@ Part of the **[Hull](https://hull-lang.org)** ecosystem (`npx skills add hull-la
 
 ## What Compiles Into `dist/wasm/program.wasm`
 
-- **Binary & Memory Budget (`src/kernel.hull`):** `50,095 B` Wasm 2.0 binary importing only `[env.memory]`, `1,827,488 B` fixed-capacity SoA linear memory across 17 tables (`0 B` heap allocation at runtime).
+- **Binary & Memory Budget (`src/kernel.hull`):** `52,511 B` Wasm 2.0 binary importing only `[env.memory]`, `1,856,176 B` fixed-capacity SoA linear memory across 18 tables (`0 B` heap allocation at runtime).
 - **Watertight Primitives & Manifold Operations:**
   - `Box`, `BeveledBox`, `ShelledBox`, `Cylinder`/`Frustum`, `Ellipsoid`, `FoilLoft` (NACA0012), `RevolveSolid`/`RevolveClosedProfile`, 11-station Catmull-Rom `LoftedHull`
   - `ChamferedPrism` (`make_chamfered_prism_part`): semantic-tag-addressed bevel/chamfer rectangular solid (`chi = 2`)
@@ -36,7 +36,7 @@ Exporting `.glb` or `.stl` is refused (`VerificationGateBlocked`) unless all thr
 | Gate | Mechanism | Failure Receipt |
 | :--- | :--- | :--- |
 | **`GATE_MANIFOLD`** (`verify_manifold`) | O(1)-epoch-cleared open-addressing half-edge hash map: exact twin count `== 1` (`open_edges == 0`, `non_manifold_edges == 0`), vertex-link `S^1` walk, positive area & signed volume, Euler `V - E + F` | `E_NON_MANIFOLD_MESH` |
-| **`GATE_MATE_CLEARANCE`** (`verify_mates`) | Mate position/angular residuals `<= tolerance`, inscribed-polygon bore clearance (`>= 0.018 mm` on bracket), and exact Van Oosterom & Strackee solid-angle polyhedral SDF interpenetration check | `E_MATE_RESIDUAL`, `E_BORE_CLEARANCE_VIOLATION`, `E_INTERPENETRATION` |
+| **`GATE_MATE_CLEARANCE`** (`verify_mates`) | Mate position/angular residuals `<= tolerance`, inscribed-polygon bore clearance (`>= 0.018 mm` on bracket), and polyhedral SDF interpenetration check (block-pruned closest triangle, `+Z` ray winding, exact Van Oosterom & Strackee solid angle near surfaces) | `E_MATE_RESIDUAL`, `E_BORE_CLEARANCE_VIOLATION`, `E_INTERPENETRATION` |
 | **`GATE_CONNECTIVITY`** (`verify_connectivity`) | BFS connected-component walk (`connected_components == 1`) emitting exact gap distance and 3D `close_delta` witness vector on detached parts | `E_DETACHED_COMPONENT` |
 
 ## Verified Scene Matrix (`node cli.mjs verify-all`)

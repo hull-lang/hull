@@ -30,7 +30,9 @@ pub fn extractModulePaths(gpa: std.mem.Allocator, source: []const u8) !std.Array
                 break;
             }
         }
-        if (!dup) try out.append(gpa, try gpa.dupe(u8, path));
+        if (dup) continue;
+        try out.ensureUnusedCapacity(gpa, 1);
+        out.appendAssumeCapacity(try gpa.dupe(u8, path));
     }
     return out;
 }
@@ -213,4 +215,13 @@ pub fn buildGpuWgsl(gpa: std.mem.Allocator, ir: *const ir_mod.IrModule) !GpuShad
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(wgsl, &digest, .{});
     return .{ .wgsl = wgsl, .hash = digest };
+}
+
+fn extractOnce(gpa: std.mem.Allocator) !void {
+    var paths = try extractModulePaths(gpa, MODULE_MARKER ++ "a.hull\n" ++ MODULE_MARKER ++ "b.hull\n");
+    freePaths(gpa, &paths);
+}
+
+test "extractModulePaths frees collected paths on each allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, extractOnce, .{});
 }

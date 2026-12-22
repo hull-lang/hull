@@ -45,26 +45,6 @@ pub fn writeFile(io: Io, path: []const u8, data: []const u8) !void {
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
-/// Lock-free atomic write via sibling temp file + atomic rename.
-/// Safe under concurrent agent swarms sharing `.hull/cas/`.
-pub fn writeFileAtomic(
-    io: Io,
-    dir_path: []const u8,
-    final_path: []const u8,
-    unique_suffix: u64,
-    data: []const u8,
-) !void {
-    const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, dir_path);
-    var tmp_buf: [512]u8 = undefined;
-    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{x}", .{ final_path, unique_suffix });
-    try cwd.writeFile(io, .{ .sub_path = tmp_path, .data = data });
-    Io.Dir.rename(cwd, tmp_path, cwd, final_path, io) catch |err| {
-        cwd.deleteFile(io, tmp_path) catch {};
-        return err;
-    };
-}
-
 /// Best-effort file deletion (ignores missing files and Windows sharing errors).
 pub fn deleteFileBestEffort(io: Io, path: []const u8) void {
     Io.Dir.cwd().deleteFile(io, path) catch {};

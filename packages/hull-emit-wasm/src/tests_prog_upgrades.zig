@@ -265,3 +265,43 @@ test "Upgrade 5: emitWgslStructs emits 16B-aligned WGSL structs matching HULL_LA
         try std.testing.expect(std.mem.indexOf(u8, wgsl, needle) != null);
     }
 }
+
+test "program.js releases stopped fixed loops and the body of a failed fetch" {
+    const gpa = std.testing.allocator;
+    var prog = try compileSrc(gpa, "pub fn id(x: i32) -> i32 {\n  return x\n}");
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\import v8 from 'node:v8';
+        \\import vm from 'node:vm';
+        \\v8.setFlagsFromString('--expose_gc');
+        \\const gc = vm.runInNewContext('gc');
+        \\let rafs = 0;
+        \\globalThis.requestAnimationFrame = () => ++rafs;
+        \\globalThis.cancelAnimationFrame = () => { rafs--; };
+        \\
+        \\const p = createProgram();
+        \\const runLoop = () => {
+        \\  const step = () => {};
+        \\  const loop = p.createFixedLoop({ step });
+        \\  loop.start();
+        \\  loop.stop();
+        \\  return new WeakRef(step);
+        \\};
+        \\const step = runLoop();
+        \\await new Promise((r) => setTimeout(r, 0));
+        \\gc();
+        \\assert.equal(step.deref(), undefined, 'a stopped loop is not kept by the program');
+        \\
+        \\const live = p.createFixedLoop({ step() {} });
+        \\live.start();
+        \\p.dispose();
+        \\assert.equal(live.running, false);
+        \\assert.equal(rafs, 0);
+        \\
+        \\let cancelled = 0;
+        \\const body = new ReadableStream({ cancel() { cancelled++; } });
+        \\await assert.rejects(createProgramStreaming('/x.wasm', { fetch: async () => new Response(body, { status: 503 }) }), /503/);
+        \\assert.equal(cancelled, 1);
+    );
+}

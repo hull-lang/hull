@@ -166,8 +166,8 @@ pub const SoaState = struct {
     }
 
     pub fn createSlab(self: *SoaState, cap: u16, policy: OverflowPolicy) !Value {
-        const slab = try TableSlab.init(self.gpa, cap, policy);
-        try self.slabs.append(self.gpa, slab);
+        try self.slabs.ensureUnusedCapacity(self.gpa, 1);
+        self.slabs.appendAssumeCapacity(try TableSlab.init(self.gpa, cap, policy));
         return .{ .slab_idx = self.slabs.items.len - 1 };
     }
 };

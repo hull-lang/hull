@@ -198,4 +198,6 @@ test {
     _ = @import("tests_wgsl_uniformity.zig");
     _ = @import("wgsl_perf_tests.zig");
     _ = @import("tests_host_lifecycle.zig");
+    _ = @import("tests_host_failure.zig");
+    _ = @import("tests_alloc_failure.zig");
 }

@@ -61,10 +61,9 @@ pub fn check(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.Par
         switch (k) {
             .use_decl => has_uses = true,
             .theme => {
-                var td: ThemeDecl = .{ .name = dname };
-                errdefer td.deinit(gpa);
-                if (body_starts[di] + 1 < end_toks[di]) try collectThemeTokens(gpa, source, tokens, body_starts[di] + 1, end_toks[di] - 1, &td);
-                try themes.append(gpa, td);
+                try themes.append(gpa, .{ .name = dname });
+                const td = &themes.items[themes.items.len - 1];
+                if (body_starts[di] + 1 < end_toks[di]) try collectThemeTokens(gpa, source, tokens, body_starts[di] + 1, end_toks[di] - 1, td);
                 if (dname.len > 0) try other_types.append(gpa, dname);
             },
             .action => if (dname.len > 0) try action_names.append(gpa, dname),

@@ -14,7 +14,8 @@ const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
 
 fn loadDevSource(io: Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
-    const linked = try module_loader.loadLinkedSource(io, gpa, path, null);
+    var linked = try module_loader.loadLinkedSource(io, gpa, path, null);
+    defer linked.deinitMeta(gpa);
     return linked.source;
 }
 
@@ -300,4 +301,14 @@ pub fn runRender(
         );
     }
     return 0;
+}
+
+test "loadDevSource frees the link metadata that `hull dev` does not use" {
+    const io = std.testing.io;
+    const dir = ".hull/test-dev-source";
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+    try sys.writeFile(io, dir ++ "/lib.hull", "hull S { x: u32 }\n");
+    try sys.writeFile(io, dir ++ "/a.hull", "use ./lib\nview V(s: S) { @dom Stack(role: Main) {} }\n");
+    std.testing.allocator.free(try loadDevSource(io, std.testing.allocator, dir ++ "/a.hull"));
 }

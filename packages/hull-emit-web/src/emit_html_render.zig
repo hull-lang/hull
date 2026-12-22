@@ -270,10 +270,10 @@ const Renderer = struct {
 
         for (props.items) |pr| {
             if (std.mem.eql(u8, pr.name, "role") and pr.val_start < pr.val_end) {
-                if (role_owned) |old| self.gpa.free(old);
+                if (role_owned) |old| { role_owned = null; self.gpa.free(old); }
                 role_owned = try compose.resolveScalarText(self.gpa, self.source, self.tokens, frame, pr.val_start, pr.val_end);
             } else if (std.mem.eql(u8, pr.name, "label") and pr.val_start < pr.val_end) {
-                if (label_owned) |old| self.gpa.free(old);
+                if (label_owned) |old| { label_owned = null; self.gpa.free(old); }
                 label_owned = try compose.resolveScalarText(self.gpa, self.source, self.tokens, frame, pr.val_start, pr.val_end);
             } else if (std.mem.eql(u8, pr.name, "value") or (std.mem.eql(u8, pr.name, "text") and cp.value == null)) {
                 cp.value = pr;

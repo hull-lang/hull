@@ -1,10 +1,10 @@
 # `hull-3d` — Agent Instructions
 
-100% pure `.hull` parametric 3D solid modeling kernel, rigid mate solver, zero-GPU dimensioned blueprint renderer, headless stdio MCP server, and 3 fail-closed verification gates compiling directly to WebAssembly 2.0 (`dist/wasm/program.wasm`, `50,095 B`, zero external CAD runtime, zero `.zig` files).
+100% pure `.hull` parametric 3D solid modeling kernel, rigid mate solver, zero-GPU dimensioned blueprint renderer, headless stdio MCP server, and 3 fail-closed verification gates compiling directly to WebAssembly 2.0 (`dist/wasm/program.wasm`, `52,511 B`, zero external CAD runtime, zero `.zig` files).
 
 ## Architecture
 
-- **`src/kernel.hull`:** Compiles via `hull build src/kernel.hull --target=wasm --out=dist/wasm` (`[env.memory]` only, zero JS `Math` imports, `1,827,488 B` SoA memory, zero heap allocations). Owns watertight primitives (`Box`, `BeveledBox`, `ShelledBox`, `ChamferedPrism`, `HollowEnclosure`, `ExtrudedProfile`, `PocketedBlock`, `Cylinder`/`Frustum`, `Ellipsoid`, `FoilLoft`, `LoftedHull`, `PlateWithFourHoles`, `BoredBossWeb`), `solve_mates`, and `GATE_MANIFOLD`, `GATE_MATE_CLEARANCE`, `GATE_CONNECTIVITY`.
+- **`src/kernel.hull`:** Compiles via `hull build src/kernel.hull --target=wasm --out=dist/wasm` (`[env.memory]` only, zero JS `Math` imports, `1,856,176 B` SoA memory, zero heap allocations). Owns watertight primitives (`Box`, `BeveledBox`, `ShelledBox`, `ChamferedPrism`, `HollowEnclosure`, `ExtrudedProfile`, `PocketedBlock`, `Cylinder`/`Frustum`, `Ellipsoid`, `FoilLoft`, `LoftedHull`, `PlateWithFourHoles`, `BoredBossWeb`), `solve_mates`, and `GATE_MANIFOLD`, `GATE_MATE_CLEARANCE`, `GATE_CONNECTIVITY`.
 - **Declarative `.hull` API:** `src/primitives.hull`, `src/mates.hull`, `src/verify.hull`, plus assembly examples in `examples/vessel.hull` and `examples/bracket.hull`.
 - **Zero-GPU Engineering Blueprints (`blueprint.mjs`):** Renders `1600×1100` 4-view dimensioned SVG sheets (Front, Top with `InnerBore` centerlines & `Ø` callouts, Side, Isometric Shaded, and Title Block) directly from `WebAssembly.Memory` SoA buffers.
 - **Headless Stdio MCP Server (`mcp.mjs`):** Zero-dependency JSON-RPC 2.0 stdio server exposing `hull3d_list_scenes`, `hull3d_eval_inspect`, `hull3d_blueprint` (with path-traversal guards), and fail-closed `hull3d_export`.

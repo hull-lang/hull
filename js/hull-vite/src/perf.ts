@@ -538,7 +538,15 @@ async function startStaticServer(dirPath: string): Promise<StaticServerHandle> {
 
   const server: Server = createServer((req, res) => {
     const rawUrl = req.url ?? "/";
-    const pathname = decodeURIComponent((rawUrl.split("?")[0] ?? "/").replace(/^\/+/, ""));
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent((rawUrl.split("?")[0] ?? "/").replace(/^\/+/, ""));
+    } catch {
+      // An uncaught throw here would kill the CLI and orphan Chrome.
+      res.statusCode = 400;
+      res.end("Bad Request");
+      return;
+    }
     let candidate = resolve(rootDir, pathname);
 
     // Block path traversal outside rootDir
@@ -875,9 +883,15 @@ class CdpClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly listeners = new Map<string, ((params: Record<string, unknown>) => void)[]>();
+  /** Rejects when the socket closes, so no command or event wait outlives Chrome. */
+  private readonly closed: Promise<never>;
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
+    this.closed = new Promise((_, reject) => {
+      ws.addEventListener("close", () => reject(new Error("CDP WebSocket closed")));
+    });
+    this.closed.catch(() => {});
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data !== "string") return;
       let msg: unknown;
@@ -909,13 +923,6 @@ class CdpClient {
         }
       }
     });
-
-    ws.addEventListener("close", () => {
-      for (const req of this.pending.values()) {
-        req.reject(new Error("CDP WebSocket closed"));
-      }
-      this.pending.clear();
-    });
   }
 
   static async connect(wsUrl: string): Promise<CdpClient> {
@@ -945,7 +952,7 @@ class CdpClient {
   }
 
   once(method: string): Promise<Record<string, unknown>> {
-    return new Promise((resolveOnce) => {
+    const event = new Promise<Record<string, unknown>>((resolveOnce) => {
       const wrapper = (params: Record<string, unknown>) => {
         const list = this.listeners.get(method);
         if (list) {
@@ -956,14 +963,16 @@ class CdpClient {
       };
       this.on(method, wrapper);
     });
+    return Promise.race([event, this.closed]);
   }
 
   send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>> {
     const id = this.nextId++;
-    return new Promise((resolveReq, rejectReq) => {
+    const reply = new Promise<Record<string, unknown>>((resolveReq, rejectReq) => {
       this.pending.set(id, { resolve: resolveReq, reject: rejectReq });
       this.ws.send(JSON.stringify({ id, method, params: params ?? {} }));
     });
+    return Promise.race([reply, this.closed]);
   }
 
   close(): void {
@@ -973,6 +982,18 @@ class CdpClient {
       // Ignore close errors
     }
   }
+}
+
+async function stopChrome(proc: ChildProcess, userDataDir: string): Promise<void> {
+  // `pid` is undefined when spawn itself failed; that process never emits "exit".
+  if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
+    const exited = new Promise<void>((done) => proc.once("exit", () => done()));
+    proc.kill("SIGTERM");
+    const killTimer = setTimeout(() => proc.kill("SIGKILL"), 1500);
+    await exited;
+    clearTimeout(killTimer);
+  }
+  rmSync(userDataDir, { recursive: true, force: true });
 }
 
 async function launchChromeForCdp(opts: {
@@ -1009,10 +1030,20 @@ async function launchChromeForCdp(opts: {
       "about:blank",
     ],
     {
-      stdio: ["ignore", "pipe", "pipe"],
+      // Nothing reads stdout; a pipe would block Chrome once full.
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
 
+  try {
+    return { proc, userDataDir, pageWsUrl: await findPageWsUrl(proc) };
+  } catch (error) {
+    await stopChrome(proc, userDataDir);
+    throw error;
+  }
+}
+
+async function findPageWsUrl(proc: ChildProcess): Promise<string> {
   const browserWsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
     let stderrBuf = "";
     const timer = setTimeout(() => {
@@ -1043,7 +1074,6 @@ async function launchChromeForCdp(opts: {
   const parsedBrowserUrl = new URL(browserWsUrl);
   const debugOrigin = `http://${parsedBrowserUrl.host}`;
 
-  let pageWsUrl: string | null = null;
   for (let attempt = 0; attempt < 100; attempt++) {
     const res = await fetch(`${debugOrigin}/json/list`);
     if (res.ok) {
@@ -1055,23 +1085,15 @@ async function launchChromeForCdp(opts: {
             entry.type === "page" &&
             typeof entry.webSocketDebuggerUrl === "string"
           ) {
-            pageWsUrl = entry.webSocketDebuggerUrl;
-            break;
+            return entry.webSocketDebuggerUrl;
           }
         }
       }
     }
-    if (pageWsUrl) break;
     await new Promise((r) => setTimeout(r, 20));
   }
 
-  if (!pageWsUrl) {
-    proc.kill("SIGKILL");
-    rmSync(userDataDir, { recursive: true, force: true });
-    throw new Error("Could not find Chrome page target WebSocket URL");
-  }
-
-  return { proc, userDataDir, pageWsUrl };
+  throw new Error("Could not find Chrome page target WebSocket URL");
 }
 
 function formatCdpException(params: Record<string, unknown>): string {
@@ -1150,8 +1172,7 @@ function perfUrl(base: string, path?: string): string {
 export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> {
   const isHttpTarget = /^https?:\/\//i.test(opts.target);
   let staticServer: StaticServerHandle | null = null;
-  let chromeProc: ChildProcess | null = null;
-  let userDataDir: string | null = null;
+  let chrome: Awaited<ReturnType<typeof launchChromeForCdp>> | null = null;
   let cdp: CdpClient | null = null;
 
   try {
@@ -1160,11 +1181,8 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
       : (staticServer = await startStaticServer(opts.target)).url;
     const url = perfUrl(base, opts.path);
 
-    const launched = await launchChromeForCdp({ width: opts.width, height: opts.height });
-    chromeProc = launched.proc;
-    userDataDir = launched.userDataDir;
-
-    cdp = await CdpClient.connect(launched.pageWsUrl);
+    chrome = await launchChromeForCdp({ width: opts.width, height: opts.height });
+    cdp = await CdpClient.connect(chrome.pageWsUrl);
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
 
@@ -1198,9 +1216,10 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
       }),
     ]);
 
-    const loadDone = cdp.once("Page.loadEventFired");
-    await cdp.send("Page.navigate", { url });
-    await loadDone;
+    await Promise.all([
+      cdp.once("Page.loadEventFired"),
+      cdp.send("Page.navigate", { url }),
+    ]);
 
     if (opts.setupJs) {
       await evalJson(cdp, `(async () => { return await (${opts.setupJs}); })()`);
@@ -1343,25 +1362,11 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
       failures: evaluation.failures,
     };
   } finally {
-    if (cdp) cdp.close();
-    if (chromeProc && chromeProc.exitCode === null) {
-      chromeProc.kill("SIGTERM");
-      await new Promise<void>((done) => {
-        const t = setTimeout(() => {
-          if (chromeProc && chromeProc.exitCode === null) chromeProc.kill("SIGKILL");
-          done();
-        }, 1500);
-        chromeProc?.once("exit", () => {
-          clearTimeout(t);
-          done();
-        });
-      });
-    }
-    if (userDataDir) {
-      rmSync(userDataDir, { recursive: true, force: true });
-    }
-    if (staticServer) {
-      await staticServer.close();
+    cdp?.close();
+    try {
+      if (chrome) await stopChrome(chrome.proc, chrome.userDataDir);
+    } finally {
+      await staticServer?.close();
     }
   }
 }

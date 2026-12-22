@@ -5,7 +5,7 @@ export interface ComputePassDescriptorLike<
   TTimestampWrites = GPUComputePassTimestampWrites,
 > {
   readonly label?: string;
-  readonly timestampWrites?: TTimestampWrites;
+  readonly timestampWrites?: TTimestampWrites | undefined;
 }
 
 export interface ComputeDispatchSpec<
@@ -60,15 +60,8 @@ export function dispatchChainedCompute<
   for (let i = 0; i < passes.length; i++) {
     const spec = passes[i];
     if (!spec) continue;
-    const desc: ComputePassDescriptorLike<TTimestampWrites> | undefined =
-      spec.timestampWrites !== undefined
-        ? spec.label !== undefined
-          ? { label: spec.label, timestampWrites: spec.timestampWrites }
-          : { timestampWrites: spec.timestampWrites }
-        : spec.label !== undefined
-          ? { label: spec.label }
-          : undefined;
-    const pass = encoder.beginComputePass(desc);
+    // The spec is itself a valid pass descriptor, so no per-pass object is allocated.
+    const pass = encoder.beginComputePass(spec);
     pass.setPipeline(spec.pipeline);
     const bindGroups = spec.bindGroups;
     for (let group = 0; group < bindGroups.length; group++) {

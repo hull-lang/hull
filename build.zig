@@ -187,6 +187,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const mod_wasm_vm = b.createModule(.{
+        .root_source_file = b.path("packages/hull-wasm-vm/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        // Instruction handlers tail-call each other and need no frame of their own.
+        .omit_frame_pointer = true,
+    });
+
     // --- Layer 2: Editor / Server / CLI Shells ---
     const mod_dev = b.createModule(.{
         .root_source_file = b.path("packages/hull-dev/src/root.zig"),
@@ -252,6 +260,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hull_lsp", .module = mod_lsp },
             .{ .name = "hull_headless", .module = mod_headless },
             .{ .name = "hull_vqa", .module = mod_vqa },
+            .{ .name = "hull_wasm_vm", .module = mod_wasm_vm },
         },
     });
 
@@ -288,6 +297,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-lock", .mod = mod_lock },
         .{ .name = "test-prover", .mod = mod_prover },
         .{ .name = "test-vqa", .mod = mod_vqa },
+        .{ .name = "test-wasm-vm", .mod = mod_wasm_vm },
         .{ .name = "test-dev", .mod = mod_dev },
         .{ .name = "test-lsp", .mod = mod_lsp },
         .{ .name = "test-headless", .mod = mod_headless },

@@ -125,7 +125,7 @@ pub fn emitProgramBridgeJs(
         \\  let _mem = mem;
         \\  let _simd = null;
         \\  let _disposed = false;
-        \\  const _cleanups = [];
+        \\  const _cleanups = new Set();
         \\  const buf = mem.buffer;
         \\  const tables = {
         \\
@@ -136,7 +136,7 @@ pub fn emitProgramBridgeJs(
         try appendFmt(
             gpa,
             &out,
-            "    {s}: (() => {{\n      let _len = new Uint32Array(buf, {d}, 1);\n      _cleanups.push(() => {{ _len = null; }});\n      return {{\n        cap: {d},\n        baseOffset: {d},\n        order: new Uint16Array(buf, {d}, {d}),\n        get len() {{ return _disposed ? 0 : _len[0]; }},\n        set len(v) {{ if (!_disposed) _len[0] = v >>> 0; }},\n",
+            "    {s}: (() => {{\n      let _len = new Uint32Array(buf, {d}, 1);\n      _cleanups.add(() => {{ _len = null; }});\n      return {{\n        cap: {d},\n        baseOffset: {d},\n        order: new Uint16Array(buf, {d}, {d}),\n        get len() {{ return _disposed ? 0 : _len[0]; }},\n        set len(v) {{ if (!_disposed) _len[0] = v >>> 0; }},\n",
             .{ tbl.name, tbl.base_offset, tbl.capacity, tbl.base_offset, tbl.order_offset, tbl.capacity },
         );
         for (tbl.columns.items) |*c| {
@@ -267,6 +267,7 @@ pub fn emitProgramBridgeJs(
         \\    const stop = () => {
         \\      if (!active) return;
         \\      active = false;
+        \\      _cleanups.delete(stop);
         \\      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         \\      if (typeof window !== "undefined") { window.removeEventListener("focus", onFocus); window.removeEventListener("blur", onBlur); }
         \\      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVis);
@@ -274,6 +275,7 @@ pub fn emitProgramBridgeJs(
         \\    const start = () => {
         \\      if (active || _disposed) return;
         \\      active = true;
+        \\      _cleanups.add(stop);
         \\      lastNow = performance.now();
         \\      lastRender = 0;
         \\      accum = 0;
@@ -282,7 +284,6 @@ pub fn emitProgramBridgeJs(
         \\      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVis);
         \\      rafId = requestAnimationFrame(tick);
         \\    };
-        \\    _cleanups.push(stop);
         \\    return { get running() { return active; }, start, stop, dispose: stop, advance, getPerfStats, resetPerfStats };
         \\  }
         \\  return {
@@ -312,8 +313,8 @@ pub fn emitProgramBridgeJs(
         \\    dispose() {
         \\      if (_disposed) return;
         \\      _disposed = true;
-        \\      for (let i = 0; i < _cleanups.length; i++) _cleanups[i]();
-        \\      _cleanups.length = 0;
+        \\      for (const cleanup of _cleanups) cleanup();
+        \\      _cleanups.clear();
         \\      for (const k of Object.keys(tables)) {
         \\        const t = tables[k];
         \\        if (t && typeof t === "object") {
@@ -352,6 +353,7 @@ pub fn emitProgramBridgeJs(
         \\  const mem = opts.memory ?? new WebAssembly.Memory({ initial: HULL_LAYOUT.minPages });
         \\  const fetchFn = opts.fetch ?? fetch;
         \\  const res = await fetchFn(wasmUrl);
+        \\  if (!res.ok) await res.body?.cancel();
         \\  if (!res.ok) throw new Error(`Failed to fetch Wasm (${res.status} ${res.statusText})`);
         \\  const total = Number(res.headers?.get?.("content-length") ?? 0) || 0;
         \\  const onProgress = opts.onProgress;

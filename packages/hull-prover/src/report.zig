@@ -109,10 +109,13 @@ pub const Env = struct {
     len: u16,
     reachable: bool,
 
-    pub inline fn init(var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, float_mask: FloatMask) Env {
-        var out: Env = .{ .vars = undefined, .float_mask = float_mask, .len = var_count, .reachable = true };
-        @memcpy(out.vars[0..var_count], inits[0..var_count]);
-        return out;
+    // `Env` is about 12 KB. Each method writes through `self`: a by-value result copies all of it.
+
+    pub fn reset(self: *Env, var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, float_mask: FloatMask) void {
+        @memcpy(self.vars[0..var_count], inits[0..var_count]);
+        self.float_mask = float_mask;
+        self.len = var_count;
+        self.reachable = true;
     }
 
     pub inline fn isFloat(self: *const Env, vid: VarId) bool {
@@ -124,48 +127,56 @@ pub const Env = struct {
         if (flt) self.float_mask[vid >> 6] |= bit else self.float_mask[vid >> 6] &= ~bit;
     }
 
-    pub inline fn unreachableEnv(var_count: u16) Env {
-        return .{ .vars = undefined, .float_mask = ZERO_FLOAT_MASK, .len = var_count, .reachable = false };
+    pub fn resetUnreachable(self: *Env, var_count: u16) void {
+        self.float_mask = ZERO_FLOAT_MASK;
+        self.len = var_count;
+        self.reachable = false;
     }
 
-    pub inline fn clone(src: *const Env) Env {
-        var out: Env = .{ .vars = undefined, .float_mask = src.float_mask, .len = src.len, .reachable = src.reachable };
-        if (src.reachable) @memcpy(out.vars[0..src.len], src.vars[0..src.len]);
-        return out;
+    pub fn copyFrom(self: *Env, src: *const Env) void {
+        if (src.reachable) @memcpy(self.vars[0..src.len], src.vars[0..src.len]);
+        self.float_mask = src.float_mask;
+        self.len = src.len;
+        self.reachable = src.reachable;
     }
 
-    pub inline fn eql(a: *const Env, b: *const Env) bool {
-        if (a.reachable != b.reachable) return false;
-        if (!a.reachable) return true;
-        if (!std.mem.eql(u64, &a.float_mask, &b.float_mask)) return false;
-        for (0..a.len) |i| if (!a.vars[i].eql(b.vars[i])) return false;
-        return true;
+    pub fn joinWith(self: *Env, other: *const Env) void {
+        if (!other.reachable) return;
+        if (!self.reachable) return self.copyFrom(other);
+        _ = self.combine(other, iv.AbsVal.join);
     }
 
-    inline fn orMask(a: FloatMask, b: FloatMask) FloatMask {
-        return .{ a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3] };
+    /// Returns true when `self` changed.
+    pub fn widenWith(self: *Env, next: *const Env) bool {
+        if (!next.reachable) return false;
+        if (!self.reachable) {
+            self.copyFrom(next);
+            return true;
+        }
+        return self.combine(next, iv.AbsVal.widen);
     }
 
-    pub inline fn join(a: *const Env, b: *const Env) Env {
-        if (!a.reachable) return b.clone();
-        if (!b.reachable) return a.clone();
-        var out: Env = .{ .vars = undefined, .float_mask = orMask(a.float_mask, b.float_mask), .len = a.len, .reachable = true };
-        for (0..a.len) |i| out.vars[i] = a.vars[i].join(b.vars[i]);
-        return out;
+    /// Returns true when `self` changed.
+    pub fn narrowWith(self: *Env, next: *const Env) bool {
+        if (!self.reachable) return false;
+        if (!next.reachable) {
+            self.reachable = false;
+            return true;
+        }
+        return self.combine(next, iv.AbsVal.narrow);
     }
 
-    pub inline fn widen(prev: *const Env, next: *const Env) Env {
-        if (!prev.reachable) return next.clone();
-        if (!next.reachable) return prev.clone();
-        var out: Env = .{ .vars = undefined, .float_mask = orMask(prev.float_mask, next.float_mask), .len = prev.len, .reachable = true };
-        for (0..prev.len) |i| out.vars[i] = prev.vars[i].widen(next.vars[i]);
-        return out;
-    }
-
-    pub inline fn narrow(prev: *const Env, next: *const Env) Env {
-        if (!prev.reachable or !next.reachable) return unreachableEnv(prev.len);
-        var out: Env = .{ .vars = undefined, .float_mask = orMask(prev.float_mask, next.float_mask), .len = prev.len, .reachable = true };
-        for (0..prev.len) |i| out.vars[i] = prev.vars[i].narrow(next.vars[i]);
-        return out;
+    fn combine(self: *Env, other: *const Env, comptime op: fn (iv.AbsVal, iv.AbsVal) callconv(.@"inline") iv.AbsVal) bool {
+        var changed = false;
+        for (&self.float_mask, other.float_mask) |*mask, other_mask| {
+            changed = changed or (other_mask & ~mask.*) != 0;
+            mask.* |= other_mask;
+        }
+        for (self.vars[0..self.len], other.vars[0..self.len]) |*v, other_v| {
+            const next = op(v.*, other_v);
+            changed = changed or !next.eql(v.*);
+            v.* = next;
+        }
+        return changed;
     }
 };

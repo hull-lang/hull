@@ -78,13 +78,13 @@ pub fn applyFixesInPlace(
         defer fixed_styles.deinit(gpa);
 
         const src = src_ptr.*;
+        try candidates.ensureTotalCapacity(gpa, all_diags.items.len);
         for (all_diags.items) |d| {
             if (d.fix) |f| {
                 const title = try gpa.dupe(u8, d.message);
                 errdefer gpa.free(title);
                 const repl = try gpa.dupe(u8, f.replacement);
-                errdefer gpa.free(repl);
-                try candidates.append(gpa, .{ .code = d.code, .line = d.line, .col = d.col, .bs = f.start_byte, .be = f.end_byte, .title = title, .replacement = repl });
+                candidates.appendAssumeCapacity(.{ .code = d.code, .line = d.line, .col = d.col, .bs = f.start_byte, .be = f.end_byte, .title = title, .replacement = repl });
                 continue;
             }
             if (std.mem.eql(u8, d.code, "E_FIXED_MOBILE_WIDTH")) {
@@ -93,7 +93,7 @@ pub fn applyFixesInPlace(
                     try fixed_styles.append(gpa, sdi);
                 }
                 if (try synthesizeMobileWidthFix(gpa, src, d)) |patch| {
-                    try candidates.append(gpa, .{ .code = d.code, .line = d.line, .col = d.col, .bs = patch.bs, .be = patch.be, .title = patch.title, .replacement = patch.replacement });
+                    candidates.appendAssumeCapacity(.{ .code = d.code, .line = d.line, .col = d.col, .bs = patch.bs, .be = patch.be, .title = patch.title, .replacement = patch.replacement });
                     continue;
                 }
             }
@@ -102,7 +102,7 @@ pub fn applyFixesInPlace(
                 synth_d.code = "E_HARDCODED_COLOR";
             }
             if (try lsp.lint_fixes.synthesizeSafeFix(gpa, src, unit_ptr, synth_d)) |patch| {
-                try candidates.append(gpa, .{ .code = d.code, .line = d.line, .col = d.col, .bs = patch.bs, .be = patch.be, .title = patch.title, .replacement = patch.replacement });
+                candidates.appendAssumeCapacity(.{ .code = d.code, .line = d.line, .col = d.col, .bs = patch.bs, .be = patch.be, .title = patch.title, .replacement = patch.replacement });
             }
         }
         if (candidates.items.len == 0) break;
@@ -151,7 +151,9 @@ pub fn applyFixesInPlace(
         errdefer gpa.free(owned);
         var new_unit = try syntax.parseUnit(gpa, owned);
         errdefer new_unit.deinit(gpa);
-        const new_vrep = try verify_mod.verifyWithOptions(gpa, owned, &new_unit, verify_opts);
+        var new_vrep = try verify_mod.verifyWithOptions(gpa, owned, &new_unit, verify_opts);
+        errdefer new_vrep.deinit(gpa);
+        try all_diags.ensureTotalCapacity(gpa, new_unit.parse.diagnostics.items.len + new_vrep.diagnostics.items.len);
 
         gpa.free(src_ptr.*);
         unit_ptr.deinit(gpa);
@@ -160,8 +162,8 @@ pub fn applyFixesInPlace(
         unit_ptr.* = new_unit;
         vrep_ptr.* = new_vrep;
         all_diags.clearRetainingCapacity();
-        try all_diags.appendSlice(gpa, unit_ptr.parse.diagnostics.items);
-        try all_diags.appendSlice(gpa, vrep_ptr.diagnostics.items);
+        all_diags.appendSliceAssumeCapacity(unit_ptr.parse.diagnostics.items);
+        all_diags.appendSliceAssumeCapacity(vrep_ptr.diagnostics.items);
         dirty = true;
     }
     if (dirty) try sys.writeFile(io, path, src_ptr.*);

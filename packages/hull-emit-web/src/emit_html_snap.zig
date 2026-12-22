@@ -4,7 +4,6 @@
 const std = @import("std");
 const syntax = @import("hull_syntax");
 const ir_mod = @import("hull_ir");
-const emit_css = @import("emit_css.zig");
 const u = @import("emit_util.zig");
 
 const lexer = syntax.lexer;
@@ -288,36 +287,4 @@ pub fn parseProps(gpa: std.mem.Allocator, source: []const u8, tokens: *const Tok
         }
         i += 1;
     }
-}
-
-pub fn resolveStyleProp(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, css: *const emit_css.CssOutput, start: usize, end: usize, class_buf: *std.ArrayList(u8)) !void {
-    const tags = tokens.items(.tag);
-    const i = u.skipComments(tags, start, end);
-    if (i >= end or tags[i] != .ident) return;
-    const style_name = lexer.sliceOf(source, tokens, i);
-    var variants: std.ArrayList([]u8) = .empty;
-    defer {
-        for (variants.items) |v| gpa.free(v);
-        variants.deinit(gpa);
-    }
-    const lp = u.skipComments(tags, i + 1, end);
-    if (lp < end and tags[lp] == .l_paren) {
-        const rp = u.findMatchingParen(tags, lp, end) orelse end;
-        var p = lp + 1;
-        while (p < rp) {
-            p = u.skipComments(tags, p, rp);
-            if (p >= rp) break;
-            var ab: std.ArrayList(u8) = .empty;
-            defer ab.deinit(gpa);
-            while (p < rp and tags[p] != .comma) : (p += 1) {
-                if (tags[p] != .comment) try ab.appendSlice(gpa, lexer.sliceOf(source, tokens, p));
-            }
-            if (ab.items.len > 0) try variants.append(gpa, try ab.toOwnedSlice(gpa));
-            if (p < rp and tags[p] == .comma) p += 1;
-        }
-    }
-    var vs: std.ArrayList([]const u8) = .empty;
-    defer vs.deinit(gpa);
-    for (variants.items) |v| try vs.append(gpa, v);
-    try css.appendStyleClasses(gpa, class_buf, style_name, vs.items);
 }

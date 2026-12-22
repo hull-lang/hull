@@ -380,8 +380,9 @@ const Parser = struct {
 
 fn isIdentChar(c: u8) bool { return std.ascii.isAlphanumeric(c) or c == '_'; }
 fn replaceStr(gpa: std.mem.Allocator, slot: *?[]u8, val: []const u8) !void {
+    const next = try gpa.dupe(u8, val);
     if (slot.*) |old| gpa.free(old);
-    slot.* = try gpa.dupe(u8, val);
+    slot.* = next;
 }
 fn parseBoolStrict(raw: []const u8) ?bool {
     if (std.mem.eql(u8, raw, "true")) return true;
@@ -420,4 +421,5 @@ fn parseBytes(raw: []const u8) ?u64 {
 
 test {
     _ = @import("tests_config_loader.zig");
+    _ = @import("tests_alloc_failure.zig");
 }

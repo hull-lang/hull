@@ -419,5 +419,6 @@ pub fn loadLinkedSource(io: Io, gpa: std.mem.Allocator, entry_path: []const u8, 
 test {
     _ = @import("embed_loader.zig");
     _ = @import("tests_embed.zig");
+    _ = @import("cmd_test_dev.zig");
     _ = @import("tests_module_loader.zig");
 }

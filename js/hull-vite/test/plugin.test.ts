@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
+import { createServer as createViteServer } from "vite";
 import { compileHullFile, parseHullImportId, resolveHullBin } from "../src/compiler.ts";
 import { generateHullTypes } from "../src/dts.ts";
 import { scaffoldHullViteSite } from "../src/init.ts";
-import { loadHullComputeJs, rewriteHullWasmJs } from "../src/plugin.ts";
+import { hull, loadHullComputeJs, rewriteHullWasmJs } from "../src/plugin.ts";
 import {
   createRenderBindGroup,
   createShaderBindGroup,
@@ -47,6 +49,51 @@ describe("@hull-lang/vite: WGSL validation, @hull-structs injection, SIMD preser
     const changed = compileHullFile({ ...opts, check: true });
     expect(changed.cacheKey).not.toBe(checked.cacheKey);
     expect(readFileSync(changed.jsPath)).not.toEqual(readFileSync(checked.jsPath));
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("the dev server keeps only the current wasm bytes of an edited module", async () => {
+    const root = "/tmp/hull-vite-test-dev-blobs";
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(join(root, "src"), { recursive: true });
+    const entryFile = join(root, "src", "sim.hull");
+    const source = "hull State[1] { value: i32 }\npub action step() effects pure { State.value += 1 }\n";
+    writeFileSync(entryFile, source);
+
+    const vite = await createViteServer({
+      root,
+      configFile: false,
+      mode: "development",
+      logLevel: "silent",
+      plugins: [hull({ hullBin: HULL_BIN, dts: false })],
+      server: { middlewareMode: true, ws: false, watch: null },
+    });
+    const http = createHttpServer(vite.middlewares);
+    await new Promise<void>((done) => http.listen(0, "127.0.0.1", done));
+    const addr = http.address();
+    if (!addr || typeof addr === "string") throw new Error("no port");
+
+    const loadWasmUrl = async (): Promise<string> => {
+      const loaded = await vite.pluginContainer.load(`\0hull:${entryFile}?wasm`);
+      const code = typeof loaded === "string" ? loaded : loaded?.code;
+      const url = /export const wasmUrl = "([^"]+)"/.exec(code ?? "")?.[1];
+      if (!url) throw new Error("missing wasmUrl");
+      return `http://127.0.0.1:${addr.port}${url}`;
+    };
+    const contentType = async (url: string) => (await fetch(url)).headers.get("content-type");
+
+    const first = await loadWasmUrl();
+    expect(await loadWasmUrl()).toBe(first);
+    expect(await contentType(first)).toBe("application/wasm");
+    writeFileSync(entryFile, source.replace("+= 1", "+= 2"));
+    const second = await loadWasmUrl();
+    expect(second).not.toBe(first);
+    expect(await contentType(second)).toBe("application/wasm");
+    expect(await contentType(first)).not.toBe("application/wasm");
+
+    http.closeAllConnections();
+    await new Promise((done) => http.close(done));
+    await vite.close();
     rmSync(root, { recursive: true, force: true });
   });
 

@@ -98,6 +98,7 @@ fn checkRouteDecl(gpa: std.mem.Allocator, source: []const u8, tokens: *const Tok
     if (path_tok) |pt| {
         const raw = unquote(lexer.sliceOf(source, tokens, pt));
         const norm = try normalizeRoutePath(gpa, raw);
+        errdefer gpa.free(norm);
         var is_dup = false;
         for (seen.items) |prev| {
             if (std.mem.eql(u8, prev.norm_path, norm)) {

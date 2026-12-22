@@ -204,13 +204,14 @@ export function createFixedStepLoop(opts: FixedStepLoopOptions): FixedStepLoopHa
 
     let stepsRan = 0;
     const t0 = performance.now();
-    while (accum >= fixedDt && stepsRan < maxSubsteps) {
+    while (!disposed && accum >= fixedDt && stepsRan < maxSubsteps) {
       stepFn(fixedDt);
       accum -= fixedDt;
       elapsed += fixedDt;
       stepsRan += 1;
     }
     const wasmMs = performance.now() - t0;
+    if (disposed) return stepsRan;
 
     let clamped = false;
     if (stepsRan === maxSubsteps && accum > fixedDt) {
@@ -249,7 +250,7 @@ export function createFixedStepLoop(opts: FixedStepLoopOptions): FixedStepLoopHa
       }
     }
 
-    if (renderFn) {
+    if (renderFn && !disposed) {
       framePayload.stepsRan = stepsRan;
       framePayload.alpha = accum / fixedDt;
       framePayload.elapsed = elapsed;

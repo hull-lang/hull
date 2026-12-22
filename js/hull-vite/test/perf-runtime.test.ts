@@ -1,4 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { formatCliHelp } from "../src/cli.ts";
 import {
   computeFrameTimingStats,
@@ -6,6 +8,7 @@ import {
   formatPerfHelp,
   formatPerfTable,
   parsePerfArgs,
+  runPerfGate,
   type PerfGpuResourceCounters,
   type PerfSampleInput,
 } from "../src/perf.ts";
@@ -739,5 +742,97 @@ describe("hull-vite perf CLI parser & fail-closed gate evaluator", () => {
     expect(table).toContain("3456x2234px");
     expect(table).toContain("min increase 0.5ms");
     expect(table).toContain("msaaStoreViolations=120");
+  });
+});
+
+describe("runPerfGate browser cleanup (fake browser, never launches Chrome)", () => {
+  const root = "/tmp/hull-vite-test-perf-cleanup";
+  const tmpDir = join(root, "tmp");
+  const pidFile = join(root, "pid");
+  const saved = { CHROME_BIN: process.env.CHROME_BIN, TMPDIR: process.env.TMPDIR };
+
+  beforeEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(tmpDir, { recursive: true });
+    mkdirSync(join(root, "site"));
+    writeFileSync(join(root, "site", "index.html"), "<!doctype html>");
+    process.env.CHROME_BIN = join(root, "browser");
+    process.env.TMPDIR = tmpDir;
+  });
+
+  afterEach(() => {
+    if (existsSync(pidFile) && isAlive()) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+    for (const key of ["CHROME_BIN", "TMPDIR"] as const) {
+      const value = saved[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const isAlive = (): boolean => {
+    try {
+      process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const writeBrowser = (body: string, mode = 0o755): void => {
+    writeFileSync(join(root, "browser"), `#!/bin/sh\necho $$ > ${pidFile}\n${body}\n`, { mode });
+  };
+  const run = () => runPerfGate(parsePerfArgs([join(root, "site")]));
+
+  test("removes the profile dir when the browser exits early or cannot spawn", async () => {
+    writeBrowser("exit 3");
+    await expect(run()).rejects.toThrow("Chrome exited early (code 3)");
+    expect(readdirSync(tmpDir)).toEqual([]);
+
+    rmSync(join(root, "browser"));
+    writeBrowser("exit 0", 0o644);
+    await expect(run()).rejects.toThrow("EACCES");
+    expect(readdirSync(tmpDir)).toEqual([]);
+  });
+
+  test("kills the browser and removes the profile dir when the DevTools endpoint fails", async () => {
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("not json") });
+    writeBrowser(
+      `echo "DevTools listening on ws://127.0.0.1:${server.port}/devtools/browser/x" >&2\nexec sleep 30`,
+    );
+    await expect(run()).rejects.toThrow();
+    expect(isAlive()).toBe(false);
+    expect(readdirSync(tmpDir)).toEqual([]);
+    await server.stop(true);
+  });
+
+  test("drains browser stdout, survives a malformed URL, and rejects when the browser dies mid-load", async () => {
+    let malformedStatus = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return Response.json([
+          { type: "page", webSocketDebuggerUrl: `ws://127.0.0.1:${srv.port}/page` },
+        ]);
+      },
+      websocket: {
+        async message(ws, raw) {
+          const msg = JSON.parse(String(raw));
+          ws.send(JSON.stringify({ id: msg.id, result: {} }));
+          if (msg.method !== "Page.navigate") return;
+          malformedStatus = (await fetch(`${msg.params.url}%zz`)).status;
+          ws.close();
+        },
+      },
+    });
+    writeBrowser(
+      `head -c 1000000 /dev/zero\necho "DevTools listening on ws://127.0.0.1:${server.port}/devtools/browser/x" >&2\nexec sleep 30`,
+    );
+    await expect(run()).rejects.toThrow("CDP WebSocket closed");
+    expect(malformedStatus).toBe(400);
+    expect(isAlive()).toBe(false);
+    expect(readdirSync(tmpDir)).toEqual([]);
+    await server.stop(true);
   });
 });

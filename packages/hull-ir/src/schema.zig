@@ -169,9 +169,18 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
     for (kinds, 0..) |k, di| {
         const dname = unit.pool.slice(name_ids[di]);
         switch (k) {
-            .hull => try tables.append(gpa, try extractTable(gpa, source, tokens, dname, caps[di], policies[di], persists[di], body_starts[di], end_toks[di], enums.items)),
-            .wire => try wires.append(gpa, try net.extractWire(gpa, source, tokens, dname, body_starts[di], end_toks[di])),
-            .query => try queries.append(gpa, try net.extractQuery(gpa, source, tokens, dname, name_toks[di] + 1, end_toks[di])),
+            .hull => {
+                try tables.ensureUnusedCapacity(gpa, 1);
+                tables.appendAssumeCapacity(try extractTable(gpa, source, tokens, dname, caps[di], policies[di], persists[di], body_starts[di], end_toks[di], enums.items));
+            },
+            .wire => {
+                try wires.ensureUnusedCapacity(gpa, 1);
+                wires.appendAssumeCapacity(try net.extractWire(gpa, source, tokens, dname, body_starts[di], end_toks[di]));
+            },
+            .query => {
+                try queries.ensureUnusedCapacity(gpa, 1);
+                queries.appendAssumeCapacity(try net.extractQuery(gpa, source, tokens, dname, name_toks[di] + 1, end_toks[di]));
+            },
             .stream => try streams.append(gpa, net.extractStream(source, tokens, dname, name_toks[di] + 1, end_toks[di])),
             else => {},
         }

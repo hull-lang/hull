@@ -191,9 +191,9 @@ fn parseStructDecl(
         m = tsp.next;
         if (m < rb and toks[m].kind == .comma) m += 1;
     }
-    const owned_mems = try mems.toOwnedSlice(gpa);
+    try structs.ensureUnusedCapacity(gpa, 1);
     const sz = layout.roundUp(max_a, off);
-    try structs.put(gpa, sname, .{ .name = sname, .size = sz, .align_bytes = max_a, .has_runtime_array = has_rt, .members = owned_mems });
+    structs.putAssumeCapacity(sname, .{ .name = sname, .size = sz, .align_bytes = max_a, .has_runtime_array = has_rt, .members = try mems.toOwnedSlice(gpa) });
     try rep.struct_list.append(gpa, .{ .name = try rep.dupeOwned(gpa, sname), .size = sz, .align_bytes = max_a });
     rep.structs += 1;
 }

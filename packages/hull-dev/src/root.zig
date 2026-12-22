@@ -4,13 +4,15 @@
 
 const std = @import("std");
 const Io = std.Io;
-const sys = @import("hull_sys");
 
 pub const http = @import("http.zig");
 pub const ws = @import("ws.zig");
 pub const hmr_client = @import("hmr_client.zig");
 pub const deps = @import("deps.zig");
 pub const watcher = @import("watcher.zig");
+pub const server = @import("server.zig");
+
+pub const serve = server.serve;
 
 pub const MAX_WS_CLIENTS: usize = 64;
 
@@ -106,171 +108,6 @@ pub fn formatHmrBroadcast(gpa: std.mem.Allocator, kind: watcher.UpdateKind, asse
     };
 }
 
-const ServerState = struct {
-    io: Io,
-    gpa: std.mem.Allocator,
-    opts: DevOptions,
-    mutex: Io.Mutex = .init,
-    watch: watcher.WatchState = .{},
-    assets: ?http.AssetBundle = null,
-    ws_clients: std.ArrayList(Io.net.Stream) = .empty,
-    running: std.atomic.Value(bool) = .init(true),
-
-    fn deinit(self: *ServerState) void {
-        self.watch.deinit(self.gpa);
-        if (self.assets) |*a| a.deinit(self.gpa);
-        for (self.ws_clients.items) |stream| stream.close(self.io);
-        self.ws_clients.deinit(self.gpa);
-    }
-
-    fn broadcastText(self: *ServerState, payload: []const u8) void {
-        const frame = ws.encodeTextFrame(self.gpa, payload) catch return;
-        defer self.gpa.free(frame);
-
-        var i: usize = 0;
-        while (i < self.ws_clients.items.len) {
-            const stream = self.ws_clients.items[i];
-            var wbuf: [1024]u8 = undefined;
-            var sw = stream.writer(self.io, &wbuf);
-            const ok = blk: {
-                sw.interface.writeAll(frame) catch break :blk false;
-                sw.interface.flush() catch break :blk false;
-                break :blk true;
-            };
-            if (ok) {
-                i += 1;
-            } else {
-                stream.close(self.io);
-                _ = self.ws_clients.swapRemove(i);
-            }
-        }
-    }
-
-    fn pollOnce(self: *ServerState) !void {
-        {
-            self.mutex.lockUncancelable(self.io);
-            const unchanged = self.watch.isDiskUnchanged(self.io, self.gpa, self.opts.entry_path) catch false;
-            self.mutex.unlock(self.io);
-            if (unchanged) return;
-        }
-
-        const src = (if (self.opts.load_source) |loader|
-            loader(self.io, self.gpa, self.opts.entry_path)
-        else
-            sys.readFileAlloc(self.io, self.gpa, self.opts.entry_path)) catch return;
-        defer self.gpa.free(src);
-
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        var step = try self.watch.processSource(self.io, self.gpa, src);
-        self.watch.recordDiskHash(self.io, self.gpa, self.opts.entry_path) catch {};
-        switch (step) {
-            .unchanged => {},
-            .compiled => |*c| {
-                if (self.assets) |*old| old.deinit(self.gpa);
-                self.assets = c.assets;
-                const a = &self.assets.?;
-                if (try formatHmrBroadcast(self.gpa, c.kind, a)) |m| {
-                    defer self.gpa.free(m);
-                    self.broadcastText(m);
-                }
-            },
-            .failed => |*f| {
-                defer {
-                    for (f.diagnostics.items) |*d| d.deinit(self.gpa);
-                    f.diagnostics.deinit(self.gpa);
-                }
-                var items: std.ArrayList(ws.DiagItem) = .empty;
-                defer items.deinit(self.gpa);
-                for (f.diagnostics.items) |*d| try items.append(self.gpa, d.asItem());
-                const msg = try ws.formatErrorMessage(self.gpa, items.items);
-                defer self.gpa.free(msg);
-                self.broadcastText(msg);
-            },
-        }
-    }
-};
-
-fn watcherLoop(state: *ServerState) void {
-    while (state.running.load(.acquire)) {
-        state.io.sleep(Io.Duration.fromMilliseconds(state.opts.poll_interval_ms), .awake) catch break;
-        state.pollOnce() catch {};
-    }
-}
-
-/// Starts the zero-dep Zig 0.16 HTTP/1.1 + WebSocket HMR dev server.
-pub fn serve(io: Io, gpa: std.mem.Allocator, opts: DevOptions) !void {
-    var state: ServerState = .{ .io = io, .gpa = gpa, .opts = opts };
-    defer state.deinit();
-
-    try state.pollOnce();
-
-    const addr = try Io.net.IpAddress.parse(opts.host, opts.port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
-    var watch_future = try io.concurrent(watcherLoop, .{&state});
-    defer {
-        state.running.store(false, .release);
-        watch_future.cancel(io);
-    }
-
-    while (state.running.load(.acquire)) {
-        const stream = listener.accept(io) catch |err| switch (err) {
-            error.Canceled => break,
-            else => continue,
-        };
-        handleConnection(&state, stream);
-    }
-}
-
-fn handleConnection(state: *ServerState, stream: Io.net.Stream) void {
-    var rbuf: [8192]u8 = undefined;
-    var sr = stream.reader(state.io, &rbuf);
-    var req_buf: [8192]u8 = undefined;
-    const n = sr.interface.readSliceShort(&req_buf) catch {
-        stream.close(state.io);
-        return;
-    };
-    if (n == 0) {
-        stream.close(state.io);
-        return;
-    }
-
-    state.mutex.lockUncancelable(state.io);
-    defer state.mutex.unlock(state.io);
-
-    const assets_ptr: ?*const http.AssetBundle = if (state.assets) |*a| a else null;
-    var outcome = dispatchRequestBytesWithLimit(state.gpa, assets_ptr, req_buf[0..n], state.ws_clients.items.len) catch {
-        stream.close(state.io);
-        return;
-    };
-    defer outcome.deinit(state.gpa);
-
-    var wbuf: [4096]u8 = undefined;
-    var sw = stream.writer(state.io, &wbuf);
-    switch (outcome) {
-        .http_response => |bytes| {
-            sw.interface.writeAll(bytes) catch {};
-            sw.interface.flush() catch {};
-            stream.close(state.io);
-        },
-        .ws_upgrade => |bytes| {
-            const ok = blk: {
-                sw.interface.writeAll(bytes) catch break :blk false;
-                sw.interface.flush() catch break :blk false;
-                break :blk true;
-            };
-            if (ok) {
-                state.ws_clients.append(state.gpa, stream) catch stream.close(state.io);
-            } else {
-                stream.close(state.io);
-            }
-        },
-    }
-}
-
 test {
     _ = http;
     _ = ws;
@@ -278,6 +115,7 @@ test {
     _ = deps;
     _ = watcher;
     _ = @import("tests_dev_stress.zig");
+    _ = @import("tests_dev_server.zig");
 }
 
 test "formatHmrBroadcast emits valid JSON for all 4 tiers and hmr_client handles them" {

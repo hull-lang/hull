@@ -83,4 +83,5 @@ pub fn emitWgslRustBindings(
 test {
     _ = @import("tests.zig");
     _ = @import("tests_parity.zig");
+    _ = @import("tests_alloc_failure.zig");
 }

@@ -2,6 +2,7 @@
 // zero-copy Hull table buffers, HDR mip pyramids, TBDR-safe MSAA targets,
 // and leak-free resize-managed GPU graphs.
 
+import { allocateAll, runCleanups } from "./cleanup";
 import type { GpuCanvasSize, GpuResizeOptions } from "./context";
 import {
   installGpuLeakGuard,
@@ -231,26 +232,28 @@ export function createTableBuffers<
     readonly totalBytes: number;
   }[] = [];
 
-  for (let i = 0; i < tableNames.length; i++) {
-    const name = tableNames[i];
-    if (name === undefined) continue;
-    const table = layout.tables[name];
-    if (!table) {
-      throw new Error(`Unknown Hull table in layout: ${name}`);
+  allocateAll((own) => {
+    for (const name of tableNames) {
+      const table = layout.tables[name];
+      if (!table) {
+        throw new Error(`Unknown Hull table in layout: ${name}`);
+      }
+      const buffer = own(
+        device.createBuffer({
+          label: name,
+          size: table.totalBytes,
+          usage,
+        }),
+      );
+      mutableBuffers[name] = buffer;
+      entries.push({
+        name,
+        buffer,
+        baseOffset: table.baseOffset,
+        totalBytes: table.totalBytes,
+      });
     }
-    const buffer = device.createBuffer({
-      label: name,
-      size: table.totalBytes,
-      usage,
-    });
-    mutableBuffers[name] = buffer;
-    entries.push({
-      name,
-      buffer,
-      baseOffset: table.baseOffset,
-      totalBytes: table.totalBytes,
-    });
-  }
+  });
 
   let destroyed = false;
 
@@ -373,26 +376,30 @@ export function createMipPyramid<
   const mipLevelCount = Math.min(maxLevels, Math.max(1, Math.floor(opts.levels)));
   const usage = opts.usage ?? defaultRenderBindingUsage();
 
-  const texture = device.createTexture({
-    label: opts.label ?? "hull-mip-pyramid",
-    size: [width, height],
-    format: opts.format,
-    mipLevelCount,
-    usage,
-  });
-
   type TView = ReturnType<TTexture["createView"]>;
-  const fullView = texture.createView() as TView;
   const views: TView[] = [];
   const sizes: MipLevelSize[] = [];
 
-  for (let level = 0; level < mipLevelCount; level++) {
-    views.push(texture.createView({ baseMipLevel: level, mipLevelCount: 1 }) as TView);
-    sizes.push({
-      width: Math.max(1, width >> level),
-      height: Math.max(1, height >> level),
-    });
-  }
+  const { texture, fullView } = allocateAll((own) => {
+    const texture = own(
+      device.createTexture({
+        label: opts.label ?? "hull-mip-pyramid",
+        size: [width, height],
+        format: opts.format,
+        mipLevelCount,
+        usage,
+      }),
+    );
+    const fullView = texture.createView() as TView;
+    for (let level = 0; level < mipLevelCount; level++) {
+      views.push(texture.createView({ baseMipLevel: level, mipLevelCount: 1 }) as TView);
+      sizes.push({
+        width: Math.max(1, width >> level),
+        height: Math.max(1, height >> level),
+      });
+    }
+    return { texture, fullView };
+  });
 
   let destroyed = false;
   const destroy = (): void => {
@@ -478,25 +485,33 @@ export function createMsaaTarget<
   const height = Math.max(1, Math.floor(opts.height));
   const label = opts.label ?? "hull-msaa";
 
-  const msaaTexture = device.createTexture({
-    label: `${label}-msaa`,
-    size: [width, height],
-    format: opts.format,
-    sampleCount: samples,
-    usage: defaultRenderAttachmentUsage(),
-  });
-
-  const resolveTexture = device.createTexture({
-    label: `${label}-resolve`,
-    size: [width, height],
-    format: opts.format,
-    sampleCount: 1,
-    usage: opts.resolveUsage ?? defaultRenderBindingUsage(),
-  });
-
   type TView = ReturnType<TTexture["createView"]>;
-  const msaaView = msaaTexture.createView() as TView;
-  const resolveView = resolveTexture.createView() as TView;
+  const { msaaTexture, resolveTexture, msaaView, resolveView } = allocateAll((own) => {
+    const msaaTexture = own(
+      device.createTexture({
+        label: `${label}-msaa`,
+        size: [width, height],
+        format: opts.format,
+        sampleCount: samples,
+        usage: defaultRenderAttachmentUsage(),
+      }),
+    );
+    const resolveTexture = own(
+      device.createTexture({
+        label: `${label}-resolve`,
+        size: [width, height],
+        format: opts.format,
+        sampleCount: 1,
+        usage: opts.resolveUsage ?? defaultRenderBindingUsage(),
+      }),
+    );
+    return {
+      msaaTexture,
+      resolveTexture,
+      msaaView: msaaTexture.createView() as TView,
+      resolveView: resolveTexture.createView() as TView,
+    };
+  });
 
   let destroyed = false;
 
@@ -689,10 +704,14 @@ export async function createGpuGraph<
   let targets: TTargets | undefined;
 
   const cleanupPartial = (): void => {
-    targets?.destroy();
-    if (hasDestroyMethod(pipelines)) pipelines.destroy();
-    timer?.dispose();
-    ownedGuard?.dispose();
+    runCleanups([
+      () => targets?.destroy(),
+      () => {
+        if (hasDestroyMethod(pipelines)) pipelines.destroy();
+      },
+      () => timer?.dispose(),
+      () => ownedGuard?.dispose(),
+    ]);
   };
 
   try {
@@ -725,23 +744,33 @@ export async function createGpuGraph<
 
     let disposed = false;
     let currentTargets = targets;
+    let targetsLive = true;
     const activeTimer = timer;
 
     const resize = (opts?: GpuResizeOptions & { readonly force?: boolean }): GpuCanvasSize => {
       if (disposed) return size;
       const next = ctx.resize(opts);
-      if (opts?.force || next.width !== size.width || next.height !== size.height) {
-        currentTargets.destroy();
-        size = next;
-        currentTargets = spec.createTargets(size.width, size.height, {
-          dpr: size.dpr,
+      if (
+        opts?.force ||
+        !targetsLive ||
+        next.width !== size.width ||
+        next.height !== size.height
+      ) {
+        // If createTargets throws, the old targets are already gone: the next resize
+        // must retry, and nothing may destroy them again.
+        if (targetsLive) {
+          targetsLive = false;
+          currentTargets.destroy();
+        }
+        currentTargets = spec.createTargets(next.width, next.height, {
+          dpr: next.dpr,
           ctx,
           modules: compiled.modules,
           pipelines: resolvedPipelines,
         });
-      } else {
-        size = next;
+        targetsLive = true;
       }
+      size = next;
       return size;
     };
 
@@ -749,11 +778,17 @@ export async function createGpuGraph<
       if (disposed) return;
       disposed = true;
       signal?.removeEventListener("abort", dispose);
-      currentTargets.destroy();
-      if (hasDestroyMethod(resolvedPipelines)) resolvedPipelines.destroy();
-      spec.onDispose?.();
-      activeTimer.dispose();
-      ownedGuard?.dispose();
+      runCleanups([
+        () => {
+          if (targetsLive) currentTargets.destroy();
+        },
+        () => {
+          if (hasDestroyMethod(resolvedPipelines)) resolvedPipelines.destroy();
+        },
+        () => spec.onDispose?.(),
+        () => activeTimer.dispose(),
+        () => ownedGuard?.dispose(),
+      ]);
     };
 
     signal?.addEventListener("abort", dispose, { once: true });

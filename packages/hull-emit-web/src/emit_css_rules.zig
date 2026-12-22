@@ -160,14 +160,16 @@ const Compiler = struct {
             break :blk existing;
         } else blk: {
             errdefer self.gpa.free(key);
+            try self.rules.ensureUnusedCapacity(self.gpa, 1);
+            try self.rule_keys.ensureUnusedCapacity(self.gpa, 1);
+            try self.rule_index.ensureUnusedCapacity(self.gpa, 1);
             const new_id: u32 = @intCast(self.rules.items.len);
             const decl_copy = try self.gpa.dupe(u8, decl);
             errdefer self.gpa.free(decl_copy);
             const wrap_copy: []u8 = if (wrapper.len > 0) try self.gpa.dupe(u8, wrapper) else "";
-            errdefer if (wrap_copy.len > 0) self.gpa.free(wrap_copy);
-            try self.rules.append(self.gpa, .{ .state = state, .decl = decl_copy, .wrapper = wrap_copy });
-            try self.rule_keys.append(self.gpa, key);
-            try self.rule_index.put(self.gpa, key, new_id);
+            self.rules.appendAssumeCapacity(.{ .state = state, .decl = decl_copy, .wrapper = wrap_copy });
+            self.rule_keys.appendAssumeCapacity(key);
+            self.rule_index.putAssumeCapacity(key, new_id);
             break :blk new_id;
         };
 
@@ -186,8 +188,9 @@ const Compiler = struct {
         var list: std.ArrayList(u32) = .empty;
         errdefer list.deinit(self.gpa);
         try list.append(self.gpa, cid);
+        try self.recipe_classes.ensureUnusedCapacity(self.gpa, 1);
         try self.recipe_keys.append(self.gpa, key_copy);
-        try self.recipe_classes.put(self.gpa, key_copy, list);
+        self.recipe_classes.putAssumeCapacity(key_copy, list);
     }
 
     fn compileStyleBlock(self: *Compiler, recipe_key: []const u8, state: StateKind, wrapper: []const u8, start: usize, limit: usize) std.mem.Allocator.Error!void {

@@ -247,90 +247,13 @@ export async function createGpuContext<
     ...(opts.requiredLimits !== undefined ? { requiredLimits: opts.requiredLimits } : {}),
   });
 
-  if (signal?.aborted) {
-    device.destroy();
-    throwIfAborted(signal);
-  }
-
-  const context = canvas.getContext("webgpu");
-  if (!context) {
-    device.destroy();
-    throw new Error("WebGPU canvas context unavailable");
-  }
-
-  const canvasFormat = gpu.getPreferredCanvasFormat();
-  const useSrgb = opts.srgb !== false;
-  const outputFormat: GPUTextureFormat = useSrgb ? resolveSrgbFormat(canvasFormat) : canvasFormat;
-  const hdrFormat: GpuHdrFormat = device.features.has("rg11b10ufloat-renderable")
-    ? "rg11b10ufloat"
-    : "rgba16float";
-
-  if (useSrgb) {
-    context.configure({
-      device,
-      format: canvasFormat,
-      alphaMode: opts.alphaMode ?? "opaque",
-      viewFormats: [outputFormat],
-    });
-  } else {
-    context.configure({
-      device,
-      format: canvasFormat,
-      alphaMode: opts.alphaMode ?? "opaque",
-    });
-  }
-
-  const guard: GpuLeakGuardHandle | undefined =
-    opts.leakGuard === false
-      ? undefined
-      : installGpuLeakGuard(
-          device,
-          typeof opts.leakGuard === "object" ? opts.leakGuard : undefined,
-        );
-
   let disposed = false;
+  let guard: GpuLeakGuardHandle | undefined;
+  let configured: { unconfigure(): void } | undefined;
 
   const handleUncaptured = (event: GpuUncapturedErrorEventLike): void => {
     if (disposed || signal?.aborted) return;
     opts.onError?.(event.error);
-  };
-
-  device.addEventListener("uncapturederror", handleUncaptured);
-
-  void device.lost.then((info) => {
-    if (!disposed && !signal?.aborted) {
-      opts.onLost?.(info as Awaited<TDevice["lost"]>);
-    }
-  });
-
-  const viewDesc: GPUTextureViewDescriptor | undefined = useSrgb
-    ? Object.freeze({ format: outputFormat })
-    : undefined;
-
-  const getCurrentView = (): TView => {
-    const tex = context.getCurrentTexture();
-    return viewDesc ? tex.createView(viewDesc) : tex.createView();
-  };
-
-  const defaultMaxDpr = opts.maxDpr;
-  const defaultMinSize = Math.max(1, opts.minSize ?? 1);
-
-  const resize = (resizeOpts?: GpuResizeOptions): GpuCanvasSize => {
-    const cssWidth = Math.max(1, canvas.clientWidth || canvas.width || 1);
-    const cssHeight = Math.max(1, canvas.clientHeight || canvas.height || 1);
-    const baseDpr =
-      resizeOpts?.dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
-    const capDpr = resizeOpts?.maxDpr ?? defaultMaxDpr;
-    const requestedDpr = capDpr !== undefined ? Math.min(baseDpr, capDpr) : baseDpr;
-    const maxDim = device.limits.maxTextureDimension2D;
-    const maxAllowedDpr = maxDim / Math.max(cssWidth, cssHeight);
-    const dpr = Math.max(0.1, Math.min(requestedDpr, maxAllowedDpr));
-    const minSize = Math.max(1, resizeOpts?.minSize ?? defaultMinSize);
-    const width = Math.min(maxDim, Math.max(minSize, Math.round(cssWidth * dpr)));
-    const height = Math.min(maxDim, Math.max(minSize, Math.round(cssHeight * dpr)));
-    if (canvas.width !== width) canvas.width = width;
-    if (canvas.height !== height) canvas.height = height;
-    return { width, height, dpr };
   };
 
   const dispose = (): void => {
@@ -340,29 +263,111 @@ export async function createGpuContext<
     device.removeEventListener("uncapturederror", handleUncaptured);
     guard?.dispose();
     try {
-      context.unconfigure();
+      configured?.unconfigure();
     } catch {
       // Context may already be torn down
     }
     device.destroy();
   };
 
-  signal?.addEventListener("abort", dispose, { once: true });
+  // The device is live from here on: any failure must release it.
+  try {
+    throwIfAborted(signal);
 
-  return {
-    canvas,
-    adapter,
-    device,
-    context,
-    canvasFormat,
-    outputFormat,
-    hdrFormat,
-    guard,
-    get disposed() {
-      return disposed;
-    },
-    getCurrentView,
-    resize,
-    dispose,
-  };
+    const context = canvas.getContext("webgpu");
+    if (!context) {
+      throw new Error("WebGPU canvas context unavailable");
+    }
+
+    const canvasFormat = gpu.getPreferredCanvasFormat();
+    const useSrgb = opts.srgb !== false;
+    const outputFormat: GPUTextureFormat = useSrgb ? resolveSrgbFormat(canvasFormat) : canvasFormat;
+    const hdrFormat: GpuHdrFormat = device.features.has("rg11b10ufloat-renderable")
+      ? "rg11b10ufloat"
+      : "rgba16float";
+
+    if (useSrgb) {
+      context.configure({
+        device,
+        format: canvasFormat,
+        alphaMode: opts.alphaMode ?? "opaque",
+        viewFormats: [outputFormat],
+      });
+    } else {
+      context.configure({
+        device,
+        format: canvasFormat,
+        alphaMode: opts.alphaMode ?? "opaque",
+      });
+    }
+    configured = context;
+
+    guard =
+      opts.leakGuard === false
+        ? undefined
+        : installGpuLeakGuard(
+            device,
+            typeof opts.leakGuard === "object" ? opts.leakGuard : undefined,
+          );
+
+    device.addEventListener("uncapturederror", handleUncaptured);
+
+    void device.lost.then((info) => {
+      if (!disposed && !signal?.aborted) {
+        opts.onLost?.(info as Awaited<TDevice["lost"]>);
+      }
+    });
+
+    const viewDesc: GPUTextureViewDescriptor | undefined = useSrgb
+      ? Object.freeze({ format: outputFormat })
+      : undefined;
+
+    const getCurrentView = (): TView => {
+      const tex = context.getCurrentTexture();
+      return viewDesc ? tex.createView(viewDesc) : tex.createView();
+    };
+
+    const defaultMaxDpr = opts.maxDpr;
+    const defaultMinSize = Math.max(1, opts.minSize ?? 1);
+
+    const resize = (resizeOpts?: GpuResizeOptions): GpuCanvasSize => {
+      const cssWidth = Math.max(1, canvas.clientWidth || canvas.width || 1);
+      const cssHeight = Math.max(1, canvas.clientHeight || canvas.height || 1);
+      const baseDpr =
+        resizeOpts?.dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+      const capDpr = resizeOpts?.maxDpr ?? defaultMaxDpr;
+      const requestedDpr = capDpr !== undefined ? Math.min(baseDpr, capDpr) : baseDpr;
+      const maxDim = device.limits.maxTextureDimension2D;
+      const maxAllowedDpr = maxDim / Math.max(cssWidth, cssHeight);
+      const dpr = Math.max(0.1, Math.min(requestedDpr, maxAllowedDpr));
+      const minSize = Math.max(1, resizeOpts?.minSize ?? defaultMinSize);
+      const width = Math.min(maxDim, Math.max(minSize, Math.round(cssWidth * dpr)));
+      const height = Math.min(maxDim, Math.max(minSize, Math.round(cssHeight * dpr)));
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      return { width, height, dpr };
+    };
+
+    signal?.addEventListener("abort", dispose, { once: true });
+
+    return {
+      canvas,
+      adapter,
+      device,
+      context,
+      canvasFormat,
+      outputFormat,
+      hdrFormat,
+      guard,
+      get disposed() {
+        return disposed;
+      },
+      getCurrentView,
+      resize,
+      dispose,
+    };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 }

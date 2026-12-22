@@ -40,14 +40,15 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
 }
 
 fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out: *std.ArrayList([]u8)) !void {
+    try out.ensureUnusedCapacity(gpa, 1);
     const cwd = Io.Dir.cwd();
     const st = cwd.statFile(io, input_path, .{}) catch {
         // Defer error reporting to per-file read so structured error output matches.
-        try out.append(gpa, try gpa.dupe(u8, input_path));
+        out.appendAssumeCapacity(try gpa.dupe(u8, input_path));
         return;
     };
     if (st.kind != .directory) {
-        try out.append(gpa, try gpa.dupe(u8, input_path));
+        out.appendAssumeCapacity(try gpa.dupe(u8, input_path));
         return;
     }
 
@@ -62,7 +63,8 @@ fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out:
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind == .directory or (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".wgsl"))) {
-            try entries.append(gpa, .{ .name = try gpa.dupe(u8, entry.name), .is_dir = entry.kind == .directory });
+            try entries.ensureUnusedCapacity(gpa, 1);
+            entries.appendAssumeCapacity(.{ .name = try gpa.dupe(u8, entry.name), .is_dir = entry.kind == .directory });
         }
     }
     std.mem.sort(DirEntry, entries.items, {}, struct {
@@ -77,7 +79,8 @@ fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out:
         if (e.is_dir) {
             try collectWgslPaths(io, gpa, joined, out);
         } else {
-            try out.append(gpa, try gpa.dupe(u8, joined));
+            try out.ensureUnusedCapacity(gpa, 1);
+            out.appendAssumeCapacity(try gpa.dupe(u8, joined));
         }
     }
 }

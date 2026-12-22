@@ -45,7 +45,10 @@ pub const Server = struct {
 
     /// Processes one JSON-RPC 2.0 request/notification and returns the outgoing JSON payload (if any).
     pub fn handleMessage(self: *Server, gpa: std.mem.Allocator, msg: []const u8) !?[]u8 {
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, msg, .{}) catch return null;
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, msg, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         const root = parsed.value.object;
@@ -82,6 +85,14 @@ pub const Server = struct {
             const text = getDocText(p, std.mem.eql(u8, method, "textDocument/didOpen")) orelse return null;
             try self.putDoc(gpa, uri, text);
             return try buildDiagnosticsPayload(gpa, uri, text, self.optionsForDoc(gpa, uri));
+        }
+
+        if (std.mem.eql(u8, method, "textDocument/didClose")) {
+            const uri = getDocUri(params orelse return null) orelse return null;
+            const doc = self.docs.fetchRemove(uri) orelse return null;
+            gpa.free(doc.key);
+            gpa.free(doc.value);
+            return null;
         }
 
         if (std.mem.eql(u8, method, "textDocument/formatting")) {
@@ -182,11 +193,11 @@ pub const Server = struct {
         const gop = try self.docs.getOrPut(gpa, uri);
         if (gop.found_existing) {
             gpa.free(gop.value_ptr.*);
-            gop.value_ptr.* = owned;
         } else {
+            errdefer self.docs.removeByPtr(gop.key_ptr);
             gop.key_ptr.* = try gpa.dupe(u8, uri);
-            gop.value_ptr.* = owned;
         }
+        gop.value_ptr.* = owned;
     }
 };
 
@@ -322,6 +333,7 @@ test {
     _ = @import("tests_lsp_budget.zig");
     _ = @import("tests_lsp_audit.zig");
     _ = @import("tests_lsp_upgrade.zig");
+    _ = @import("tests_lsp_memory.zig");
 }
 
 test "hull-lsp JSON-RPC: initialize, diagnostics, hover, definition, completion, and codeAction" {

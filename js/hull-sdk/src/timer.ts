@@ -1,5 +1,7 @@
 // Zero-allocation double-buffered WebGPU `timestamp-query` pass profiler.
 
+import { allocateAll } from "./cleanup";
+
 export interface GpuQuerySetLike {
   destroy(): void;
 }
@@ -127,28 +129,36 @@ export function createGpuPassTimer<
   const queryCount = passCount * 2;
   const byteLength = queryCount * 8;
 
-  const querySet = device.createQuerySet({
-    type: "timestamp",
-    count: queryCount,
-    label: "hull-pass-timer-qs",
+  const { querySet, resolveBuffer, readBuffers } = allocateAll((own) => {
+    const createReadBuffer = (label: string): TBuffer =>
+      own(
+        device.createBuffer({
+          size: byteLength,
+          usage: usage.COPY_DST | usage.MAP_READ,
+          label,
+        }),
+      );
+    return {
+      querySet: own(
+        device.createQuerySet({
+          type: "timestamp",
+          count: queryCount,
+          label: "hull-pass-timer-qs",
+        }),
+      ),
+      resolveBuffer: own(
+        device.createBuffer({
+          size: byteLength,
+          usage: usage.QUERY_RESOLVE | usage.COPY_SRC,
+          label: "hull-pass-timer-resolve",
+        }),
+      ),
+      readBuffers: [
+        createReadBuffer("hull-pass-timer-read-0"),
+        createReadBuffer("hull-pass-timer-read-1"),
+      ] as const,
+    };
   });
-  const resolveBuffer = device.createBuffer({
-    size: byteLength,
-    usage: usage.QUERY_RESOLVE | usage.COPY_SRC,
-    label: "hull-pass-timer-resolve",
-  });
-  const readBuffers: readonly [TBuffer, TBuffer] = [
-    device.createBuffer({
-      size: byteLength,
-      usage: usage.COPY_DST | usage.MAP_READ,
-      label: "hull-pass-timer-read-0",
-    }),
-    device.createBuffer({
-      size: byteLength,
-      usage: usage.COPY_DST | usage.MAP_READ,
-      label: "hull-pass-timer-read-1",
-    }),
-  ];
 
   // Preallocate readonly timestampWrites descriptors (zero per-frame allocations)
   const writes: readonly GpuPassTimestampWrites<TQuerySet>[] = passLabels.map((_, i) =>

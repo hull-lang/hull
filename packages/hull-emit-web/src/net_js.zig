@@ -115,7 +115,7 @@ pub fn emitNet(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *const ir_mo
                 "            const dec=DECODERS[tbl.name];\n" ++
                 "            if(payload!=null&&dec)dec(tbl,payload);\n" ++
                 "            if(cfg.cursor&&payload&&typeof payload==='object')q.cursor=payload[cfg.cursor]??null;\n" ++
-                "            const now=Date.now();q.fetchedAt=now;q.lastKey=key;q.lastArgs=args||null;q.freshAt.set(key,now);q.phase=Q_READY;flush(false);return q;\n" ++
+                "            const now=Date.now();q.fetchedAt=now;q.lastKey=key;q.lastArgs=args||null;for(const[k,t]of q.freshAt)if(now-t>=cfg.staleMs)q.freshAt.delete(k);q.freshAt.set(key,now);q.phase=Q_READY;flush(false);return q;\n" ++
                 "          }catch(err){\n" ++
                 "            if(rid!==q._rid||(ctl&&ctl.signal.aborted))return q;\n" ++
                 "            if(attempt<cfg.retry){attempt++;await new Promise(r=>setTimeout(r,100*(1<<attempt)));continue;}\n" ++
@@ -171,7 +171,9 @@ pub fn emitNet(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *const ir_mo
         try out.appendSlice(
             gpa,
             "function createStream(cfg){\n" ++
-                "  let sock=null,closed=false,attempt=0,rafId=0,queue=[];\n" ++
+                "  let sock=null,closed=false,attempt=0,rafId=0,timer=0,queue=[];\n" ++
+                "  const retry=args=>{if(cfg.reconnect&&!closed)timer=setTimeout(()=>connect(args),Math.min(30000,cfg.backoff*(1<<Math.min(attempt++,6))));};\n" ++
+                "  const drop=()=>{clearTimeout(timer);const o=sock;sock=null;if(o){o.onopen=o.onmessage=o.onerror=o.onclose=null;o.close();}};\n" ++
                 "  const drain=()=>{\n" ++
                 "    if(rafId&&typeof cancelAnimationFrame!=='undefined')cancelAnimationFrame(rafId);\n" ++
                 "    rafId=0;if(queue.length===0)return;\n" ++
@@ -187,20 +189,20 @@ pub fn emitNet(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *const ir_mo
                 "    }else drain();\n" ++
                 "  };\n" ++
                 "  const connect=(args)=>{\n" ++
-                "    closed=false;const ep=WIRE[cfg.wire]&&WIRE[cfg.wire][cfg.ep];if(!ep)return;\n" ++
+                "    drop();closed=false;const ep=WIRE[cfg.wire]&&WIRE[cfg.wire][cfg.ep];if(!ep)return;\n" ++
                 "    const url=ep.url(args);\n" ++
                 "    if(ep.kind==='SSE'&&typeof EventSource!=='undefined'){\n" ++
                 "      sock=new EventSource(url);\n" ++
                 "      sock.onmessage=e=>enqueue(e.data);\n" ++
-                "      sock.onerror=()=>{if(cfg.reconnect&&!closed){sock.close();const delay=Math.min(30000,cfg.backoff*(1<<Math.min(attempt++,6)));setTimeout(()=>connect(args),delay);}};\n" ++
+                "      sock.onerror=()=>{if(cfg.reconnect){sock.close();retry(args);}};\n" ++
                 "    }else if(typeof WebSocket!=='undefined'){\n" ++
                 "      sock=new WebSocket(url);\n" ++
                 "      sock.onopen=()=>{attempt=0;};\n" ++
                 "      sock.onmessage=e=>enqueue(e.data);\n" ++
-                "      sock.onclose=()=>{if(cfg.reconnect&&!closed){const delay=Math.min(30000,cfg.backoff*(1<<Math.min(attempt++,6)));setTimeout(()=>connect(args),delay);}};\n" ++
+                "      sock.onclose=()=>retry(args);\n" ++
                 "    }\n" ++
                 "  };\n" ++
-                "  return{name:cfg.name,connect,enqueue,drain,close(){closed=true;if(sock&&sock.close)sock.close();}};\n" ++
+                "  return{name:cfg.name,connect,enqueue,drain,close(){closed=true;drop();}};\n" ++
                 "}\n" ++
                 "const STREAMS={\n",
         );

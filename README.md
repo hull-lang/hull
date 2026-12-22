@@ -81,6 +81,7 @@ hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.js
 hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
 hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
 hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|rust|arm64|x64|sim] [--debug] [--trace=f.json]
+hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--dump=<offset:len> --out=<file>] [--hash] [--json]
 hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
 hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
 hull verify [--debug] <file.hull...>
@@ -119,7 +120,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    └── hull-cas           (lock-free mmap content-addressed proof cache)
          │
          ▼
-  Layer 1 (16 Pure Compiler Packages — ZERO OS I/O imports enforced by Zig)
+  Layer 1 (17 Pure Compiler & Runtime Packages — ZERO OS I/O imports enforced by Zig)
    ├── hull-syntax        (SIMD-friendly SoA lexer, 8B flat postorder AST, InternPool)
    ├── hull-ir            (canonical SoA memory offsets, WGSL math types, views, themes, machines, routes, wires)
    ├── hull-fmt           (zero-config canonical alphabetizing formatter)
@@ -135,7 +136,8 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    ├── hull-emit-arm64    (direct Apple Silicon ARM64 & 128-bit NEON Mach-O machine-code emitter)
    ├── hull-emit-x64      (direct Linux x86-64 ELF64 SSE2/POPCNT & System V AMD64 Core emitter)
    ├── hull-emit-sim      (headless deterministic sim.mjs + quantized binary delta codec + spatial grid)
-   └── hull-lock          (capability bitflag auditor + deterministic BLAKE3 hull.lock)
+   ├── hull-lock          (capability bitflag auditor + deterministic BLAKE3 hull.lock)
+   └── hull-wasm-vm       (zero-dep register-based Wasm 2.0 + native-vector SIMD128 VM powering `hull run`)
          │
          ▼
   Layer 2 (Shells & Tooling)
@@ -145,21 +147,85 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    └── hull-cli           (unified `hull` CLI binary wiring all workspace packages + `@embed` loader)
 ```
 
-## Verified Benchmark Highlights
+## Verified Benchmarks & Industry Comparison
 
-### 1. Direct Wasm 2.0 + SIMD128 — Zero-Copy SoA Kernels
+- **Local machine:** Apple M4 Max (macOS 26.6.2, Node `v26.15.1`, Bun `1.4.5`, Zig `0.16.0`, Rust `1.97.1`, `hull` built `-Doptimize=ReleaseFast`).
+- **Transparency:** All Hull measurements and same-machine JS, Three.js, and `zig cc -O2` baselines were measured locally on Apple M4 Max; external project figures below are author-published baselines from their public repos/reports with exact scope and hardware noted.
 
-Measured in `Node v26.15.1` over **250,000 entities** (`1,298 B` `.wasm`, `10 MB` zero-copy shared `WebAssembly.Memory`, 200 iterations, 100% IEEE-754 exact parity):
+### 1. Headless 3D/CAD & Agent Engine Comparison (`libs/hull-3d` + `hull run` vs. Headless Blender & CAD Kernels)
 
-| Kernel | Hull Wasm SIMD128 (p50) | JS TypedArray Loop (p50) | Idiomatic Object Array (p50) | Speedup vs TypedArray / Objects |
-| :--- | ---: | ---: | ---: | ---: |
-| `simd_count_zero_u8` | **0.0091 ms** | 0.4032 ms | 2.1957 ms | **44.31× / 241.29×** |
-| `simd_minmax_f32` | **0.0280 ms** | 0.1277 ms | 1.2368 ms | **4.56× / 44.17×** |
-| `simd_filter_u16_le` | **0.0458 ms** | 0.1152 ms | 1.4160 ms | **2.52× / 30.92×** |
-| `simd_integrate_pos_f32` | **0.0429 ms** | 0.2171 ms | 0.5334 ms | **5.06× / 12.43×** |
-| `simd_radius_mask_f32` | **0.1263 ms** | 0.3925 ms | 1.6945 ms | **3.11× / 13.42×** |
+| Engine / Runtime | Binary / Bundle | Eval Latency | Memory / RSS | Source & Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hull `hull-3d` (`hull run` built-in VM)** | `52.5 KB` raw / **`16.0 KB` Brotli** Wasm (`1.77 MiB` SoA) | `enclosure_clean` (1,188 tris + 3 gates): **`3.72 ms`** cold (`p95 4.38 ms`) / **`1.55 ms`** warm (`.hull` compile+run cold: `7.74 ms`, `7.58 MB` RSS)<br>`vessel_clean` (4,028 tris): **`9.34 ms`** cold / **`6.60 ms`** warm<br>`bracket_clean` (9,976 tris): **`18.36 ms`** cold / **`16.49 ms`** warm | **`4.23 MB`** peak RSS (`.wasm`) | Local M4 Max · 7/7 gates (`100%`), bit-exact V8 parity |
+| **Hull `hull-3d` (Node V8 warm Wasm32)** | `52.5 KB` raw / **`16.0 KB` Brotli** Wasm (`1.77 MiB` SoA) | `enclosure_clean`: **`0.186 ms`** eval + 3 gates (`0.531 ms` w/ GLB, `2.60 ms` 1600×1100 SVG blueprint, `9.01 ms` 4-view PNG)<br>`vessel_clean`: **`0.824 ms`** (`1.89 ms` w/ GLB)<br>`bracket_clean`: **`2.06 ms`** (`4.79 ms` w/ GLB) | `1.77 MiB` SoA (in-process) | Local M4 Max · Node `v26.15.1` warm p50 (50 iters) |
+| **[Sculta](https://github.com/wrong-nebula/sculta)** *(Rust headless Blender rewrite)* | `~1.7 MB` native / `~800 KB` Wasm | `15.3 ms` cold eval+GLB (8-model suite; `3.9 ms` batch flange); `2.8 ms` zero-GPU PNG | `6.1 MB` macOS RSS / `13.5 MB` Linux RSS | Author-published baseline |
+| **[vcad](https://github.com/muni-works/vcad)** *(Rust half-edge B-rep)* | `450 KB` Brotli Wasm | Timing benchmarks not yet published | — | Author-published baseline |
+| **[Baku](https://github.com/anomalyco/baku)** *(Rust daemon around headless Blender)* | Host Blender binary | Persistent daemon amortizes cold start (timings not published) | — | Author-published baseline |
+| **[Manifold 3.5](https://github.com/elalish/manifold) & [trueform](https://polydera.com/algorithms/browser-mesh-boolean-libraries-2026)** | Native C++ / Wasm | Manifold `118.0 ms` native / `303.4 ms` Chrome Wasm (`100%` watertight); `trueform` `15.7–21.9 ms` | — | Author-published baseline (Thingi10K 1,000-pair 200K–1.5M poly booleans on M4 Max) |
+| **[opencascade.js](https://replicad.xyz) / replicad** *(C++ OCCT B-rep Wasm)* | `15–25+ MB` raw Wasm | — | — | Author-published baseline |
+| **Stock Blender 5.3 (`bpy --background`)** | `~953 MB` install | `~1,306.8 ms` cold eval+GLB | `~223 MB` RSS | Author-published baseline via [Sculta](https://github.com/wrong-nebula/sculta) 8-model suite |
 
-### 2. Direct Apple Silicon ARM64 Mach-O & NEON 128-Bit SIMD vs `zig cc -O2`
+> *Scope:* `hull-3d` evaluates parametric watertight solid assemblies + 3 fail-closed geometric proofs (manifold, mate/bore/SDF interpenetration, connectivity); Sculta adds arbitrary polyhedral CSG; Manifold and trueform target arbitrary dense triangle-mesh booleans; vcad and OpenCascade are full B-rep kernels.
+
+### 2. Deterministic 6-DOF XPBD Physics + Cloth (`libs/hull-physics` vs. Web/Wasm Physics Engines)
+
+| Engine / Runtime | Wasm Bundle | Tick Latency & Determinism | Memory / GC | Source & Scope |
+| :--- | :--- | :--- | :--- | :--- |
+| **Hull `hull-physics` (Node V8 Wasm32)** | `32.2 KB` raw (`10.4 KB` gz / **`8.7 KB` Brotli**) | **`0.148 ms`** p50 / `0.163 ms` p95 per 60 Hz tick (128 6-DOF rigid bodies + 128-particle aero cloth, `67,372` contacts); bit-exact 16-tick SHA-256 rollback | `411.7 KB` SoA (`16.6 KB` rollback state), **`0 B/frame` GC** | Local M4 Max |
+| **Hull `hull-physics` (`hull run` zero-JS VM)** | `32.2 KB` raw (**`8.7 KB` Brotli**) | **`2.59 ms`** cold / **`0.82 ms`** warm per tick; bit-exact V8 parity | **`2.75 MB`** peak RSS | Local M4 Max |
+| **Rapier WASM** | `2,145 KB` raw (`~744 KB` total gz) | — | — | Author-published bundle baseline ([`isaac-mason/js-physics-benchmarks`](https://github.com/isaac-mason/js-physics-benchmarks)) |
+| **Jolt WASM** | `2,378 KB` raw (`~830 KB` total gz) | — | — | Author-published bundle baseline ([`isaac-mason/js-physics-benchmarks`](https://github.com/isaac-mason/js-physics-benchmarks)) |
+| **Ammo.js WASM** | `899 KB–1.8 MB+` raw | — | — | Author-published bundle baseline ([`isaac-mason/js-physics-benchmarks`](https://github.com/isaac-mason/js-physics-benchmarks)) |
+
+> *Scope:* `hull-physics` is sized for 128-body + cloth deterministic Web/rollback simulations; Rapier and Jolt target multi-thousand-body general engines (e.g., [Godot Rapier/Jolt](https://godot.rapier.rs/docs/performance) M1 native `5.7–25.1 ms` on 3k–10k bodies).
+
+### 3. WebGPU App Bundles & Clean-Room Retina (`1728×1117 @2x`) vs. Three.js / Babylon.js / Bevy
+
+Core `@hull-lang/sdk`: `21.3 KB` raw / **`7.2 KB` Brotli**; `--target=gpu` (`gpu_chart.hull`): `19.3 KB` raw / **`8.9 KB` Brotli**. Clean-room Vite 8 apps built from identical prompts and measured locally in Chromium Retina (`3456×2234`):
+
+| Workload (Chromium Retina `3456×2234`) | Hull Bundle (Brotli) | Three.js Bundle (Brotli) | Hull Sim (300 ticks) & FPS | Three.js Sim (300 ticks) & FPS | Delta / Notes |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| **48×48 XPBD Cloth + 32 Spheres + Caustic Shader** | **`37.2 KB`** (`4.5 KB` Wasm) | `113.5 KB` | `251.0 ms` · **`1,158.7 FPS`** (`p95 1.3 ms`, `0` bindGroups/frame, `-381 KB` heap) | `261.5 ms` · `83.6 FPS` (`p95 4.6 ms`) | **`3.05×` smaller, `13.9×` higher FPS** |
+| **Parametric CAD + SVG Blueprint** | **`35.4 KB`** | `114.7 KB` | **`0.1 ms`** · `48.1 FPS` (idle-throttled via `idleFps`) | `9.7 ms` · `636.3 FPS` | **`3.24×` smaller, `97×` faster sim** |
+| **Multi-Biome World (16,384 particles)** | **`37.9 KB`** | `113.5 KB` | **`122.3 ms`** · `126.7 FPS` (multi-pass post/bloom) | `166.1 ms` · `317.0 FPS` (single-pass `PointsMaterial`) | **`2.99×` smaller, `1.36×` faster sim** |
+
+> *Published engine Brotli baselines ([`endel/webgpu-webgl-benchmarks`](https://github.com/endel/webgpu-webgl-benchmarks)):* Three.js r186+ `172–194 KB`, Babylon.js v9.x `422–864 KB`, Bevy `wasm32` `3.5–6.5 MB`.
+
+### 4. High-Volume GPU Charting (`libs/hull-charts` vs. Web Chart Libraries)
+
+| Library | Bundle / Memory | Throughput & Verification | Source & Scope |
+| :--- | :--- | :--- | :--- |
+| **Hull `libs/hull-charts`** (`line_chart.hull` `--target=gpu`) | **`10.4 KB` Brotli** (`gpu.js` `8.9 KB` + `chart.wgsl` `1.5 KB`); `861 KB` total SoA across all 16 chart modules | 250k-point 512-bucket Wasm SIMD128 `simd_minmax_f32` decimation in **`0.020 ms`** (**`12.6B` pts/s**); all 16 modules audited in **`6.70 ms`**; BLAKE3 lock verified in **`2.07 ms`** | Local M4 Max |
+| **[uPlot](https://github.com/leeoniya/uPlot)** | `~50 KB` bundle; `12.3 MB` RAM streaming (vs. Chart.js `77 MB` / ECharts `85 MB`) | `25 ms` cold render (`166,650` pts) | Author-published baseline |
+| **Plotly.js** | `~1.4 MB` gzip | Full-featured interactive SVG/WebGL plotting suite | Author-published baseline |
+| **[ChartGPU](https://github.com/ChartGPU/ChartGPU)** | WebGPU charting library | `1M+` pts @ `60 FPS` WebGPU | Author-published baseline |
+
+### 5. Direct Wasm 2.0 + SIMD128 SoA Kernels (250,000 Entities)
+
+Measured locally in Node `v26.15.1` and `hull run` over **250,000 entities** (`2,319 B` raw / `1,001 B` Brotli `.wasm`, 200 iterations, 100% IEEE-754 exact parity):
+
+| Kernel | Node V8 Wasm SIMD (p50) | JS TypedArray (p50) | JS Objects (p50) | Speedup vs TypedArray / Objects | `hull run` VM (warm / cold) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `simd_count_zero_u8` | **`0.0101 ms`** | `0.299 ms` | `0.525 ms` | **`29.6×` / `52.0×`** | `0.064 ms` / `1.97 ms` |
+| `simd_minmax_f32` | **`0.0312 ms`** | `0.142 ms` | `0.333 ms` | **`4.55×` / `10.66×`** | `0.181 ms` / `2.09 ms` |
+| `simd_integrate_pos_f32` | **`0.0590 ms`** | `0.220 ms` | `0.469 ms` | **`3.72×` / `7.94×`** | `0.559 ms` / `2.58 ms` |
+| `simd_radius_mask_f32` | **`0.1717 ms`** | `0.597 ms` | `0.661 ms` | **`3.48×` / `3.85×`** | — |
+| `simd_filter_u16_le` | **`0.1169 ms`** | `0.138 ms` | `0.426 ms` | **`1.18×` (`2.19×` p95) / `3.64×`** | — |
+
+> *Context:* [V8 Wasm SIMD128](https://v8.dev/features/simd) typically reports `1.7×–4.5×` over scalar Wasm.
+
+### 6. Offline Compiler, WGSL Static Checker, Cross-Target `@compute` Parity & `--target=sim`
+
+| Command / Target | Artifact / Workload | Local M4 Max Result |
+| :--- | :--- | :--- |
+| `hull check --wgsl --json` | 16 real shaders (`1,748` lines) | **`2.66 ms`** CLI wall (`0.89 ms` internal) — 0 browser/GPU needed |
+| `hull build libs/hull-3d/src/kernel.hull --target=wasm` | `52.5 KB` Wasm (`106` funcs) + JS/DTS/WGSL | **`5.74 ms`** CLI wall (`4.05 ms` internal) |
+| `hull build --target=arm64` / `--target=x64` | `16,400 B` Mach-O / `968 B` ELF64 (zero LLVM) | **`1.86 ms`** / **`1.84 ms`** CLI wall (`230 µs` / `225 µs` internal) |
+| `hull vqa --json` | `512×512` PNG pair | **`14.67 ms`** CLI wall (`12.81 ms` internal) |
+| 3-way `@compute` + `@shared fn` parity (`orbit_field.hull`) | 256 particles × 60 nonlinear steps (Wasm32 CPU, Native Rust Metal `wgpu`, Browser WebGPU) | **`max_abs_err <= 4.77e-7`**, `512×512` `hull vqa` **`global_ssim = 1.0000`**, `psnr_db = 92.46 dB` |
+| `--target=sim` (`sim.mjs`) | `11.2 KB` raw / `3.1 KB` Brotli | **`16 B`** dirty delta packet, `10,000` ticks in **`1.00 ms`** (`0.10 µs/tick`), bit-exact 16-tick rollback |
+
+### 7. Direct Apple Silicon ARM64 Mach-O & NEON 128-Bit SIMD vs `zig cc -O2`
 
 Apple M4 Max macOS ARM64 (`CNTVCT_EL0 / CNTFRQ_EL0` hardware counter, zero LLVM/C/linker, bit-exact parity):
 
@@ -170,7 +236,7 @@ Apple M4 Max macOS ARM64 (`CNTVCT_EL0 / CNTFRQ_EL0` hardware counter, zero LLVM/
 | `count_zero_u8` (250k × 1,000 = 250 MB) | **2.120 ms (117.91 GB/s)** | 28.872 ms (8.66 GB/s) | 112.523 ms (2.22 GB/s) | **13.62× faster** (53.07× vs scalar) |
 | `integrate_pos_f32` (250k × 1,000 = 6 GB) | **41.437 ms (144.80 GB/s)** | 41.842 ms (143.40 GB/s) | 109.446 ms (54.82 GB/s) | **1.01× — beats `-O2`** (2.64× vs scalar) |
 
-### 3. Direct Apple M4 Max Metal Compute
+### 8. Direct Apple M4 Max Metal Compute
 
 Direct `@gpu ComputePass` (`cs_cp_0`, `990 B` MSL, `0` errors / `0` warnings, `MTLStorageModeShared`) over **65,536 particles × 1,000 frames** (`2.10 GB` total traffic):
 
@@ -197,7 +263,7 @@ Direct `@gpu ComputePass` (`cs_cp_0`, `990 B` MSL, `0` errors / `0` warnings, `M
 - **[hull-lang.org](https://hull-lang.org)** — Live 196,608-particle WebGPU lander and visual `/docs`.
 - **[docs/README.md](docs/README.md)** — Repository documentation index.
 - **[docs/zig-0.16-guide.md](docs/zig-0.16-guide.md)** — Verified Zig 0.16 stdlib idioms used across this repo.
-- **[packages/](packages/)** — Acyclic Zig 0.16 compiler & toolchain workspace (23 packages, strictly `< 450` lines/file).
+- **[packages/](packages/)** — Acyclic Zig 0.16 compiler & toolchain workspace (24 packages, strictly `< 450` lines/file).
 - **[tests/fixtures/](tests/fixtures/)** — Minimal verified `.hull` compiler fixtures (`counter`, `task_board`, `styled_controls`, `telemetry_ring`, `platform_dom`, `gpu_chart`, `gpu_compute_flow`, `gpu_media_wall`).
 - **[.agents/skills/](.agents/skills/)** — Portable agent skills (`hull-dev`, `hull-verify-gpu`), installable via `npx skills add hull-lang/skills`.
 

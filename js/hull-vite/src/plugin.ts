@@ -92,6 +92,7 @@ export function hull(options: HullPluginOptions = {}): Plugin {
   let config: ResolvedConfig | null = null;
   let hullBin = "";
   const devWasmBlobs = new Map<string, Buffer>();
+  const devWasmKeyByModule = new Map<string, string>();
   const depToVirtualIds = new Map<string, Set<string>>();
 
   return {
@@ -251,6 +252,10 @@ export async function createProgramStreaming() {
             wasmUrlExpr = `import.meta.ROLLUP_FILE_URL_${refId}`;
           } else {
             const key = `${compiled.cacheKey}/${stem}.wasm`;
+            // Every edit makes a new key. Keep only the module's current bytes.
+            const staleKey = devWasmKeyByModule.get(id);
+            if (staleKey !== undefined) devWasmBlobs.delete(staleKey);
+            devWasmKeyByModule.set(id, key);
             devWasmBlobs.set(key, wasmBytes);
             wasmUrlExpr = JSON.stringify(`/@hull-wasm/${key}`);
           }

@@ -93,9 +93,12 @@ fn computeDeadControlPrimary(gpa: std.mem.Allocator, src: []const u8, unit: *con
 
     if (std.mem.eql(u8, elem_name, "Link")) {
         if (findPropValueSpan(src, tokens, lp + 1, rp, "href")) |sp| {
-            return .{ .bs = sp.bs, .be = sp.be, .title = try gpa.dupe(u8, "Set Link destination (href: \"/\")"), .replacement = try gpa.dupe(u8, "\"/\"") };
+            const title = try gpa.dupe(u8, "Set Link destination (href: \"/\")");
+            errdefer gpa.free(title);
+            return .{ .bs = sp.bs, .be = sp.be, .title = title, .replacement = try gpa.dupe(u8, "\"/\"") };
         }
         const ins = try buildPropInsert(gpa, src, tokens, lp, rp, "to: \"/\"");
+        errdefer gpa.free(ins.repl);
         return .{ .bs = ins.bs, .be = ins.be, .title = try gpa.dupe(u8, "Add Link destination (to: \"/\")"), .replacement = ins.repl };
     }
     return try computeDisablePatch(gpa, src, tokens, lp, rp, "Mark Button as disabled (disabled: true)");
@@ -124,9 +127,12 @@ fn emitDeadControlFixes(gpa: std.mem.Allocator, out: *std.ArrayList(u8), count: 
 
 fn computeDisablePatch(gpa: std.mem.Allocator, src: []const u8, tokens: *const lexer.TokenList, lp: usize, rp: usize, title: []const u8) !LintPatch {
     if (findPropValueSpan(src, tokens, lp + 1, rp, "disabled")) |sp| {
-        return .{ .bs = sp.bs, .be = sp.be, .title = try gpa.dupe(u8, title), .replacement = try gpa.dupe(u8, "true") };
+        const repl = try gpa.dupe(u8, "true");
+        errdefer gpa.free(repl);
+        return .{ .bs = sp.bs, .be = sp.be, .title = try gpa.dupe(u8, title), .replacement = repl };
     }
     const ins = try buildPropInsert(gpa, src, tokens, lp, rp, "disabled: true");
+    errdefer gpa.free(ins.repl);
     return .{ .bs = ins.bs, .be = ins.be, .title = try gpa.dupe(u8, title), .replacement = ins.repl };
 }
 
@@ -151,7 +157,9 @@ fn computeFixedWidth(gpa: std.mem.Allocator, src: []const u8, diag: ast.Diagnost
     const ls = lineStart(src, bs);
     const indent = leadingWs(src, ls);
     const pad: []const u8 = if (ls + indent.len < bs) "  " else "";
-    return .{ .bs = ins, .be = ins, .title = try gpa.dupe(u8, "Insert responsive mobile clamp (max_w: Full)"), .replacement = try std.fmt.allocPrint(gpa, "\n{s}{s}max_w: Full", .{ indent, pad }) };
+    const title = try gpa.dupe(u8, "Insert responsive mobile clamp (max_w: Full)");
+    errdefer gpa.free(title);
+    return .{ .bs = ins, .be = ins, .title = title, .replacement = try std.fmt.allocPrint(gpa, "\n{s}{s}max_w: Full", .{ indent, pad }) };
 }
 
 fn computeHardcodedColor(gpa: std.mem.Allocator, src: []const u8, unit: *const syntax.ParsedUnit, diag: ast.Diagnostic, idx: usize) !?LintPatch {

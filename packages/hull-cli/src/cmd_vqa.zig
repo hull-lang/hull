@@ -183,12 +183,13 @@ pub fn runVqa(
         for (frames.items) |*f| f.frame.deinit(gpa);
         frames.deinit(gpa);
     }
+    try frames.ensureTotalCapacity(gpa, paths.items.len);
     for (paths.items) |p| {
         const decoded = decodeFrameFile(io, gpa, p, opts.raw_dims) catch |err| {
             try json_out.writeCliError(stdout, opts.json_mode, "E_VQA_DECODE", p, 1, 1, @errorName(err), "Ensure input is a valid 8-bit PNG or a .rgba file with --raw=<w>x<h>.");
             return 1;
         };
-        try frames.append(gpa, .{ .path = p, .frame = decoded });
+        frames.appendAssumeCapacity(.{ .path = p, .frame = decoded });
     }
     if (tracer) |tr| try tr.end(gpa, dec_tok);
 

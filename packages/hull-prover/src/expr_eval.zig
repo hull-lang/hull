@@ -80,7 +80,9 @@ pub fn checkCondExprs(ctx: anytype, env: *const Env, range: aw.TokRange) anyerro
         const lhs: aw.TokRange = .{ .start = r.start, .end = k };
         const rhs: aw.TokRange = .{ .start = k + 1, .end = r.end };
         try checkCondExprs(ctx, env, lhs);
-        const after_not = refineCond(ctx, env, lhs, false);
+        var after_not: Env = undefined;
+        after_not.copyFrom(env);
+        refineCond(ctx, &after_not, lhs, false);
         try checkCondExprs(ctx, &after_not, rhs);
         return;
     }
@@ -88,7 +90,9 @@ pub fn checkCondExprs(ctx: anytype, env: *const Env, range: aw.TokRange) anyerro
         const lhs: aw.TokRange = .{ .start = r.start, .end = k };
         const rhs: aw.TokRange = .{ .start = k + 1, .end = r.end };
         try checkCondExprs(ctx, env, lhs);
-        const after_lhs = refineCond(ctx, env, lhs, true);
+        var after_lhs: Env = undefined;
+        after_lhs.copyFrom(env);
+        refineCond(ctx, &after_lhs, lhs, true);
         try checkCondExprs(ctx, &after_lhs, rhs);
         return;
     }
@@ -99,45 +103,60 @@ pub fn checkCondExprs(ctx: anytype, env: *const Env, range: aw.TokRange) anyerro
     }
 }
 
-fn refineConjunction(ctx: anytype, in_env: *const Env, lhs: aw.TokRange, rhs: aw.TokRange, branch_truth: bool) Env {
-    const e1 = refineCond(ctx, in_env, lhs, branch_truth);
-    const e2 = refineCond(ctx, &e1, rhs, branch_truth);
-    if (!e2.reachable) return e2;
-    const e3 = refineCond(ctx, &e2, lhs, branch_truth);
-    return refineCond(ctx, &e3, rhs, branch_truth);
+fn refineConjunction(ctx: anytype, env: *Env, lhs: aw.TokRange, rhs: aw.TokRange, branch_truth: bool) void {
+    refineCond(ctx, env, lhs, branch_truth);
+    refineCond(ctx, env, rhs, branch_truth);
+    refineCond(ctx, env, lhs, branch_truth);
+    refineCond(ctx, env, rhs, branch_truth);
 }
 
-pub fn refineCond(ctx: anytype, in_env: *const Env, range: aw.TokRange, truth: bool) Env {
-    if (!in_env.reachable) return in_env.clone();
+fn refineDisjunction(ctx: anytype, env: *Env, lhs: aw.TokRange, rhs: aw.TokRange, branch_truth: bool) void {
+    var rhs_env: Env = undefined;
+    rhs_env.copyFrom(env);
+    refineCond(ctx, env, lhs, branch_truth);
+    refineCond(ctx, &rhs_env, rhs, branch_truth);
+    env.joinWith(&rhs_env);
+}
+
+/// True when `env` has a state in which `range` evaluates to `truth`.
+pub fn mayHold(ctx: anytype, env: *const Env, range: aw.TokRange, truth: bool) bool {
+    var out: Env = undefined;
+    out.copyFrom(env);
+    refineCond(ctx, &out, range, truth);
+    return out.reachable;
+}
+
+/// Narrows `env` in place to the states in which `range` evaluates to `truth`.
+pub fn refineCond(ctx: anytype, env: *Env, range: aw.TokRange, truth: bool) void {
+    if (!env.reachable) return;
     const tags = ctx.tokens.items(.tag);
     const r = ts.stripOuterParens(tags, range);
-    if (r.isEmpty()) return in_env.clone();
+    if (r.isEmpty()) return;
     if (ts.findTopLevelTag(tags, r, .kw_or)) |k| {
         const lhs: aw.TokRange = .{ .start = r.start, .end = k };
         const rhs: aw.TokRange = .{ .start = k + 1, .end = r.end };
-        return if (truth) refineCond(ctx, in_env, lhs, true).join(&refineCond(ctx, in_env, rhs, true)) else refineConjunction(ctx, in_env, lhs, rhs, false);
+        return if (truth) refineDisjunction(ctx, env, lhs, rhs, true) else refineConjunction(ctx, env, lhs, rhs, false);
     }
     if (ts.findTopLevelTag(tags, r, .kw_and)) |k| {
         const lhs: aw.TokRange = .{ .start = r.start, .end = k };
         const rhs: aw.TokRange = .{ .start = k + 1, .end = r.end };
-        return if (truth) refineConjunction(ctx, in_env, lhs, rhs, true) else refineCond(ctx, in_env, lhs, false).join(&refineCond(ctx, in_env, rhs, false));
+        return if (truth) refineConjunction(ctx, env, lhs, rhs, true) else refineDisjunction(ctx, env, lhs, rhs, false);
     }
-    if (tags[r.start] == .kw_not) return refineCond(ctx, in_env, .{ .start = r.start + 1, .end = r.end }, !truth);
+    if (tags[r.start] == .kw_not) return refineCond(ctx, env, .{ .start = r.start + 1, .end = r.end }, !truth);
     if (ts.findTopLevelCmp(ctx.tokens, r)) |cmp| {
         const lhs_r: aw.TokRange = .{ .start = r.start, .end = cmp.idx };
         const rhs_r: aw.TokRange = .{ .start = cmp.idx + 1, .end = r.end };
-        const lv = evalPure(ctx, in_env, lhs_r);
-        const rv = evalPure(ctx, in_env, rhs_r);
-        if (!lv.complete or !rv.complete or lv.is_float or rv.is_float) return in_env.clone();
+        const lv = evalPure(ctx, env, lhs_r);
+        const rv = evalPure(ctx, env, rhs_r);
+        if (!lv.complete or !rv.complete or lv.is_float or rv.is_float) return;
         const ref = iv.refineCmp(cmp.op, lv.val, rv.val, truth);
-        if (ref.lhs.isBottom() or ref.rhs.isBottom()) return Env.unreachableEnv(in_env.len);
-        var out = in_env.clone();
-        backPropagate(ctx, &out, lhs_r, ref.lhs);
-        if (!out.reachable) return out;
-        backPropagate(ctx, &out, rhs_r, ref.rhs);
-        return out;
+        if (ref.lhs.isBottom() or ref.rhs.isBottom()) {
+            env.reachable = false;
+            return;
+        }
+        backPropagate(ctx, env, lhs_r, ref.lhs);
+        if (env.reachable) backPropagate(ctx, env, rhs_r, ref.rhs);
     }
-    return in_env.clone();
 }
 
 fn evalBitOr(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!ExprVal {

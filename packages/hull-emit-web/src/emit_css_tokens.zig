@@ -342,12 +342,13 @@ pub fn collectStyleAtoms(gpa: std.mem.Allocator, source: []const u8, tokens: *co
     while (i < end) {
         i = u.skipComments(tags, i, end);
         if (i >= end) break;
+        try out.ensureUnusedCapacity(gpa, 1);
         if (tags[i] == .ident and i + 2 < end and tags[i + 1] == .dot and tags[i + 2] == .ident) {
-            try out.append(gpa, try u.toCssVarRef(gpa, lexer.sliceOf(source, tokens, i + 2)));
+            out.appendAssumeCapacity(try u.toCssVarRef(gpa, lexer.sliceOf(source, tokens, i + 2)));
             i += 3;
             continue;
         }
-        try out.append(gpa, try mapStyleKeywordOrRaw(gpa, lexer.sliceOf(source, tokens, i)));
+        out.appendAssumeCapacity(try mapStyleKeywordOrRaw(gpa, lexer.sliceOf(source, tokens, i)));
         i += 1;
     }
 }

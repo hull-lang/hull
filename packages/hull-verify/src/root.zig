@@ -192,4 +192,5 @@ test {
     _ = @import("tests_verify_stress.zig");
     _ = @import("tests_agent_ergonomics.zig");
     _ = @import("tests_tree_contrast.zig");
+    _ = @import("tests_alloc_failure.zig");
 }

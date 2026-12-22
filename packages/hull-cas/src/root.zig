@@ -184,7 +184,11 @@ pub const CasSession = struct {
                 manifest.nextUniqueSuffix(self.io),
                 entries,
             );
-            try manifest.appendToManifestInDir(self.io, self.gpa, dir, sst_name);
+            // A table that no manifest lists is invisible to compaction: delete it when publishing fails.
+            manifest.appendToManifestInDir(self.io, self.gpa, dir, sst_name) catch |err| {
+                dir.deleteFile(self.io, sst_name) catch {};
+                return err;
+            };
 
             const owned_name = try self.gpa.dupe(u8, sst_name);
             errdefer self.gpa.free(owned_name);
@@ -286,4 +290,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("tests_cas_stress.zig");
     _ = @import("tests_hardening.zig");
+    _ = @import("tests_publish_failure.zig");
 }

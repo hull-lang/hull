@@ -52,7 +52,8 @@ fn loadPrevManifestChunks(io: Io, gpa: std.mem.Allocator, out_dir: []const u8) !
         if (rv != .object) continue;
         const ch = rv.object.get("chunk") orelse continue;
         if (ch != .string or !isSafeChunkBasename(ch.string)) continue;
-        try owned.append(gpa, try gpa.dupe(u8, ch.string));
+        try owned.ensureUnusedCapacity(gpa, 1);
+        owned.appendAssumeCapacity(try gpa.dupe(u8, ch.string));
     }
     return owned;
 }
@@ -408,4 +409,25 @@ test "Finding #40: manifest-owned chunk cleanup, atomic budget preflight, and st
     defer aw_bad2.deinit();
     try std.testing.expectEqual(@as(u8, 1), try runBuild(io, gpa, &.{ fpath, "--out=" }, &aw_bad2.writer, null));
     try std.testing.expect(std.mem.indexOf(u8, aw_bad2.written(), "E_CLI_ARGS") != null);
+}
+
+fn loadChunksOnce(gpa: std.mem.Allocator, out_dir: []const u8) !void {
+    var chunks = try loadPrevManifestChunks(std.testing.io, gpa, out_dir);
+    for (chunks.items) |n| gpa.free(n);
+    chunks.deinit(gpa);
+}
+
+test "loadPrevManifestChunks frees chunk names on each allocation failure" {
+    const io = std.testing.io;
+    const dir = ".hull/test-alloc-manifest";
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+    try sys.writeFile(io, dir ++ "/manifest.json", "{\"routes\":[{\"chunk\":\"route-a.js\"},{\"chunk\":\"route-b.js\"}]}");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        loadChunksOnce(failing.allocator(), dir) catch {};
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
 }

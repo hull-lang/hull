@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as React from "react";
 import { createRoot, flush } from "solid-js";
 import {
   applyPanelViewport,
@@ -497,6 +498,30 @@ describe("createGpuContext", () => {
     expect(ctx3.disposed).toBe(true);
     expect(mock3.device.destroyed).toBe(1);
   });
+
+  it("releases the device and guard when setup throws after requestDevice", async () => {
+    const mock = createMockWebGpu();
+    const createTexture = mock.device.createTexture;
+    const context = mock.canvas.getContext("webgpu");
+    if (!context) throw new Error("mock context missing");
+
+    context.configure = () => {
+      throw new Error("configure failed");
+    };
+    await expect(createGpuContext(mock.canvas, { gpu: mock.gpu })).rejects.toThrow("configure failed");
+    expect(mock.device.destroyed).toBe(1);
+    expect(mock.unconfigureCalls()).toBe(0);
+
+    context.configure = () => {};
+    mock.device.addEventListener = () => {
+      throw new Error("listener failed");
+    };
+    await expect(createGpuContext(mock.canvas, { gpu: mock.gpu })).rejects.toThrow("listener failed");
+    expect(mock.device.destroyed).toBe(2);
+    expect(mock.unconfigureCalls()).toBe(1);
+    expect(mock.device.createTexture).toBe(createTexture);
+    expect(globalThis.__hullGpuLeakGuard).toBeUndefined();
+  });
 });
 
 // =============================================================================
@@ -564,6 +589,22 @@ describe("dispatchChainedCompute", () => {
     if (specs[0]) specs[0].timestampWrites = undefined;
     dispatchChainedCompute(encoder, specs);
     expect(passes[2]?.descriptor?.timestampWrites).toBeUndefined();
+  });
+
+  it("allocates no descriptor per pass", () => {
+    const received: unknown[] = [];
+    const pass = { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
+    const encoder = {
+      beginComputePass(descriptor?: unknown) {
+        received.push(descriptor);
+        return pass;
+      },
+    };
+    const specs: ComputeDispatchSpec<string, string, string>[] = [
+      { label: "sim", pipeline: "p", bindGroups: [], workgroups: [1], timestampWrites: "ts" },
+    ];
+    dispatchChainedCompute(encoder, specs);
+    expect(received[0]).toBe(specs[0]);
   });
 });
 
@@ -667,6 +708,27 @@ describe("createGpuPassTimer", () => {
       expect(buf.destroyed).toBe(1);
     }
   });
+
+  it("destroys the query set and earlier buffers when a later buffer throws", () => {
+    const mock = createMockWebGpu();
+    mock.device.features.add("timestamp-query");
+    const querySets: MockQuerySet[] = [];
+    const createQuerySet = mock.device.createQuerySet;
+    mock.device.createQuerySet = (descriptor) => {
+      const querySet = createQuerySet(descriptor);
+      querySets.push(querySet);
+      return querySet;
+    };
+    const createBuffer = mock.device.createBuffer;
+    mock.device.createBuffer = (descriptor) => {
+      if (mock.createdBuffers.length === 2) throw new Error("out of memory");
+      return createBuffer(descriptor);
+    };
+
+    expect(() => createGpuPassTimer(mock.device, ["sim"])).toThrow("out of memory");
+    expect(querySets.map((q) => q.destroyed)).toEqual([1]);
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1, 1]);
+  });
 });
 
 // =============================================================================
@@ -738,6 +800,27 @@ describe("installGpuLeakGuard", () => {
     expect(mock.device.createTexture).toBe(origCreateTexture);
     expect(mock.device.createBuffer).toBe(origCreateBuffer);
     expect(globalThis.__hullGpuLeakGuard).toBeUndefined();
+  });
+
+  it("restores the device and keeps counting when overlapping guards are disposed out of order", () => {
+    const mock = createMockWebGpu();
+    const original = mock.device.createTexture;
+    const texture = { size: [1, 1], format: "rgba8unorm", usage: 0x10 } as const;
+
+    const first = installGpuLeakGuard(mock.device, { exposeGlobal: false });
+    const early = mock.device.createTexture(texture);
+    const second = installGpuLeakGuard(mock.device, { exposeGlobal: false });
+    early.destroy();
+    expect(first.getStats().texturesDestroyed).toBe(1);
+    expect(second.getStats().texturesDestroyed).toBe(0);
+
+    first.dispose();
+    mock.device.createTexture(texture);
+    expect(first.getStats().texturesCreated).toBe(1);
+    expect(second.getStats().texturesCreated).toBe(1);
+
+    second.dispose();
+    expect(mock.device.createTexture).toBe(original);
   });
 });
 
@@ -843,6 +926,40 @@ describe("createFixedStepLoop", () => {
 
     loop.dispose();
     expect(loop.advance(now + 16)).toBe(0);
+  });
+
+  it("stops stepping and skips render when step disposes the loop", () => {
+    let steps = 0;
+    let renders = 0;
+    const loop = createFixedStepLoop({
+      hz: 60,
+      step: () => {
+        steps += 1;
+        if (steps === 2) loop.dispose();
+      },
+      render: () => {
+        renders += 1;
+      },
+    });
+    loop.advance(1000);
+    expect(loop.advance(1090)).toBe(1);
+    expect(steps).toBe(2);
+    expect(renders).toBe(1);
+  });
+
+  it("skips render when onBudgetViolation disposes the loop", () => {
+    let renders = 0;
+    const loop = createFixedStepLoop({
+      hz: 60,
+      step: () => {},
+      render: () => {
+        renders += 1;
+      },
+      onBudgetViolation: () => loop.dispose(),
+    });
+    let now = 1000;
+    while (loop.advance(now) > 0) now += 40;
+    expect(renders).toBe(60);
   });
 });
 
@@ -1095,6 +1212,86 @@ describe("graph helpers & createGpuGraph", () => {
     expect(destroyed).toBe(1);
     ctx.dispose();
   });
+
+  it("destroys earlier resources when a later allocation step throws", () => {
+    const mock = createMockWebGpu();
+    const layout: { tables: Record<string, { baseOffset: number; totalBytes: number }> } = {
+      tables: { Scene: { baseOffset: 0, totalBytes: 64 } },
+    };
+    expect(() => createTableBuffers(mock.device, layout, ["Scene", "Missing"])).toThrow(
+      "Unknown Hull table in layout: Missing",
+    );
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1]);
+
+    const createTexture = mock.device.createTexture;
+    mock.device.createTexture = (descriptor) => {
+      if (descriptor.sampleCount === 1) throw new Error("resolve failed");
+      const texture = createTexture(descriptor);
+      if (descriptor.mipLevelCount !== undefined) {
+        texture.createView = () => {
+          throw new Error("view failed");
+        };
+      }
+      return texture;
+    };
+    const size = { width: 8, height: 8, format: "rgba16float" } as const;
+    expect(() => createMsaaTarget(mock.device, size)).toThrow("resolve failed");
+    expect(() => createMipPyramid(mock.device, { ...size, levels: 2 })).toThrow("view failed");
+    expect(mock.createdTextures.map((t) => t.destroyed)).toEqual([1, 1]);
+  });
+
+  it("createGpuGraph.dispose releases the timer and its own guard when a cleanup throws", async () => {
+    const mock = createMockWebGpu();
+    const ctx = await createGpuContext(mock.canvas, { gpu: mock.gpu, leakGuard: false });
+    const createBuffer = ctx.device.createBuffer;
+    const graph = await createGpuGraph(ctx, {
+      shaders: { main: "@compute fn main() {}" },
+      passes: ["main"],
+      createTargets: () => ({
+        destroy() {
+          throw new Error("target destroy failed");
+        },
+      }),
+      onDispose() {
+        throw new Error("onDispose failed");
+      },
+    });
+    expect(() => graph.dispose()).toThrow("target destroy failed");
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1, 1, 1]);
+    expect(ctx.device.createBuffer).toBe(createBuffer);
+    ctx.dispose();
+  });
+
+  it("createGpuGraph.resize retries after createTargets throws and never destroys targets twice", async () => {
+    const mock = createMockWebGpu({ clientWidth: 100, clientHeight: 100 });
+    const ctx = await createGpuContext(mock.canvas, { gpu: mock.gpu, leakGuard: false });
+    const destroyed: number[] = [];
+    let fail = false;
+    const graph = await createGpuGraph(ctx, {
+      shaders: {},
+      createTargets: () => {
+        if (fail) throw new Error("targets failed");
+        const id = destroyed.push(0) - 1;
+        return {
+          destroy() {
+            destroyed[id] = (destroyed[id] ?? 0) + 1;
+          },
+        };
+      },
+    });
+    fail = true;
+    expect(() => graph.resize({ dpr: 2 })).toThrow("targets failed");
+    expect(() => graph.resize({ dpr: 2 })).toThrow("targets failed");
+    expect(destroyed).toEqual([1]);
+    fail = false;
+    expect(graph.resize({ dpr: 2 }).width).toBe(200);
+    expect(destroyed).toEqual([1, 0]);
+    fail = true;
+    expect(() => graph.resize({ dpr: 1 })).toThrow("targets failed");
+    graph.dispose();
+    expect(destroyed).toEqual([1, 1]);
+    ctx.dispose();
+  });
 });
 
 // =============================================================================
@@ -1335,6 +1532,14 @@ describe("createViewportHost", () => {
     expect(() => createViewportHost(ctx, specs, {
       window: win, signal: AbortSignal.abort(new Error("gone")),
     })).toThrow("gone");
+    expect(elA.listenerCount()).toBe(0);
+    class ThrowingResizeObserver extends MockResizeObserver {
+      override observe() { throw new Error("observe failed"); }
+    }
+    expect(() => createViewportHost(ctx, specs, {
+      window: win, ResizeObserver: ThrowingResizeObserver,
+    })).toThrow("observe failed");
+    expect(roDisconnected).toBe(3);
     expect(elA.listenerCount()).toBe(0);
   });
 });
@@ -1723,6 +1928,53 @@ describe("framework lifecycle hooks", () => {
     expect(stage?.status()).toBe("fallback");
     expect(errors.length).toBe(1);
     disposeRoot?.();
+  });
+
+  it("createHullStage never mounts when the root is disposed before the mount microtask", async () => {
+    const fakeCanvas = {} as HTMLCanvasElement;
+    let mounts = 0;
+    createRoot((dispose) => {
+      createHullStage(() => fakeCanvas, () => {
+        mounts += 1;
+      });
+      flush();
+      dispose();
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(mounts).toBe(0);
+  });
+
+  it("useHullStage mounts once across a StrictMode setup/cleanup/setup cycle", async () => {
+    // No React renderer is installed, so drive the hook through React's own dispatcher slot.
+    const internals = Reflect.get(
+      React,
+      "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE",
+    );
+    const effects: (() => (() => void) | undefined)[] = [];
+    const previous = internals.H;
+    internals.H = {
+      useState: (initial: unknown) => [initial, () => {}],
+      useRef: (current: unknown) => ({ current }),
+      useCallback: (fn: unknown) => fn,
+      useEffect: (effect: () => (() => void) | undefined) => effects.push(effect),
+    };
+    const canvasRef = { current: {} as HTMLCanvasElement };
+    const signals: AbortSignal[] = [];
+    try {
+      useHullStage(canvasRef, (_canvas, { signal }) => {
+        signals.push(signal);
+      });
+    } finally {
+      internals.H = previous;
+    }
+
+    const effect = effects[0];
+    effect?.()?.();
+    const unmount = effect?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(signals.map((s) => s.aborted)).toEqual([false]);
+    unmount?.();
+    expect(signals.map((s) => s.aborted)).toEqual([true]);
   });
 
   it("exports useHullStage from @hull-lang/sdk/react", () => {

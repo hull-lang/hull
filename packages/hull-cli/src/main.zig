@@ -16,6 +16,7 @@ const cmd_build = @import("cmd_build.zig");
 const cmd_test_dev = @import("cmd_test_dev.zig");
 const cmd_lock = @import("cmd_lock.zig");
 const cmd_vqa = @import("cmd_vqa.zig");
+const cmd_run = @import("cmd_run.zig");
 const config_loader = @import("config_loader.zig");
 
 const LspConfigCtx = struct { io: Io };
@@ -74,6 +75,8 @@ pub fn main(init: std.process.Init) !void {
         exit_code = try cmd_test_dev.runTest(io, gpa, rest, stdout, tr_ptr);
     } else if (std.mem.eql(u8, cmd, "build")) {
         exit_code = try cmd_build.runBuild(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "run")) {
+        exit_code = try cmd_run.runWasm(io, gpa, rest, stdout, tr_ptr);
     } else if (std.mem.eql(u8, cmd, "dev")) {
         exit_code = try cmd_test_dev.runDev(io, gpa, rest, stdout);
     } else if (std.mem.eql(u8, cmd, "render")) {
@@ -133,6 +136,7 @@ pub fn printUsage(w: anytype) !void {
         \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
         \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim|rust] [--debug] [--trace=f.json]
+        \\  hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--json]
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
         \\  hull verify [--debug] <file.hull...>
@@ -164,4 +168,5 @@ test {
     _ = @import("tests_shared_fn_cli.zig");
     _ = @import("tests_compute_fn_cli.zig");
     _ = @import("tests_rust_cli.zig");
+    _ = @import("tests_run_cli.zig");
 }

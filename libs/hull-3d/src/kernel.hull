@@ -294,6 +294,17 @@ hull BfsScratch[32] {
   comp_q: [32]u32
 }
 
+// AABBs of 16 consecutive triangles, inflated by coord_eps(). Triangle ti is in
+// block ti / 16. Rebuilt by verify_all_gates once world positions are final.
+hull TriBlocks[1024] {
+  min_x: [1024]f32
+  min_y: [1024]f32
+  min_z: [1024]f32
+  max_x: [1024]f32
+  max_y: [1024]f32
+  max_z: [1024]f32
+}
+
 // ============================================================================
 // 1. Deterministic Math & Canonical IEEE-754 Bit Helpers
 // ============================================================================
@@ -2767,37 +2778,157 @@ action point_tri_dist_sq(
   return dx * dx + dy * dy + dz * dz
 }
 
-action part_signed_distance(part_idx: i32, px: f32, py: f32, pz: f32) -> f32 effects pure {
+// Bound on the f32 rounding error of any distance computed from world positions.
+action coord_eps() -> f32 effects pure {
+  let mx = max(abs(KernelState.aabb_min_x), abs(KernelState.aabb_max_x))
+  let my = max(abs(KernelState.aabb_min_y), abs(KernelState.aabb_max_y))
+  let mz = max(abs(KernelState.aabb_min_z), abs(KernelState.aabb_max_z))
+  return 0.000004 * max(mx, max(my, mz))
+}
+
+action build_tri_blocks() effects pure {
+  let eps = coord_eps()
+  let tc = i32(KernelState.tri_count)
+  let mut ts = 0
+  while ts < tc {
+    let mut x0 = 1000000000.0
+    let mut y0 = 1000000000.0
+    let mut z0 = 1000000000.0
+    let mut x1 = -1000000000.0
+    let mut y1 = -1000000000.0
+    let mut z1 = -1000000000.0
+    for ti in ts..min(ts + 16, tc) {
+      let a = i32(Triangles.v0[ti])
+      let b = i32(Triangles.v1[ti])
+      let c = i32(Triangles.v2[ti])
+      x0 = min(x0, min(Vertices.px[a], min(Vertices.px[b], Vertices.px[c])))
+      y0 = min(y0, min(Vertices.py[a], min(Vertices.py[b], Vertices.py[c])))
+      z0 = min(z0, min(Vertices.pz[a], min(Vertices.pz[b], Vertices.pz[c])))
+      x1 = max(x1, max(Vertices.px[a], max(Vertices.px[b], Vertices.px[c])))
+      y1 = max(y1, max(Vertices.py[a], max(Vertices.py[b], Vertices.py[c])))
+      z1 = max(z1, max(Vertices.pz[a], max(Vertices.pz[b], Vertices.pz[c])))
+    }
+    let bi = ts / 16
+    TriBlocks.min_x[bi] = x0 - eps
+    TriBlocks.min_y[bi] = y0 - eps
+    TriBlocks.min_z[bi] = z0 - eps
+    TriBlocks.max_x[bi] = x1 + eps
+    TriBlocks.max_y[bi] = y1 + eps
+    TriBlocks.max_z[bi] = z1 + eps
+    ts += 16
+  }
+}
+
+// Signed crossing of the +X ray from (px, py) with edge u-v in the XY plane. Both
+// triangles on an edge evaluate the same expression, so their terms always cancel.
+action edge_crossing(px: f32, py: f32, ux: f32, uy: f32, vx: f32, vy: f32) -> i32 effects pure {
+  if uy <= py {
+    if vy > py and (vx - ux) * (py - uy) - (px - ux) * (vy - uy) > 0.0 {
+      return 1
+    }
+    return 0
+  }
+  if vy <= py and (ux - vx) * (py - vy) - (px - vx) * (uy - vy) > 0.0 {
+    return -1
+  }
+  return 0
+}
+
+// Winding number of a closed part around p, counted along the +Z ray.
+// Returns -1000 when p is so close to the surface that f32 noise could decide.
+action ray_winding(part_idx: i32, px: f32, py: f32, pz: f32) -> i32 effects pure {
+  let near = 16.0 * coord_eps()
   let ts = i32(Parts.t_start[part_idx])
   let te = ts + i32(Parts.t_count[part_idx])
-  let mut min_d2 = 1000000000.0
+  let mut wind = 0
+  let mut ti = ts
+  while ti < te {
+    let bi = ti / 16
+    let block_end = min((bi + 1) * 16, te)
+    if px < TriBlocks.min_x[bi] - near or px > TriBlocks.max_x[bi] + near or py < TriBlocks.min_y[bi] - near or py > TriBlocks.max_y[bi] + near or pz > TriBlocks.max_z[bi] + near {
+      ti = block_end
+      continue
+    }
+    while ti < block_end {
+      let a = i32(Triangles.v0[ti])
+      let b = i32(Triangles.v1[ti])
+      let c = i32(Triangles.v2[ti])
+      ti += 1
+      let az = Vertices.pz[a]
+      let bz = Vertices.pz[b]
+      let cz = Vertices.pz[c]
+      if pz > max(az, max(bz, cz)) + near {
+        continue
+      }
+      let ax = Vertices.px[a]
+      let ay = Vertices.py[a]
+      let bx = Vertices.px[b]
+      let by = Vertices.py[b]
+      let cx = Vertices.px[c]
+      let cy = Vertices.py[c]
+      let w = edge_crossing(px, py, ax, ay, bx, by) + edge_crossing(px, py, bx, by, cx, cy) + edge_crossing(px, py, cx, cy, ax, ay)
+      if pz < min(az, min(bz, cz)) - near {
+        wind += w
+        continue
+      }
+      if px < min(ax, min(bx, cx)) - near or px > max(ax, max(bx, cx)) + near or py < min(ay, min(by, cy)) - near or py > max(ay, max(by, cy)) + near {
+        continue
+      }
+      if point_tri_dist_sq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) <= near * near {
+        return -1000
+      }
+      if w != 0 {
+        let ux = bx - ax
+        let uy = by - ay
+        let uz = bz - az
+        let vx = cx - ax
+        let vy = cy - ay
+        let vz = cz - az
+        let side = (px - ax) * (uy * vz - uz * vy) + (py - ay) * (uz * vx - ux * vz) + (pz - az) * (ux * vy - uy * vx)
+        if side * f32(w) < 0.0 {
+          wind += w
+        }
+      }
+    }
+  }
+  return wind
+}
+
+// Winding number > 1/2 from the full solid-angle sum. Valid for open meshes too.
+action solid_angle_contains(part_idx: i32, px: f32, py: f32, pz: f32) -> bool effects pure {
+  let ts = i32(Parts.t_start[part_idx])
+  let te = ts + i32(Parts.t_count[part_idx])
   let mut omega = 0.0
   for ti in ts..te {
     let a = i32(Triangles.v0[ti])
     let b = i32(Triangles.v1[ti])
     let c = i32(Triangles.v2[ti])
-    let ax = Vertices.px[a]
-    let ay = Vertices.py[a]
-    let az = Vertices.pz[a]
-    let bx = Vertices.px[b]
-    let by = Vertices.py[b]
-    let bz = Vertices.pz[b]
-    let cx = Vertices.px[c]
-    let cy = Vertices.py[c]
-    let cz = Vertices.pz[c]
-    let d2 = point_tri_dist_sq(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
-    if d2 < min_d2 {
-      min_d2 = d2
-    }
-    omega += tri_solid_angle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
+    omega += tri_solid_angle(
+      px, py, pz,
+      Vertices.px[a], Vertices.py[a], Vertices.pz[a],
+      Vertices.px[b], Vertices.py[b], Vertices.pz[b],
+      Vertices.px[c], Vertices.py[c], Vertices.pz[c],
+    )
   }
-  let dist = det_sqrt(min_d2)
-  if dist <= 0.000001 {
+  return omega * 0.07957747 > 0.5
+}
+
+// Depth of p below the surface of a part, or 0 if p is outside or no deeper than floor.
+action penetration_depth(part_idx: i32, px: f32, py: f32, pz: f32, floor_depth: f32) -> f32 effects pure {
+  let mut wind = -1000
+  if Parts.open_edges[part_idx] == u32(0) and Parts.non_manifold_edges[part_idx] == u32(0) {
+    wind = ray_winding(part_idx, px, py, pz)
+    if wind != -1000 and wind < 1 {
+      return 0.0
+    }
+  }
+  point_to_part_closest(part_idx, px, py, pz)
+  let dist = Scratch.cp_d
+  if dist <= 0.000001 or dist <= floor_depth {
     return 0.0
   }
-  let wn = omega * 0.07957747
-  if wn > 0.5 {
-    return -dist
+  if wind == -1000 and not solid_angle_contains(part_idx, px, py, pz) {
+    return 0.0
   }
   return dist
 }
@@ -2809,23 +2940,37 @@ action point_to_part_closest(part_idx: i32, px: f32, py: f32, pz: f32) effects p
   let mut qx = 0.0
   let mut qy = 0.0
   let mut qz = 0.0
-  for ti in ts..te {
-    let a = i32(Triangles.v0[ti])
-    let b = i32(Triangles.v1[ti])
-    let c = i32(Triangles.v2[ti])
-    let d2 = point_tri_dist_sq(
-      px, py, pz,
-      Vertices.px[a], Vertices.py[a], Vertices.pz[a],
-      Vertices.px[b], Vertices.py[b], Vertices.pz[b],
-      Vertices.px[c], Vertices.py[c], Vertices.pz[c],
-    )
-    if d2 < d2_min {
-      d2_min = d2
-      qx = (Vertices.px[a] + Vertices.px[b] + Vertices.px[c]) * 0.33333334
-      qy = (Vertices.py[a] + Vertices.py[b] + Vertices.py[c]) * 0.33333334
-      qz = (Vertices.pz[a] + Vertices.pz[b] + Vertices.pz[c]) * 0.33333334
-      if d2_min < 0.000000000001 {
-        break
+  let mut ti = ts
+  while ti < te and not (d2_min < 0.000000000001) {
+    let bi = ti / 16
+    let block_end = min((bi + 1) * 16, te)
+    let gx = max(0.0, max(TriBlocks.min_x[bi] - px, px - TriBlocks.max_x[bi]))
+    let gy = max(0.0, max(TriBlocks.min_y[bi] - py, py - TriBlocks.max_y[bi]))
+    let gz = max(0.0, max(TriBlocks.min_z[bi] - pz, pz - TriBlocks.max_z[bi]))
+    // The boxes are inflated past any rounding error, so this never skips a closer triangle.
+    if gx * gx + gy * gy + gz * gz > d2_min {
+      ti = block_end
+      continue
+    }
+    while ti < block_end {
+      let a = i32(Triangles.v0[ti])
+      let b = i32(Triangles.v1[ti])
+      let c = i32(Triangles.v2[ti])
+      ti += 1
+      let d2 = point_tri_dist_sq(
+        px, py, pz,
+        Vertices.px[a], Vertices.py[a], Vertices.pz[a],
+        Vertices.px[b], Vertices.py[b], Vertices.pz[b],
+        Vertices.px[c], Vertices.py[c], Vertices.pz[c],
+      )
+      if d2 < d2_min {
+        d2_min = d2
+        qx = (Vertices.px[a] + Vertices.px[b] + Vertices.px[c]) * 0.33333334
+        qy = (Vertices.py[a] + Vertices.py[b] + Vertices.py[c]) * 0.33333334
+        qz = (Vertices.pz[a] + Vertices.pz[b] + Vertices.pz[c]) * 0.33333334
+        if d2_min < 0.000000000001 {
+          break
+        }
       }
     }
   }
@@ -2850,10 +2995,7 @@ action test_part_into(src_p: i32, dst_p: i32, bx0: f32, by0: f32, bz0: f32, bx1:
     let py = Vertices.py[vi]
     let pz = Vertices.pz[vi]
     if px >= bx0 and px <= bx1 and py >= by0 and py <= by1 and pz >= bz0 and pz <= bz1 {
-      let sd = part_signed_distance(dst_p, px, py, pz)
-      if -sd > best {
-        best = -sd
-      }
+      best = max(best, penetration_depth(dst_p, px, py, pz, best))
     }
     i += sv
   }
@@ -2873,10 +3015,7 @@ action test_part_into(src_p: i32, dst_p: i32, bx0: f32, by0: f32, bz0: f32, bx1:
     let cy = (Vertices.py[a] + Vertices.py[b] + Vertices.py[c]) * 0.33333334
     let cz = (Vertices.pz[a] + Vertices.pz[b] + Vertices.pz[c]) * 0.33333334
     if cx >= bx0 and cx <= bx1 and cy >= by0 and cy <= by1 and cz >= bz0 and cz <= bz1 {
-      let sd = part_signed_distance(dst_p, cx, cy, cz)
-      if -sd > best {
-        best = -sd
-      }
+      best = max(best, penetration_depth(dst_p, cx, cy, cz, best))
     }
     ti += st
   }
@@ -2908,12 +3047,9 @@ action measure_overlap_depth(pa: i32, pb: i32, tol: f32) -> f32 effects pure {
           let px = ix0 + sx * (f32(gx) + 0.5) * 0.33333334
           let py = iy0 + sy * (f32(gy) + 0.5) * 0.33333334
           let pz = iz0 + sz * (f32(gz) + 0.5) * 0.33333334
-          let f = max(part_signed_distance(pa, px, py, pz), part_signed_distance(pb, px, py, pz))
-          if f < 0.0 {
-            let pen = -2.0 * f
-            if pen > max_pen {
-              max_pen = pen
-            }
+          let da = penetration_depth(pa, px, py, pz, 0.5 * max_pen)
+          if da > 0.0 {
+            max_pen = max(max_pen, 2.0 * min(da, penetration_depth(pb, px, py, pz, 0.5 * max_pen)))
           }
         }
       }
@@ -3503,6 +3639,7 @@ action compute_mesh_hash() -> u32 effects pure {
 action verify_all_gates() -> u32 effects pure {
   KernelState.receipt_count = u32(0)
   Receipts.len = 0
+  build_tri_blocks()
   let g1 = verify_manifold()
   let g2 = verify_mates()
   let g3 = verify_connectivity()

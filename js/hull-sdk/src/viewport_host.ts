@@ -307,63 +307,6 @@ export function createViewportHost<const TId extends string = string>(
     cleanups.push(() => target.removeEventListener(type, listener));
   };
 
-  for (let i = 0; i < panelSpecs.length; i++) {
-    const spec = panelSpecs[i];
-    if (!spec) continue;
-    const state: MutablePanelState<TId> = {
-      id: spec.id,
-      index: i,
-      element: spec.element,
-      left: 0,
-      top: 0,
-      width: 1,
-      height: 1,
-      viewportLeft: 0,
-      viewportTop: 0,
-      scissorX: 0,
-      scissorY: 0,
-      scissorWidth: 0,
-      scissorHeight: 0,
-      visible: false,
-      near: false,
-      entering: false,
-      prepared: false,
-      aimX: 0,
-      aimY: 0,
-      over: false,
-      clientX: 0,
-      clientY: 0,
-    };
-    panels.push(state);
-    byId.set(spec.id, state);
-
-    const onPointer: EventListener = (event) => {
-      if (paused || !isPointerEventLike(event)) return;
-      if (event.isPrimary === false) return;
-      state.clientX = event.clientX;
-      state.clientY = event.clientY;
-      state.over = true;
-      projectPanel(state);
-    };
-
-    const onLeave: EventListener = () => {
-      leavePanel(state);
-    };
-
-    const onPointerUp: EventListener = (event) => {
-      if (isPointerEventLike(event) && event.pointerType !== "mouse") {
-        leavePanel(state);
-      }
-    };
-
-    listen(spec.element, "pointerenter", onPointer);
-    listen(spec.element, "pointermove", onPointer);
-    listen(spec.element, "pointerdown", onPointer);
-    listen(spec.element, "pointerleave", onLeave);
-    listen(spec.element, "pointercancel", onLeave);
-    listen(spec.element, "pointerup", onPointerUp);
-  }
-
   const update = (): ViewportUpdateSnapshot<TId> => {
     const offsetX = Math.round(getScrollX() * dpr);
     const offsetY = Math.round(getScrollY() * dpr);
@@ -467,44 +410,6 @@ export function createViewportHost<const TId extends string = string>(
   };
 
   let observer: ViewportResizeObserverLike | undefined;
-  if (ResizeObserverImpl) {
-    observer = new ResizeObserverImpl(() => {
-      measure();
-    });
-    if (opts.observeBody !== false && doc?.body) {
-      observer.observe(doc.body);
-    }
-    for (let i = 0; i < panels.length; i++) {
-      const panel = panels[i];
-      if (panel) observer.observe(panel.element);
-    }
-  }
-
-  if (win) {
-    listen(win, "resize", () => {
-      measure();
-    });
-    listen(win, "scroll", () => {
-      for (let i = 0; i < panels.length; i++) {
-        const panel = panels[i];
-        if (panel) projectPanel(panel);
-      }
-      opts.onScroll?.();
-    });
-    listen(win, "blur", () => {
-      for (let i = 0; i < panels.length; i++) {
-        const panel = panels[i];
-        if (panel) leavePanel(panel);
-      }
-    });
-  }
-
-  if (media) {
-    listen(media, "change", () => {
-      reducedMotion = media.matches;
-      setPaused(reducedMotion);
-    });
-  }
 
   const dispose = (): void => {
     if (disposed) return;
@@ -516,8 +421,6 @@ export function createViewportHost<const TId extends string = string>(
     }
     cleanups.length = 0;
   };
-
-  opts.signal?.addEventListener("abort", dispose, { once: true });
 
   const host: ViewportHostHandle<TId> = {
     panels,
@@ -542,7 +445,106 @@ export function createViewportHost<const TId extends string = string>(
     dispose,
   };
 
+  // Any throw while attaching must detach what is already attached.
   try {
+    for (let i = 0; i < panelSpecs.length; i++) {
+      const spec = panelSpecs[i];
+      if (!spec) continue;
+      const state: MutablePanelState<TId> = {
+        id: spec.id,
+        index: i,
+        element: spec.element,
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        viewportLeft: 0,
+        viewportTop: 0,
+        scissorX: 0,
+        scissorY: 0,
+        scissorWidth: 0,
+        scissorHeight: 0,
+        visible: false,
+        near: false,
+        entering: false,
+        prepared: false,
+        aimX: 0,
+        aimY: 0,
+        over: false,
+        clientX: 0,
+        clientY: 0,
+      };
+      panels.push(state);
+      byId.set(spec.id, state);
+
+      const onPointer: EventListener = (event) => {
+        if (paused || !isPointerEventLike(event)) return;
+        if (event.isPrimary === false) return;
+        state.clientX = event.clientX;
+        state.clientY = event.clientY;
+        state.over = true;
+        projectPanel(state);
+      };
+
+      const onLeave: EventListener = () => {
+        leavePanel(state);
+      };
+
+      const onPointerUp: EventListener = (event) => {
+        if (isPointerEventLike(event) && event.pointerType !== "mouse") {
+          leavePanel(state);
+        }
+      };
+
+      listen(spec.element, "pointerenter", onPointer);
+      listen(spec.element, "pointermove", onPointer);
+      listen(spec.element, "pointerdown", onPointer);
+      listen(spec.element, "pointerleave", onLeave);
+      listen(spec.element, "pointercancel", onLeave);
+      listen(spec.element, "pointerup", onPointerUp);
+    }
+
+    if (ResizeObserverImpl) {
+      observer = new ResizeObserverImpl(() => {
+        measure();
+      });
+      if (opts.observeBody !== false && doc?.body) {
+        observer.observe(doc.body);
+      }
+      for (let i = 0; i < panels.length; i++) {
+        const panel = panels[i];
+        if (panel) observer.observe(panel.element);
+      }
+    }
+
+    if (win) {
+      listen(win, "resize", () => {
+        measure();
+      });
+      listen(win, "scroll", () => {
+        for (let i = 0; i < panels.length; i++) {
+          const panel = panels[i];
+          if (panel) projectPanel(panel);
+        }
+        opts.onScroll?.();
+      });
+      listen(win, "blur", () => {
+        for (let i = 0; i < panels.length; i++) {
+          const panel = panels[i];
+          if (panel) leavePanel(panel);
+        }
+      });
+    }
+
+    if (media) {
+      listen(media, "change", () => {
+        reducedMotion = media.matches;
+        setPaused(reducedMotion);
+      });
+    }
+
+    opts.signal?.addEventListener("abort", dispose, { once: true });
+
     measure();
     return host;
   } catch (error) {
