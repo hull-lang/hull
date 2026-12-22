@@ -1,6 +1,6 @@
 {
   "name": "@hull-lang/sdk",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Zero-dependency WebGPU and host runtime primitives for Hull simulations.",
   "type": "module",
   "license": "MIT",
