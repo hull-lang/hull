@@ -304,7 +304,8 @@ fn analyzeFunc(
             if (i <= lv.scope_end and eql(lv.name, t.text)) {
                 var end_tok = i;
                 for (loop_ends.items) |le| if (lv.decl_tok < le and end_tok < le) {
-                    end_tok = le;
+                    // A local declared in the loop body is dead after its own block.
+                    end_tok = @min(le, lv.scope_end);
                 };
                 if (end_tok > lv.last_use) lv.last_use = end_tok;
                 matched_local = true;

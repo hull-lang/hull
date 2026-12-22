@@ -392,3 +392,29 @@ test "wgsl_check: param/local shadowing, non-literal @group/@binding fail-closed
     try std.testing.expect(r_at.hasCode(.invalid_binding_attr));
     try std.testing.expectEqual(@as(usize, 2), r_at.diagnostics.items.len);
 }
+
+test "wgsl_check: a second declaration of a name in one scope is an error, and an inner scope can hide it" {
+    const gpa = std.testing.allocator;
+    const Case = struct { body: []const u8, duplicates: usize };
+    for ([_]Case{
+        .{ .body = "let j: i32 = 0; var j: i32 = i32();", .duplicates = 1 },
+        .{ .body = "{ var j = 0; { let q = j; var j = 1; const j = 2; } }", .duplicates = 1 },
+        .{ .body = "let p = 1;", .duplicates = 1 },
+        .{ .body = "for (var j = 0; j < 4; j += 1) { let j = 7; }", .duplicates = 0 },
+        .{ .body = "for (var j = 0; j < 4; j += 1) { if (j > 1) { let k = j; } let k = 2; var k = 3; }", .duplicates = 1 },
+        .{ .body = "for (var j = 0; j < 4; j += 1) { } for (var j = 0; j < 4; j += 1) { } let j = 1;", .duplicates = 0 },
+        .{ .body = "{ var j: i32 = 0; { var j: i32 = i32(); } } { var j: i32 = 1; { } }", .duplicates = 0 },
+        .{ .body = "switch p { case 1: { let j = 1; } default: { let j = 2; } } loop { let j = 1; if (j > 0) { break; } }", .duplicates = 0 },
+        .{ .body = "{ let p = 1; }", .duplicates = 0 },
+    }) |case| {
+        const wgsl = try std.fmt.allocPrint(gpa, "fn f(p: i32) {{ {s} }}\n@compute @workgroup_size(1) fn main() {{ f(1); }}\n", .{case.body});
+        defer gpa.free(wgsl);
+        var rep = try wchk.check(gpa, wgsl);
+        defer rep.deinit(gpa);
+        var found: usize = 0;
+        for (rep.diagnostics.items) |d| found += @intFromBool(d.code == .duplicate_declaration);
+        errdefer std.debug.print("{s}\n", .{case.body});
+        try std.testing.expectEqual(case.duplicates, found);
+        try std.testing.expectEqual(case.duplicates == 0, rep.isOk());
+    }
+}

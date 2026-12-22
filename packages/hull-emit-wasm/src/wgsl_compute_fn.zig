@@ -49,13 +49,9 @@ pub fn emitComputeWgsl(
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
 
-    const base = try wgsl_structs.emitWgslStructsWithShared(gpa, layout, source, unit, diag_out);
-    defer gpa.free(base);
-    const sigs = try shared_fn.collectSigs(arena, source, unit, diag_out);
-
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, base);
+    const sigs = try wgsl_structs.appendStructsWithShared(gpa, arena, &out, layout, source, unit, diag_out);
 
     var kernels: std.ArrayList(Kernel) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
@@ -191,6 +187,7 @@ fn emitKernel(low: *Lowerer, layout: *const pir.SlabLayout, unit: *const syntax.
             try low.write("  let {s}: i32 = i32(_hull_gid.{c});\n", .{ name, axis });
         }
     }
+    low.unroll_loops = true;
     try stmt_mod.emitBody(low);
     try low.write("}}\n", .{});
 }

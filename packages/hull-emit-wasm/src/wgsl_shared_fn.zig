@@ -16,7 +16,7 @@ const stmt_mod = @import("wgsl_stmt.zig");
 const lexer = syntax.lexer;
 const CompileDiag = ctx_mod.CompileDiag;
 const CompileError = low_mod.CompileError;
-const FnSig = low_mod.FnSig;
+pub const FnSig = low_mod.FnSig;
 const Lowerer = low_mod.Lowerer;
 const Ty = val.Ty;
 
@@ -68,7 +68,7 @@ pub fn collectSigs(
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     diag_out: ?*CompileDiag,
-) CompileError![]const FnSig {
+) CompileError![]FnSig {
     var sigs: std.ArrayList(FnSig) = .empty;
     var unused_out: std.ArrayList(u8) = .empty;
     for (unit.parse.decls.items(.is_shared), 0..) |is_shared, di| {
@@ -133,17 +133,15 @@ pub fn returnTypeTok(tags: []const lexer.Tag, start: usize, body_start: usize) ?
 }
 
 /// Appends WGSL definitions for all `@shared fn` declarations in callee-first order.
+/// Returns their signatures in source order. The result lives in `arena`.
 pub fn appendSharedFnsWgsl(
     gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
     out: *std.ArrayList(u8),
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     diag_out: ?*CompileDiag,
-) CompileError!void {
-    var arena_impl = std.heap.ArenaAllocator.init(gpa);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-
+) CompileError![]const FnSig {
     const sigs = try collectSigs(arena, source, unit, diag_out);
     const decl_idxs = try arena.alloc(usize, sigs.len);
     var count: usize = 0;
@@ -157,9 +155,12 @@ pub fn appendSharedFnsWgsl(
     for (0..sigs.len) |i| try order.visit(i, diag_out);
 
     for (order.sorted.items) |i| {
+        const start = out.items.len;
         var low = lowererFor(gpa, arena, out, source, unit, decl_idxs[i], sigs);
         emitFn(&low, unit, decl_idxs[i], sigs[i]) catch |err| return low.report(diag_out, err, sigs[i].name);
+        sigs[i].inlined_bytes = low.inlined_bytes +| (out.items.len - start);
     }
+    return sigs;
 }
 
 fn emitFn(low: *Lowerer, unit: *const syntax.ParsedUnit, decl_idx: usize, sig: FnSig) CompileError!void {

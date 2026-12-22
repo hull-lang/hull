@@ -23,6 +23,7 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .missing_workgroup_size => "E_WGSL_MISSING_WORKGROUP_SIZE",
         .duplicate_binding => "E_WGSL_DUPLICATE_BINDING",
         .duplicate_struct => "E_WGSL_DUPLICATE_STRUCT",
+        .duplicate_declaration => "E_WGSL_DUPLICATE_DECLARATION",
         .derivative_uniformity => "E_WGSL_DERIVATIVE_UNIFORMITY",
         .barrier_uniformity => "E_WGSL_BARRIER_UNIFORMITY",
         .uniform_array_stride => "E_WGSL_UNIFORM_ARRAY_STRIDE",
