@@ -9,6 +9,7 @@ const syntax = @import("hull_syntax");
 const ir = @import("hull_ir");
 const enc = @import("wasm_enc.zig");
 const math_helpers = @import("wasm_math_helpers.zig");
+const rng = @import("wasm_rng.zig");
 const math_pow = @import("wasm_math_pow.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
@@ -48,6 +49,8 @@ const MathUsage = struct {
     uses_exp: bool = false,
     uses_atan2: bool = false,
     uses_pow: bool = false,
+    uses_hash_u32: bool = false,
+    uses_rand_f32: bool = false,
 };
 
 fn validateFunctionNames(
@@ -150,6 +153,41 @@ fn pruneDeadFunctions(
     funcs.shrinkRetainingCapacity(write_i);
 }
 
+/// Removes kernels that use a `gpu hull` table: they run on the GPU only and have no Wasm body.
+/// Runs after `buildSlabLayout`, because their bodies decide which columns are arrays.
+fn dropGpuOnlyKernels(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    ir_mod: *const ir.IrModule,
+    funcs: *std.ArrayList(pir.ProgFunc),
+    diag_out: ?*CompileDiag,
+) ctx_mod.CompileError!void {
+    const tables = ir_mod.tables.items;
+    if (!ir.gpu_only.hasTables(tables)) return;
+    var kept: usize = 0;
+    const count = funcs.items.len;
+    for (0..count) |i| {
+        const f = &funcs.items[i];
+        const decl_idx = std.mem.indexOfScalar(u32, unit.parse.decls.items(.name_tok), f.name_tok) orelse return error.CompileFailed;
+        if (ir.gpu_only.cpuUseTok(tables, source, unit, decl_idx)) |tok| {
+            if (diag_out) |d| ctx_mod.populateDiag(d, error.GpuOnlyTable, source, &unit.tokens, f.name, tok);
+            // Keep each function in the list one time, so that the caller frees it one time.
+            std.mem.copyForwards(pir.ProgFunc, funcs.items[kept..], funcs.items[i..count]);
+            funcs.shrinkRetainingCapacity(kept + count - i);
+            return error.GpuOnlyTable;
+        }
+        if (f.is_compute and ir.gpu_only.tableRefTok(tables, source, unit, decl_idx) != null) {
+            f.deinit(gpa);
+            continue;
+        }
+        f.wasm_func_idx = @intCast(kept);
+        funcs.items[kept] = f.*;
+        kept += 1;
+    }
+    funcs.shrinkRetainingCapacity(kept);
+}
+
 fn scanMathUsage(source: []const u8, unit: *const syntax.ParsedUnit, funcs: []const pir.ProgFunc) MathUsage {
     const tokens = &unit.tokens;
     const tags = tokens.items(.tag);
@@ -173,6 +211,11 @@ fn scanMathUsage(source: []const u8, unit: *const syntax.ParsedUnit, funcs: []co
                 u.uses_atan2 = true;
             } else if (std.mem.eql(u8, w, "pow")) {
                 u.uses_pow = true;
+            } else if (std.mem.eql(u8, w, "hash_u32")) {
+                u.uses_hash_u32 = true;
+            } else if (std.mem.eql(u8, w, "rand_f32")) {
+                u.uses_hash_u32 = true;
+                u.uses_rand_f32 = true;
             }
         }
     }
@@ -226,6 +269,8 @@ pub fn compileProgramWasmWithDiag(
     var layout = try pir.buildSlabLayout(gpa, source, unit, ir_mod, funcs.items);
     defer layout.deinit(gpa);
 
+    try dropGpuOnlyKernels(gpa, source, unit, ir_mod, &funcs, diag_out);
+
     const math_usage = scanMathUsage(source, unit, funcs.items);
     var helper_ids: ctx_mod.MathHelperIndices = .{};
     var next_helper_idx: u32 = @intCast(funcs.items.len);
@@ -247,6 +292,14 @@ pub fn compileProgramWasmWithDiag(
     }
     if (math_usage.uses_pow) {
         helper_ids.pow = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_hash_u32) {
+        helper_ids.hash_u32 = next_helper_idx;
+        next_helper_idx += 1;
+    }
+    if (math_usage.uses_rand_f32) {
+        helper_ids.rand_f32 = next_helper_idx;
         next_helper_idx += 1;
     }
 
@@ -329,6 +382,17 @@ pub fn compileProgramWasmWithDiag(
             const actual_pow = try mod.addFunction(t_f32_f32_f32, pow_body);
             std.debug.assert(actual_pow == helper_ids.pow.?);
         }
+    }
+
+    if (helper_ids.hash_u32) |want| {
+        const t_u32_u32 = try mod.addType(.{ .params = &.{.i32}, .results = &.{.i32} });
+        const got = try mod.addFunction(t_u32_u32, try rng.emitHashBody(gpa));
+        std.debug.assert(got == want);
+    }
+    if (helper_ids.rand_f32) |want| {
+        const t_u32_f32 = try mod.addType(.{ .params = &.{.i32}, .results = &.{.f32} });
+        const got = try mod.addFunction(t_u32_f32, try rng.emitRandBody(gpa, helper_ids.hash_u32.?));
+        std.debug.assert(got == want);
     }
 
     const wasm_bytes = try mod.finish();

@@ -10,6 +10,8 @@ const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const expr = @import("wasm_compile_expr.zig");
 const lit_mod = @import("wasm_literal.zig");
+const atomic = @import("wasm_compile_atomic.zig");
+const rng = @import("wasm_rng.zig");
 
 const SlabType = pir.SlabType;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -48,6 +50,9 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
     if (std.mem.eql(u8, name, "insert")) {
         return compileInsert(fc);
     }
+
+    if (std.mem.eql(u8, name, "atomic_add")) return atomic.compileAtomicAdd(fc);
+    if (try rng.compileCall(fc, name)) |result| return result;
 
     // 1-arg float intrinsics
     if (std.mem.eql(u8, name, "sqrt") or std.mem.eql(u8, name, "floor") or

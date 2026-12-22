@@ -33,6 +33,8 @@ pub const MathHelperIndices = struct {
     exp: ?u32 = null,
     atan2: ?u32 = null,
     pow: ?u32 = null,
+    hash_u32: ?u32 = null,
+    rand_f32: ?u32 = null,
 };
 
 pub const CompileError = error{
@@ -50,6 +52,8 @@ pub const CompileError = error{
     BuiltinShadowing,
     InvalidSyntax,
     UnsupportedWgsl,
+    GpuOnlyTable,
+    AtomicTarget,
 };
 
 pub const CompileDiag = struct {

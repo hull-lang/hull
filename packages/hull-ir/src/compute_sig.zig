@@ -60,11 +60,37 @@ pub fn isGidType(type_name: []const u8) bool {
     return std.mem.eql(u8, type_name, "u32") or std.mem.eql(u8, type_name, "i32");
 }
 
-/// Returns the global-invocation-id parameter: the first `u32` or `i32` parameter.
-pub fn gidParam(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?Param {
+/// Global-invocation-id parameters in `x`, `y`, `z` order. Extra parameters only add to `total`.
+pub const GidParams = struct {
+    axes: [3]Param = undefined,
+    total: usize = 0,
+
+    pub fn slice(self: *const GidParams) []const Param {
+        return self.axes[0..@min(self.total, self.axes.len)];
+    }
+};
+
+pub fn gidParams(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) GidParams {
+    var res: GidParams = .{};
     var it = params(unit, decl_idx);
-    while (it.next()) |p| if (isGidType(lexer.sliceOf(source, &unit.tokens, p.type_tok))) return p;
-    return null;
+    while (it.next()) |p| {
+        if (!isGidType(lexer.sliceOf(source, &unit.tokens, p.type_tok))) continue;
+        if (res.total < res.axes.len) res.axes[res.total] = p;
+        res.total += 1;
+    }
+    return res;
+}
+
+/// Returns the table of the automatic `if (gid >= table._len) { return; }` guard, or null.
+/// Only a 1D kernel has a guard: a table length does not bound one axis of a 2D or 3D grid.
+pub fn guardTable(
+    tables: anytype,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    decl_idx: usize,
+) ?usize {
+    if (gidParams(source, unit, decl_idx).total != 1) return null;
+    return primaryTable(tables, source, unit, decl_idx);
 }
 
 pub fn findTable(tables: anytype, name: []const u8) ?usize {
@@ -107,7 +133,8 @@ pub fn DirectRefIter(comptime Tables: type) type {
                 return .{
                     .table_idx = table_idx,
                     .name_tok = i,
-                    .is_write = isWrite(tags, self.unit.tokens.items(.start), dot, self.end),
+                    .is_write = isWrite(tags, self.unit.tokens.items(.start), dot, self.end) or
+                        isAtomicTarget(self.source, self.unit, i),
                 };
             }
             return null;
@@ -132,7 +159,7 @@ pub fn directRefs(
     };
 }
 
-/// Returns the table whose `len` bounds the invocation id.
+/// Returns the first written table of a kernel.
 /// Candidates are table parameters, then direct references, both in source order.
 /// The first candidate that the kernel writes wins. If it writes none, the first candidate wins.
 pub fn primaryTable(
@@ -156,7 +183,7 @@ pub fn primaryTable(
     return first;
 }
 
-fn isParamName(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize, name: []const u8) bool {
+pub fn isParamName(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize, name: []const u8) bool {
     var it = params(unit, decl_idx);
     while (it.next()) |p| {
         if (std.mem.eql(u8, lexer.sliceOf(source, &unit.tokens, p.name_tok), name)) return true;
@@ -164,8 +191,12 @@ fn isParamName(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usi
     return false;
 }
 
-/// Returns true if `.field`, `[index]`, and `.lane` suffixes from `dot` end at an assignment operator.
 pub fn isWrite(tags: []const lexer.Tag, starts: []const u32, dot: usize, end: usize) bool {
+    return writeOpTok(tags, starts, dot, end) != null;
+}
+
+/// Returns the assignment operator that follows the `.field`, `[index]`, and `.lane` suffixes from `dot`.
+pub fn writeOpTok(tags: []const lexer.Tag, starts: []const u32, dot: usize, end: usize) ?usize {
     var i = dot;
     while (i < end) {
         switch (tags[i]) {
@@ -175,7 +206,7 @@ pub fn isWrite(tags: []const lexer.Tag, starts: []const u32, dot: usize, end: us
         }
         i = tu.skipComments(tags, i, end);
     }
-    return tu.assignOpAt(tags, starts, i, end) != null;
+    return if (tu.assignOpAt(tags, starts, i, end) != null) i else null;
 }
 
 fn findCloseBracket(tags: []const lexer.Tag, open: usize, end: usize) usize {
@@ -223,6 +254,52 @@ pub fn isCalledInGpuCode(source: []const u8, unit: *const syntax.ParsedUnit, nam
     return false;
 }
 
+/// Returns true if `ref_tok` starts the first argument of `atomic_add(...)`.
+pub fn isAtomicTarget(source: []const u8, unit: *const syntax.ParsedUnit, ref_tok: usize) bool {
+    const tags = unit.tokens.items(.tag);
+    const open = prevToken(tags, ref_tok) orelse return false;
+    if (tags[open] != .l_paren) return false;
+    const callee = prevToken(tags, open) orelse return false;
+    return tags[callee] == .ident and std.mem.eql(u8, lexer.sliceOf(source, &unit.tokens, callee), "atomic_add");
+}
+
+fn prevToken(tags: []const lexer.Tag, tok: usize) ?usize {
+    var i = tok;
+    while (i > 0) {
+        i -= 1;
+        if (tags[i] != .comment) return i;
+    }
+    return null;
+}
+
+/// Returns true if a `@compute fn` calls `atomic_add` on `table_name.column`. WGSL then declares the
+/// column as `atomic<T>` for the complete module, and every other access must be an atomic operation.
+pub fn isAtomicColumn(source: []const u8, unit: *const syntax.ParsedUnit, table_name: []const u8, column: []const u8) bool {
+    const tags = unit.tokens.items(.tag);
+    const decls = &unit.parse.decls;
+    for (decls.items(.is_compute), decls.items(.body_start_tok), decls.items(.end_tok), 0..) |is_compute, start, end, di| {
+        if (!is_compute) continue;
+        for (start..end) |i| {
+            if (!tu.isWordTag(tags[i]) or !isAtomicTarget(source, unit, i)) continue;
+            const dot = tu.skipComments(tags, i + 1, end);
+            const col = tu.skipComments(tags, dot + 1, end);
+            if (col >= end or tags[dot] != .dot) continue;
+            if (!std.mem.eql(u8, lexer.sliceOf(source, &unit.tokens, col), column)) continue;
+            if (std.mem.eql(u8, tableNameOf(source, unit, di, lexer.sliceOf(source, &unit.tokens, i)), table_name)) return true;
+        }
+    }
+    return false;
+}
+
+/// Resolves a body name to the type name of the parameter that it names, else to itself.
+fn tableNameOf(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize, name: []const u8) []const u8 {
+    var it = params(unit, decl_idx);
+    while (it.next()) |p| {
+        if (std.mem.eql(u8, lexer.sliceOf(source, &unit.tokens, p.name_tok), name)) return lexer.sliceOf(source, &unit.tokens, p.type_tok);
+    }
+    return name;
+}
+
 pub const ColumnIssue = struct { message: []const u8, hint: []const u8 };
 
 /// Explains why a `@compute fn` cannot access a column of type `elem_type`, or returns null.
@@ -248,57 +325,4 @@ pub fn unsupportedColumn(elem_type: schema.ScalarType) ?ColumnIssue {
             .hint = "Read the column in an `action` and pass numbers to the kernel.",
         },
     };
-}
-
-const TestTable = struct { name: []const u8 };
-const test_tables = [_]TestTable{ .{ .name = "Params" }, .{ .name = "Bodies" }, .{ .name = "Grid" } };
-
-fn expectPrimary(expected: ?[]const u8, src: []const u8) !void {
-    const gpa = std.testing.allocator;
-    var unit = try syntax.parseUnit(gpa, src);
-    defer unit.deinit(gpa);
-    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
-    const tables: []const TestTable = &test_tables;
-    const got = primaryTable(tables, src, &unit, 0);
-    if (expected) |name| {
-        try std.testing.expectEqualStrings(name, tables[got orelse return error.NoPrimaryTable].name);
-    } else {
-        try std.testing.expectEqual(@as(?usize, null), got);
-    }
-}
-
-test "primaryTable prefers the first written table across parameters and direct references" {
-    try expectPrimary("Bodies", "@compute fn k(i: u32, p: Params, b: mut Bodies) { b.x[i] = p.dt }");
-    try expectPrimary("Params", "@compute fn k(i: u32, p: Params, b: Bodies) { let _v = b.x[i] * p.dt }");
-    try expectPrimary("Bodies", "@compute fn k(i: u32) { Bodies.x[i] = Params.dt }");
-    try expectPrimary("Bodies", "@compute fn k(i: u32) { let d = Params.dt\n Bodies.x[i] = d }");
-    try expectPrimary("Bodies", "@compute fn k(i: u32, p: Params) { Bodies.x[i] = p.dt }");
-    try expectPrimary("Params", "@compute fn k(i: u32) { let _v = Params.dt + Bodies.x[i] }");
-    try expectPrimary(null, "@compute fn k(i: u32) { let _v = i }");
-}
-
-test "directRefs reports every compound assignment as a write and skips parameter aliases" {
-    const gpa = std.testing.allocator;
-    const tables: []const TestTable = &test_tables;
-    const ops = [_][]const u8{ "=", "+=", "-=", "*=", "/=", "^=", "|=", "&=", "<<=", ">>=" };
-    for (ops) |op| {
-        const src = try std.fmt.allocPrint(gpa, "@compute fn k(i: u32) {{ Bodies.pos[Grid.id[i]].x {s} 2 }}", .{op});
-        defer gpa.free(src);
-        var unit = try syntax.parseUnit(gpa, src);
-        defer unit.deinit(gpa);
-        var it = directRefs(tables, src, &unit, 0);
-        const bodies = it.next() orelse return error.MissingRef;
-        try std.testing.expectEqualStrings("Bodies", tables[bodies.table_idx].name);
-        try std.testing.expect(bodies.is_write);
-        const grid = it.next() orelse return error.MissingRef;
-        try std.testing.expectEqualStrings("Grid", tables[grid.table_idx].name);
-        try std.testing.expect(!grid.is_write);
-        try std.testing.expectEqual(@as(?DirectRef, null), it.next());
-    }
-
-    const aliased = "@compute fn k(i: u32, Grid: mut Bodies) { Grid.x[i] = 1.0 }";
-    var unit = try syntax.parseUnit(gpa, aliased);
-    defer unit.deinit(gpa);
-    var it = directRefs(tables, aliased, &unit, 0);
-    try std.testing.expectEqual(@as(?DirectRef, null), it.next());
 }

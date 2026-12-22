@@ -147,11 +147,22 @@ export async function compileShaders<
 // Zero-Copy Hull Table Buffers
 // =============================================================================
 
-export interface HullTableLayoutLike {
+export interface HullCpuTableLayoutLike {
   readonly baseOffset: number;
   readonly totalBytes: number;
   readonly capacity?: number;
+  readonly gpuOnly?: false;
 }
+
+/** A `gpu hull` table: a GPU buffer size with no bytes in Wasm memory. */
+export interface HullGpuTableLayoutLike {
+  readonly totalBytes: number;
+  readonly byteLength: number;
+  readonly capacity: number;
+  readonly gpuOnly: true;
+}
+
+export type HullTableLayoutLike = HullCpuTableLayoutLike | HullGpuTableLayoutLike;
 
 export interface HullLayoutLike<TName extends string = string> {
   readonly tables: Readonly<Record<TName, HullTableLayoutLike>>;
@@ -194,24 +205,45 @@ export interface TableBuffersHandle<
   TBuffer extends TableBufferLike = GPUBuffer,
 > {
   readonly buffers: { readonly [K in TName]: TBuffer };
-  /** Zero-copy upload of a single Hull table directly from Wasm linear memory. */
+  /**
+   * Zero-copy upload of a single Hull table directly from Wasm linear memory.
+   * Throws for a `gpu hull` table, which has no Wasm memory.
+   */
   uploadTable(prog: HullMemoryProgramLike, name: TName): void;
-  /** Zero-copy upload of all managed Hull tables directly from Wasm linear memory. */
+  /** Zero-copy upload of all managed Hull tables from Wasm memory. Skips `gpu hull` tables. */
   uploadAll(prog: HullMemoryProgramLike): void;
   /** Idempotently destroys every allocated GPU buffer. */
   destroy(): void;
 }
 
-function defaultStorageCopyDstUsage(): number {
-  if (typeof GPUBufferUsage !== "undefined") {
-    return GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+export const BUFFER_COPY_DST = 0x0008;
+export const BUFFER_STORAGE = 0x0080;
+
+/**
+ * Creates the buffer of one table. A `gpu hull` buffer starts with `_len = capacity` and zero columns,
+ * because a 1D `@compute fn` returns early when its invocation id is not below `_len`.
+ */
+export function createHullTableBuffer<TBuffer extends TableBufferLike>(
+  device: TableBufferDeviceLike<TBuffer>,
+  table: HullTableLayoutLike,
+  label: string,
+  usage: number,
+): TBuffer {
+  if (!table.gpuOnly) return device.createBuffer({ label, size: table.totalBytes, usage });
+  const buffer = device.createBuffer({ label, size: table.byteLength, usage: usage | BUFFER_COPY_DST });
+  try {
+    device.queue.writeBuffer(buffer, 0, new Uint32Array([table.capacity]).buffer);
+  } catch (error) {
+    buffer.destroy();
+    throw error;
   }
-  return 0x0080 | 0x0008;
+  return buffer;
 }
 
 /**
  * Allocates `STORAGE | COPY_DST` GPU buffers sized from `HULL_LAYOUT.tables[name].totalBytes`
  * and provides zero-copy `uploadTable(prog, name)` directly from Wasm linear memory.
+ * `gpu hull` tables get a buffer of `byteLength` bytes that never reads `prog.memory`.
  */
 export function createTableBuffers<
   TLayout extends HullLayoutLike<string>,
@@ -223,9 +255,10 @@ export function createTableBuffers<
   tableNames: readonly TName[],
   opts: TableBuffersOptions = {},
 ): TableBuffersHandle<TName, TBuffer> {
-  const usage = opts.usage ?? defaultStorageCopyDstUsage();
+  const usage = opts.usage ?? (BUFFER_STORAGE | BUFFER_COPY_DST);
   const mutableBuffers: Partial<Record<TName, TBuffer>> = {};
-  const entries: {
+  const allBuffers: TBuffer[] = [];
+  const uploads: {
     readonly name: TName;
     readonly buffer: TBuffer;
     readonly baseOffset: number;
@@ -238,15 +271,11 @@ export function createTableBuffers<
       if (!table) {
         throw new Error(`Unknown Hull table in layout: ${name}`);
       }
-      const buffer = own(
-        device.createBuffer({
-          label: name,
-          size: table.totalBytes,
-          usage,
-        }),
-      );
+      const buffer = own(createHullTableBuffer(device, table, name, usage));
       mutableBuffers[name] = buffer;
-      entries.push({
+      allBuffers.push(buffer);
+      if (table.gpuOnly) continue;
+      uploads.push({
         name,
         buffer,
         baseOffset: table.baseOffset,
@@ -264,14 +293,17 @@ export function createTableBuffers<
     if (!table || !buf) {
       throw new Error(`Unmanaged Hull table: ${name}`);
     }
+    if (table.gpuOnly) {
+      throw new Error(`Hull table ${name} is \`gpu hull\`: it has no Wasm memory to upload`);
+    }
     device.queue.writeBuffer(buf, 0, prog.memory.buffer, table.baseOffset, table.totalBytes);
   };
 
   const uploadAll = (prog: HullMemoryProgramLike): void => {
     if (destroyed) return;
     const memBuf = prog.memory.buffer;
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
+    for (let i = 0; i < uploads.length; i++) {
+      const entry = uploads[i];
       if (!entry) continue;
       device.queue.writeBuffer(entry.buffer, 0, memBuf, entry.baseOffset, entry.totalBytes);
     }
@@ -280,9 +312,7 @@ export function createTableBuffers<
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
-    for (let i = 0; i < entries.length; i++) {
-      entries[i]?.buffer.destroy();
-    }
+    for (const buffer of allBuffers) buffer.destroy();
   };
 
   return {

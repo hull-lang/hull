@@ -107,6 +107,15 @@ export function App() {
         return;
       }
 
+      const initPipeline = ctx.device.createComputePipeline({
+        label: "compute-vfx-init",
+        layout: "auto",
+        compute: {
+          module: compiled.modules.compute,
+          entryPoint: COMPUTE_ENTRIES.init_particles,
+        },
+      });
+
       const computePipeline = ctx.device.createComputePipeline({
         label: "compute-vfx-step",
         layout: "auto",
@@ -139,6 +148,17 @@ export function App() {
         primitive: { topology: "triangle-list" },
       });
 
+      const initBindGroup = createShaderBindGroup(
+        ctx.device,
+        initPipeline,
+        COMPUTE_BINDINGS.init_particles,
+        0,
+        {
+          _tbl_Particles: tables.buffers.Particles,
+        },
+        { label: "compute-vfx-init-bg" },
+      );
+
       const computeBindGroup = createShaderBindGroup(
         ctx.device,
         computePipeline,
@@ -163,6 +183,15 @@ export function App() {
         },
         { label: "compute-vfx-render-bg" },
       );
+
+      const initPasses: readonly ComputeDispatchSpec[] = [
+        {
+          label: "init-particles",
+          pipeline: initPipeline,
+          bindGroups: [initBindGroup],
+          workgroups: [WORKGROUPS],
+        },
+      ];
 
       const computePasses: readonly ComputeDispatchSpec[] = [
         {
@@ -193,9 +222,12 @@ export function App() {
       let simTime = 0;
       const resetSimulation = (): void => {
         simTime = 0;
-        prog.actions.init_particles();
+        prog.actions.init_params();
         syncParams(1 / 120, simTime);
-        tables.uploadAll(prog);
+        tables.uploadTable(prog, "Params");
+        const initEnc = ctx.device.createCommandEncoder({ label: "compute-vfx-init-frame" });
+        dispatchChainedCompute(initEnc, initPasses);
+        ctx.device.queue.submit([initEnc.finish()]);
       };
       resetSimulation();
 
@@ -297,8 +329,8 @@ export function App() {
         <div>
           <h1>hull-compute-vfx</h1>
           <p class="sub">
-            Single-source <code>@compute(64)</code> + <code>@shared fn</code> +{" "}
-            <code>// @hull-structs</code> ({PARTICLE_COUNT.toLocaleString()} GPU particles)
+            Single-source <code>gpu hull</code> + <code>@compute(64)</code> + <code>rand_f32</code>{" "}
+            + <code>@shared fn</code> ({PARTICLE_COUNT.toLocaleString()} GPU particles, 0 B Wasm RAM)
           </p>
         </div>
         <span class="pill">

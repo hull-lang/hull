@@ -10,6 +10,7 @@ const ctx_mod = @import("wasm_compile_ctx.zig");
 const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const call_mod = @import("wgsl_call.zig");
+const rng = @import("wasm_rng.zig");
 const stmt_mod = @import("wgsl_stmt.zig");
 
 const lexer = syntax.lexer;
@@ -21,6 +22,19 @@ const Ty = val.Ty;
 
 pub fn hasSharedFunctions(unit: *const syntax.ParsedUnit) bool {
     return std.mem.indexOfScalar(bool, unit.parse.decls.items(.is_shared), true) != null;
+}
+
+/// Appends the `hash_u32` / `rand_f32` helper functions that GPU code in `unit` calls.
+pub fn appendRngHelpers(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+) std.mem.Allocator.Error!void {
+    const uses_rand = ir.compute_sig.isCalledInGpuCode(source, unit, "rand_f32");
+    if (!uses_rand and !ir.compute_sig.isCalledInGpuCode(source, unit, "hash_u32")) return;
+    try out.appendSlice(gpa, rng.WGSL_HASH_U32);
+    if (uses_rand) try out.appendSlice(gpa, rng.WGSL_RAND_F32);
 }
 
 /// Creates a lowerer that is positioned on the body of declaration `decl_idx`.
@@ -79,7 +93,8 @@ pub fn checkFnName(low: *Lowerer, unit: *const syntax.ParsedUnit, name_tok: usiz
         return low.unsupported(name_tok, "function name hides a WGSL builtin that emitted code calls", "Rename the function.");
     }
     if (std.mem.eql(u8, name, "SlabAabb")) return low.unsupported(name_tok, "function name matches a generated struct", "Rename the function.");
-    const table_name = if (std.mem.endsWith(u8, name, "Slab")) name[0 .. name.len - 4] else return;
+    const suffix = if (std.mem.endsWith(u8, name, "Slab")) "Slab" else if (std.mem.endsWith(u8, name, "SlabRead")) "SlabRead" else return;
+    const table_name = name[0 .. name.len - suffix.len];
     for (unit.parse.decls.items(.kind), 0..) |kind, di| {
         if (kind == .hull and std.mem.eql(u8, declName(unit, di), table_name)) {
             return low.unsupported(name_tok, "function name matches a generated struct", "Rename the function.");

@@ -10,10 +10,12 @@ import {
   createGpuPassTimer,
   createMipPyramid,
   createMsaaTarget,
+  createPingPongBuffers,
   createRenderBindGroup,
   createShaderBindGroup,
   createTableBuffers,
   createViewportHost,
+  createVolumePair,
   dispatchChainedCompute,
   installGpuLeakGuard,
   type BindGroupDescriptorLike,
@@ -45,6 +47,7 @@ import {
   type ViewportRenderPassLike,
   type ViewportResizeObserverLike,
   type ViewportWindowLike,
+  type VolumeDeviceLike,
 } from "../src/index";
 import { createHullStage } from "../src/solid";
 import { useHullStage } from "../src/react";
@@ -1031,6 +1034,229 @@ describe("graph helpers & createGpuGraph", () => {
     tables.destroy();
     expect(tables.buffers.Scene.destroyed).toBe(1);
     expect(tables.buffers.Bodies.destroyed).toBe(1);
+  });
+
+  it("createTableBuffers allocates gpu hull tables from HULL_LAYOUT without Wasm memory", () => {
+    const mock = createMockWebGpu();
+    const layout = {
+      tables: {
+        Scene: { baseOffset: 64, totalBytes: 128, capacity: 1 },
+        Volume: { baseOffset: 0, totalBytes: 65552, byteLength: 65552, capacity: 4096, gpuOnly: true },
+      },
+    } as const;
+    const tables = createTableBuffers(mock.device, layout, ["Volume", "Scene"], { usage: 0x80 });
+    expect(tables.buffers.Volume.size).toBe(65552);
+    expect(tables.buffers.Volume.usage).toBe(0x88);
+    expect(tables.buffers.Scene.usage).toBe(0x80);
+
+    // The only write to the GPU-only buffer sets `_len`, which 1D kernels compare with their id.
+    expect(mock.writeBufferCalls.length).toBe(1);
+    const init = mock.writeBufferCalls[0];
+    expect(init?.buffer).toBe(tables.buffers.Volume);
+    expect(init?.bufferOffset).toBe(0);
+    expect([...new Uint32Array(init?.data ?? new ArrayBuffer(0))]).toEqual([4096]);
+
+    const prog = { memory: { buffer: new ArrayBuffer(256) } };
+    tables.uploadAll(prog);
+    expect(mock.writeBufferCalls.slice(1).map((c) => c.buffer)).toEqual([tables.buffers.Scene]);
+    expect(() => tables.uploadTable(prog, "Volume")).toThrow("has no Wasm memory to upload");
+
+    tables.destroy();
+    tables.destroy();
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1, 1]);
+  });
+
+  it("createTableBuffers destroys every buffer when the gpu hull length write throws", () => {
+    const mock = createMockWebGpu();
+    mock.device.queue.writeBuffer = () => {
+      throw new Error("write failed");
+    };
+    const layout = {
+      tables: {
+        Scene: { baseOffset: 64, totalBytes: 128 },
+        Volume: { totalBytes: 64, byteLength: 64, capacity: 4, gpuOnly: true },
+      },
+    } as const;
+    expect(() => createTableBuffers(mock.device, layout, ["Scene", "Volume"])).toThrow("write failed");
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1, 1]);
+  });
+
+  it("createPingPongBuffers alternates read and write, resets, and uploads to the read buffer", () => {
+    const mock = createMockWebGpu();
+    const pair = createPingPongBuffers(mock.device, { size: 64, label: "cells" });
+    const [a, b] = pair.buffers;
+    expect([a.label, b.label]).toEqual(["cells-a", "cells-b"]);
+    expect([a.size, b.size]).toEqual([64, 64]);
+    expect(a.usage).toBe(0x80 | 0x08 | 0x04);
+    for (const [index, read, write] of [[0, a, b], [1, b, a], [0, a, b], [1, b, a]] as const) {
+      expect(pair.index).toBe(index);
+      expect(pair.read).toBe(read);
+      expect(pair.write).toBe(write);
+      pair.swap();
+    }
+    pair.swap();
+    pair.reset();
+    expect(pair.read).toBe(a);
+
+    const backing = new Float32Array([0, 1, 2, 3]);
+    pair.swap();
+    pair.upload(backing.subarray(1, 3));
+    pair.upload(backing.buffer);
+    expect(mock.writeBufferCalls).toEqual([
+      { buffer: b, bufferOffset: 0, data: backing.buffer, dataOffset: 4, size: 8 },
+      { buffer: b, bufferOffset: 0, data: backing.buffer, dataOffset: undefined, size: undefined },
+    ]);
+
+    pair.dispose();
+    pair.dispose();
+    pair.upload(backing);
+    expect(mock.createdBuffers.map((x) => x.destroyed)).toEqual([1, 1]);
+    expect(mock.writeBufferCalls.length).toBe(2);
+  });
+
+  it("createPingPongBuffers sizes both buffers from a HULL_LAYOUT table", () => {
+    const mock = createMockWebGpu();
+    const layout = {
+      tables: {
+        Bodies: { baseOffset: 64, totalBytes: 512, capacity: 32 },
+        Volume: { totalBytes: 96, byteLength: 96, capacity: 8, gpuOnly: true },
+      },
+    } as const;
+    createPingPongBuffers(mock.device, { layout, table: "Bodies" });
+    expect(mock.createdBuffers.map((b) => [b.label, b.size])).toEqual([["Bodies-a", 512], ["Bodies-b", 512]]);
+    expect(mock.writeBufferCalls.length).toBe(0);
+
+    const volume = createPingPongBuffers(mock.device, { layout, table: "Volume" });
+    expect(volume.read.size).toBe(96);
+    expect(mock.writeBufferCalls.map((c) => c.buffer)).toEqual([...volume.buffers]);
+  });
+
+  it("createPingPongBuffers leaks nothing when an allocation fails and rejects invalid sizes", () => {
+    const mock = createMockWebGpu();
+    const createBuffer = mock.device.createBuffer;
+    mock.device.createBuffer = (descriptor) => {
+      if (mock.createdBuffers.length === 1) throw new Error("second buffer failed");
+      return createBuffer(descriptor);
+    };
+    expect(() => createPingPongBuffers(mock.device, { size: 16 })).toThrow("second buffer failed");
+    expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1]);
+    for (const size of [0, -4, 6, 1.5, Number.NaN]) {
+      expect(() => createPingPongBuffers(mock.device, { size })).toThrow(RangeError);
+    }
+    const layout: { tables: Record<string, { baseOffset: number; totalBytes: number }> } = { tables: {} };
+    expect(() => createPingPongBuffers(mock.device, { layout, table: "Missing" })).toThrow(
+      "Unknown Hull table in layout: Missing",
+    );
+    expect(mock.createdBuffers.length).toBe(1);
+  });
+
+  interface MockVolume {
+    readonly label: string;
+    readonly usage: number;
+    readonly size: readonly number[];
+    destroyed: number;
+    createView(): { readonly of: string };
+    destroy(): void;
+  }
+
+  function createVolumeDevice(failAt: { texture?: number; view?: number } = {}) {
+    const textures: MockVolume[] = [];
+    const writes: { readonly label: string; readonly z: number; readonly bytes: number; readonly rowBytes: number }[] = [];
+    const device: VolumeDeviceLike<{ readonly of: string }, MockVolume> = {
+      queue: {
+        writeTexture(destination, data, dataLayout) {
+          expect(data.every((byte) => byte === 0)).toBe(true);
+          writes.push({
+            label: destination.texture.label,
+            z: destination.origin[2],
+            bytes: data.byteLength,
+            rowBytes: dataLayout.bytesPerRow,
+          });
+        },
+      },
+      createTexture(descriptor) {
+        const ordinal = textures.length;
+        if (ordinal === failAt.texture) throw new Error("texture failed");
+        expect(descriptor.dimension).toBe("3d");
+        const texture: MockVolume = {
+          label: descriptor.label,
+          usage: descriptor.usage,
+          size: descriptor.size,
+          destroyed: 0,
+          createView() {
+            if (ordinal === failAt.view) throw new Error("view failed");
+            return { of: descriptor.label };
+          },
+          destroy() {
+            this.destroyed += 1;
+          },
+        };
+        textures.push(texture);
+        return texture;
+      },
+    };
+    return { device, textures, writes };
+  }
+
+  it("createVolumePair alternates textures and views, clears both volumes, and disposes one time", () => {
+    const { device, textures, writes } = createVolumeDevice();
+    const pair = createVolumePair(device, { size: [8, 4, 2], format: "rgba16float", label: "smoke" });
+    expect(textures.map((t) => [t.label, t.size, t.usage])).toEqual([
+      ["smoke-a", [8, 4, 2], 0x0f],
+      ["smoke-b", [8, 4, 2], 0x0f],
+    ]);
+    const [a, b] = pair.textures;
+    const [viewA, viewB] = pair.views;
+    expect(pair.read).toBe(a);
+    expect(pair.write).toBe(b);
+    expect(pair.readView).toBe(viewA);
+    expect(pair.writeView).toBe(viewB);
+    pair.swap();
+    expect(pair.index).toBe(1);
+    expect(pair.read).toBe(b);
+    expect(pair.write).toBe(a);
+    expect(pair.readView).toBe(viewB);
+    expect(pair.writeView).toBe(viewA);
+    pair.swap();
+    expect(pair.read).toBe(a);
+
+    pair.clear();
+    expect(writes).toEqual(
+      ["smoke-a", "smoke-b"].flatMap((label) => [0, 1].map((z) => ({ label, z, bytes: 256, rowBytes: 64 }))),
+    );
+    pair.dispose();
+    pair.dispose();
+    pair.clear();
+    expect(textures.map((t) => t.destroyed)).toEqual([1, 1]);
+    expect(writes.length).toBe(4);
+  });
+
+  it("createVolumePair destroys partial textures when a texture or view fails", () => {
+    for (const [failAt, message, destroyed] of [
+      [{ texture: 1 }, "texture failed", [1]],
+      [{ view: 0 }, "view failed", [1, 1]],
+      [{ view: 1 }, "view failed", [1, 1]],
+    ] as const) {
+      const { device, textures } = createVolumeDevice(failAt);
+      expect(() => createVolumePair(device, { size: [4, 4, 4], format: "r32float" })).toThrow(message);
+      expect(textures.map((t) => t.destroyed)).toEqual([...destroyed]);
+    }
+    const { device, textures } = createVolumeDevice();
+    for (const size of [[0, 4, 4], [4, 1.5, 4], [4, 4, -1]] as const) {
+      expect(() => createVolumePair(device, { size, format: "r32float" })).toThrow(RangeError);
+    }
+    expect(textures.length).toBe(0);
+  });
+
+  it("pair helpers accept a native GPUDevice and infer native resource types", () => {
+    const typed = (device: GPUDevice) => {
+      const buffer: GPUBuffer = createPingPongBuffers(device, { size: 16 }).read;
+      const volume = createVolumePair(device, { size: [4, 4, 4], format: "rgba16float" });
+      const texture: GPUTexture = volume.read;
+      const view: GPUTextureView = volume.readView;
+      return { buffer, texture, view };
+    };
+    expect(typed).toBeFunction();
   });
 
   it("createMipPyramid clamps mip levels, creates per-level views/sizes, and destroys cleanly", () => {

@@ -58,7 +58,7 @@ pub const NodeKind = enum(u8) {
 /// Exactly 8 bytes -> 8 ParseNodes per 64-byte L1 cache line.
 pub const ParseNode = extern struct {
     kind: NodeKind,
-    flags: u8 = 0, // bit 0 = is_pub, bit 1 = is_mut, bit 2 = has_policy, bit 3 = persist, bit 4 = is_optimistic, bit 5 = is_shared, bit 6 = is_compute
+    flags: u8 = 0, // bit 0 = is_pub, bit 1 = is_mut, bit 2 = has_policy, bit 3 = persist, bit 4 = is_optimistic, bit 5 = is_shared, bit 6 = is_compute, bit 7 = is_gpu_only
     extra: u16 = 0, // child count or policy tag
     payload: u32 = 0, // token index or InternId
 };
@@ -95,6 +95,9 @@ pub const OverflowPolicy = enum(u8) {
     drop_newest = 3,
 };
 
+/// `@workgroup_size(x, y, z)` of a bare `@compute`.
+pub const DEFAULT_WORKGROUP_SIZE = [3]u32{ 64, 1, 1 };
+
 pub const Decl = struct {
     kind: DeclKind,
     is_pub: bool,
@@ -102,7 +105,9 @@ pub const Decl = struct {
     is_optimistic: bool = false,
     is_shared: bool = false,
     is_compute: bool = false,
-    workgroup_size: u32 = 64,
+    /// `gpu hull`: the table has a WGSL layout and no bytes in Wasm linear memory.
+    is_gpu_only: bool = false,
+    workgroup_size: [3]u32 = DEFAULT_WORKGROUP_SIZE,
     name_id: InternId,
     name_tok: u32,
     start_tok: u32,

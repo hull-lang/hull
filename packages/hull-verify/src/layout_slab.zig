@@ -110,6 +110,7 @@ pub fn solveLayouts(
             .decl_idx = @intCast(di),
             .capacity = cap,
             .policy = policy,
+            .is_gpu_only = decls.items(.is_gpu_only)[di],
             .header = header,
         };
         errdefer slab.deinit(gpa);
@@ -258,7 +259,7 @@ pub fn solveLayouts(
         cursor = checkedAdd(&slab_overflow, cursor, @as(u64, slab.dirty_words) * 4);
 
         slab.hull_bytes = checkedAlign(&slab_overflow, cursor, max_align);
-        total_bytes = checkedAdd(&slab_overflow, total_bytes, slab.hull_bytes);
+        if (!slab.is_gpu_only) total_bytes = checkedAdd(&slab_overflow, total_bytes, slab.hull_bytes);
         if (slab_overflow and !hasLayoutOverflowFor(sink, starts[name_tok])) {
             try emitLayoutOverflow(gpa, source, tokens, name_tok, name, "", sink);
         }

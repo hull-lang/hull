@@ -93,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "trace")) {
         exit_code = try cmd_fmt_check.runTrace(io, gpa, rest, stdout);
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        try stdout.writeAll("hull 0.2.0\n");
+        try stdout.writeAll("hull 0.3.0\n");
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try printUsage(stdout);
     } else {
@@ -127,7 +127,7 @@ pub fn main(init: std.process.Init) !void {
 
 pub fn printUsage(w: anytype) !void {
     try w.writeAll(
-        \\hull 0.2.0 — deterministic SoA, Wasm 2.0/SIMD128, WebGPU/Metal & simulation engine compiler
+        \\hull 0.3.0 — deterministic SoA, Wasm 2.0/SIMD128, WebGPU/Metal & simulation engine compiler
         \\
         \\Usage:
         \\  hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>
@@ -140,7 +140,7 @@ pub fn printUsage(w: anytype) !void {
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
         \\  hull verify [--debug] <file.hull...>
-        \\  hull vqa [--json] [--expect-motion] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--sheet-max-width=<px>] [--raw=<w>x<h>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
+        \\  hull vqa [--json] [--expect-motion] [--keyframes] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--sheet-max-width=<px>] [--raw=<w>x<h>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
         \\  hull lsp
         \\  hull trace diff <baseline.json> <current.json>
         \\
@@ -167,6 +167,8 @@ test {
     _ = @import("tests_wave1e.zig");
     _ = @import("tests_shared_fn_cli.zig");
     _ = @import("tests_compute_fn_cli.zig");
+    _ = @import("tests_compute_grid_cli.zig");
     _ = @import("tests_rust_cli.zig");
     _ = @import("tests_run_cli.zig");
+    _ = @import("tests_rng_parity.zig");
 }

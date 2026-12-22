@@ -11,6 +11,7 @@ const iv = @import("interval.zig");
 const aw = @import("ast_walk.zig");
 const ts = aw.ts;
 const ee = @import("expr_eval.zig");
+const typed = @import("typed_ops.zig");
 pub const report_mod = @import("report.zig");
 
 const lexer = syntax.lexer;
@@ -58,7 +59,7 @@ pub fn proveAction(gpa: std.mem.Allocator, source: []const u8, unit: *const synt
     var proof: ActionProof = .{ .name = owned_name };
     var ctx: Ctx = .{ .gpa = gpa, .source = source, .tokens = &unit.tokens, .act = act, .options = options, .report = report, .proof = &proof };
     var env: Env = undefined;
-    env.reset(act.var_count, &act.param_inits, act.param_float_mask);
+    env.reset(act.var_count, &act.param_inits, &act.var_types, act.param_float_mask);
     for (act.requires[0..act.requires_len]) |req| {
         ee.refineCond(&ctx, &env, req, true);
         if (!env.reachable) break;
@@ -187,7 +188,7 @@ const Ctx = struct {
         }
         if (self.act.findVar(vname)) |vid| {
             env.vars[vid] = v;
-            if (target_ty == null) env.setFloat(vid, rhs.is_float);
+            if (target_ty == null) env.setType(vid, rhs.is_float, rhs.int_ty);
         }
         if (v.isBottom()) env.reachable = false;
     }
@@ -323,10 +324,12 @@ const Ctx = struct {
         }
         const ev = try ee.evalExprCursor(self, env, pos, limit, emit_checks);
         if (emit_checks and !ev.val.isBottom()) {
-            self.proof.return_interval = self.proof.return_interval.join(ev.val.iv);
-            if (self.act.ret_type) |rt| try self.checkOverflow(rt, "return", ev.val.iv, ev.span);
+            // `ensures` refinement is integer-only: a float result has no usable bounds.
+            const ret_val = if (ev.is_float) iv.AbsVal.TOP else ev.val;
+            self.proof.return_interval = self.proof.return_interval.join(ret_val.iv);
+            if (self.act.ret_type) |rt| try self.checkOverflow(rt, "return", ret_val.iv, ev.span);
             if (self.act.ensures_len > 0) {
-                env.vars[self.act.result_var] = ev.val;
+                env.vars[self.act.result_var] = ret_val;
                 try self.verifyEnsures(env, ev.span);
             }
         }
@@ -350,17 +353,6 @@ const Ctx = struct {
             }
         }
         ee.refineCond(self, env, cond_r, true);
-    }
-
-    fn applyAssign(self: *Ctx, kind: ts.AssignKind, cur: iv.AbsVal, cur_flt: bool, rhs: aw.ExprVal, emit_checks: bool) !iv.AbsVal {
-        if ((cur_flt or rhs.is_float) and (kind == .eq or kind == .add or kind == .sub or kind == .mul or kind == .div)) return iv.AbsVal.TOP;
-        return switch (kind) {
-            .eq => rhs.val, .add => cur.add(rhs.val), .sub => cur.sub(rhs.val), .mul => cur.mul(rhs.val),
-            .div => try self.evalDivRem(cur, rhs.val, rhs.is_literal_zero, rhs.span, false, emit_checks),
-            .rem => try self.evalDivRem(cur, rhs.val, rhs.is_literal_zero, rhs.span, true, emit_checks),
-            .bit_xor => cur.bitXor(rhs.val), .bit_or => cur.bitOr(rhs.val), .bit_and => cur.bitAnd(rhs.val),
-            .shl => cur.bitShl(rhs.val), .shr => cur.bitShr(rhs.val),
-        };
     }
 
     fn execIdent(self: *Ctx, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
@@ -398,8 +390,8 @@ const Ctx = struct {
                             const tbl = self.act.findTableParam(name);
                             const col = if (tbl) |t| t.findColumn(col_name) else null;
                             const ety = aw.colIntType(col);
-                            const cur_v = if (ety) |et| iv.AbsVal.fromInterval(et.range()) else iv.AbsVal.TOP;
-                            const val = try self.applyAssign(am.kind, cur_v, aw.colIsFloat(col), rhs_ev, emit_checks);
+                            const cur: aw.ExprVal = .{ .val = if (ety) |et| iv.AbsVal.fromInterval(et.range()) else iv.AbsVal.TOP, .span = rhs_ev.span, .is_float = aw.colIsFloat(col), .int_ty = ety };
+                            const val = try typed.applyAssign(self, am.kind, cur, rhs_ev, emit_checks);
                             if (emit_checks and !idx_ev.val.isBottom()) try self.checkBounds(if (tbl) |t| t.name else name, col_name, aw.colCapacity(tbl, col), idx_ev.val.iv, idx_ev.span);
                             if (emit_checks and !val.isBottom()) if (ety) |et| try self.checkOverflow(et, col_name, val.iv, rhs_ev.span);
                             return;
@@ -415,7 +407,7 @@ const Ctx = struct {
                         const ety = aw.colIntType(col);
                         const fkey = self.source[self.tokens.items(.start)[tok]..ts.spanOfTok(self.source, self.tokens, n2).end];
                         if (self.act.findVar(fkey)) |vid| {
-                            var v = try self.applyAssign(am.kind, env.vars[vid], env.isFloat(vid) or aw.colIsFloat(col), rhs_ev, emit_checks);
+                            var v = try typed.applyAssign(self, am.kind, .{ .val = env.vars[vid], .span = rhs_ev.span, .is_float = env.isFloat(vid) or aw.colIsFloat(col), .int_ty = ety }, rhs_ev, emit_checks);
                             if (ety) |ty| {
                                 if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, fkey, v.iv, rhs_ev.span);
                                 v = v.meet(iv.AbsVal.fromInterval(ty.range()));
@@ -433,13 +425,13 @@ const Ctx = struct {
             const rhs_ev = try ee.evalExprCursor(self, env, pos, limit, emit_checks);
             if (self.act.findVar(name)) |vid| {
                 const flt = if (am.kind == .eq) (rhs_ev.is_float and self.act.var_types[vid] == null) else (env.isFloat(vid) or rhs_ev.is_float);
-                var v = try self.applyAssign(am.kind, env.vars[vid], env.isFloat(vid), rhs_ev, emit_checks);
+                var v = try typed.applyAssign(self, am.kind, .{ .val = env.vars[vid], .span = rhs_ev.span, .is_float = env.isFloat(vid), .int_ty = env.int_tys[vid] }, rhs_ev, emit_checks);
                 if (self.act.var_types[vid]) |ty| {
                     if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, name, v.iv, rhs_ev.span);
                     v = v.meet(iv.AbsVal.fromInterval(ty.range()));
                 }
                 env.vars[vid] = v;
-                env.setFloat(vid, flt);
+                env.setType(vid, flt, self.act.var_types[vid] orelse if (am.kind == .eq) rhs_ev.int_ty else env.int_tys[vid]);
                 if (v.isBottom()) env.reachable = false;
             }
             return;

@@ -121,7 +121,7 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
         \\  return dot(q, b) + length(q) + distance(a, b)
         \\}
         \\
-        \\pub @shared fn hash_u32(v: u32) -> u32 {
+        \\pub @shared fn hash_bits(v: u32) -> u32 {
         \\  let mut h: u32 = v ^ (v >> 16)
         \\  h = (h * 73244475) & 268435455
         \\  return (h | 1) ^ (h << 3)
@@ -175,8 +175,8 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
         \\  ex.ripple_height(0.1, 0.3, 0.9, 0.85),
         \\  ex.pow_kernel(1.75, 1.45),
         \\  ex.pow_kernel(-2.3, 0.75),
-        \\  (ex.hash_u32(42) >>> 0),
-        \\  (ex.hash_u32(99999) >>> 0),
+        \\  (ex.hash_bits(42) >>> 0),
+        \\  (ex.hash_bits(99999) >>> 0),
         \\];
         \\process.stdout.write(out.join("\n") + "\n");
         \\
@@ -221,8 +221,8 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
         \\        ripple_height(0.1, 0.3, 0.9, 0.85) as f64,
         \\        pow_kernel(1.75, 1.45) as f64,
         \\        pow_kernel(-2.3, 0.75) as f64,
-        \\        hash_u32(42) as f64,
-        \\        hash_u32(99999) as f64,
+        \\        hash_bits(42) as f64,
+        \\        hash_bits(99999) as f64,
         \\    ];
         \\    for v in vals {
         \\        println!("{:.9}", v);

@@ -27,17 +27,17 @@ test "parses @compute, @compute(N), @compute(workgroup: N) with pub and multilin
 
     try std.testing.expect(!is_comp[0]);
     try std.testing.expect(is_comp[1]);
-    try std.testing.expectEqual(@as(u32, 64), wg[1]);
+    try std.testing.expectEqual([3]u32{ 64, 1, 1 }, wg[1]);
     try std.testing.expect(is_comp[2]);
-    try std.testing.expectEqual(@as(u32, 32), wg[2]);
+    try std.testing.expectEqual([3]u32{ 32, 1, 1 }, wg[2]);
     try std.testing.expect(is_comp[3]);
-    try std.testing.expectEqual(@as(u32, 128), wg[3]);
+    try std.testing.expectEqual([3]u32{ 128, 1, 1 }, wg[3]);
     try std.testing.expect(is_comp[4]);
     try std.testing.expect(pubs[4]);
-    try std.testing.expectEqual(@as(u32, 256), wg[4]);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, wg[4]);
     try std.testing.expect(is_comp[5]);
     try std.testing.expect(pubs[5]);
-    try std.testing.expectEqual(@as(u32, 1), wg[5]);
+    try std.testing.expectEqual([3]u32{ 1, 1, 1 }, wg[5]);
 }
 
 test "negative oracle: invalid @compute workgroup sizes and invalid targets emit E_SYNTAX_COMPUTE" {
@@ -49,6 +49,16 @@ test "negative oracle: invalid @compute workgroup sizes and invalid targets emit
         "@compute(workgroup: 512) fn bad(i: u32) {}",
         "@compute(other: 64) fn bad(i: u32) {}",
         "@compute() fn bad(i: u32) {}",
+        "@compute(257, 1) fn bad(i: u32) {}",
+        "@compute(1, 257) fn bad(i: u32) {}",
+        "@compute(1, 1, 65) fn bad(i: u32) {}",
+        "@compute(8, 0, 1) fn bad(i: u32) {}",
+        "@compute(16, 32) fn bad(i: u32) {}",
+        "@compute(8, 8, 8) fn bad(i: u32) {}",
+        "@compute(4, 4, 4, 1) fn bad(i: u32) {}",
+        "@compute(4 4) fn bad(i: u32) {}",
+        "@compute(,) fn bad(i: u32) {}",
+        "@compute(0x8) fn bad(i: u32) {}",
         "@compute hull Foo { x: f32 }",
         "@compute @shared fn bad(x: f32) -> f32 { return x }",
         "@compute",
@@ -58,5 +68,45 @@ test "negative oracle: invalid @compute workgroup sizes and invalid targets emit
         defer unit.deinit(gpa);
         try std.testing.expect(unit.parse.diagnostics.items.len > 0);
         try std.testing.expectEqualStrings("E_SYNTAX_COMPUTE", unit.parse.diagnostics.items[0].code);
+    }
+}
+
+test "parses 2D and 3D @compute workgroups up to the WebGPU Core limits" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, size: [3]u32 }{
+        .{ .src = "@compute(8, 8) fn k(x: u32, y: u32) {}", .size = .{ 8, 8, 1 } },
+        .{ .src = "@compute(4, 4, 4) fn k(x: u32, y: u32, z: u32) {}", .size = .{ 4, 4, 4 } },
+        .{ .src = "@compute(workgroup: 8, 8, 4) fn k(x: u32) {}", .size = .{ 8, 8, 4 } },
+        .{ .src = "@compute(1, 256) fn k(x: u32) {}", .size = .{ 1, 256, 1 } },
+        .{ .src = "@compute(2, 2, 64,) fn k(x: u32) {}", .size = .{ 2, 2, 64 } },
+    };
+    for (cases) |c| {
+        var unit = try root.parseUnit(gpa, c.src);
+        defer unit.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+        try std.testing.expectEqual(c.size, unit.parse.decls.items(.workgroup_size)[0]);
+    }
+}
+
+test "parses gpu hull as a contextual prefix and rejects CPU-only table features" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\gpu hull Grid[4096] { rho: [4096]f32 }
+        \\pub gpu hull Shared[4] { x: [4]f32 }
+        \\hull Cpu[4] { gpu: [4]f32 }
+        \\action f(gpu: u32) { let g = gpu }
+    ;
+    var unit = try root.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false, false }, unit.parse.decls.items(.is_gpu_only));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, unit.parse.decls.items(.is_pub));
+    try std.testing.expectEqual(@as(u32, 4096), unit.parse.decls.items(.capacity)[0]);
+
+    for ([_][]const u8{ "gpu hull Log[8, ring] { x: [8]u32 }", "gpu hull Save[8] persist { x: [8]u32 }" }) |bad| {
+        var bad_unit = try root.parseUnit(gpa, bad);
+        defer bad_unit.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), bad_unit.parse.diagnostics.items.len);
+        try std.testing.expectEqualStrings("E_SYNTAX_GPU_HULL", bad_unit.parse.diagnostics.items[0].code);
     }
 }

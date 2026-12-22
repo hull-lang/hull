@@ -63,6 +63,16 @@ export default defineConfig({
 });
 ```
 
+## Headless GPU Capture & Video (`hull-vite capture` / `record`)
+
+Capture deterministic PNG stills, temporal contact sheets wired directly into `hull vqa`, and 60 fps MP4 exports via headless WebGPU (Dawn/Metal/Vulkan — zero Chrome, zero window focus hijack):
+
+```bash
+bun add -d webgpu                                                                  # Optional Dawn headless WebGPU provider
+hull-vite capture src/shader.wgsl --frames=6 --step-every=15 --vqa --json          # Temporal keyframes + hull vqa contact sheet + leak check
+hull-vite record scene/stage.mjs --width=1920 --height=1080 --duration=5 --out=demo.mp4
+```
+
 ## Retina 120 Hz WebGPU Perf Gate (`hull-vite perf`)
 
 ```bash

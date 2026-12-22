@@ -8,6 +8,7 @@ const syntax = @import("hull_syntax");
 const slab_ir = @import("hull_ir");
 const iv = @import("interval.zig");
 const aw = @import("ast_walk.zig");
+const typed = @import("typed_ops.zig");
 const ts = aw.ts;
 
 const lexer = syntax.lexer;
@@ -167,7 +168,7 @@ fn evalBitOr(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_chec
         if (pos.* >= limit or tags[pos.*] != .pipe or ts.isAdjacentPair(ctx.tokens, pos.*, limit, .pipe)) break;
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         const rhs = try evalBitXor(ctx, env, pos, limit, emit_checks);
-        lhs = .{ .val = lhs.val.bitOr(rhs.val), .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .complete = lhs.complete and rhs.complete };
+        lhs = typed.bitExpr(.@"or", lhs, rhs);
     }
     return lhs;
 }
@@ -180,7 +181,7 @@ fn evalBitXor(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         if (pos.* >= limit or tags[pos.*] != .caret) break;
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         const rhs = try evalBitAnd(ctx, env, pos, limit, emit_checks);
-        lhs = .{ .val = lhs.val.bitXor(rhs.val), .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .complete = lhs.complete and rhs.complete };
+        lhs = typed.bitExpr(.xor, lhs, rhs);
     }
     return lhs;
 }
@@ -193,7 +194,7 @@ fn evalBitAnd(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         if (pos.* >= limit or tags[pos.*] != .amp or ts.isAdjacentPair(ctx.tokens, pos.*, limit, .amp)) break;
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         const rhs = try evalShift(ctx, env, pos, limit, emit_checks);
-        lhs = .{ .val = lhs.val.bitAnd(rhs.val), .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .complete = lhs.complete and rhs.complete };
+        lhs = typed.bitExpr(.@"and", lhs, rhs);
     }
     return lhs;
 }
@@ -208,8 +209,7 @@ fn evalShift(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_chec
         if (!is_shl and !is_shr) break;
         pos.* = ts.skipComments(tags, pos.* + 2, limit);
         const rhs = try evalAddSub(ctx, env, pos, limit, emit_checks);
-        const val = if (is_shl) lhs.val.bitShl(rhs.val) else lhs.val.bitShr(rhs.val);
-        lhs = .{ .val = val, .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .complete = lhs.complete and rhs.complete };
+        lhs = typed.bitExpr(if (is_shl) .shl else .shr, lhs, rhs);
     }
     return lhs;
 }
@@ -228,7 +228,7 @@ fn evalAddSub(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         const rhs = try evalMulDiv(ctx, env, pos, limit, emit_checks);
         const is_flt = lhs.is_float or rhs.is_float;
         const val = if (is_flt) iv.AbsVal.TOP else if (is_add) lhs.val.add(rhs.val) else lhs.val.sub(rhs.val);
-        lhs = .{ .val = val, .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .is_float = is_flt, .complete = lhs.complete and rhs.complete };
+        lhs = .{ .val = val, .span = .{ .start = lhs.span.start, .end = rhs.span.end }, .is_float = is_flt, .int_ty = typed.resultType(lhs, rhs), .complete = lhs.complete and rhs.complete };
     }
     return lhs;
 }
@@ -248,18 +248,19 @@ fn evalMulDiv(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         const sp: Span = .{ .start = lhs.span.start, .end = rhs.span.end };
         const is_flt = lhs.is_float or rhs.is_float;
         const val = if (is_flt)
-            iv.AbsVal.TOP
+            (if (is_star) typed.floatMul(lhs, rhs) else iv.AbsVal.TOP)
         else if (is_star)
             lhs.val.mul(rhs.val)
         else
             try ctx.evalDivRem(lhs.val, rhs.val, rhs.is_literal_zero, sp, is_mod, emit_checks);
-        lhs = .{ .val = val, .span = sp, .is_float = is_flt, .complete = lhs.complete and rhs.complete };
+        lhs = .{ .val = val, .span = sp, .is_float = is_flt, .int_ty = typed.resultType(lhs, rhs), .complete = lhs.complete and rhs.complete };
     }
     return lhs;
 }
 
-fn isFloatLiteralText(text: []const u8) bool {
-    return std.mem.indexOfAny(u8, text, ".eE") != null;
+fn floatOrUnknown(text: []const u8, negate: bool, span: Span) ExprVal {
+    if (std.mem.indexOfAny(u8, text, ".eE") == null) return .{ .val = iv.AbsVal.TOP, .span = span };
+    return .{ .val = typed.floatLiteral(text, negate), .span = span, .is_float = true };
 }
 
 fn evalUnary(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!ExprVal {
@@ -274,11 +275,11 @@ fn evalUnary(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_chec
             const ntxt = lexer.sliceOf(ctx.source, ctx.tokens, nt);
             pos.* = ts.skipComments(tags, nt + 1, limit);
             const v = ts.parseIntLiteral(ntxt, true) orelse
-                return .{ .val = iv.AbsVal.TOP, .span = .{ .start = st, .end = nsp.end }, .is_float = isFloatLiteralText(ntxt) };
+                return floatOrUnknown(ntxt, true, .{ .start = st, .end = nsp.end });
             return .{ .val = iv.AbsVal.constVal(v), .span = .{ .start = st, .end = nsp.end }, .is_literal_zero = (v == 0) };
         }
         const inner = try evalUnary(ctx, env, pos, limit, emit_checks);
-        return .{ .val = if (inner.is_float) iv.AbsVal.TOP else inner.val.neg(), .span = .{ .start = st, .end = inner.span.end }, .is_float = inner.is_float, .complete = inner.complete };
+        return .{ .val = if (inner.is_float) iv.AbsVal.TOP else inner.val.neg(), .span = .{ .start = st, .end = inner.span.end }, .is_float = inner.is_float, .int_ty = inner.int_ty, .complete = inner.complete };
     }
     if (pos.* < limit and tags[pos.*] == .plus) {
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
@@ -298,7 +299,7 @@ fn evalPrimary(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_ch
             const ntxt = lexer.sliceOf(ctx.source, ctx.tokens, idx);
             pos.* = ts.skipComments(tags, idx + 1, limit);
             const v = ts.parseIntLiteral(ntxt, false) orelse
-                return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = isFloatLiteralText(ntxt) };
+                return floatOrUnknown(ntxt, false, sp);
             return .{ .val = iv.AbsVal.constVal(v), .span = sp, .is_literal_zero = (v == 0) };
         },
         .l_paren => {
@@ -339,7 +340,7 @@ fn evalPrimary(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_ch
                             try ctx.checkBounds(if (tbl) |t| t.name else name, col_name, aw.colCapacity(tbl, col), idx_ev.val.iv, idx_ev.span);
                         }
                         const elem_val = if (aw.colIntType(col)) |et| iv.AbsVal.fromInterval(et.range()) else iv.AbsVal.TOP;
-                        return .{ .val = elem_val, .span = .{ .start = sp.start, .end = end_b }, .is_float = aw.colIsFloat(col) };
+                        return .{ .val = elem_val, .span = .{ .start = sp.start, .end = end_b }, .is_float = aw.colIsFloat(col), .int_ty = aw.colIntType(col) };
                     }
                     var end_b = col_sp.end;
                     const is_flt = aw.colIsFloat(col);
@@ -356,10 +357,10 @@ fn evalPrimary(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_ch
                         (aw.tableMetaVal(tbl.?, col_name) orelse iv.AbsVal.TOP)
                     else
                         iv.AbsVal.TOP;
-                    return .{ .val = v, .span = .{ .start = sp.start, .end = end_b }, .is_float = is_flt };
+                    return .{ .val = v, .span = .{ .start = sp.start, .end = end_b }, .is_float = is_flt, .int_ty = aw.colIntType(col) };
                 }
             }
-            if (ctx.act.findVar(name)) |vid| return .{ .val = env.vars[vid], .span = sp, .is_float = env.isFloat(vid) };
+            if (ctx.act.findVar(name)) |vid| return .{ .val = env.vars[vid], .span = sp, .is_float = env.isFloat(vid), .int_ty = env.int_tys[vid] };
             return .{ .val = iv.AbsVal.TOP, .span = sp };
         },
         else => {
@@ -396,35 +397,34 @@ fn evalCall(ctx: anytype, env: *const Env, name: []const u8, start_byte: u32, po
     } else ts.spanOfTok(ctx.source, ctx.tokens, @min(pos.*, limit -| 1)).end;
     const sp: Span = .{ .start = start_byte, .end = end_b };
 
+    if (typed.evalBuiltin(name, args[0..argc], sp)) |builtin| return builtin;
     if (std.mem.eql(u8, name, "clamp") and argc == 3) {
         const flt = args[0].is_float or args[1].is_float or args[2].is_float;
-        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.clamp(args[1].val, args[2].val), .span = sp, .is_float = flt };
+        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.clamp(args[1].val, args[2].val), .span = sp, .is_float = flt, .int_ty = typed.resultType(args[0], args[1]) };
     }
     if (std.mem.eql(u8, name, "min") and argc == 2) {
         const flt = args[0].is_float or args[1].is_float;
-        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.min(args[1].val), .span = sp, .is_float = flt };
+        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.min(args[1].val), .span = sp, .is_float = flt, .int_ty = typed.resultType(args[0], args[1]) };
     }
     if (std.mem.eql(u8, name, "max") and argc == 2) {
         const flt = args[0].is_float or args[1].is_float;
-        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.max(args[1].val), .span = sp, .is_float = flt };
+        return .{ .val = if (flt) iv.AbsVal.TOP else args[0].val.max(args[1].val), .span = sp, .is_float = flt, .int_ty = typed.resultType(args[0], args[1]) };
     }
     if (std.mem.eql(u8, name, "abs") and argc == 1) {
-        return .{ .val = if (args[0].is_float) iv.AbsVal.TOP else args[0].val.abs(), .span = sp, .is_float = args[0].is_float };
+        return .{ .val = if (args[0].is_float) iv.AbsVal.TOP else args[0].val.abs(), .span = sp, .is_float = args[0].is_float, .int_ty = args[0].int_ty };
     }
     if (std.mem.eql(u8, name, "rem") and argc == 2) {
-        return .{ .val = try ctx.evalDivRem(args[0].val, args[1].val, args[1].is_literal_zero, sp, true, emit_checks), .span = sp };
+        return .{ .val = try ctx.evalDivRem(args[0].val, args[1].val, args[1].is_literal_zero, sp, true, emit_checks), .span = sp, .int_ty = typed.resultType(args[0], args[1]) };
     }
     if (aw.isFloatBuiltinCall(name)) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };
     if (argc == 1) if (iv.IntType.fromSlice(name)) |ty| {
-        if (!args[0].is_float and !args[0].val.isBottom() and args[0].val.iv.isSubsetOf(ty.range())) {
-            if (emit_checks) ctx.proof.overflow_checks_eliminated += 1;
-            return .{ .val = args[0].val, .span = sp };
-        }
-        return .{ .val = iv.AbsVal.fromInterval(ty.range()), .span = sp };
+        const fits = !args[0].is_float and !args[0].val.isBottom() and args[0].val.iv.isSubsetOf(ty.range());
+        if (fits and emit_checks) ctx.proof.overflow_checks_eliminated += 1;
+        return typed.evalCast(ty, args[0], sp);
     };
     if (aw.findActionRetType(ctx.source, ctx.act.unit, name)) |rt| {
         if (aw.isFloatTypeName(rt)) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };
-        if (iv.IntType.fromSlice(rt)) |it| return .{ .val = iv.AbsVal.fromInterval(it.range()), .span = sp };
+        if (iv.IntType.fromSlice(rt)) |it| return .{ .val = iv.AbsVal.fromInterval(it.range()), .span = sp, .int_ty = it };
     }
     return .{ .val = iv.AbsVal.TOP, .span = sp };
 }

@@ -496,3 +496,50 @@ export function compileHullFile(opts: {
     deps,
   };
 }
+
+const GPU_TABLE_RE =
+  /^\/\/ Table `(\w+)`: capacity=(\d+), gpuOnly, totalBytes=(\d+)\nstruct \1Slab \{$/gm;
+
+/**
+ * Layouts of the `gpu hull` tables whose structs are in `wgsl`. They have the same shape as
+ * `HULL_LAYOUT.tables` entries, so `createTableBuffers` accepts `{ tables: GPU_TABLES }`.
+ */
+export function gpuTablesOf(wgsl: string): Readonly<Record<string, HullGpuTableMeta>> {
+  return Object.fromEntries(
+    Array.from(wgsl.matchAll(GPU_TABLE_RE), ([, name, capacity, totalBytes]) => [
+      name,
+      {
+        capacity: Number(capacity),
+        totalBytes: Number(totalBytes),
+        gpuOnly: true,
+        byteLength: Number(totalBytes),
+      },
+    ]),
+  );
+}
+
+export interface HullGpuTableMeta {
+  readonly capacity: number;
+  readonly totalBytes: number;
+  readonly gpuOnly: true;
+  readonly byteLength: number;
+}
+
+/** `GPU_TABLES` export for a WGSL module, or an empty string if it has no `gpu hull` tables. */
+export function gpuTablesJs(wgsl: string): string {
+  const tables = Object.entries(gpuTablesOf(wgsl));
+  if (tables.length === 0) return "";
+  const entries = tables.map(([name, meta]) => `${JSON.stringify(name)}:Object.freeze(${JSON.stringify(meta)})`);
+  return `export const GPU_TABLES = Object.freeze({${entries.join(",")}});\n`;
+}
+
+/** TypeScript declaration that matches `gpuTablesJs`. */
+export function gpuTablesDts(wgsl: string): string {
+  const tables = Object.entries(gpuTablesOf(wgsl));
+  if (tables.length === 0) return "";
+  const lines = tables.map(
+    ([name, t]) =>
+      `  readonly ${name}: { readonly capacity: ${t.capacity}; readonly totalBytes: ${t.totalBytes}; readonly gpuOnly: true; readonly byteLength: ${t.byteLength} };`,
+  );
+  return `\nexport const GPU_TABLES: {\n${lines.join("\n")}\n};`;
+}

@@ -89,8 +89,9 @@ pub fn emitProgramBridgeJs(
         \\export const HULL_LAYOUT = Object.freeze({
         \\
     );
-    try appendFmt(gpa, &out, "  totalBytes: {d},\n  minPages: {d},\n  tables: Object.freeze({{\n", .{
+    try appendFmt(gpa, &out, "  totalBytes: {d},\n  gpuBytes: {d},\n  minPages: {d},\n  tables: Object.freeze({{\n", .{
         layout.total_bytes,
+        layout.gpuBytes(),
         layout.min_pages,
     });
 
@@ -99,9 +100,11 @@ pub fn emitProgramBridgeJs(
         try appendFmt(
             gpa,
             &out,
-            "    {s}: Object.freeze({{ baseOffset: {d}, lenOffset: {d}, orderOffset: {d}, capacity: {d}, totalBytes: {d}, columns: Object.freeze({{",
+            "    {s}: Object.freeze({{ baseOffset: {d}, lenOffset: {d}, orderOffset: {d}, capacity: {d}, totalBytes: {d}, ",
             .{ tbl.name, tbl.base_offset, tbl.base_offset, tbl.order_offset, tbl.capacity, tbl.total_bytes },
         );
+        if (tbl.is_gpu_only) try appendFmt(gpa, &out, "gpuOnly: true, byteLength: {d}, ", .{tbl.total_bytes});
+        try out.appendSlice(gpa, "columns: Object.freeze({");
         for (tbl.columns.items, 0..) |*c, ci| {
             if (ci > 0) try out.appendSlice(gpa, ", ");
             const ta = colTypedArray(c);
@@ -131,8 +134,11 @@ pub fn emitProgramBridgeJs(
         \\
     );
 
-    for (layout.tables.items, 0..) |*tbl, ti| {
-        if (ti > 0) try out.appendSlice(gpa, ",\n");
+    var is_first_view = true;
+    for (layout.tables.items) |*tbl| {
+        if (tbl.is_gpu_only) continue;
+        if (!is_first_view) try out.appendSlice(gpa, ",\n");
+        is_first_view = false;
         try appendFmt(
             gpa,
             &out,

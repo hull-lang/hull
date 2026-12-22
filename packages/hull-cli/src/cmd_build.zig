@@ -7,6 +7,7 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const trace = @import("hull_trace");
 const syntax = @import("hull_syntax");
+const gpu_only = @import("hull_ir").gpu_only;
 const verify_mod = @import("hull_verify");
 const emit_web = @import("hull_emit_web");
 const emit_gpu = @import("hull_emit_gpu");
@@ -185,6 +186,12 @@ pub fn runBuild(
         }
         return 1;
     }
+
+    if (target != .wasm and target != .rust) if (gpu_only.targetDiag(src, &unit)) |d| {
+        const loc = linked.mapLine(path, d.line);
+        try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+        return 1;
+    };
 
     if (target == .native) return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, &linked, &unit, t0, stdout, tracer);
     if (target == .wasm) return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, &linked, &unit, t0, stdout, tracer);

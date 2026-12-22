@@ -1,5 +1,5 @@
-//! Top-level declaration prefix/attribute parser (`pub`, `@shared`, `@compute`,
-//! `@compute(N)`, `@compute(workgroup: N)`).
+//! Top-level declaration prefix/attribute parser (`pub`, `gpu`, `@shared`, `@compute`,
+//! `@compute(x)`, `@compute(x, y)`, `@compute(x, y, z)`, and the `workgroup:` label form).
 //! Pure Layer 1: imports ONLY `std`, `lexer.zig`, and `ast.zig`.
 
 const std = @import("std");
@@ -10,16 +10,21 @@ const Tag = lexer.Tag;
 const TokenList = lexer.TokenList;
 const ParseResult = ast.ParseResult;
 
-pub const DEFAULT_WORKGROUP_SIZE: u32 = 64;
-pub const MAX_WORKGROUP_SIZE: u32 = 256;
+/// WebGPU Core limits: `maxComputeWorkgroupSizeX/Y/Z` and `maxComputeInvocationsPerWorkgroup`.
+pub const MAX_WORKGROUP_AXES = [3]u32{ 256, 256, 64 };
+pub const MAX_WORKGROUP_INVOCATIONS: u32 = 256;
+
+const COMPUTE_FORMS = "Write `@compute`, `@compute(64)`, `@compute(8, 8)`, `@compute(4, 4, 4)`, or `@compute(workgroup: 64)`.";
 
 pub const DeclPrefix = struct {
     is_pub: bool = false,
     is_shared: bool = false,
     is_compute: bool = false,
-    workgroup_size: u32 = DEFAULT_WORKGROUP_SIZE,
+    is_gpu_only: bool = false,
+    workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
     shared_tok: u32 = 0,
     compute_tok: u32 = 0,
+    gpu_tok: u32 = 0,
     next_idx: usize = 0,
 };
 
@@ -29,6 +34,14 @@ pub fn isSharedAnnotation(source: []const u8, tokens: *const TokenList, idx: usi
 
 pub fn isComputeAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return tokens.items(.tag)[idx] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "@compute");
+}
+
+/// True for the contextual `gpu` word of `gpu hull Name[Cap] { ... }`.
+pub fn isGpuHullPrefix(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    const tags = tokens.items(.tag);
+    if (tags[idx] != .ident or !std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "gpu")) return false;
+    const next = skipComments(tags, idx + 1);
+    return next < tags.len and tags[next] == .kw_hull;
 }
 
 fn skipComments(tags: []const Tag, start: usize) usize {
@@ -65,63 +78,62 @@ fn emitDiag(gpa: std.mem.Allocator, result: *ParseResult, source: []const u8, bs
     });
 }
 
+/// Parses `(x)`, `(x, y)`, `(x, y, z)`, each with an optional `workgroup:` label.
 fn parseComputeArgs(
     gpa: std.mem.Allocator,
     result: *ParseResult,
     source: []const u8,
     tokens: *const TokenList,
     lp_idx: usize,
-    workgroup_out: *u32,
+    workgroup_out: *[3]u32,
 ) !usize {
     const tags = tokens.items(.tag);
     const starts = tokens.items(.start);
-    const after_opt = consumeBalanced(tags, lp_idx, .l_paren, .r_paren);
-    if (after_opt == null) {
-        try emitDiag(gpa, result, source, starts[lp_idx], starts[lp_idx] + 1, "E_SYNTAX_COMPUTE", "unclosed `(` in `@compute(...)` attribute", "", "Write `@compute`, `@compute(64)`, or `@compute(workgroup: 64)` with `1 <= N <= 256`.");
+    const after_rp: usize = consumeBalanced(tags, lp_idx, .l_paren, .r_paren) orelse {
+        try emitDiag(gpa, result, source, starts[lp_idx], starts[lp_idx] + 1, "E_SYNTAX_COMPUTE", "unclosed `(` in `@compute(...)` attribute", "", COMPUTE_FORMS);
         return lp_idx + 1;
-    }
-    const after_rp: usize = after_opt.?;
+    };
     const rp_idx = after_rp - 1;
+    const args_end = starts[rp_idx] + 1;
 
     var cur = skipComments(tags, lp_idx + 1);
     if (cur >= rp_idx) {
-        try emitDiag(gpa, result, source, starts[lp_idx], starts[rp_idx] + 1, "E_SYNTAX_COMPUTE", "`@compute(...)` requires a workgroup size between 1 and 256", "", "Write `@compute` (default 64), `@compute(64)`, or `@compute(workgroup: 64)`.");
+        try emitDiag(gpa, result, source, starts[lp_idx], args_end, "E_SYNTAX_COMPUTE", "`@compute(...)` requires one to three workgroup dimensions", "", COMPUTE_FORMS);
         return after_rp;
     }
+    if (tags[cur] == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, cur), "workgroup")) {
+        const colon = skipComments(tags, cur + 1);
+        if (tags[colon] == .colon) cur = skipComments(tags, colon + 1);
+    }
 
-    var num_tok: ?usize = null;
-    if (tags[cur] == .number) {
-        num_tok = cur;
-        cur = skipComments(tags, cur + 1);
-    } else if (tags[cur] == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, cur), "workgroup")) {
-        const col = skipComments(tags, cur + 1);
-        if (col < rp_idx and tags[col] == .colon) {
-            const val = skipComments(tags, col + 1);
-            if (val < rp_idx and tags[val] == .number) {
-                num_tok = val;
-                cur = skipComments(tags, val + 1);
-            }
+    var size: [3]u32 = .{ 1, 1, 1 };
+    var axis: usize = 0;
+    while (axis < size.len and tags[cur] == .number) {
+        const raw = lexer.sliceOf(source, tokens, cur);
+        const is_decimal = std.mem.indexOfNone(u8, raw, "0123456789_") == null;
+        const value = if (is_decimal) ast.parseUnsignedStripUnderscore(raw) orelse 0 else 0;
+        if (value < 1 or value > MAX_WORKGROUP_AXES[axis]) {
+            const end_b: u32 = @intCast(lexer.tokenEnd(source, .number, starts[cur]));
+            const msg = if (axis == 2) "`@compute` workgroup size z must be an integer between 1 and 64" else "`@compute` workgroup size must be an integer between 1 and 256";
+            try emitDiag(gpa, result, source, starts[cur], end_b, "E_SYNTAX_COMPUTE", msg, raw, "WebGPU Core limits are x <= 256, y <= 256, and z <= 64.");
+            return after_rp;
         }
+        size[axis] = value;
+        axis += 1;
+        cur = skipComments(tags, cur + 1);
+        if (tags[cur] != .comma) break;
+        cur = skipComments(tags, cur + 1);
+        if (cur == rp_idx) break;
     }
-
-    if (num_tok == null or cur != rp_idx) {
-        try emitDiag(gpa, result, source, starts[lp_idx], starts[rp_idx] + 1, "E_SYNTAX_COMPUTE", "invalid `@compute(...)` argument syntax", "", "Write `@compute(64)` or `@compute(workgroup: 64)` with an integer `1 <= N <= 256`.");
+    if (axis == 0 or cur != rp_idx) {
+        try emitDiag(gpa, result, source, starts[lp_idx], args_end, "E_SYNTAX_COMPUTE", "invalid `@compute(...)` argument syntax", "", COMPUTE_FORMS);
         return after_rp;
     }
-
-    const nt = num_tok.?;
-    const raw = lexer.sliceOf(source, tokens, nt);
-    const end_b: u32 = @intCast(lexer.tokenEnd(source, .number, starts[nt]));
-    const parsed = ast.parseUnsignedStripUnderscore(raw);
-    const has_non_digit = blk: {
-        for (raw) |c| if (c != '_' and (c < '0' or c > '9')) break :blk true;
-        break :blk false;
-    };
-    if (has_non_digit or parsed == null or parsed.? < 1 or parsed.? > MAX_WORKGROUP_SIZE) {
-        try emitDiag(gpa, result, source, starts[nt], end_b, "E_SYNTAX_COMPUTE", "`@compute` workgroup size must be an integer between 1 and 256", raw, "Use a workgroup size from 1 to 256, e.g. `@compute(64)` or `@compute(workgroup: 64)`.");
+    if (size[0] * size[1] * size[2] > MAX_WORKGROUP_INVOCATIONS) {
+        try emitDiag(gpa, result, source, starts[lp_idx], args_end, "E_SYNTAX_COMPUTE", "`@compute` workgroup has more than 256 invocations", source[starts[lp_idx]..args_end], "Keep x * y * z <= 256, for example `@compute(8, 8, 4)`.");
         return after_rp;
     }
-    workgroup_out.* = parsed.?;
+    workgroup_out.* = size;
     return after_rp;
 }
 
@@ -138,6 +150,10 @@ pub fn parsePrefix(
     while (idx < tags.len and tags[idx] != .eof) {
         if (!pref.is_pub and tags[idx] == .kw_pub) {
             pref.is_pub = true;
+            idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_gpu_only and isGpuHullPrefix(source, tokens, idx)) {
+            pref.is_gpu_only = true;
+            pref.gpu_tok = @intCast(idx);
             idx = skipComments(tags, idx + 1);
         } else if (!pref.is_shared and isSharedAnnotation(source, tokens, idx)) {
             pref.is_shared = true;

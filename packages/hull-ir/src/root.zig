@@ -13,6 +13,7 @@ const syntax = @import("hull_syntax");
 
 pub const tok_util = @import("tok_util.zig");
 pub const compute_sig = @import("compute_sig.zig");
+pub const gpu_only = @import("gpu_only.zig");
 pub const wgsl_names = @import("wgsl_names.zig");
 pub const schema = @import("schema.zig");
 pub const view_tree = @import("view_tree.zig");
@@ -103,6 +104,7 @@ test {
     _ = machine_ir;
     _ = compute_sig;
     _ = wgsl_names;
+    _ = @import("tests_compute_sig.zig");
     _ = @import("tests_ir_lower.zig");
     _ = @import("tests_ir_stress.zig");
     _ = @import("tests_math_types.zig");

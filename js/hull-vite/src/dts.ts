@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, resolve } from "node:path";
 import {
   compileHullFile,
+  gpuTablesDts,
   parseHullImportId,
   resolveHullBin,
   type HullQueryTarget,
@@ -208,7 +209,7 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
         wgslFile: compiled.wgslComputePath,
         checkHull: opts.check ?? false,
       });
-      blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed)));
+      blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed) + gpuTablesDts(processed.code)));
       continue;
     }
     const rawDts = compiled.dtsPath
@@ -224,7 +225,7 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
       wgslFile: item.absEntry,
       checkHull: opts.check ?? false,
     });
-    blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed)));
+    blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed) + gpuTablesDts(processed.code)));
   }
 
   const nextContent = `${blocks.join("\n\n")}\n`;

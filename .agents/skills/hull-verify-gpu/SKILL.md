@@ -79,6 +79,10 @@ hull vqa --json \
 8. **SoA-to-pixel projection (`--soa=rects.json`):** Confirms entities in Wasm SoA tables rendered non-background pixels inside their projected screen rects.
 9. **Compact contact sheet (`--contact-sheet`, `--sheet-max-width`) & diff heatmap (`--heatmap`):** Packs multi-view frames + dirty crops into one inspectable PNG.
 
+### Sparse frames (`--keyframes`)
+
+The SSIM spike and sudden-pop oracles assume that frames are neighbours in time. Pass `--keyframes` when they are not (for example, one frame each second). It turns off the default `--min-ssim` limit and the sudden-pop failure, and it puts each frame in the contact sheet in full. Health, frozen-frame, aliasing and all explicit `--min-ssim` / `--max-*` limits still apply. `hull-vite capture` passes it when `--step-every` is more than 1. A keyframe PASS is not proof of smooth motion: check adjacent frames (`--step-every=1`) for that.
+
 ### Mandatory Visual Inspection Gate
 
 **Numeric PASS alone is never sufficient.** Before shipping any rendering change:

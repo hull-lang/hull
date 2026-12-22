@@ -71,6 +71,8 @@ export {
   type GpuGraphHandle,
   type GpuGraphSpec,
   type GpuGraphTargetContext,
+  type HullCpuTableLayoutLike,
+  type HullGpuTableLayoutLike,
   type HullLayoutLike,
   type HullMemoryProgramLike,
   type HullTableLayoutLike,
@@ -93,6 +95,18 @@ export {
   type TableBuffersOptions,
   type TextureFactoryDeviceLike,
 } from "./graph";
+
+export {
+  createPingPongBuffers,
+  createVolumePair,
+  type PingPongBuffersHandle,
+  type PingPongBuffersOptions,
+  type VolumeDeviceLike,
+  type VolumeFormat,
+  type VolumePairHandle,
+  type VolumePairOptions,
+  type VolumeTextureLike,
+} from "./pingpong";
 
 export {
   createRenderBindGroup,

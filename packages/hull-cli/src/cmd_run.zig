@@ -170,7 +170,7 @@ fn loadWasmBytes(
         error.OutOfMemory => return err,
         else => {
             const loc = linked.mapLine(path, diag.line);
-            try json_out.writeCliError(stdout, json_mode, "E_WASM_COMPILE", loc.file, loc.line, diag.col, diag.message, diag.hint);
+            try json_out.writeCliError(stdout, json_mode, if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else "E_WASM_COMPILE", loc.file, loc.line, diag.col, diag.message, diag.hint);
             return null;
         },
     };

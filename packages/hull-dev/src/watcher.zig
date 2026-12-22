@@ -94,7 +94,8 @@ pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u6
     var vrep = try verify_mod.verify(gpa, source, &unit);
     defer vrep.deinit(gpa);
 
-    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0) {
+    const gpu_diag = ir_mod.gpu_only.targetDiag(source, &unit);
+    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0 or gpu_diag != null) {
         var diags: std.ArrayList(OwnedDiag) = .empty;
         errdefer {
             for (diags.items) |*d| d.deinit(gpa);
@@ -102,6 +103,7 @@ pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u6
         }
         try copyDiags(gpa, &diags, unit.parse.diagnostics.items);
         try copyDiags(gpa, &diags, vrep.diagnostics.items);
+        if (gpu_diag) |d| try copyDiags(gpa, &diags, &.{d});
         return .{
             .ok = false,
             .elapsed_us = sys.elapsedUs(io, t0),

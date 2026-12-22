@@ -425,6 +425,7 @@ test {
     _ = @import("tests_prog_dts.zig");
     _ = @import("tests_shared_fn.zig");
     _ = @import("tests_compute_fn.zig");
+    _ = @import("tests_compute_grid.zig");
     _ = @import("tests_wgsl_lower.zig");
     _ = @import("wasm_diag_text.zig");
     _ = @import("wgsl_value.zig");

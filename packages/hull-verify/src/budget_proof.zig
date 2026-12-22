@@ -339,7 +339,7 @@ fn setMin(slot: *?Limit, value: u64, span: Span, from_block: bool) void {
 fn checkSlabLimit(gpa: std.mem.Allocator, source: []const u8, slabs: []const layout.SlabLayout, total: u64, l: Limit, sink: DiagSink) !void {
     if (total <= l.value) return;
     var largest: ?*const layout.SlabLayout = null;
-    for (slabs) |*s| if (largest == null or s.hull_bytes > largest.?.hull_bytes) { largest = s; };
+    for (slabs) |*s| if (!s.is_gpu_only and (largest == null or s.hull_bytes > largest.?.hull_bytes)) { largest = s; };
     const need_kb = (total / 1024) + @intFromBool((total % 1024) != 0);
     const ce = if (largest) |b| try sink.allocPrint(gpa, "measured total_hull_bytes = {d}B > budget = {d}B (over by {d}B; largest table '{s}' uses {d}B)", .{ total, l.value, total - l.value, b.name, b.hull_bytes })
         else try sink.allocPrint(gpa, "measured total_hull_bytes = {d}B > budget = {d}B (over by {d}B)", .{ total, l.value, total - l.value });

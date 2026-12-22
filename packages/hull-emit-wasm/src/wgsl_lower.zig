@@ -64,6 +64,8 @@ pub const Lowerer = struct {
     scope_depth: u32 = 0,
     loop_depth: u32 = 0,
     loop_bound_count: u32 = 0,
+    /// Number of `atomic_add` calls that are lowered so far.
+    atomic_add_count: u32 = 0,
     failure: ?Failure = null,
 
     // Token cursor

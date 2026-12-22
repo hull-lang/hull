@@ -152,6 +152,19 @@ test "M130 stress 1: 4-tier HMR classification, 50 transitions, slab preservatio
     }
 }
 
+test "gpu hull table fails the web dev build with E_GPU_ONLY_TABLE at the table name" {
+    const gpa = std.testing.allocator;
+    const src = "gpu hull Cells[64] { d: [64]f32 }\n@compute(64)\nfn fill(i: u32, c: mut Cells) { c.d[i] = 1.0 }\n";
+    var res = try watcher.compileSource(std.testing.io, gpa, src, 1);
+    defer res.deinit(gpa);
+    try std.testing.expect(!res.ok);
+    try std.testing.expectEqual(@as(usize, 1), res.diagnostics.items.len);
+    const d = res.diagnostics.items[0].asItem();
+    try std.testing.expectEqualStrings("E_GPU_ONLY_TABLE", d.code);
+    try std.testing.expectEqual(@as(u32, 1), d.line);
+    try std.testing.expectEqual(@as(u32, 10), d.col);
+}
+
 test "M130 stress 2: 20-module DAG composite BLAKE3 invalidation & cycle/malformed safety" {
     const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/tmp-m130-dag" };
     sys.deleteTreeBestEffort(io, dir);

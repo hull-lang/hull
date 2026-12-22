@@ -30,6 +30,7 @@ pub const ExprVal = struct {
     span: Span,
     is_literal_zero: bool = false,
     is_float: bool = false,
+    int_ty: ?iv.IntType = null,
     complete: bool = true,
 };
 
@@ -83,8 +84,9 @@ pub const ActionView = struct {
 
         // `@compute` functions emit an automatic `if (gid >= primary_table._len) { return; }`
         // guard on both WGSL and Wasm32, soundly bounding `gid` to `[0, primary_cap - 1]`.
+        // A 2D or 3D kernel has no guard, so its ids keep the full type range.
         if (decls.items(.is_compute)[decl_idx]) {
-            if (slab_ir.compute_sig.primaryTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
+            if (slab_ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
                 const cap = ir_mod.tables.items[ti].capacity;
                 for (0..act.var_count) |vi| {
                     if (act.var_types[vi] == null) continue;
@@ -312,7 +314,7 @@ pub fn isFloatBuiltinCall(name: []const u8) bool {
     const fns = [_][]const u8{
         "f32", "f64", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
         "sqrt", "exp", "ln", "log", "log2", "pow", "floor", "ceil", "round",
-        "fract", "sign", "lerp", "mix", "smoothstep", "fma", "hypot",
+        "fract", "sign", "lerp", "mix", "smoothstep", "fma", "hypot", "rand_f32",
     };
     for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
     return false;

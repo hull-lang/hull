@@ -21,8 +21,19 @@ zig build -Doptimize=ReleaseFast                     # Or build `hull` from sour
 | Template | Stack | Command |
 | :--- | :--- | :--- |
 | **`minimal`** *(default)* | Solid 2 + Vite 8 + `.hull?wasm` + `.hull?gpu` chart | `npx --package @hull-lang/vite hull-vite init my-app --template=minimal` |
-| **`compute-vfx`** | `@compute(64)` + `@shared fn` + `// @hull-structs` + 8,192 GPU particles | `npx --package @hull-lang/vite hull-vite init my-vfx --template=compute-vfx` |
+| **`compute-vfx`** | `gpu hull` + `@compute(64)` + `rand_f32` + `@shared fn` + 8,192 GPU particles | `npx --package @hull-lang/vite hull-vite init my-vfx --template=compute-vfx` |
 | **`3d-scene`** | 256 instanced 3D cubes, `depth24plus`, Wasm orbit camera, ACES tone map | `npx --package @hull-lang/vite hull-vite init my-scene --template=3d-scene` |
+
+## Why Hull? (4 Tight Layers)
+
+Building a fast 3D, physics, or VFX app normally forces an agent to keep **four separate things in sync by hand**: CPU simulation state, GPU WGSL struct byte-alignment, WebGPU bind-group/buffer lifecycles, and duplicated CPU/GPU math. Change one field and you get a silent black screen, scrambled particles, or a creeping GPU memory leak.
+
+Hull shrinks that failure surface across four layers:
+
+1. **One `.hull` file = one byte layout everywhere.** Declare flat Struct-of-Arrays tables (`hull Params[1]`, `gpu hull Particles[200000]`), shared math (`@shared fn`, `hash_u32`/`rand_f32`, `wrapping_*`), and GPU kernels (`@compute(x[, y[, z]])` + `atomic_add`). One `<5 ms` compiler emits byte-identical `program.wasm` (`2–50 KB`, `0 B/frame` GC), `structs.wgsl` + `compute.wgsl`, zero-`any` `program.d.ts`, `hull_layout.rs` (`#[repr(C)]` Rust), and `sim.mjs` (16 B rollback netcode). Struct alignment bugs and CPU↔GPU math drift disappear.
+2. **`<5 ms` offline guardrails before launching a GPU.** `hull check --budget` enforces fixed RAM ceilings (`@budget`), dimensional units (`@unit`), and bounds/overflow/div-zero proofs (`hull-prover`). `hull check --wgsl` catches WebGPU Core limits (`<= 8` storage buffers), reserved words, uniformity bugs, invalid storage textures, and expensive fragment loops in `<3 ms`, and reflects `ENTRY_BINDINGS` into TypeScript so bind-group typos fail `tsc`, not at runtime. `hull run` executes `.hull`/`.wasm` headlessly in `~3.7 ms` (`~4 MB` RSS) with zero Node or browser.
+3. **Zero-leak GPU host primitives (`@hull-lang/sdk`).** `createTableBuffers`, `createPingPongBuffers`, `createVolumePair`, `createShaderBindGroup`, `dispatchChainedCompute` (explicit Metal pass barriers), and `createFixedStepLoop` (`hz: 120`, `idleFps` throttling) cut ~1,000 lines of fragile WebGPU plumbing down to ~200 lines with deterministic `dispose()`.
+4. **Closed-loop visual & performance oracles (`hull-vite capture` / `record` + `hull vqa` + `hull-vite perf`).** Render headlessly on real Dawn/Metal (no Chrome focus hijack), feed keyframe strips into `hull vqa --keyframes` (catching black/NaN frames, frozen motion, flicker, aliasing, seams), and enforce `0` live GPU texture/buffer leaks + `p95 <= 8.33 ms` Retina 120 Hz.
 
 ## Two Ways to Use Hull
 
@@ -63,7 +74,7 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 2. **Static verification (`hull-verify` Passes 1–17f) + `hull-prover` + `hull-vqa`.** Deterministic C-ABI alignment-descending SoA memory layout, static budgets/taint firewall (`preventer`), temporal/effect verification (`telltale`), zero-byte `spec` capability contracts, typed `theme`/`style` exhaustiveness, GPU-only `motion:` proofs, WCAG 2.1 AA/AAA contrast, first-class `machine` reachability/deadlock proofs, linear `borrow`/`consume` resource proofs, zero-cost dimensional units (`@unit(...)`), Interval × Tnum BCE/overflow/div-zero proofs (`hull-prover`), Pass 15 `@budget(...)` proofs, and 32 compile-time guardrails with safe auto-fixes shared across `hull audit --fix`, `hull check --fix`, and `hull lsp`.
 3. **1-for-1 CPU ↔ Wasm ↔ GPU Memory & Typed Host Interop.** Flat SoA `hull` tables compile to:
    - **Wasm 2.0 + SIMD128 (`--target=wasm`):** `program.wasm`, `program.js` (`createProgram`, `createProgramFromBytes`, `createProgramStreaming`, zero-copy `prog.simd` bound to `prog.memory`, zero-alloc `prog.createFixedLoop`, idempotent `dispose()`), strict zero-`any` `program.d.ts`, and byte-exact `structs.wgsl` (`// @hull-structs`) including pure `@shared fn` math (with deterministic, trap-free `pow`, `exp`, `sin`, `cos`, `sqrt`, `atan2`, and zero JS `Math` imports) compiled identically to both Wasm32 and WGSL. Files with `@compute fn` kernels also get `compute.wgsl`.
-   - **Kernels from one source (`@compute(N) fn`):** one function over `hull` tables becomes an exported Wasm action in `program.wasm` and a WGSL entry point in `compute.wgsl`, with the same `len` guard on both sides. Kernels use 32-bit columns only; see [Compute kernels](docs/README.md#compute-kernels) for the exact limits.
+   - **Kernels from one source (`@compute(x[, y[, z]]) fn` + `atomic_add` + `gpu hull`):** 1D/2D/3D workgroup functions over `hull` and `gpu hull` (0 B Wasm RAM) tables emit verified `compute.wgsl` + matching Wasm32 actions, with `atomic_add` and deterministic bit-exact `hash_u32`/`rand_f32`/`wrapping_*` math across Wasm, WGSL, and Rust. See [Compute kernels](docs/README.md#compute-kernels) for exact limits.
    - **WebGPU Compute & Render (`--target=gpu`):** tree-shaken WGSL (`@gpu ComputePass`, `ShaderPass`, `Camera2D`, workspace-jailed `@embed("relative/path.wgsl")`, SDF marks, `MediaQuad`), offline `<5 ms` WGSL verifier + fragment-cost analyzer (`hull check --wgsl --json`), leak-free `mountHullGpu` / `createHullHost`, and strict zero-`any` `gpu.d.ts`.
    - **Native Rust GPU Hosts Layout (`--target=rust`):** `hull_layout.rs` (`#[repr(C, align(16))]` structs with compile-time `size_of` / `offset_of!` assertions, zero-dep `as_bytes(&self)` views, and Rust-lowered `@shared fn` math) + byte-identical `structs.wgsl`, plus `hull check --wgsl --rust-out=bindings.rs` for zero-drift Rust bind-group constants.
    - **Apple Silicon Metal (`--target=native`):** native `kernel void` shaders (`MTLStorageModeShared`) with bit-exact IEEE-754 parity.
@@ -93,7 +104,7 @@ hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--be
 hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
 hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
 hull verify [--debug] <file.hull...>
-hull vqa [--json] [--expect-motion] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
+hull vqa [--json] [--expect-motion] [--keyframes] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
 hull lsp
 hull trace diff <baseline.json> <current.json>
 ```
@@ -220,7 +231,7 @@ Measured locally in Node `v26.15.1` and `hull run` over **250,000 entities** (`2
 | `simd_radius_mask_f32` | **`0.1717 ms`** | `0.597 ms` | `0.661 ms` | **`3.48×` / `3.85×`** | — |
 | `simd_filter_u16_le` | **`0.1169 ms`** | `0.138 ms` | `0.426 ms` | **`1.18×` (`2.19×` p95) / `3.64×`** | — |
 
-> *Context:* [V8 Wasm SIMD128](https://v8.dev/features/simd) typically reports `1.7×–4.5×` over scalar Wasm.
+> *Note:* Table 5 measures Hull's built-in `prog.simd` SIMD128 kernels; user-written `for` loops in `.hull` currently compile to scalar Wasm32 (auto-vectorization is planned next). [V8 Wasm SIMD128](https://v8.dev/features/simd) typically reports `1.7×–4.5×` over scalar Wasm.
 
 ### 6. Offline Compiler, WGSL Static Checker, Cross-Target `@compute` Parity & `--target=sim`
 

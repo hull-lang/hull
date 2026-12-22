@@ -175,7 +175,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
     for (layout.tables.items) |*tbl| {
         try out.print(gpa,
             \\
-            \\// Table `{s}`: capacity={d}, baseOffset={d}, totalBytes={d}
+            \\// Table `{s}`: capacity={d}, {s}={d}, totalBytes={d}
             \\#[repr(C, align(16))]
             \\#[derive(Clone, Copy)]
             \\pub struct {s}Slab {{
@@ -185,6 +185,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
         , .{
             tbl.name,
             tbl.capacity,
+            if (tbl.is_gpu_only) "gpuOnly, bufferOffset" else "baseOffset",
             tbl.base_offset,
             tbl.total_bytes,
             tbl.name,
@@ -261,6 +262,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
 
         try out.print(gpa,
             \\impl {s}Slab {{
+            \\    pub const GPU_ONLY: bool = {};
             \\    pub const BASE_OFFSET: usize = {d};
             \\    pub const TOTAL_BYTES: usize = {d};
             \\    pub const CAPACITY: usize = {d};
@@ -276,6 +278,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             \\
         , .{
             tbl.name,
+            tbl.is_gpu_only,
             tbl.base_offset,
             tbl.total_bytes,
             tbl.capacity,

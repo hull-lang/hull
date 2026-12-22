@@ -38,35 +38,48 @@ const Shape = enum {
     mix,
     smoothstep,
     select,
+    /// `f(u32) -> T`, emitted as a call to the `_hull_` helper.
+    hash_u32,
+    rand_f32,
+    atomic_add,
+    wrapping_add,
+    wrapping_mul,
+    wrapping_sub,
 };
 
 const builtins = std.StaticStringMap(Shape).initComptime(.{
-    .{ "sqrt", .unary_unhinted },     .{ "floor", .unary_unhinted },
-    .{ "ceil", .unary_unhinted },     .{ "round", .unary_unhinted },
-    .{ "trunc", .unary_unhinted },    .{ "fract", .unary },
-    .{ "sign", .unary },              .{ "sin", .unary },
-    .{ "cos", .unary },               .{ "tan", .unary },
-    .{ "asin", .unary },              .{ "acos", .unary },
-    .{ "atan", .unary },              .{ "sinh", .unary },
-    .{ "cosh", .unary },              .{ "tanh", .unary },
-    .{ "exp", .unary },               .{ "exp2", .unary },
-    .{ "log", .unary },               .{ "log2", .unary },
-    .{ "inverseSqrt", .unary },       .{ "radians", .unary },
-    .{ "degrees", .unary },           .{ "saturate", .unary },
-    .{ "atan2", .binary },            .{ "pow", .binary },
-    .{ "step", .binary },             .{ "fma", .ternary },
-    .{ "normalize", .vec_unary },     .{ "reflect", .vec_binary },
-    .{ "cross", .vec3_binary },       .{ "length", .measure },
-    .{ "distance", .measure_binary }, .{ "dot", .dot },
-    .{ "abs", .abs },                 .{ "min", .min_max },
-    .{ "max", .min_max },             .{ "clamp", .clamp },
-    .{ "mix", .mix },                 .{ "smoothstep", .smoothstep },
-    .{ "select", .select },
+    .{ "sqrt", .unary_unhinted },       .{ "floor", .unary_unhinted },
+    .{ "ceil", .unary_unhinted },       .{ "round", .unary_unhinted },
+    .{ "trunc", .unary_unhinted },      .{ "fract", .unary },
+    .{ "sign", .unary },                .{ "sin", .unary },
+    .{ "cos", .unary },                 .{ "tan", .unary },
+    .{ "asin", .unary },                .{ "acos", .unary },
+    .{ "atan", .unary },                .{ "sinh", .unary },
+    .{ "cosh", .unary },                .{ "tanh", .unary },
+    .{ "exp", .unary },                 .{ "exp2", .unary },
+    .{ "log", .unary },                 .{ "log2", .unary },
+    .{ "inverseSqrt", .unary },         .{ "radians", .unary },
+    .{ "degrees", .unary },             .{ "saturate", .unary },
+    .{ "atan2", .binary },              .{ "pow", .binary },
+    .{ "step", .binary },               .{ "fma", .ternary },
+    .{ "normalize", .vec_unary },       .{ "reflect", .vec_binary },
+    .{ "cross", .vec3_binary },         .{ "length", .measure },
+    .{ "distance", .measure_binary },   .{ "dot", .dot },
+    .{ "abs", .abs },                   .{ "min", .min_max },
+    .{ "max", .min_max },               .{ "clamp", .clamp },
+    .{ "mix", .mix },                   .{ "smoothstep", .smoothstep },
+    .{ "select", .select },             .{ "atomic_add", .atomic_add },
+    .{ "hash_u32", .hash_u32 },         .{ "rand_f32", .rand_f32 },
+    .{ "wrapping_add", .wrapping_add }, .{ "wrapping_mul", .wrapping_mul },
+    .{ "wrapping_sub", .wrapping_sub },
 });
 
 /// Builtins that emitted code calls even when the `.hull` source does not name them.
 pub fn isGeneratedCallee(name: []const u8) bool {
-    return std.mem.eql(u8, name, "min") or std.mem.eql(u8, name, "max") or std.mem.eql(u8, name, "select");
+    const names = [_][]const u8{ "atomicAdd", "atomicAnd", "atomicLoad", "atomicOr", "atomicStore", "atomicSub", "atomicXor", "max", "min", "select" };
+    return for (names) |n| {
+        if (std.mem.eql(u8, name, n)) break true;
+    } else false;
 }
 
 const arity_message = "wrong number of arguments";
@@ -180,6 +193,17 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         },
         .clamp => return parseClamp(low, tok),
         .select => return parseSelect(low, tok),
+        .hash_u32, .rand_f32 => {
+            if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+            const seed = try expr_mod.parseExprAs(low, .u32_t);
+            try closeCall(low);
+            const helper = if (shape == .hash_u32) "_hull_hash_u32" else "_hull_rand_f32";
+            return finish(low, tok, helper, if (shape == .hash_u32) .u32_t else .f32_t, &.{seed});
+        },
+        .atomic_add => return parseAtomicAdd(low, tok),
+        .wrapping_add => return parseWrapping(low, tok, .add),
+        .wrapping_mul => return parseWrapping(low, tok, .mul),
+        .wrapping_sub => return parseWrapping(low, tok, .sub),
         else => {},
     }
 
@@ -243,6 +267,36 @@ fn adoptedHint(e: Expr) ?Ty {
 fn minMax(low: *Lowerer, tok: usize, name: []const u8, a: Expr, b: Expr) CompileError!Expr {
     const pair = try sameType(low, tok, a, b);
     return finish(low, tok, name, pair[0].ty, &pair);
+}
+
+/// WGSL integer `+`, `-`, and `*` wrap, the same as Wasm32.
+fn parseWrapping(low: *Lowerer, tok: usize, op: val.BinOp) CompileError!Expr {
+    const a = try parseArg(low, null);
+    const b = try nextArg(low, adoptedHint(a));
+    try closeCall(low);
+    if (!a.ty.isInt() or !b.ty.isInt()) return low.fail(tok, error.TypeMismatch, "wrapping arithmetic needs two i32 or two u32 arguments");
+    const ty = try expr_mod.resolveIntPair(low, tok, a, b);
+    return expr_mod.finishBinary(low, tok, op, ty, try low.coerce(tok, a, ty), try low.coerce(tok, b, ty));
+}
+
+/// `atomic_add(Table.col[i], value)`. The result is the value before the addition.
+fn parseAtomicAdd(low: *Lowerer, tok: usize) CompileError!Expr {
+    low.skipComments();
+    const target_tok = low.pos;
+    const target = try expr_mod.parsePostfix(low, null);
+    const place = target.atomic_place orelse
+        return low.failWith(target_tok, error.AtomicTarget, "`atomic_add` target is not a u32 or i32 array column", "Write `atomic_add(Table.col[i], value)`.");
+    switch (target.place) {
+        .writable => {},
+        .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "`atomic_add` changes a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
+        else => return low.failWith(target_tok, error.AtomicTarget, "`atomic_add` target is not a table column", "Write `atomic_add(Table.col[i], value)`."),
+    }
+    try expectComma(low);
+    if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+    const amount = try expr_mod.parseExprAs(low, target.ty);
+    try closeCall(low);
+    low.atomic_add_count += 1;
+    return .{ .text = try low.text("{s}(&{s}, {s})", .{ try low.callee(tok, "atomicAdd"), place, amount.text }), .ty = target.ty };
 }
 
 fn sameType(low: *Lowerer, tok: usize, a: Expr, b: Expr) CompileError![2]Expr {

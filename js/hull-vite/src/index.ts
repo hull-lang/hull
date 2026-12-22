@@ -29,10 +29,12 @@ export {
   createGpuPassTimer,
   createMipPyramid,
   createMsaaTarget,
+  createPingPongBuffers,
   createRenderBindGroup,
   createShaderBindGroup,
   createTableBuffers,
   createViewportHost,
+  createVolumePair,
   dispatchChainedCompute,
   installGpuLeakGuard,
 } from "./runtime";
@@ -101,6 +103,8 @@ export type {
   MsaaColorAttachment,
   MsaaTargetHandle,
   MsaaTargetOptions,
+  PingPongBuffersHandle,
+  PingPongBuffersOptions,
   SamplerResourceLike,
   ShaderBindGroupOptions,
   ShaderBindingKind,
@@ -136,6 +140,11 @@ export type {
   ViewportResizeObserverLike,
   ViewportUpdateSnapshot,
   ViewportWindowLike,
+  VolumeDeviceLike,
+  VolumeFormat,
+  VolumePairHandle,
+  VolumePairOptions,
+  VolumeTextureLike,
 } from "./runtime";
 export {
   computeFrameTimingStats,
@@ -159,3 +168,36 @@ export { deployToCloudflare, hullCf, resolveCfBin, stageCloudflarePrebuilt } fro
 export type { HullCfOptions } from "./cf";
 export { HULL_TEMPLATES, isHullTemplateName, scaffoldHullViteSite } from "./init";
 export type { HullTemplateName, ScaffoldOptions } from "./init";
+export { alignBytesPerRow, crc32, encodeRgbaPng, unpackAlignedRgbaRows } from "./png";
+export {
+  captureHeadlessFrames,
+  formatCaptureHelp,
+  formatCaptureReport,
+  formatRecordHelp,
+  formatRecordReport,
+  parseCaptureArgs,
+  parseRecordArgs,
+  recordHeadlessVideo,
+} from "./capture";
+export type {
+  CaptureFrameTiming,
+  CaptureOptions,
+  CaptureReport,
+  HeadlessBindGroupDescriptorLike,
+  HeadlessBindGroupEntryLike,
+  HeadlessCommandEncoderLike,
+  HeadlessDeviceLike,
+  HeadlessGpuErrorEventLike,
+  HeadlessQueueLike,
+  HeadlessReadbackBufferLike,
+  HeadlessRenderPassColorAttachmentLike,
+  HeadlessRenderPassDescriptorLike,
+  HeadlessSceneFactory,
+  HeadlessSceneInstance,
+  HeadlessStageContext,
+  HeadlessTextureLike,
+  ParsedCaptureCli,
+  ParsedRecordCli,
+  RecordOptions,
+  RecordReport,
+} from "./capture";

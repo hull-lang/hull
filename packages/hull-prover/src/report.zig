@@ -106,13 +106,15 @@ pub const ProofReport = struct {
 pub const Env = struct {
     vars: [MAX_VARS]iv.AbsVal,
     float_mask: FloatMask = ZERO_FLOAT_MASK,
+    int_tys: [MAX_VARS]?iv.IntType,
     len: u16,
     reachable: bool,
 
     // `Env` is about 12 KB. Each method writes through `self`: a by-value result copies all of it.
 
-    pub fn reset(self: *Env, var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, float_mask: FloatMask) void {
+    pub fn reset(self: *Env, var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, int_tys: *const [MAX_VARS]?iv.IntType, float_mask: FloatMask) void {
         @memcpy(self.vars[0..var_count], inits[0..var_count]);
+        @memcpy(self.int_tys[0..var_count], int_tys[0..var_count]);
         self.float_mask = float_mask;
         self.len = var_count;
         self.reachable = true;
@@ -127,6 +129,11 @@ pub const Env = struct {
         if (flt) self.float_mask[vid >> 6] |= bit else self.float_mask[vid >> 6] &= ~bit;
     }
 
+    pub inline fn setType(self: *Env, vid: VarId, flt: bool, int_ty: ?iv.IntType) void {
+        self.setFloat(vid, flt);
+        self.int_tys[vid] = int_ty;
+    }
+
     pub fn resetUnreachable(self: *Env, var_count: u16) void {
         self.float_mask = ZERO_FLOAT_MASK;
         self.len = var_count;
@@ -134,7 +141,10 @@ pub const Env = struct {
     }
 
     pub fn copyFrom(self: *Env, src: *const Env) void {
-        if (src.reachable) @memcpy(self.vars[0..src.len], src.vars[0..src.len]);
+        if (src.reachable) {
+            @memcpy(self.vars[0..src.len], src.vars[0..src.len]);
+            @memcpy(self.int_tys[0..src.len], src.int_tys[0..src.len]);
+        }
         self.float_mask = src.float_mask;
         self.len = src.len;
         self.reachable = src.reachable;
@@ -171,6 +181,11 @@ pub const Env = struct {
         for (&self.float_mask, other.float_mask) |*mask, other_mask| {
             changed = changed or (other_mask & ~mask.*) != 0;
             mask.* |= other_mask;
+        }
+        for (self.int_tys[0..self.len], other.int_tys[0..self.len]) |*ty, other_ty| {
+            if (ty.* == null or ty.* == other_ty) continue;
+            ty.* = null;
+            changed = true;
         }
         for (self.vars[0..self.len], other.vars[0..self.len]) |*v, other_v| {
             const next = op(v.*, other_v);

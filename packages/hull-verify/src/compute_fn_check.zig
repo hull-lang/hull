@@ -1,11 +1,13 @@
 //! Pass 19: Fail-closed static verifier for `@compute fn` kernels (Wasm action + `compute.wgsl`).
-//! - `E_COMPUTE_FN_SIGNATURE`: needs exactly one immutable `u32`/`i32` invocation id, hull tables for
-//!   all other parameters, and no return value or host effects.
+//! - `E_COMPUTE_FN_SIGNATURE`: needs one to three immutable `u32`/`i32` invocation ids (x, y, z), hull
+//!   tables for all other parameters, and no return value or host effects.
 //! - `E_COMPUTE_FN_CALL`: a kernel can call only scalar `@shared fn`s and builtins that Wasm and WGSL
 //!   both implement. `insert`, `emit`, `dispatch`, and `assert` are rejected.
 //! - `E_COMPUTE_FN_NAME`: kernel, local, and column names that WGSL reserves.
 //! - `E_COMPUTE_FN_COLUMN_TYPE`: columns that have no exact 32-bit WGSL storage form.
 //! - `E_COMPUTE_FN_WRITE`: assignment to a table parameter that is not `mut`, or to `len`.
+//! - `E_COMPUTE_FN_ATOMIC`: `atomic_add` target is not `Table.col[i]` with u32 or i32 elements, or an
+//!   atomic column is changed with an operator that WGSL has no atomic form for.
 //! Pure Layer 1: imports ONLY `std`, `hull_syntax`, `hull_ir`, `layout.zig`, `scan.zig`.
 
 const std = @import("std");
@@ -21,9 +23,10 @@ const SlabLayout = layout.SlabLayout;
 
 /// Casts and math builtins that `hull-emit-wasm` and WGSL both implement for scalars.
 const KERNEL_BUILTINS = [_][]const u8{
-    "f32", "i32", "u32",  "bool",  "sqrt",       "floor", "ceil", "round", "trunc",
-    "sin", "cos", "exp",  "atan2", "pow",        "abs",   "min",  "max",   "clamp",
-    "fma", "mix", "sign", "fract", "smoothstep",
+    "f32",          "i32",          "u32",  "bool",  "sqrt",       "floor",      "ceil",     "round",    "trunc",
+    "sin",          "cos",          "exp",  "atan2", "pow",        "abs",        "min",      "max",      "clamp",
+    "fma",          "mix",          "sign", "fract", "smoothstep", "atomic_add", "hash_u32", "rand_f32", "wrapping_add",
+    "wrapping_mul", "wrapping_sub",
 };
 
 const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4" };
@@ -58,7 +61,7 @@ const Checker = struct {
     fn emit(self: *const Checker, tok: usize, code: []const u8, msg: []const u8, tip: []const u8) !void {
         const start = self.unit.tokens.items(.start)[tok];
         const end: u32 = @intCast(lexer.tokenEnd(self.source, self.tags[tok], start));
-        const detail = try self.sink.allocPrint(self.gpa, "`{s}` in @compute fn '{s}'", .{ self.word(tok), self.fn_name });
+        const detail = try self.sink.allocPrint(self.gpa, "`{s}` in '{s}'", .{ self.word(tok), self.fn_name });
         try self.sink.emit(self.gpa, self.source, start, end, code, msg, detail, tip, null);
     }
 
@@ -78,21 +81,22 @@ const Checker = struct {
             try self.emit(name_tok, "E_COMPUTE_FN_NAME", "GPU code calls a function that has the kernel name", "Rename the kernel. A WGSL entry point cannot be called, and it hides a builtin with the same name.");
         }
 
-        var gid_tok: ?usize = null;
+        var gid_count: usize = 0;
         var it = compute_sig.params(self.unit, self.decl_idx);
         while (it.next()) |p| {
             const type_name = self.word(p.type_tok);
             if (compute_sig.findTable(self.slabs, type_name) != null) continue;
             if (!compute_sig.isGidType(type_name) or p.is_mut) {
-                try self.emit(p.type_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` parameter is not a hull table or an invocation id", "Use one immutable `u32` or `i32` parameter and hull table parameters. Read other numbers from a table.");
-            } else if (gid_tok != null) {
-                try self.emit(p.name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has more than one invocation-id parameter", "Keep one `u32` or `i32` parameter. Read other numbers from a table.");
+                try self.emit(p.type_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` parameter is not a hull table or an invocation id", "Use one to three immutable `u32` or `i32` parameters and hull table parameters. Read other numbers from a table.");
             } else {
-                gid_tok = p.name_tok;
+                gid_count += 1;
+                if (gid_count == 4) {
+                    try self.emit(p.name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has more than three invocation-id parameters", "Keep one to three `u32` or `i32` parameters for x, y, and z. Read other numbers from a table.");
+                }
                 try self.checkName(p.name_tok);
             }
         }
-        if (gid_tok == null) {
+        if (gid_count == 0) {
             try self.emit(name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has no invocation-id parameter", "Add one immutable `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`.");
         }
 
@@ -143,6 +147,7 @@ const Checker = struct {
 
     fn checkCall(self: *const Checker, tok: usize) !void {
         const callee = self.word(tok);
+        if (std.mem.eql(u8, callee, "atomic_add")) return self.checkAtomicTarget(tok);
         const decls = &self.unit.parse.decls;
         for (decls.items(.name_id), decls.items(.is_shared), 0..) |name_id, is_shared, di| {
             if (!is_shared or !std.mem.eql(u8, self.unit.pool.slice(name_id), callee)) continue;
@@ -153,6 +158,44 @@ const Checker = struct {
         }
         if (inList(&KERNEL_BUILTINS, callee)) return;
         try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` can call only `@shared fn`s and scalar math builtins", "Mark the callee with `@shared`, or inline its code.");
+    }
+
+    /// Checks that the first argument of `atomic_add` at `tok` is `Table.col[i]` with an integer column.
+    fn checkAtomicTarget(self: *const Checker, tok: usize) !void {
+        const end: usize = self.unit.parse.decls.items(.end_tok)[self.decl_idx];
+        const open = scan.skipComments(self.tags, tok + 1, end);
+        const name = scan.skipComments(self.tags, open + 1, end);
+        const dot = scan.skipComments(self.tags, name + 1, end);
+        const col = scan.skipComments(self.tags, dot + 1, end);
+        const bracket = scan.skipComments(self.tags, col + 1, end);
+        const is_int = bracket < end and self.tags[dot] == .dot and self.tags[bracket] == .l_bracket and blk: {
+            const slab = self.tableOf(name) orelse break :blk false;
+            const field = slab.findField(self.word(col)) orelse break :blk false;
+            break :blk compute_sig.isGidType(field.type_name);
+        };
+        if (is_int) return;
+        try self.emit(if (name < end) name else tok, "E_COMPUTE_FN_ATOMIC", "`atomic_add` target is not an indexed u32 or i32 table column", "Write `atomic_add(Table.col[i], value)`, and declare the column as `[N]u32` or `[N]i32`.");
+    }
+
+    /// CPU code has one thread, so a plain `wrapping_add` does the same work there.
+    fn checkNoAtomics(self: *const Checker) !void {
+        const decls = &self.unit.parse.decls;
+        const end: usize = decls.items(.end_tok)[self.decl_idx];
+        for (decls.items(.body_start_tok)[self.decl_idx]..end) |tok| {
+            if (self.tags[tok] != .ident or !std.mem.eql(u8, self.word(tok), "atomic_add")) continue;
+            const next = scan.skipComments(self.tags, tok + 1, end);
+            if (next >= end or self.tags[next] != .l_paren) continue;
+            try self.emit(tok, "E_COMPUTE_FN_ATOMIC", "`atomic_add` is available only in a `@compute fn`", "Use `Table.col[i] = wrapping_add(Table.col[i], value)`.");
+        }
+    }
+
+    fn tableOf(self: *const Checker, tok: usize) ?*const SlabLayout {
+        var type_name = self.word(tok);
+        var it = compute_sig.params(self.unit, self.decl_idx);
+        while (it.next()) |p| if (std.mem.eql(u8, self.word(p.name_tok), self.word(tok))) {
+            type_name = self.word(p.type_tok);
+        };
+        return &self.slabs[compute_sig.findTable(self.slabs, type_name) orelse return null];
     }
 
     fn hasVectorSignature(self: *const Checker, decl_idx: usize) bool {
@@ -166,19 +209,18 @@ const Checker = struct {
     /// Checks `name.column` when `name` is a table or a table parameter.
     fn checkTableRef(self: *const Checker, tok: usize, dot: usize, end: usize) !void {
         const name = self.word(tok);
-        var type_name = name;
+        const slab = self.tableOf(tok) orelse return;
         var is_writable = true;
         var it = compute_sig.params(self.unit, self.decl_idx);
         while (it.next()) |p| if (std.mem.eql(u8, self.word(p.name_tok), name)) {
-            type_name = self.word(p.type_tok);
             is_writable = p.is_mut;
         };
-        const slab = &self.slabs[compute_sig.findTable(self.slabs, type_name) orelse return];
         const field_tok = scan.skipComments(self.tags, dot + 1, end);
         if (field_tok >= end) return;
         const field_name = self.word(field_tok);
 
-        const is_write = compute_sig.isWrite(self.tags, self.unit.tokens.items(.start), dot, end);
+        const starts = self.unit.tokens.items(.start);
+        const is_write = compute_sig.isWrite(self.tags, starts, dot, end) or compute_sig.isAtomicTarget(self.source, self.unit, tok);
         const is_len = std.mem.eql(u8, field_name, "len") or std.mem.eql(u8, field_name, "count");
         if (is_write and is_len) {
             try self.emit(field_tok, "E_COMPUTE_FN_WRITE", "`@compute fn` cannot change the length of a table", "Change `len` in an `action`. Kernel invocations run in parallel.");
@@ -189,6 +231,16 @@ const Checker = struct {
             return self.emit(field_tok, "E_COMPUTE_FN_COLUMN_TYPE", "`order` is not available in `@compute fn`", "Copy the order into a u32 column from an `action`.");
         }
         const field = slab.findField(field_name) orelse return;
+        if (compute_sig.writeOpTok(self.tags, starts, dot, end)) |op_tok| {
+            const op = ir.tok_util.assignOpAt(self.tags, starts, op_tok, end).?.op;
+            const has_atomic_form = switch (op) {
+                .mul, .div, .shl, .shr => false,
+                else => true,
+            };
+            if (!has_atomic_form and compute_sig.isAtomicColumn(self.source, self.unit, slab.name, field_name)) {
+                try self.emit(field_tok, "E_COMPUTE_FN_ATOMIC", "operator has no atomic form in WGSL", "This column is atomic because a kernel calls `atomic_add` on it. Use `=`, `+=`, `-=`, `&=`, `|=`, or `^=`.");
+            }
+        }
         const issue = compute_sig.unsupportedColumn(fieldScalarType(field.type_name)) orelse return;
         try self.emit(field_tok, "E_COMPUTE_FN_COLUMN_TYPE", issue.message, issue.hint);
     }
@@ -204,7 +256,7 @@ pub fn check(
     const decls = &unit.parse.decls;
     var checked_columns = false;
     for (decls.items(.is_compute), 0..) |is_compute, di| {
-        if (!is_compute) continue;
+        if (!is_compute and decls.items(.is_shared)[di]) continue;
         const checker: Checker = .{
             .gpa = gpa,
             .source = source,
@@ -215,6 +267,10 @@ pub fn check(
             .decl_idx = di,
             .fn_name = unit.pool.slice(decls.items(.name_id)[di]),
         };
+        if (!is_compute) {
+            try checker.checkNoAtomics();
+            continue;
+        }
         if (!checked_columns) {
             checked_columns = true;
             if (compute_sig.reservedColumnTok(source, unit)) |tok| {

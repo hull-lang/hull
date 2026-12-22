@@ -35,6 +35,7 @@ pub const suggest = @import("suggest.zig");
 pub const typo_check = @import("typo_check.zig");
 pub const shared_fn_check = @import("shared_fn_check.zig");
 pub const compute_fn_check = @import("compute_fn_check.zig");
+pub const gpu_table_check = @import("gpu_table_check.zig");
 
 pub const VerifyOptions = struct {
     spec: spec_check.SpecOptions = .{},
@@ -144,6 +145,9 @@ pub fn verifyWithOptions(
 
     // Pass 19: Fail-closed `@compute fn` signature, callee, name, and column verifier
     try compute_fn_check.check(gpa, source, unit, report.slabs.items, sink);
+
+    // Pass 20: Fail-closed CPU access verifier for `gpu hull` tables
+    try gpu_table_check.check(gpa, source, unit, report.slabs.items, sink);
 
     // Pass 17: oxlint-grade agent guardrail linter (E_EMPTY_BLOCK, E_DUPLICATE_PROP, ...)
     if (options.strict_lint) {

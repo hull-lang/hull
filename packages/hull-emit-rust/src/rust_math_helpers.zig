@@ -24,6 +24,7 @@ pub const HelperId = enum(u6) {
     sqrt, abs, floor, ceil, round, trunc, min, max, clamp,
     exp, exp2, log, log2, pow, mix, smoothstep, step,
     dot, cross, length, distance, normalize, reflect, fract, sign, fma, saturate, inverse_sqrt, radians, degrees,
+    hash_u32, rand_f32,
 };
 pub const HelperSet = std.EnumSet(HelperId);
 
@@ -120,6 +121,7 @@ pub fn lookupHelper(name: []const u8) ?HelperId {
         .{ "fract", HelperId.fract }, .{ "sign", HelperId.sign }, .{ "fma", HelperId.fma },
         .{ "saturate", HelperId.saturate }, .{ "inverseSqrt", HelperId.inverse_sqrt },
         .{ "radians", HelperId.radians }, .{ "degrees", HelperId.degrees },
+        .{ "hash_u32", HelperId.hash_u32 }, .{ "rand_f32", HelperId.rand_f32 },
     };
     inline for (map) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -142,6 +144,7 @@ pub fn helperFnName(id: HelperId) []const u8 {
         .fract => "_hull_fract", .sign => "_hull_sign", .fma => "_hull_fma",
         .saturate => "_hull_saturate", .inverse_sqrt => "_hull_inverse_sqrt",
         .radians => "_hull_radians", .degrees => "_hull_degrees",
+        .hash_u32 => "_hull_hash_u32", .rand_f32 => "_hull_rand_f32",
     };
 }
 
@@ -187,6 +190,8 @@ fn helperDef(id: HelperId) []const u8 {
         .inverse_sqrt => "#[inline] fn _hull_inverse_sqrt(x: f32) -> f32 { 1.0 / x.sqrt() }\n",
         .radians => "#[inline] fn _hull_radians(x: f32) -> f32 { x.to_radians() }\n",
         .degrees => "#[inline] fn _hull_degrees(x: f32) -> f32 { x.to_degrees() }\n",
+        .hash_u32 => "#[inline] fn _hull_hash_u32(x: u32) -> u32 { let s = x.wrapping_mul(747796405).wrapping_add(2891336453); let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277803737); (w >> 22) ^ w }\n",
+        .rand_f32 => "#[inline] fn _hull_rand_f32(seed: u32) -> f32 { ((_hull_hash_u32(seed) >> 8) as f32) * (1.0 / 16777216.0) }\n",
     };
 }
 
@@ -242,6 +247,23 @@ fn lowerPolyMath(arena: std.mem.Allocator, name: []const u8, args: []const ExprO
         };
     }
     return null;
+}
+
+fn typedLiteral(arena: std.mem.Allocator, text: []const u8, ty: ExprType) Oom![]const u8 {
+    const separator = if (std.ascii.isAlphanumeric(text[text.len - 1])) "_" else " as ";
+    return std.fmt.allocPrint(arena, "({s}{s}{s})", .{ text, separator, rustIntName(ty) });
+}
+
+/// `wrapping_add` / `wrapping_sub` / `wrapping_mul` lower to the Rust integer methods.
+fn lowerWrapping(arena: std.mem.Allocator, name: []const u8, args: []const ExprOut, expected: ?ExprType) Oom!?ExprOut {
+    const Op = enum { wrapping_add, wrapping_mul, wrapping_sub };
+    if (std.meta.stringToEnum(Op, name) == null or args.len != 2) return null;
+    const it = resolveIntOpType(args[0].ty, args[1].ty, expected) orelse .i32_t;
+    const receiver = if (args[0].ty == .int_lit)
+        try typedLiteral(arena, args[0].text, it)
+    else
+        try std.fmt.allocPrint(arena, "({s})", .{args[0].text});
+    return .{ .text = try std.fmt.allocPrint(arena, "{s}.{s}({s})", .{ receiver, name, args[1].text }), .prec = 20, .ty = it };
 }
 
 pub fn lowerCallExpr(
@@ -303,10 +325,12 @@ pub fn lowerCallExpr(
         return .{ .text = try std.fmt.allocPrint(arena, "(if {s} {{ {s} }} else {{ {s} }})", .{ args[2].text, args[1].text, args[0].text }), .prec = 20, .ty = args[0].ty };
     }
     if (try lowerPolyMath(arena, name, args, expected)) |poly| return poly;
+    if (try lowerWrapping(arena, name, args, expected)) |wrapped| return wrapped;
 
     const hid_opt = lookupHelper(name);
     const callee: []const u8 = if (hid_opt) |hid| blk: {
         helpers.insert(hid);
+        if (hid == .rand_f32) helpers.insert(.hash_u32);
         break :blk helperFnName(hid);
     } else try rust_layout.fmtRustIdent(arena, name);
 
@@ -315,7 +339,11 @@ pub fn lowerCallExpr(
     try buf.append(arena, '(');
     for (args, 0..) |a, ai| {
         if (ai > 0) try buf.appendSlice(arena, ", ");
-        if (hid_opt != null and a.ty == .int_lit) {
+        if (hid_opt == .hash_u32 or hid_opt == .rand_f32) {
+            // Rust rejects unary `-` on a literal that the cast types as `u32`.
+            const is_negative = a.ty == .int_lit and a.text[0] == '-';
+            try buf.print(arena, "(({s}) as u32)", .{if (is_negative) try typedLiteral(arena, a.text, .i32_t) else a.text});
+        } else if (hid_opt != null and a.ty == .int_lit) {
             try buf.print(arena, "(({s}) as f32)", .{a.text});
         } else {
             try buf.appendSlice(arena, a.text);
@@ -324,6 +352,7 @@ pub fn lowerCallExpr(
     try buf.append(arena, ')');
     const ret_ty: ExprType = if (hid_opt) |hid| switch (hid) {
         .cross => .vec3_t,
+        .hash_u32 => .u32_t,
         .normalize, .reflect => if (args.len > 0) args[0].ty else .unknown,
         else => .f32_t,
     } else fn_ret_types.get(name) orelse .unknown;

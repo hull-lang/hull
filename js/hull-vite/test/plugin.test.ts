@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
@@ -791,6 +791,125 @@ export { computeWgsl, ENTRY_BINDINGS, ENTRY_POINTS, STRUCT_SIZES };
     expect(dtsText).toContain('readonly "integrate":');
     expect(dtsText).toContain('readonly "_tbl_Bodies": { readonly group: 0; readonly binding: 0; readonly kind: "storage" };');
     expect(dtsText).toContain('readonly "_tbl_Params": { readonly group: 0; readonly binding: 1; readonly kind: "storage" };');
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("exposes gpu hull tables through ?wasm HULL_LAYOUT and ?compute / .wgsl GPU_TABLES", async () => {
+    const tmp = "/tmp/hull-vite-test-gpu-tables";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    const simPath = join(tmp, "src", "volume.hull");
+    writeFileSync(
+      simPath,
+      `gpu hull Volume[4096] {
+  density: [4096]f32
+  hits: [4096]u32
+}
+
+hull Params[1] {
+  dt: f32
+}
+
+@compute(4, 4, 4)
+fn splat(x: u32, y: u32, z: u32, v: mut Volume, p: Params) {
+  let c = x + y * 16 + z * 256
+  if c < 4096 {
+    v.density[c] = p.dt
+    atomic_add(v.hits[c], 1)
+  }
+}
+
+action set_dt(dt: f32) {
+  Params.dt = dt
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "draw.wgsl"),
+      `// @hull-structs "./volume.hull"
+@group(0) @binding(0) var<storage, read> volume: VolumeSlabRead;
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(volume.density[u32(pos.x)], f32(volume.hits[u32(pos.y)]), 0.0, 1.0);
+}
+`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "app.ts"),
+      `import { createTableBuffers } from "@hull-lang/sdk";
+import { GPU_TABLES } from "./volume.hull?compute";
+import { HULL_LAYOUT } from "./volume.hull?wasm";
+import { GPU_TABLES as DRAW_TABLES } from "./draw.wgsl";
+export const gpuOnly: true = HULL_LAYOUT.tables.Volume.gpuOnly;
+export const bytes: number = HULL_LAYOUT.tables.Volume.byteLength + DRAW_TABLES.Volume.byteLength;
+export function allocate(device: GPUDevice): readonly GPUBuffer[] {
+  const all = createTableBuffers(device, HULL_LAYOUT, ["Params", "Volume"]);
+  const gpu = createTableBuffers(device, { tables: GPU_TABLES }, ["Volume"]);
+  return [all.buffers.Params, all.buffers.Volume, gpu.buffers.Volume];
+}
+`,
+      "utf8",
+    );
+
+    const opts = { hullBin: HULL_BIN, root: tmp, entryFile: simPath, check: true } as const;
+    const compute = compileHullFile({ ...opts, target: "compute" });
+    const computeFile = join(tmp, "compute.mjs");
+    writeFileSync(computeFile, loadHullComputeJs({ ...opts, wgslComputePath: compute.wgslComputePath }), "utf8");
+    const computeMod: {
+      GPU_TABLES: Record<string, { capacity: number; totalBytes: number; gpuOnly: true; byteLength: number }>;
+      STRUCT_SIZES: Record<string, number>;
+    } = await import(computeFile);
+
+    const wasmFile = join(tmp, "program.mjs");
+    writeFileSync(wasmFile, readFileSync(compileHullFile({ ...opts, target: "wasm" }).jsPath));
+    const wasmMod: {
+      HULL_LAYOUT: { totalBytes: number; gpuBytes: number; tables: { Volume: { gpuOnly: true; byteLength: number } } };
+      createProgram(): { tables: Record<string, object>; dispose(): void };
+    } = await import(wasmFile);
+
+    const byteLength = wasmMod.HULL_LAYOUT.tables.Volume.byteLength;
+    expect(byteLength).toBeGreaterThan(4096 * 8);
+    expect(wasmMod.HULL_LAYOUT.tables.Volume.gpuOnly).toBe(true);
+    expect(wasmMod.HULL_LAYOUT.gpuBytes).toBe(byteLength);
+    expect(wasmMod.HULL_LAYOUT.totalBytes).toBeLessThan(256);
+    expect(computeMod.STRUCT_SIZES.VolumeSlab).toBe(byteLength);
+    expect(computeMod.GPU_TABLES).toEqual({
+      Volume: { capacity: 4096, totalBytes: byteLength, gpuOnly: true, byteLength },
+    });
+    const prog = wasmMod.createProgram();
+    expect(Object.keys(prog.tables)).toEqual(["Params"]);
+    prog.dispose();
+
+    // The generated metadata type-checks against the SDK (`skipLibCheck` as in the templates).
+    const { outFile } = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    const dts = readFileSync(outFile, "utf8");
+    expect(dts.match(/export const GPU_TABLES: \{/g)?.length).toBe(2);
+    writeFileSync(
+      join(tmp, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          lib: ["ES2022", "DOM"],
+          strict: true,
+          skipLibCheck: true,
+          noEmit: true,
+          types: [join(PLUGIN_DIR, "node_modules/@webgpu/types")],
+          paths: {
+            "@hull-lang/sdk": [join(PLUGIN_DIR, "../hull-sdk/src/index.ts")],
+          },
+        },
+        include: ["src/app.ts", ".hull-types/*.d.ts"],
+      }),
+      "utf8",
+    );
+    const tsc = spawnSync("bun", ["x", "tsc", "-p", tmp], { cwd: PLUGIN_DIR, encoding: "utf8" });
+    expect(tsc.stdout).toBe("");
+    expect(tsc.status).toBe(0);
 
     rmSync(tmp, { recursive: true, force: true });
   });

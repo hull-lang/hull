@@ -86,6 +86,12 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         else => .u32_t,
     };
     const e: Expr = .{ .text = place, .ty = ty, .place = if (alias.is_writable) .writable else .immutable_table };
+    if (col.is_atomic) return .{
+        .text = try low.text("{s}(&{s})", .{ try low.callee(field_tok, "atomicLoad"), place }),
+        .ty = ty,
+        .place = e.place,
+        .atomic_place = place,
+    };
     if (ty.lanes() == 0) return e;
     if (!low.accept(.dot)) {
         return low.unsupported(field_tok, "vector column is used without a component", "Select one component, for example `.x`.");

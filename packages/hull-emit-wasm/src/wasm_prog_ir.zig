@@ -59,6 +59,8 @@ pub const ColLayout = struct {
     abs_offset: u32,
     byte_size: u32,
     is_array: bool,
+    /// A kernel calls `atomic_add` on this column, so WGSL declares it as `atomic<T>`.
+    is_atomic: bool = false,
 };
 
 pub const TableLayout = struct {
@@ -70,6 +72,8 @@ pub const TableLayout = struct {
     order_offset: u32 = 0,
     gens_offset: u32 = 0,
     total_bytes: u32,
+    /// `gpu hull`: no linear memory. `base_offset` is 0, so absolute offsets equal relative ones.
+    is_gpu_only: bool = false,
     columns: std.ArrayList(ColLayout) = .empty,
 
     pub fn deinit(self: *TableLayout, gpa: std.mem.Allocator) void {
@@ -107,6 +111,15 @@ pub const SlabLayout = struct {
     pub fn deinit(self: *SlabLayout, gpa: std.mem.Allocator) void {
         for (self.tables.items) |*t| t.deinit(gpa);
         self.tables.deinit(gpa);
+    }
+
+    /// GPU buffer bytes of all `gpu hull` tables. `total_bytes` does not include them.
+    pub fn gpuBytes(self: *const SlabLayout) u32 {
+        var sum: u32 = 0;
+        for (self.tables.items) |*t| if (t.is_gpu_only) {
+            sum +|= t.total_bytes;
+        };
+        return sum;
     }
 
     pub fn findTable(self: *const SlabLayout, name: []const u8) ?*const TableLayout {
@@ -223,7 +236,7 @@ pub fn isBuiltinName(name: []const u8) bool {
         "f32",   "f64",  "i32",  "u32",   "i64",  "u64",   "bool", "some",
         "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2", "pow",
         "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep",
-        "insert",
+        "insert", "atomic_add", "hash_u32", "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
     };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;
     return false;

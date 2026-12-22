@@ -1,0 +1,83 @@
+//! CPU-side uses of `gpu hull` tables. These tables have no bytes in Wasm linear memory, so only
+//! `@compute fn` kernels can name them, and such kernels have no Wasm export.
+//! The verifier and the Wasm emitter share this scan, so `hull check` and `hull build` agree.
+//! Pure Layer 1: imports ONLY `std`, `hull_syntax`, `compute_sig.zig`, `tok_util.zig`.
+
+const std = @import("std");
+const syntax = @import("hull_syntax");
+const compute_sig = @import("compute_sig.zig");
+const tu = @import("tok_util.zig");
+
+const lexer = syntax.lexer;
+
+pub const MESSAGE = "CPU code cannot use a `gpu hull` table";
+pub const HINT = "A `gpu hull` table has no Wasm memory. Use it in a `@compute fn`, or remove `gpu` from its declaration.";
+
+/// Diagnostic at the first `gpu hull` declaration, for targets that keep each table in CPU memory.
+pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.ast.Diagnostic {
+    const decls = &unit.parse.decls;
+    const di = std.mem.indexOfScalar(bool, decls.items(.is_gpu_only), true) orelse return null;
+    const tok = decls.items(.name_tok)[di];
+    const start = unit.tokens.items(.start)[tok];
+    const lc = lexer.lineCol(source, start);
+    return .{
+        .code = "E_GPU_ONLY_TABLE",
+        .byte_start = start,
+        .byte_end = start + @as(u32, @intCast(lexer.sliceOf(source, &unit.tokens, tok).len)),
+        .line = lc.line,
+        .col = lc.col,
+        .message = "this target cannot build a `gpu hull` table",
+        .tip = "Build with `--target=wasm` or `--target=rust`. Other targets keep each table in CPU memory.",
+    };
+}
+
+/// `tables` is a slice of structs that have `name` and `is_gpu_only`.
+pub fn hasTables(tables: anytype) bool {
+    for (tables) |*t| if (t.is_gpu_only) return true;
+    return false;
+}
+
+fn isGpuOnly(tables: anytype, name: []const u8) bool {
+    return for (tables) |*t| {
+        if (t.is_gpu_only and std.mem.eql(u8, t.name, name)) break true;
+    } else false;
+}
+
+/// First header or body token of declaration `decl_idx` that names a `gpu hull` table.
+pub fn tableRefTok(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
+    const tags = unit.tokens.items(.tag);
+    const decls = &unit.parse.decls;
+    var it = compute_sig.params(unit, decl_idx);
+    while (it.next()) |p| if (isGpuOnly(tables, lexer.sliceOf(source, &unit.tokens, p.type_tok))) return p.type_tok;
+
+    var after_dot = false;
+    for (decls.items(.body_start_tok)[decl_idx]..decls.items(.end_tok)[decl_idx]) |i| {
+        if (tags[i] == .comment) continue;
+        defer after_dot = tags[i] == .dot;
+        if (after_dot or !tu.isWordTag(tags[i])) continue;
+        const word = lexer.sliceOf(source, &unit.tokens, i);
+        if (isGpuOnly(tables, word) and !compute_sig.isParamName(source, unit, decl_idx, word)) return i;
+    }
+    return null;
+}
+
+/// First token of a CPU declaration that names a `gpu hull` table or calls a kernel that names one.
+pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
+    const decls = &unit.parse.decls;
+    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx]) return null;
+    if (tableRefTok(tables, source, unit, decl_idx)) |tok| return tok;
+
+    const tags = unit.tokens.items(.tag);
+    const end = decls.items(.end_tok)[decl_idx];
+    for (decls.items(.body_start_tok)[decl_idx]..end) |i| {
+        if (tags[i] != .ident) continue;
+        const open = tu.skipComments(tags, i + 1, end);
+        if (open >= end or tags[open] != .l_paren) continue;
+        const callee = lexer.sliceOf(source, &unit.tokens, i);
+        for (decls.items(.is_compute), decls.items(.name_id), 0..) |is_compute, name_id, di| {
+            if (!is_compute or !std.mem.eql(u8, unit.pool.slice(name_id), callee)) continue;
+            if (tableRefTok(tables, source, unit, di) != null) return i;
+        }
+    }
+    return null;
+}

@@ -1,8 +1,8 @@
 //! `@compute fn` -> WGSL compute shader emitter. `compute.wgsl` contains:
 //!   1. all `struct <Table>Slab` definitions and `@shared fn` helpers (same text as `structs.wgsl`),
 //!   2. one `@group(0) @binding(k) var<storage, ...> _tbl_<Table>` for each table that a kernel uses,
-//!   3. one `@compute @workgroup_size(N)` entry point per kernel, with the same
-//!      `gid >= table._len` guard as the Wasm action (see `hull_ir.compute_sig.primaryTable`).
+//!   3. one `@compute @workgroup_size(x, y, z)` entry point per kernel. A 1D kernel has the same
+//!      `gid >= table._len` guard as the Wasm action (see `hull_ir.compute_sig.guardTable`).
 //! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
 
 const std = @import("std");
@@ -25,7 +25,7 @@ const TableAlias = low_mod.TableAlias;
 
 const Kernel = struct {
     decl_idx: usize,
-    gid: compute_sig.Param,
+    gids: compute_sig.GidParams,
     aliases: []const TableAlias,
 };
 
@@ -110,7 +110,7 @@ fn parseKernel(
 
     const tables = layout.tables.items;
     var aliases: std.ArrayList(TableAlias) = .empty;
-    var gid: ?compute_sig.Param = null;
+    var gid_count: usize = 0;
     var it = compute_sig.params(unit, decl_idx);
     while (it.next()) |p| {
         const type_name = low.sliceAt(p.type_tok);
@@ -118,10 +118,10 @@ fn parseKernel(
             try bind(low.arena, bindings, &tables[ti], p.is_mut);
             try aliases.append(low.arena, try tableAlias(low, low.sliceAt(p.name_tok), &tables[ti], p.is_mut));
         } else if (compute_sig.isGidType(type_name) and !p.is_mut) {
-            if (gid != null) return low.unsupported(p.name_tok, "`@compute fn` has more than one invocation-id parameter", "Keep one `u32` or `i32` parameter. Read other numbers from a table.");
-            gid = p;
+            gid_count += 1;
+            if (gid_count > 3) return low.unsupported(p.name_tok, "`@compute fn` has more than three invocation-id parameters", "Keep one to three `u32` or `i32` parameters for x, y, and z. Read other numbers from a table.");
         } else {
-            return low.unsupported(p.type_tok, "`@compute fn` parameter is not a table or an invocation id", "Use one immutable `u32` or `i32` parameter and `hull` table parameters.");
+            return low.unsupported(p.type_tok, "`@compute fn` parameter is not a table or an invocation id", "Use one to three immutable `u32` or `i32` parameters and `hull` table parameters.");
         }
     }
 
@@ -134,9 +134,10 @@ fn parseKernel(
         } else false;
         if (!is_known) try aliases.append(low.arena, try tableAlias(low, table.name, table, true));
     }
+    if (gid_count == 0) return low.unsupported(name_tok, "`@compute fn` has no invocation-id parameter", "Add one `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`.");
     return .{
         .decl_idx = decl_idx,
-        .gid = gid orelse return low.unsupported(name_tok, "`@compute fn` has no invocation-id parameter", "Add one `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`."),
+        .gids = compute_sig.gidParams(low.source, unit, decl_idx),
         .aliases = aliases.items,
     };
 }
@@ -149,7 +150,12 @@ fn bindingName(low: *Lowerer, table: *const pir.TableLayout) CompileError![]cons
     return low.text("{s}{s}", .{ ir.wgsl_names.TABLE_BINDING_PREFIX, table.name });
 }
 
-fn bind(arena: std.mem.Allocator, bindings: *std.ArrayList(Binding), table: *const pir.TableLayout, is_written: bool) CompileError!void {
+fn bind(arena: std.mem.Allocator, bindings: *std.ArrayList(Binding), table: *const pir.TableLayout, is_mut: bool) CompileError!void {
+    // WGSL accepts `atomic<T>` only in `read_write` storage, also when a kernel only loads it.
+    const has_atomic = for (table.columns.items) |*c| {
+        if (c.is_atomic) break true;
+    } else false;
+    const is_written = is_mut or has_atomic;
     for (bindings.items) |*b| if (b.table == table) {
         b.is_written = b.is_written or is_written;
         return;
@@ -158,21 +164,25 @@ fn bind(arena: std.mem.Allocator, bindings: *std.ArrayList(Binding), table: *con
 }
 
 fn emitKernel(low: *Lowerer, layout: *const pir.SlabLayout, unit: *const syntax.ParsedUnit, k: Kernel) CompileError!void {
-    const gid = low.sliceAt(k.gid.name_tok);
-    const gid_ty = val.Ty.fromHull(low.sliceAt(k.gid.type_tok)).?;
-    try low.declareLocal(k.gid.name_tok, gid_ty, false);
-    try low.write("\n@compute @workgroup_size({d})\nfn {s}(@builtin(global_invocation_id) _hull_gid: vec3<u32>) {{\n", .{
-        unit.parse.decls.items(.workgroup_size)[k.decl_idx], kernelName(unit, k.decl_idx),
-    });
+    for (k.gids.slice()) |p| try low.declareLocal(p.name_tok, val.Ty.fromHull(low.sliceAt(p.type_tok)).?, false);
+
+    const size = unit.parse.decls.items(.workgroup_size)[k.decl_idx];
+    try low.write("\n@compute @workgroup_size({d}", .{size[0]});
+    if (size[1] > 1 or size[2] > 1) try low.write(", {d}", .{size[1]});
+    if (size[2] > 1) try low.write(", {d}", .{size[2]});
+    try low.write(")\nfn {s}(@builtin(global_invocation_id) _hull_gid: vec3<u32>) {{\n", .{kernelName(unit, k.decl_idx)});
 
     const tables = layout.tables.items;
-    if (compute_sig.primaryTable(tables, low.source, unit, k.decl_idx)) |ti| {
+    if (compute_sig.guardTable(tables, low.source, unit, k.decl_idx)) |ti| {
         try low.write("  if (_hull_gid.x >= {s}._len) {{ return; }}\n", .{try bindingName(low, &tables[ti])});
     }
-    if (gid_ty == .u32_t) {
-        try low.write("  let {s}: u32 = _hull_gid.x;\n", .{gid});
-    } else {
-        try low.write("  let {s}: i32 = i32(_hull_gid.x);\n", .{gid});
+    for (k.gids.slice(), "xyz"[0..k.gids.total]) |p, axis| {
+        const name = low.sliceAt(p.name_tok);
+        if (std.mem.eql(u8, low.sliceAt(p.type_tok), "u32")) {
+            try low.write("  let {s}: u32 = _hull_gid.{c};\n", .{ name, axis });
+        } else {
+            try low.write("  let {s}: i32 = i32(_hull_gid.{c});\n", .{ name, axis });
+        }
     }
     try stmt_mod.emitBody(low);
     try low.write("}}\n", .{});

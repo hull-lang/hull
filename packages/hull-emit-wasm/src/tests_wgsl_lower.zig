@@ -182,7 +182,7 @@ test "constructs without an exact WGSL form fail with a location" {
 
 test "invalid kernel signatures fail when `hull check` did not run" {
     try expectFailure(TABLES ++ "@compute fn k(b: mut Bodies) { b.x[0] = 1.0 }", "k(b");
-    try expectFailure(TABLES ++ "@compute fn k(i: u32, j: u32, b: mut Bodies) { b.x[i] = 1.0 }", "j: u32");
+    try expectFailure(TABLES ++ "@compute fn k(i: u32, j: u32, k: u32, l: u32, b: mut Bodies) { b.x[i] = 1.0 }", "l: u32");
     try expectFailure(TABLES ++ "@compute fn k(i: u32, g: f32, b: mut Bodies) { b.x[i] = g }", "f32, b");
     try expectFailure(TABLES ++ "@compute fn k(i: u32, b: Bodies) -> f32 { return b.x[i] }", "f32 {");
     try expectFailure(TABLES ++ "@compute fn move(i: u32, b: mut Bodies) { b.x[i] = 1.0 }", "move");

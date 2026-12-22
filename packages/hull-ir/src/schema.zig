@@ -120,6 +120,8 @@ pub const SlabTable = struct {
     capacity: u32,
     policy: ast.OverflowPolicy,
     persist: bool = false,
+    /// `gpu hull`: the table has no bytes in CPU memory.
+    is_gpu_only: bool = false,
     columns: std.ArrayList(ColumnSpec) = .empty,
     indexes: std.ArrayList(IndexSpec) = .empty,
     derived: std.ArrayList(DerivedSpec) = .empty,
@@ -172,6 +174,7 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
             .hull => {
                 try tables.ensureUnusedCapacity(gpa, 1);
                 tables.appendAssumeCapacity(try extractTable(gpa, source, tokens, dname, caps[di], policies[di], persists[di], body_starts[di], end_toks[di], enums.items));
+                tables.items[tables.items.len - 1].is_gpu_only = decls.items(.is_gpu_only)[di];
             },
             .wire => {
                 try wires.ensureUnusedCapacity(gpa, 1);

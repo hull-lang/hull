@@ -6,6 +6,8 @@ const vqa = @import("hull_vqa");
 const cli = @import("main.zig");
 const json_out = @import("json_out.zig");
 
+const DEFAULT_MIN_SSIM: f32 = 0.85;
+
 pub const RegionVarSpec = struct {
     x: u32,
     y: u32,
@@ -17,7 +19,9 @@ pub const RegionVarSpec = struct {
 pub const Options = struct {
     json_mode: bool = false,
     expect_motion: bool = false,
-    min_ssim: f32 = 0.85,
+    /// Frames are sparse samples of a sequence, not neighbours in time.
+    keyframes: bool = false,
+    min_ssim: ?f32 = null,
     max_frozen_ssim: ?f32 = null,
     max_flicker: ?f32 = null,
     max_aliasing: ?f32 = null,
@@ -29,6 +33,13 @@ pub const Options = struct {
     contact_sheet_path: ?[]const u8 = null,
     heatmap_path: ?[]const u8 = null,
     region_vars: std.ArrayList(RegionVarSpec) = .empty,
+
+    /// Null disables the SSIM spike oracle. Sparse frames have no default limit, but an explicit
+    /// `--min-ssim` always applies.
+    pub fn ssimSpikeLimit(self: *const Options) ?f32 {
+        if (self.min_ssim) |limit| return limit;
+        return if (self.keyframes) null else DEFAULT_MIN_SSIM;
+    }
 
     pub fn deinit(self: *Options, gpa: std.mem.Allocator) void {
         self.region_vars.deinit(gpa);
@@ -76,6 +87,8 @@ pub fn parseArgs(
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
         if (std.mem.eql(u8, a, "--expect-motion")) {
             opts.expect_motion = true;
+        } else if (std.mem.eql(u8, a, "--keyframes")) {
+            opts.keyframes = true;
         } else if (std.mem.startsWith(u8, a, "--min-ssim=")) {
             opts.min_ssim = parseFiniteInRange(a["--min-ssim=".len..], 0.0, 1.0, false) orelse {
                 try json_out.writeCliError(stdout, opts.json_mode, "E_CLI_ARGS", a, 1, 1, "invalid --min-ssim float (must be finite in [0.0, 1.0])", "Pass a finite float in [0.0, 1.0], e.g. --min-ssim=0.85.");
@@ -146,7 +159,7 @@ pub fn parseArgs(
             }
             opts.heatmap_path = v;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            try json_out.writeCliError(stdout, opts.json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull vqa`", "Supported flags: --json, --expect-motion, --min-ssim=<f>, --max-frozen-ssim=<f>, --max-flicker=<f>, --max-aliasing=<f>, --max-seam-step=<r>, --max-tiling=<c>, --min-region-variance=<x,y,w,h:v>, --sheet-max-width=<px>, --raw=<w>x<h>, --soa=<rects.json>, --contact-sheet=<out.png>, --heatmap=<out.png>.");
+            try json_out.writeCliError(stdout, opts.json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull vqa`", "Supported flags: --json, --expect-motion, --keyframes, --min-ssim=<f>, --max-frozen-ssim=<f>, --max-flicker=<f>, --max-aliasing=<f>, --max-seam-step=<r>, --max-tiling=<c>, --min-region-variance=<x,y,w,h:v>, --sheet-max-width=<px>, --raw=<w>x<h>, --soa=<rects.json>, --contact-sheet=<out.png>, --heatmap=<out.png>.");
             return false;
         } else {
             try paths.append(gpa, a);

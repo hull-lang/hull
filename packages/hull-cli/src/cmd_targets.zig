@@ -96,7 +96,7 @@ pub fn runExtraTarget(
                 var prog = emit_wasm.compileProgramWasmWithDiag(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
-                        try printCompileDiag(stdout, "E_WASM_COMPILE", path, linked, diag);
+                        try printCompileDiag(stdout, if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else "E_WASM_COMPILE", path, linked, diag);
                         return 1;
                     },
                 };

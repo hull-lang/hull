@@ -28,6 +28,7 @@ const ALLOWED_WGSL_BUILTINS = [_][]const u8{
     "log",         "log2",     "pow",        "mix",         "smoothstep", "step",   "dot",
     "cross",       "length",   "distance",   "normalize",   "reflect",  "fract",    "sign",
     "fma",         "saturate", "select",     "inverseSqrt", "radians",  "degrees",
+    "hash_u32",    "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
 };
 
 const UNSUPPORTED_CTORS = [_][]const u8{

@@ -361,3 +361,46 @@ test "slab vqa: temporal flicker & spatial aliasing pass smooth motion and fail 
     try std.testing.expectEqual(@as(i64, 64), ali0.get("worst_tile_x").?.integer);
     try std.testing.expectEqual(@as(i64, 48), ali0.get("worst_tile_y").?.integer);
 }
+
+test "slab vqa: --keyframes accepts scene changes, shows every frame, and keeps all other oracles" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = ".hull/test-vqa-keyframes";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const w: u32 = 128;
+    const h: u32 = 96;
+    const buf = try gpa.alloc(u8, w * h * 4);
+    defer gpa.free(buf);
+    const f0, const f1, const f2, const black = .{ dir ++ "/k0.png", dir ++ "/k1.png", dir ++ "/k2.png", dir ++ "/black.png" };
+    const c = fillBackdrop(buf, w, h);
+    try writeFramePng(io, gpa, f0, c.asConst());
+    try writeFramePng(io, gpa, f1, c.asConst());
+    c.fillRect(.{ .x = 16, .y = 16, .w = 96, .h = 64 }, .{ 250, 240, 230, 255 });
+    try writeFramePng(io, gpa, f2, c.asConst());
+    c.fill(.{ 0, 0, 0, 255 });
+    try writeFramePng(io, gpa, black, c.asConst());
+
+    const Case = struct { args: []const []const u8, code: u8 };
+    const cases = [_]Case{
+        .{ .args = &.{ "--json", f0, f1, f2 }, .code = 1 },
+        .{ .args = &.{ "--json", "--keyframes", "--contact-sheet=" ++ dir ++ "/sheet.png", f0, f1, f2 }, .code = 0 },
+        .{ .args = &.{ "--json", "--keyframes", "--min-ssim=0.85", f0, f1, f2 }, .code = 1 },
+        .{ .args = &.{ "--json", "--keyframes", "--expect-motion", f0, f1, f2 }, .code = 1 },
+        .{ .args = &.{ "--json", "--keyframes", f0, f2, black }, .code = 1 },
+    };
+    for (cases, 0..) |case, idx| {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expectEqual(case.code, try cmd_vqa.runVqa(io, gpa, case.args, &aw.writer, null));
+        if (idx != 1) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+        defer parsed.deinit();
+        // The oracle values are still in the report. Only the verdict changes.
+        const flk = parsed.value.object.get("flicker").?.array.items[0].object;
+        try std.testing.expect(flk.get("has_sudden_pop").?.bool and !flk.get("flicker_failed").?.bool);
+        try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("contact_sheet").?.object.get("dirty_crops").?.integer);
+    }
+}

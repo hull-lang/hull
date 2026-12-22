@@ -1,7 +1,8 @@
 //! Message and fix-hint text for `CompileError` diagnostics (`E_WASM_COMPILE`).
-//! Pure Layer 1: imports ONLY `wasm_compile_ctx.zig`.
+//! Pure Layer 1: imports ONLY `std`, `hull_ir`, and `wasm_compile_ctx.zig`.
 
 const std = @import("std");
+const ir = @import("hull_ir");
 const CompileError = @import("wasm_compile_ctx.zig").CompileError;
 
 pub fn errorMessage(err: CompileError) []const u8 {
@@ -18,6 +19,8 @@ pub fn errorMessage(err: CompileError) []const u8 {
         error.ReservedFunctionName => "function name 'memory' is reserved in Wasm",
         error.BuiltinShadowing => "function name shadows a Hull Wasm builtin",
         error.UnsupportedWgsl => "construct has no exact WGSL equivalent",
+        error.GpuOnlyTable => ir.gpu_only.MESSAGE,
+        error.AtomicTarget => "`atomic_add` needs an indexed u32 or i32 table column inside a `@compute fn`",
         error.CompileFailed => "Wasm compilation failed",
         error.OutOfMemory => "out of memory",
     };
@@ -38,6 +41,8 @@ pub fn errorHint(err: CompileError) []const u8 {
         error.ReservedFunctionName => "Rename the function; `memory` is the exported Wasm memory.",
         error.BuiltinShadowing => "Rename the function so that it does not match a builtin.",
         error.UnsupportedWgsl => "Move this code to an `action`, or rewrite it with f32, i32, u32, and bool values.",
+        error.GpuOnlyTable => ir.gpu_only.HINT,
+        error.AtomicTarget => "Write `atomic_add(Table.col[i], value)` in a kernel. In an `action`, use `Table.col[i] = wrapping_add(Table.col[i], value)`.",
         error.CompileFailed => "Run `hull check` on this file to get more diagnostics.",
         error.OutOfMemory => "Free memory and run the build again.",
     };

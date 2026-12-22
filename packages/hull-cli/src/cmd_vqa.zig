@@ -115,13 +115,20 @@ fn emitContactSheet(
     frames: []const LoadedFrame,
     soa_specs: []const SoaSpecItem,
     sheet_max_width: u32,
+    keyframes: bool,
 ) !ContactSheetSummary {
     var crops: std.ArrayList(vqa.InspectionCrop) = .empty;
     defer crops.deinit(gpa);
     var frame_ents: std.ArrayList(vqa.SoaEntityRect) = .empty;
     defer frame_ents.deinit(gpa);
 
-    for (1..frames.len) |i| {
+    // Deltas between sparse frames mean nothing, so a keyframe sheet shows each frame in full.
+    if (keyframes) for (frames, 0..) |f, i| try crops.append(gpa, .{
+        .frame_index = @intCast(i),
+        .frame = f.frame.view(),
+        .rect = .{ .x = 0, .y = 0, .w = f.frame.width, .h = f.frame.height },
+    });
+    if (!keyframes) for (1..frames.len) |i| {
         const prev = frames[i - 1].frame.view();
         const curr = frames[i].frame.view();
         if (prev.width != curr.width or prev.height != curr.height) continue;
@@ -137,7 +144,7 @@ fn emitContactSheet(
             .entity_ids = dr.entity_ids,
             .entity_count = dr.entity_count,
         });
-    }
+    };
 
     var compact = try vqa.buildCompactInspectionSheetPng(gpa, crops.items, .{ .max_width = sheet_max_width });
     defer compact.deinit(gpa);
@@ -150,7 +157,7 @@ fn emitContactSheet(
         .dirty_crops = compact.sheet.crops.len,
         .pixel_reduction_pct = vqa.computePixelReductionPct(.{
             .frames_in = @intCast(frames.len),
-            .i_frames = 1,
+            .i_frames = if (keyframes) 0 else 1,
             .frame_width = frames[0].frame.width,
             .frame_height = frames[0].frame.height,
             .sheet_width = compact.sheet.width,
@@ -257,6 +264,7 @@ pub fn runVqa(
         }
     }
 
+    const ssim_limit = opts.ssimSpikeLimit();
     var pairs: std.ArrayList(PairResult) = .empty;
     defer pairs.deinit(gpa);
     for (1..frames.items.len) |i| {
@@ -267,12 +275,12 @@ pub fn runVqa(
             try appendFailure(gpa, &failures, "pair {d}->{d}: dimension mismatch ({d}x{d} vs {d}x{d})", .{ i - 1, i, prev.width, prev.height, curr.width, curr.height });
             continue;
         }
-        const cmp = try vqa.compareFrames(prev, curr, .{ .ssim_spike_threshold = opts.min_ssim }, null);
+        const cmp = try vqa.compareFrames(prev, curr, .{ .ssim_spike_threshold = ssim_limit orelse 0.0 }, null);
         const frozen_failed = (opts.expect_motion and cmp.is_frozen) or
             (if (opts.max_frozen_ssim) |mfs| (cmp.is_frozen or cmp.global_ssim >= mfs) else false);
-        const spike_failed = cmp.temporal_spike;
+        const spike_failed = ssim_limit != null and cmp.temporal_spike;
         if (frozen_failed) try appendFailure(gpa, &failures, "pair {d}->{d}: frozen frame detected (ssim={d:.4})", .{ i - 1, i, cmp.global_ssim });
-        if (spike_failed) try appendFailure(gpa, &failures, "pair {d}->{d}: temporal spike ssim={d:.4} < min_ssim={d:.4}", .{ i - 1, i, cmp.global_ssim, opts.min_ssim });
+        if (spike_failed) try appendFailure(gpa, &failures, "pair {d}->{d}: temporal spike ssim={d:.4} < min_ssim={d:.4}", .{ i - 1, i, cmp.global_ssim, ssim_limit.? });
         try pairs.append(gpa, .{ .prev_frame = @intCast(i - 1), .curr_frame = @intCast(i), .report = cmp, .frozen_failed = frozen_failed, .spike_failed = spike_failed });
     }
 
@@ -289,8 +297,9 @@ pub fn runVqa(
             }
             const flk = try vqa.checkTemporalFlicker(v0, v1, v2);
             const thresh_failed = if (opts.max_flicker) |mf| (flk.flicker_pct > mf or flk.max_tile_osc > MAX_TILE_OSC_LIMIT) else false;
-            const flk_failed = flk.has_sudden_pop or thresh_failed;
-            if (flk.has_sudden_pop) {
+            const pop_failed = flk.has_sudden_pop and !opts.keyframes;
+            const flk_failed = pop_failed or thresh_failed;
+            if (pop_failed) {
                 try appendFailure(gpa, &failures, "triple {d}->{d}->{d}: sudden pop detected (ratio={d:.2}, max_tile_osc={d:.2} at tile {d},{d})", .{
                     i - 2, i - 1, i, flk.sudden_pop_ratio, flk.max_tile_osc, flk.worst_tile_x, flk.worst_tile_y,
                 });
@@ -331,7 +340,7 @@ pub fn runVqa(
     var sheet_summary: ?ContactSheetSummary = null;
     if (opts.contact_sheet_path) |cs_path| if (frames.items.len >= 2) {
         const cs_tok = if (tracer) |tr| tr.begin("vqa_contact_sheet", "vqa") else undefined;
-        sheet_summary = try emitContactSheet(io, gpa, cs_path, frames.items, soa_specs, opts.sheet_max_width);
+        sheet_summary = try emitContactSheet(io, gpa, cs_path, frames.items, soa_specs, opts.sheet_max_width, opts.keyframes);
         if (tracer) |tr| try tr.end(gpa, cs_tok);
     };
 

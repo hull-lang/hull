@@ -180,7 +180,7 @@ pub fn collectFunctions(
 
 fn guardTableIdx(source: []const u8, unit: *const syntax.ParsedUnit, ir_mod: *const ir.IrModule, name_tok: usize) ?u32 {
     const decl_idx = std.mem.indexOfScalar(u32, unit.parse.decls.items(.name_tok), @intCast(name_tok)) orelse return null;
-    const table_idx = ir.compute_sig.primaryTable(ir_mod.tables.items, source, unit, decl_idx) orelse return null;
+    const table_idx = ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx) orelse return null;
     return @intCast(table_idx);
 }
 

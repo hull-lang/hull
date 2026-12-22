@@ -54,7 +54,7 @@ test "@compute fn verifier rejects invalid signatures, callees, names, columns, 
     const Case = struct { src: []const u8, code: []const u8 };
     for ([_]Case{
         .{ .src = "@compute fn step(b: mut Bodies) { b.x[0] = 1.0 }", .code = "E_COMPUTE_FN_SIGNATURE" },
-        .{ .src = "@compute fn step(i: u32, j: u32, b: mut Bodies) { b.x[i] = 1.0 }", .code = "E_COMPUTE_FN_SIGNATURE" },
+        .{ .src = "@compute fn step(i: u32, j: u32, k: u32, l: u32, b: mut Bodies) { b.x[i] = 1.0 }", .code = "E_COMPUTE_FN_SIGNATURE" },
         .{ .src = "@compute fn step(i: u32, k: f32, b: mut Bodies) { b.x[i] = k }", .code = "E_COMPUTE_FN_SIGNATURE" },
         .{ .src = "@compute fn step(i: u32, k: ?u32, b: mut Bodies) { b.x[i] = 1.0 }", .code = "E_COMPUTE_FN_SIGNATURE" },
         .{ .src = "@compute fn step(i: u32, b: Bodies) -> f32 { return b.x[i] }", .code = "E_COMPUTE_FN_SIGNATURE" },
@@ -102,5 +102,57 @@ test "`x != x` is exempt only when the initializer of x is a float" {
             std.debug.print("wrong E_SELF_COMPARE result for `let d = {s}`\n", .{c.init});
             return error.WrongSelfCompareResult;
         }
+    }
+}
+
+test "@compute fn verifier checks atomic_add targets and grid parameters" {
+    for ([_][]const u8{
+        "@compute(4, 4, 4) fn step(x: u32, y: u32, z: i32, b: mut Bodies) { b.x[(x + y + u32(z)) & 63] = 1.0 }",
+        "@compute(8, 8) fn step(x: u32, y: u32, b: mut Bodies) { let old = atomic_add(b.id[x], y)\n b.x[y] = f32(old) }",
+        "@compute fn step(i: u32) { atomic_add(Bodies.id[i], 1)\n Bodies.id[i] ^= 3 }",
+    }) |src| try expectCodes(src, null);
+
+    const Case = struct { src: []const u8, code: []const u8 };
+    for ([_]Case{
+        .{ .src = "@compute fn step(i: u32, b: mut Bodies) { atomic_add(b.x[i], 1.0) }", .code = "E_COMPUTE_FN_ATOMIC" },
+        .{ .src = "@compute fn step(i: u32, b: mut Bodies) { atomic_add(b.id, 1) }", .code = "E_COMPUTE_FN_ATOMIC" },
+        .{ .src = "@compute fn step(i: u32, b: mut Bodies) { let mut n = 0\n atomic_add(n, 1) }", .code = "E_COMPUTE_FN_ATOMIC" },
+        .{ .src = "@compute fn step(i: u32, b: mut Bodies) { atomic_add(b.id[i], 1)\n b.id[i] <<= 1 }", .code = "E_COMPUTE_FN_ATOMIC" },
+        .{ .src = "action step() { atomic_add(Bodies.id[0], 1) }", .code = "E_COMPUTE_FN_ATOMIC" },
+        .{ .src = "@compute fn step(i: u32, b: Bodies) { atomic_add(b.id[i], 1) }", .code = "E_COMPUTE_FN_WRITE" },
+        .{ .src = "@compute(4, 4) fn step(x: u32, target: u32, b: mut Bodies) { b.x[x] = 1.0 }", .code = "E_COMPUTE_FN_NAME" },
+    }) |c| try expectCodes(c.src, c.code);
+}
+
+test "gpu hull tables reject CPU access and do not count toward the slab budget" {
+    const gpa = std.testing.allocator;
+    const Case = struct { src: []const u8, near: ?[]const u8 };
+    for ([_]Case{
+        .{ .src = "@compute fn k(i: u32, v: mut Volume) { v.d[i] = 1.0 }", .near = null },
+        .{ .src = "@compute fn k(i: u32) { Volume.d[i] = C.x[0] }\naction a() { C.x[0] = 1.0 }", .near = null },
+        .{ .src = "action a() { Volume.d[0] = 1.0 }", .near = "Volume.d[0]" },
+        .{ .src = "fn a() -> i32 { return Volume.len }", .near = "Volume.len" },
+        .{ .src = "action a(v: mut Volume) { C.x[0] = 1.0 }", .near = "Volume) {" },
+        .{ .src = "@compute fn k(i: u32, v: mut Volume) { v.d[i] = 1.0 }\naction a() { k(0) }", .near = "k(0)" },
+        .{ .src = "gpu hull Bad[8] { on: [8]u32, derived n: u32 = count(on) }", .near = "derived n" },
+    }) |c| {
+        const full = try std.mem.concat(gpa, u8, &.{ "@budget(hull_kb: 1)\ngpu hull Volume[4096] { d: [4096]f32 }\nhull C[4] { x: [4]f32 }\n", c.src });
+        defer gpa.free(full);
+        var unit = try syntax.parseUnit(gpa, full);
+        defer unit.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+        var rep = try root.verify(gpa, full, &unit);
+        defer rep.deinit(gpa);
+        try std.testing.expect(rep.total_hull_bytes < 1024);
+        var found: ?u32 = null;
+        for (rep.diagnostics.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.code, "E_BUDGET_HULL_EXCEEDED"));
+            if (std.mem.eql(u8, d.code, "E_GPU_ONLY_TABLE")) found = d.byte_start;
+        }
+        const want: ?u32 = if (c.near) |near| @intCast(std.mem.lastIndexOf(u8, full, near).?) else null;
+        std.testing.expectEqual(want, found) catch |err| {
+            std.debug.print("source: {s}\n", .{c.src});
+            return err;
+        };
     }
 }

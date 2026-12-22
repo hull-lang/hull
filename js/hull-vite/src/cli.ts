@@ -1,6 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  captureHeadlessFrames,
+  formatCaptureHelp,
+  formatCaptureReport,
+  formatRecordHelp,
+  formatRecordReport,
+  parseCaptureArgs,
+  parseRecordArgs,
+  recordHeadlessVideo,
+} from "./capture";
 import { deployToCloudflare } from "./cf";
 import { generateHullTypes } from "./dts";
 import {
@@ -23,6 +33,8 @@ Usage:
   hull-vite types [root]                        Generate strict .hull-types/hull-modules.d.ts
   hull-vite deploy [root] [--skip-build]        Build (types + tsc + vite build) and deploy via cf --prebuilt
   hull-vite perf [target] [options]             Fail-closed Retina 120 Hz + soak WebGPU perf gate
+  hull-vite capture <entry> [options]           Headless Dawn/Metal GPU snapshot & temporal VQA strip
+  hull-vite record <entry> --out=<video.mp4>    Headless Dawn/Metal GPU MP4 recorder via ffmpeg pipe
 `;
 }
 
@@ -174,6 +186,36 @@ export async function runCli(
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log(formatPerfTable(report));
+    }
+    return report.ok ? 0 : 1;
+  }
+
+  if (cmd === "capture") {
+    const captureOpts = parseCaptureArgs(args.slice(1));
+    if (captureOpts.help) {
+      console.log(formatCaptureHelp());
+      return 0;
+    }
+    const report = await captureHeadlessFrames(captureOpts);
+    if (captureOpts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatCaptureReport(report));
+    }
+    return report.ok ? 0 : 1;
+  }
+
+  if (cmd === "record") {
+    const recordOpts = parseRecordArgs(args.slice(1));
+    if (recordOpts.help) {
+      console.log(formatRecordHelp());
+      return 0;
+    }
+    const report = await recordHeadlessVideo(recordOpts);
+    if (recordOpts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatRecordReport(report));
     }
     return report.ok ? 0 : 1;
   }

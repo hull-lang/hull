@@ -4,7 +4,7 @@
 //! Pure Layer 1: imports ONLY `std`, `wasm_compile_binop.zig`.
 
 const std = @import("std");
-const BinOp = @import("wasm_compile_binop.zig").BinOp;
+pub const BinOp = @import("wasm_compile_binop.zig").BinOp;
 
 pub const Ty = enum {
     void_t,
@@ -88,6 +88,8 @@ pub const Expr = struct {
     /// True when evaluation at any later point in the same scope gives the same value.
     stable: bool = false,
     place: Place = .none,
+    /// WGSL place of an `atomic<T>` column cell. `text` is then its `atomicLoad`.
+    atomic_place: ?[]const u8 = null,
 
     pub fn isNegative(self: Expr) bool {
         const v = self.value orelse return false;

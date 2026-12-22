@@ -20,8 +20,8 @@ fn isFloatOrVecTypeName(name: []const u8) bool {
 
 fn isFloatBuiltin(name: []const u8) bool {
     const fns = [_][]const u8{
-        "f32",   "f64", "sqrt",  "floor", "ceil", "round", "trunc",      "sin", "cos", "exp",
-        "atan2", "pow", "fract", "sign",  "fma",  "mix",   "smoothstep",
+        "f32",   "f64", "sqrt",  "floor", "ceil", "round", "trunc",      "sin",      "cos", "exp",
+        "atan2", "pow", "fract", "sign",  "fma",  "mix",   "smoothstep", "rand_f32",
     };
     for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
     return false;

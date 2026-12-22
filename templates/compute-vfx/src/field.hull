@@ -1,4 +1,4 @@
-@budget(hull_kb: 256, tables: 2)
+@budget(hull_kb: 16, tables: 2)
 
 hull Params[1] {
   aspect: f32
@@ -9,7 +9,7 @@ hull Params[1] {
   vortex: f32
 }
 
-hull Particles[8192] {
+gpu hull Particles[8192] {
   age: [8192]f32
   energy: [8192]f32
   px: [8192]f32
@@ -34,7 +34,7 @@ pub @shared fn curl_y(x: f32, y: f32, t: f32, vortex: f32) -> f32 {
   return swirl + wave * 0.65 + pull
 }
 
-pub action init_particles() effects pure {
+pub action init_params() effects pure {
   Params.len = 1
   Params.aspect = 1.6
   Params.color_shift = 0.15
@@ -42,20 +42,20 @@ pub action init_particles() effects pure {
   Params.dt = 0.008333334
   Params.time = 0.0
   Params.vortex = 1.35
-  Particles.len = 8192
-  for i in 0..8192 {
-    let fi = f32(i)
-    let angle = fi * 2.3999632
-    let radius = 0.12 + 0.78 * sqrt((fi + 0.5) / 8192.0)
-    let x = cos(angle) * radius
-    let y = sin(angle) * radius
-    Particles.px[i] = x
-    Particles.py[i] = y
-    Particles.vx[i] = -y * 0.55
-    Particles.vy[i] = x * 0.55
-    Particles.age[i] = fract(fi * 0.61803399)
-    Particles.energy[i] = 0.45
-  }
+}
+
+pub @compute(64) fn init_particles(gid: u32, p: mut Particles) {
+  let fi = f32(gid)
+  let angle = fi * 2.3999632
+  let radius = 0.12 + 0.78 * sqrt((fi + 0.5) / 8192.0)
+  let x = cos(angle) * radius
+  let y = sin(angle) * radius
+  p.px[gid] = x
+  p.py[gid] = y
+  p.vx[gid] = -y * 0.55
+  p.vy[gid] = x * 0.55
+  p.age[gid] = rand_f32(wrapping_add(gid, u32(17)))
+  p.energy[gid] = 0.45
 }
 
 pub @compute(64) fn step_particles(gid: u32, p: mut Particles, cfg: Params) {
@@ -77,10 +77,11 @@ pub @compute(64) fn step_particles(gid: u32, p: mut Particles, cfg: Params) {
   let speed = sqrt(vx * vx + vy * vy)
   let out_of_bounds = abs(x) > 1.35 or abs(y) > 1.35
   if age >= 1.0 or out_of_bounds {
-    let seed = f32(gid) * 2.3999632 + t * 1.7
-    let r = 0.14 + 0.36 * fract(sin(seed * 12.9898) * 43758.5453)
-    x = cos(seed) * r
-    y = sin(seed) * r
+    let seed = hash_u32(wrapping_add(gid, u32(t * 1000.0)))
+    let angle = rand_f32(seed) * 6.2831853
+    let r = 0.14 + 0.36 * rand_f32(wrapping_add(seed, u32(1)))
+    x = cos(angle) * r
+    y = sin(angle) * r
     vx = -y * 0.6
     vy = x * 0.6
     age = fract(age)

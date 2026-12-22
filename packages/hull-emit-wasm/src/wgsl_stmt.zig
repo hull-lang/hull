@@ -236,6 +236,8 @@ fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, tar
         .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "assignment to a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
     }
 
+    if (target.atomic_place) |place| return emitAtomicAssign(low, depth, op_tok, target.ty, place, assign);
+
     const op: []const u8 = switch (assign.op) {
         .set => "=",
         .add => "+=",
@@ -266,6 +268,29 @@ fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, tar
     const amount = if (is_shift) try expr_mod.shiftAmount(low, op_tok, rhs) else rhs;
     try low.writeIndent(depth);
     try low.write("{s} {s} {s};\n", .{ target.text, op, amount.text });
+}
+
+/// Assignment to a column that some kernel targets with `atomic_add`. WGSL has no plain access to it.
+fn emitAtomicAssign(low: *Lowerer, depth: usize, op_tok: usize, ty: Ty, place: []const u8, assign: AssignTok) CompileError!void {
+    const builtin: []const u8 = switch (assign.op) {
+        .set => "atomicStore",
+        .add => "atomicAdd",
+        .sub => "atomicSub",
+        .bit_and => "atomicAnd",
+        .bit_or => "atomicOr",
+        .xor => "atomicXor",
+        .mul, .div, .shl, .shr => return low.unsupported(op_tok, "operator has no atomic form in WGSL", "This column is atomic because a kernel calls `atomic_add` on it. Use `=`, `+=`, `-=`, `&=`, `|=`, or `^=`."),
+    };
+    const atomic_adds = low.atomic_add_count;
+    const rhs = try expr_mod.parseExprAs(low, ty);
+    // Wasm loads the target before the right side. The WGSL read-modify-write loads it after.
+    if (assign.op != .set and low.atomic_add_count != atomic_adds) {
+        return low.unsupported(op_tok, "`atomic_add` is on the right side of a compound assignment to an atomic column", "Store the `atomic_add` result in a local first.");
+    }
+    const callee = try low.callee(op_tok, builtin);
+    try low.writeIndent(depth);
+    if (assign.op != .set) try low.write("_ = ", .{});
+    try low.write("{s}(&{s}, {s});\n", .{ callee, place, rhs.text });
 }
 
 /// Right side of `v *= x` for a vector `v`: the same vector type or an f32.

@@ -37,6 +37,8 @@ test {
     _ = ast_walk;
     _ = expr_eval;
     _ = checker;
+    _ = @import("typed_ops.zig");
     _ = @import("tests.zig");
     _ = @import("tests_soundness.zig");
+    _ = @import("tests_typed_ops.zig");
 }

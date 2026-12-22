@@ -58,14 +58,17 @@ Follow the locked LL(1) grammar — do not borrow syntax from Rust, Zig, or Type
       return clamp(acc, -1.0, 1.0)
     }
     ```
-  - Write a data-parallel kernel once with `@compute(N) fn` — compiles into a Wasm action and a `compute.wgsl` entry point with the same `len` guard:
+  - Use the bit-exact builtins `hash_u32(x)`, `rand_f32(seed)` (`[0, 1)`), and `wrapping_add` / `wrapping_mul` / `wrapping_sub` (`u32`/`i32`) for RNG and ring-buffer math. Do not write `& u32(4294967295)` masks or your own `hash_u32`; the names are reserved.
+  - Write a data-parallel kernel once with `@compute(x)`, `@compute(x, y)`, or `@compute(x, y, z)` — compiles into a Wasm action and a `compute.wgsl` entry point:
     ```hull
     @compute(64)
     fn integrate(i: u32, b: mut Bodies, p: Params) {
       b.x[i] += wave_mode(b.x[i], 0.0, p.time) * p.dt
     }
     ```
-    Use exactly one `u32`/`i32` id plus `hull` table parameters, no return value, and calls to scalar `@shared fn`s or math builtins only. Columns must be `f32`, `i32`, `u32`, `Handle`, or single components of `Vec2`/`Vec3`/`Vec4`/`Quat`. `u8`/`u16`/`bool`/enum, 64-bit, `Mat4`, `Aabb`, `Utf8`, and `Arena` columns fail with `E_COMPUTE_FN_COLUMN_TYPE`. Loop variables are `i32`: write `u32(j) != i`. Do not read rows that other invocations write; the GPU order is undefined.
+    Use one to three `u32`/`i32` ids (`gx`, `gy`, `gz`) plus `hull` table parameters, no return value, and calls to scalar `@shared fn`s or math builtins only. Columns must be `f32`, `i32`, `u32`, `Handle`, or single components of `Vec2`/`Vec3`/`Vec4`/`Quat`. `u8`/`u16`/`bool`/enum, 64-bit, `Mat4`, `Aabb`, `Utf8`, and `Arena` columns fail with `E_COMPUTE_FN_COLUMN_TYPE`. Loop variables are `i32`: write `u32(j) != i`. Do not read rows that other invocations write; the GPU order is undefined. Kernels with one id have a `len` guard; kernels with two or three ids do not, so check the row index.
+  - Accumulate from many invocations with `atomic_add(Table.col[i], v)` (`u32`/`i32` column, returns the old value, `@compute` only). In render shaders, bind that table as `var<storage, read> t: <Name>SlabRead`.
+  - Declare GPU-only state with `gpu hull Volume[262144] { ... }` — zero Wasm bytes, not counted in `hull_kb`, usable only in `@compute` kernels (`E_GPU_ONLY_TABLE` in CPU code). Allocate it with `createTableBuffers(device, HULL_LAYOUT, ["Volume"])`. Kernels that use it are not in `program.wasm`.
   - Tag physical quantities with zero-cost `@unit(Meters)`, `@unit(Seconds)`, `@unit(Rad)`, `@unit(Ratio)`.
   - State invariants with `requires(...)` / `ensures(...)` (checked in `<5 ms` by `preventer` + `hull-prover`) and `@budget(hull_kb: ..., hull_bytes: ..., tables: ..., machines: ...)`.
 - **Static verification:** Run `hull check --budget <entry.hull>` and `hull test <file.hull>` before compiling.
@@ -102,7 +105,7 @@ export default defineConfig({
 | `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
-| `./sim.hull?compute` | `--target=wasm` (`compute.wgsl`) | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`; bindings are named `_tbl_<Table>` |
+| `./sim.hull?compute` | `--target=wasm` (`compute.wgsl`) | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES` (when `gpu hull` tables exist); bindings are named `_tbl_<Table>` |
 | `./shader.wgsl` | Offline `hull check --wgsl --json` | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` (when `@fragment` entry points exist); `./shader.wgsl?raw` exports only `default` |
 
 - **Built-in zero-copy `prog.simd`:** Every `HullProgram` returned by `createProgram` / `createProgramFromBytes` / `createProgramStreaming` exposes `prog.simd` (`HullSimdKernels`), lazily instantiated over the exact same `prog.memory` `WebAssembly.Memory` (zero-alloc on the hot path, nulled on `prog.dispose()`). Never alias `soa_simd.js` in `vite.config.ts` — call `prog.simd.simd_integrate_pos_f32(...)`, `prog.simd.simd_radius_mask_f32(...)`, `prog.simd.simd_count_zero_u8(...)`, `prog.simd.simd_minmax_f32(...)`, `prog.simd.simd_filter_u16_le(...)`, `prog.simd.simd_filter_u8_eq(...)`, or `prog.simd.simd_sum_minmax_f32(...)` directly with offsets from `HULL_LAYOUT`.
@@ -119,6 +122,7 @@ export default defineConfig({
 | :--- | :--- | :--- |
 | `@hull-lang/sdk` | `createGpuContext(canvas, { signal })` | Requests adapter/device, configures canvas swapchain, picks `ctx.hdrFormat` (`rg11b10ufloat` when renderable), handles DPR-safe resize & device loss, exposes idempotent `ctx.dispose()`. |
 | `@hull-lang/sdk` | `createGpuGraph(ctx, spec)` | Compiles WGSL `shaders`, builds pipelines and resize-managed targets (`createMsaaTarget`, `createMipPyramid`), pairs with `createTableBuffers(device, HULL_LAYOUT, tables)`, wires `graph.timer`. |
+| `@hull-lang/sdk` | `createPingPongBuffers(device, opts)`, `createVolumePair(device, opts)` | Double-buffered storage buffers and 3D textures: `read` / `write` (plus `readView` / `writeView`), `swap()`, idempotent `dispose()`. Create the bind groups for both directions once at init. |
 | `@hull-lang/sdk` | `createViewportHost(ctx, panels, { signal })` | Renders multiple DOM-anchored live viewports onto one fixed canvas and single `GPUDevice` via `host.update()` + `host.applyToPass(pass, panel)` (`applyPanelViewport`). |
 | `@hull-lang/sdk` | `createShaderBindGroup`, `createRenderBindGroup` | Zero-drift bind-group builders driven by WGSL `ENTRY_BINDINGS` (compile-time binding key + resource kind checks, automatic buffer wrapping, shared vertex/fragment deduplication). |
 | `@hull-lang/sdk` | `dispatchChainedCompute`, `createFixedStepLoop`, `createGpuPassTimer`, `installGpuLeakGuard` | Metal-safe compute pass barriers, fixed-timestep 60/120 Hz pacing, double-buffered `timestamp-query` profiling, and GPU resource leak assertions. |

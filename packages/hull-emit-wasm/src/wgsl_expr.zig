@@ -98,7 +98,7 @@ pub fn resolveIntPair(low: *Lowerer, tok: usize, lhs: Expr, rhs: Expr) CompileEr
     return ty;
 }
 
-fn finishBinary(low: *Lowerer, tok: usize, op: BinOp, ty: Ty, lhs: Expr, rhs: Expr) CompileError!Expr {
+pub fn finishBinary(low: *Lowerer, tok: usize, op: BinOp, ty: Ty, lhs: Expr, rhs: Expr) CompileError!Expr {
     const res_ty: Ty = if (val.isComparison(op)) .bool_t else ty;
     if (lhs.value) |a| if (rhs.value) |b| {
         const folded = if (ty == .f32_t) val.foldFloat(op, a.float, b.float) else val.foldInt(op, ty, a.int, b.int);
@@ -311,12 +311,17 @@ fn parseIfExpr(low: *Lowerer, hint: ?Ty) CompileError!Expr {
     const if_tok = low.pos;
     low.pos += 1;
     const cond = try low.coerce(if_tok, try parseExpr(low, null), .bool_t);
+    const atomic_adds = low.atomic_add_count;
     const then_val = try parseArm(low, hint);
     if (!low.accept(.kw_else)) {
         return low.fail(low.pos, error.InvalidSyntax, "`if` expression needs an `else` arm");
     }
     const else_hint = if (hint != null) hint else if (!then_val.int_lit) scalarHint(then_val.ty) else null;
     const else_val = if (low.peek() == .kw_if) try parseIfExpr(low, else_hint) else try parseArm(low, else_hint);
+
+    if (low.atomic_add_count != atomic_adds) {
+        return low.unsupported(if_tok, "`atomic_add` is in an arm of an `if` expression", "Use an `if` statement. WGSL `select` evaluates both arms.");
+    }
 
     const adopts_u32 = (isNonNegativeI32Literal(then_val) and else_val.ty == .u32_t) or
         (isNonNegativeI32Literal(else_val) and then_val.ty == .u32_t);

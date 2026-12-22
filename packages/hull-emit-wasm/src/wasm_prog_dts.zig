@@ -81,9 +81,10 @@ pub fn emitProgramDts(
             \\  readonly orderOffset: number;
             \\  readonly capacity: number;
             \\  readonly totalBytes: number;
-            \\  readonly columns: {
             \\
         );
+        if (tbl.is_gpu_only) try out.appendSlice(gpa, "  readonly gpuOnly: true;\n  readonly byteLength: number;\n");
+        try out.appendSlice(gpa, "  readonly columns: {\n");
         for (tbl.columns.items) |*c| {
             try appendFmt(gpa, &out, "    readonly {s}: HullColumnLayout;\n", .{c.name});
         }
@@ -94,6 +95,7 @@ pub fn emitProgramDts(
         \\
         \\export interface HullLayout {
         \\  readonly totalBytes: number;
+        \\  readonly gpuBytes: number;
         \\  readonly minPages: number;
         \\  readonly tables: {
         \\
@@ -104,6 +106,7 @@ pub fn emitProgramDts(
     try out.appendSlice(gpa, "  };\n}\n");
 
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_gpu_only) continue;
         try appendFmt(gpa, &out, "\nexport interface {s}TableView {{\n", .{tbl.name});
         try out.appendSlice(gpa,
             \\  readonly cap: number;
@@ -121,6 +124,7 @@ pub fn emitProgramDts(
 
     try out.appendSlice(gpa, "\nexport interface HullTables {\n");
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_gpu_only) continue;
         try appendFmt(gpa, &out, "  readonly {s}: {s}TableView;\n", .{ tbl.name, tbl.name });
     }
     try out.appendSlice(gpa, "}\n\nexport interface HullActions {\n");

@@ -12,7 +12,7 @@ const syntax = @import("hull_syntax");
 const ir_mod = @import("hull_ir");
 const root = @import("root.zig");
 
-fn compileSrc(gpa: std.mem.Allocator, src: []const u8) !root.ProgramWasmBundle {
+pub fn compileSrc(gpa: std.mem.Allocator, src: []const u8) !root.ProgramWasmBundle {
     var unit = try syntax.parseUnit(gpa, src);
     defer unit.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
@@ -21,7 +21,7 @@ fn compileSrc(gpa: std.mem.Allocator, src: []const u8) !root.ProgramWasmBundle {
     return root.compileProgramWasm(gpa, src, &unit, &ir);
 }
 
-fn runNodeTest(gpa: std.mem.Allocator, bridge_js: []const u8, test_js: []const u8) !void {
+pub fn runNodeTest(gpa: std.mem.Allocator, bridge_js: []const u8, test_js: []const u8) !void {
     var script: std.ArrayList(u8) = .empty;
     defer script.deinit(gpa);
     try script.appendSlice(gpa, bridge_js);

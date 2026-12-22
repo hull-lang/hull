@@ -13,6 +13,7 @@ const schema = ir.schema;
 /// Preserves `ir_mod`'s exact `ColumnSpec.byte_offset` and `table.total_bytes` for canonical
 /// `[N]T` tables, and automatically expands per-row shorthand columns (`hull T[256] { pos: Vec3 }`)
 /// when indexed with `t.col[i]` inside any function/action body.
+/// `gpu hull` tables get column offsets but take no linear memory.
 pub fn buildSlabLayout(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -26,7 +27,7 @@ pub fn buildSlabLayout(
     var cursor: u32 = pir.SLAB_BASE_OFFSET;
     for (ir_mod.tables.items, 0..) |*tbl, ti| {
         cursor = pir.alignUp(cursor, 16);
-        const base = cursor;
+        const base: u32 = if (tbl.is_gpu_only) 0 else cursor;
         const cap = @max(@as(u32, 1), tbl.capacity);
         const need_expand = tbl.capacity > 1 and tableHasIndexedScalarCol(source, unit, tbl, @intCast(ti), funcs);
 
@@ -39,6 +40,7 @@ pub fn buildSlabLayout(
             .order_offset = base + 8,
             .gens_offset = base + 8 + (2 *| cap),
             .total_bytes = 0,
+            .is_gpu_only = tbl.is_gpu_only,
         };
         errdefer tlay.deinit(gpa);
 
@@ -87,7 +89,11 @@ pub fn buildSlabLayout(
             tlay.total_bytes = pir.alignUp(rel +| 4, 16);
         }
 
-        cursor = pir.alignUp(base +| tlay.total_bytes, 16);
+        for (tlay.columns.items) |*c| {
+            c.is_atomic = c.is_array and (c.elem_type == .u32_t or c.elem_type == .i32_t) and
+                ir.compute_sig.isAtomicColumn(source, unit, tbl.name, c.name);
+        }
+        if (!tbl.is_gpu_only) cursor = pir.alignUp(base +| tlay.total_bytes, 16);
         try layout.tables.append(gpa, tlay);
     }
 

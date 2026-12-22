@@ -219,6 +219,10 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
         }
     }
 
+    if (pref.is_gpu_only and (persist or policy != .reject)) {
+        try emitDiag(gpa, result, source, starts[pref.gpu_tok], starts[pref.gpu_tok] + 3, "E_SYNTAX_GPU_HULL", "`gpu hull` cannot have `persist` or an overflow policy", "", "These features need table data in CPU memory. Remove them, or remove `gpu`.");
+    }
+
     var body_start_tok: u32 = @intCast(idx);
     var end_tok: u32 = @intCast(idx);
     var child_count: u16 = 0;
@@ -236,7 +240,7 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
     }
 
     const node_idx: u32 = @intCast(result.nodes.items.len);
-    const flags: u8 = (@as(u8, @intFromBool(pref.is_pub))) | (if (policy != .reject) @as(u8, 4) else 0) | (if (persist) @as(u8, 8) else 0) | (if (is_optimistic) @as(u8, 16) else 0) | (if (pref.is_shared) @as(u8, 32) else 0) | (if (pref.is_compute) @as(u8, 64) else 0);
+    const flags: u8 = (@as(u8, @intFromBool(pref.is_pub))) | (if (policy != .reject) @as(u8, 4) else 0) | (if (persist) @as(u8, 8) else 0) | (if (is_optimistic) @as(u8, 16) else 0) | (if (pref.is_shared) @as(u8, 32) else 0) | (if (pref.is_compute) @as(u8, 64) else 0) | (if (pref.is_gpu_only) @as(u8, 128) else 0);
     try result.nodes.append(gpa, .{ .kind = ast.declToNodeKind(decl_kind), .flags = flags, .extra = child_count, .payload = @intFromEnum(name_id) });
 
     const sig_end: u32 = switch (decl_kind) {
@@ -263,6 +267,7 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
         .is_optimistic = is_optimistic,
         .is_shared = pref.is_shared,
         .is_compute = pref.is_compute,
+        .is_gpu_only = pref.is_gpu_only,
         .workgroup_size = pref.workgroup_size,
         .name_id = name_id,
         .name_tok = name_tok,
@@ -326,7 +331,7 @@ fn declKindAt(source: []const u8, tokens: *const TokenList, idx: usize) ?DeclKin
 
 fn isTopLevelStartAt(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     const t = tokens.items(.tag)[idx];
-    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx) != null;
+    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isGpuHullPrefix(source, tokens, idx) or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx) != null;
 }
 
 fn emitBlockChildren(gpa: std.mem.Allocator, result: *ParseResult, tags: []const Tag, start: usize, end: usize) !u16 {

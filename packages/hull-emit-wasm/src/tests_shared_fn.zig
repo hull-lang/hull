@@ -1,6 +1,6 @@
 //! End-to-end Wasm32 + WGSL tests for `@shared fn` (single-source CPU + GPU pure math).
 //! Proves:
-//!   1. Multi-helper `@shared fn` (`ramp`, `sheer`, `sd_sphere`, `wave_mode`, `hash_u32`)
+//!   1. Multi-helper `@shared fn` (`ramp`, `sheer`, `sd_sphere`, `wave_mode`, `hash_bits`)
 //!      emits clean topological WGSL inside `structs.wgsl` alongside `hull` table structs.
 //!   2. `pub action` calling `@shared fn` inside `program.wasm` executes live in Node V8
 //!      with bit-exact / tolerance-verified numerical results.
@@ -103,7 +103,7 @@ test "@shared fn multi-helper Wasm32 live Node V8 execution + WGSL structs.wgsl 
         \\}
         \\
         \\@shared
-        \\fn hash_u32(v: u32) -> u32 {
+        \\fn hash_bits(v: u32) -> u32 {
         \\  let mut h: u32 = v ^ (v >> 16)
         \\  h = (h * 73244475) & 268435455
         \\  return (h | 1) ^ (h << 3)
@@ -114,7 +114,7 @@ test "@shared fn multi-helper Wasm32 live Node V8 execution + WGSL structs.wgsl 
         \\    let xf = f32(i) * 0.5
         \\    let zf = f32(i) * 0.25
         \\    g.height[i] = wave_mode(xf, zf, t)
-        \\    g.mask[i] = hash_u32(u32(i + 1))
+        \\    g.mask[i] = hash_bits(u32(i + 1))
         \\  }
         \\  g.len = 8
         \\}
@@ -135,7 +135,7 @@ test "@shared fn multi-helper Wasm32 live Node V8 execution + WGSL structs.wgsl 
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "let q = vec3<f32>(p.x, p.y - 0.5, p.z);") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "for (var i: i32 = 0; i < 4; i += 1) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "((t > 0.25) && (t < 0.75)) || !(t <= 0.0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn hash_u32(v: u32) -> u32 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn hash_bits(v: u32) -> u32 {") != null);
 
     // Live Node V8 execution proving pub action calling @shared fn produces exact values
     try runNodeTest(gpa, prog.bridge_js,
@@ -176,7 +176,7 @@ test "@shared fn multi-helper Wasm32 live Node V8 execution + WGSL structs.wgsl 
         \\  const expected = jsWaveMode(i * 0.5, i * 0.25, 0.75);
         \\  const got = prog.tables.WaveGrid.height[i];
         \\  assert.ok(Math.abs(got - expected) < 1e-4, `wave_mode[${i}] mismatch: got=${got} expected=${expected}`);
-        \\  assert.equal(prog.tables.WaveGrid.mask[i], jsHash(i + 1), `hash_u32[${i}] mismatch`);
+        \\  assert.equal(prog.tables.WaveGrid.mask[i], jsHash(i + 1), `hash_bits[${i}] mismatch`);
         \\}
     );
 }

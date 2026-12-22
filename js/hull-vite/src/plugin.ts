@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 import type { Plugin, ResolvedConfig } from "vite";
-import { compileHullFile, parseHullImportId, resolveHullBin } from "./compiler";
+import { compileHullFile, gpuTablesJs, parseHullImportId, resolveHullBin } from "./compiler";
 import { generateHullTypes } from "./dts";
 import { buildWgslModuleJs, processWgslFile } from "./wgsl";
 
@@ -85,7 +85,7 @@ export function loadHullComputeJs(opts: {
     checkHull: opts.check,
     ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
   });
-  return buildWgslModuleJs(processed);
+  return buildWgslModuleJs(processed) + gpuTablesJs(processed.code);
 }
 
 export function hull(options: HullPluginOptions = {}): Plugin {
@@ -176,7 +176,7 @@ export function hull(options: HullPluginOptions = {}): Plugin {
         }
         return wgslParsed.isRaw
           ? `export default ${JSON.stringify(processed.code)};\n`
-          : buildWgslModuleJs(processed);
+          : buildWgslModuleJs(processed) + gpuTablesJs(processed.code);
       }
 
       if (!id.startsWith(VIRTUAL_PREFIX)) return null;
