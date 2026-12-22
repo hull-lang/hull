@@ -30,3 +30,4 @@ bun.lockb
 *.tsbuildinfo
 .turbo/
 bench-results/
+js/hull-vite/templates/

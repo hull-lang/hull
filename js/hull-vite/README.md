@@ -10,10 +10,16 @@ Vite 8 plugin, Solid 2 scaffolder, 5 ms WGSL validator/reflection emitter, Retin
 ## Quickstart
 
 ```bash
-curl -fsSL https://hull-lang.org/install.sh | sh          # Optional: @hull-lang/vite also auto-fetches a SHA-256-verified `hull` binary
-npx --package @hull-lang/vite hull-vite init my-hull-app  # Clean-machine scaffolder (or `hull-vite init` once installed)
+curl -fsSL https://hull-lang.org/install.sh | sh                                   # Optional: @hull-lang/vite also auto-fetches a SHA-256-verified `hull` binary
+npx --package @hull-lang/vite hull-vite init my-hull-app --template=minimal        # Templates: minimal | compute-vfx | 3d-scene
 cd my-hull-app && bun install && bun run dev
 bun run deploy
+```
+
+Or clone any starter directly from GitHub (`minimal`, `compute-vfx`, `3d-scene` — see [`templates/README.md`](../../templates/README.md)):
+
+```bash
+npx giget@latest gh:hull-lang/hull/templates/compute-vfx my-vfx
 ```
 
 When `hull` is not found via `HULL_BIN`, workspace `zig-out/bin/hull`, or `PATH`, `@hull-lang/vite` automatically downloads and SHA-256-verifies the matching release binary into `~/.cache/hull/bin/<version>/hull` (disable with `HULL_NO_DOWNLOAD=1`).

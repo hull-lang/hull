@@ -1,11 +1,37 @@
-import { existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { readPackageMetadata } from "./compiler";
+
+export const HULL_TEMPLATES = ["minimal", "compute-vfx", "3d-scene"] as const;
+export type HullTemplateName = (typeof HULL_TEMPLATES)[number];
+
+export function isHullTemplateName(value: string): value is HullTemplateName {
+  return (HULL_TEMPLATES as readonly string[]).includes(value);
+}
 
 export interface ScaffoldOptions {
   readonly targetDir: string;
   readonly workerName?: string;
+  readonly template?: HullTemplateName;
   readonly pluginDir: string;
+}
+
+interface TemplateEntry {
+  readonly relPath: string;
+  readonly srcPath: string;
+  readonly dstPath: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function sanitizeWorkerName(raw: string): string {
@@ -61,39 +87,163 @@ function preflightDirsAndFiles(dir: string, subdirs: readonly string[], files: r
   }
 }
 
+function shouldSkipTemplateEntry(name: string): boolean {
+  return (
+    name === "node_modules" ||
+    name === "dist" ||
+    name === ".cloudflare" ||
+    name.startsWith(".hull")
+  );
+}
+
+function resolveTemplateDir(
+  resolvedPluginDir: string,
+  template: HullTemplateName,
+  isInstalledPackage: boolean,
+): string {
+  const packagedDir = join(resolvedPluginDir, "templates", template);
+  const monorepoDir = resolve(resolvedPluginDir, "..", "..", "templates", template);
+  const candidates = isInstalledPackage ? [packagedDir, monorepoDir] : [monorepoDir, packagedDir];
+
+  for (const candidate of candidates) {
+    const st = lstatOrNull(candidate);
+    if (st?.isDirectory()) return candidate;
+  }
+
+  throw new Error(
+    `Hull template "${template}" directory not found (checked ${candidates.join(" and ")})`,
+  );
+}
+
+function collectTemplateEntries(
+  templateRoot: string,
+  targetRoot: string,
+  relDir: string,
+  subdirs: string[],
+  files: TemplateEntry[],
+): void {
+  const curDir = relDir.length > 0 ? join(templateRoot, relDir) : templateRoot;
+  const names = readdirSync(curDir).sort((a, b) => a.localeCompare(b));
+  for (const name of names) {
+    if (shouldSkipTemplateEntry(name)) continue;
+    const relPath = relDir.length > 0 ? join(relDir, name) : name;
+    const srcPath = join(templateRoot, relPath);
+    const dstPath = join(targetRoot, relPath);
+    const st = lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to copy symlink from template: ${srcPath}`);
+    }
+    if (st.isDirectory()) {
+      subdirs.push(dstPath);
+      collectTemplateEntries(templateRoot, targetRoot, relPath, subdirs, files);
+    } else if (st.isFile()) {
+      files.push({ relPath, srcPath, dstPath });
+    }
+  }
+}
+
+function rewritePackageJson(
+  rawText: string,
+  opts: {
+    readonly workerName: string;
+    readonly sdkSpec: string;
+    readonly pluginSpec: string;
+    readonly hasLocalSdk: boolean;
+  },
+): { readonly content: string; readonly defaultAppName: string | null } {
+  const parsed: unknown = JSON.parse(rawText);
+  if (!isRecord(parsed)) {
+    throw new Error("Template package.json must be a JSON object");
+  }
+  const defaultAppName =
+    typeof parsed.name === "string" && parsed.name.trim().length > 0 ? parsed.name.trim() : null;
+
+  const nextDeps: Record<string, unknown> = isRecord(parsed.dependencies)
+    ? { ...parsed.dependencies }
+    : {};
+  nextDeps["@hull-lang/sdk"] = opts.sdkSpec;
+
+  const nextDevDeps: Record<string, unknown> = isRecord(parsed.devDependencies)
+    ? { ...parsed.devDependencies }
+    : {};
+  nextDevDeps["@hull-lang/vite"] = opts.pluginSpec;
+
+  const nextPkg: Record<string, unknown> = {
+    ...parsed,
+    name: opts.workerName,
+    dependencies: nextDeps,
+    devDependencies: nextDevDeps,
+  };
+
+  if (opts.hasLocalSdk) {
+    const existingOverrides = isRecord(parsed.overrides) ? parsed.overrides : {};
+    nextPkg.overrides = {
+      ...existingOverrides,
+      "@hull-lang/sdk": opts.sdkSpec,
+    };
+  }
+
+  return {
+    content: `${JSON.stringify(nextPkg, null, 2)}\n`,
+    defaultAppName,
+  };
+}
+
+function renderTemplateText(
+  rawText: string,
+  workerName: string,
+  defaultAppName: string | null,
+): string {
+  let out = rawText.replaceAll("{{APP_NAME}}", workerName);
+  if (defaultAppName !== null && defaultAppName !== workerName) {
+    out = out.replaceAll(defaultAppName, workerName);
+  }
+  return out;
+}
+
 export function scaffoldHullViteSite(opts: ScaffoldOptions): {
   readonly dir: string;
   readonly workerName: string;
+  readonly template: HullTemplateName;
 } {
+  const rawTemplate: string = opts.template ?? "minimal";
+  if (!isHullTemplateName(rawTemplate)) {
+    throw new Error(
+      `Unknown Hull template "${rawTemplate}". Valid templates: ${HULL_TEMPLATES.join(", ")}`,
+    );
+  }
+  const template: HullTemplateName = rawTemplate;
+
   const dir = resolve(opts.targetDir);
-  const srcDir = join(dir, "src");
-  const workerDir = join(dir, "worker");
-
-  const targetFiles = [
-    join(dir, "package.json"),
-    join(dir, "tsconfig.json"),
-    join(dir, "vite.config.ts"),
-    join(dir, "index.html"),
-    join(srcDir, "sim.hull"),
-    join(srcDir, "chart.hull"),
-    join(srcDir, "App.tsx"),
-    join(srcDir, "main.tsx"),
-    join(srcDir, "styles.css"),
-    join(workerDir, "index.ts"),
-    join(dir, ".gitignore"),
-  ];
-  preflightDirsAndFiles(dir, [srcDir, workerDir], targetFiles);
-
-  const workerName = sanitizeWorkerName(opts.workerName ?? basename(dir));
-  mkdirSync(srcDir, { recursive: true });
-  mkdirSync(workerDir, { recursive: true });
-
-  const realDir = realpathSync(dir);
   const resolvedPluginDir = resolve(opts.pluginDir);
-  const pkgMeta = readPackageMetadata(resolvedPluginDir);
-  const versionRange = `^${pkgMeta.version}`;
   const isInstalledPackage =
     resolvedPluginDir.includes("/node_modules/") || resolvedPluginDir.includes("\\node_modules\\");
+  const templateDir = resolveTemplateDir(resolvedPluginDir, template, isInstalledPackage);
+
+  const targetSubdirs: string[] = [];
+  const entries: TemplateEntry[] = [];
+  collectTemplateEntries(templateDir, dir, "", targetSubdirs, entries);
+
+  const pkgEntry = entries.find((e) => e.relPath === "package.json");
+  if (!pkgEntry) {
+    throw new Error(`Hull template "${template}" is missing package.json at ${templateDir}`);
+  }
+
+  preflightDirsAndFiles(
+    dir,
+    targetSubdirs,
+    entries.map((e) => e.dstPath),
+  );
+
+  const workerName = sanitizeWorkerName(opts.workerName ?? basename(dir));
+  mkdirSync(dir, { recursive: true });
+  for (const subdir of targetSubdirs) {
+    mkdirSync(subdir, { recursive: true });
+  }
+
+  const realDir = realpathSync(dir);
+  const pkgMeta = readPackageMetadata(resolvedPluginDir);
+  const versionRange = `^${pkgMeta.version}`;
   let pluginSpec: string;
   let sdkSpec: string;
   let hasLocalSdk = false;
@@ -111,332 +261,27 @@ export function scaffoldHullViteSite(opts: ScaffoldOptions): {
     }
   }
 
+  const rawPkgText = readFileSync(pkgEntry.srcPath, "utf8");
+  const { content: pkgContent, defaultAppName } = rewritePackageJson(rawPkgText, {
+    workerName,
+    sdkSpec,
+    pluginSpec,
+    hasLocalSdk,
+  });
+
   const writeExclusive = (filePath: string, content: string): void => {
+    mkdirSync(dirname(filePath), { recursive: true });
     writeFileSync(filePath, content, { encoding: "utf8", flag: "wx" });
   };
 
-  writeExclusive(
-    join(dir, "package.json"),
-    `${JSON.stringify(
-      {
-        name: workerName,
-        version: "0.1.0",
-        private: true,
-        type: "module",
-        scripts: {
-          dev: "vite",
-          types: "hull-vite types",
-          typecheck: "hull-vite types && tsc --noEmit",
-          build: "hull-vite types && tsc --noEmit && vite build",
-          deploy: "hull-vite deploy",
-          perf: "hull-vite perf",
-        },
-        dependencies: {
-          "@hull-lang/sdk": sdkSpec,
-          "@solidjs/web": "^2.0.5",
-          "solid-js": "^2.0.5",
-        },
-        devDependencies: {
-          "@cloudflare/workers-types": "^4.20260101.0",
-          "@hull-lang/vite": pluginSpec,
-          "@solidjs/vite-plugin": "^3.0.1",
-          "@webgpu/types": "^0.1.60",
-          typescript: "^5.8.0",
-          vite: "^8.4.4",
-        },
-        ...(hasLocalSdk ? { overrides: { "@hull-lang/sdk": sdkSpec } } : {}),
-      },
-      null,
-      2,
-    )}\n`,
-  );
-
-  writeExclusive(
-    join(dir, "tsconfig.json"),
-    `${JSON.stringify(
-      {
-        compilerOptions: {
-          target: "ES2022",
-          module: "ESNext",
-          moduleResolution: "Bundler",
-          lib: ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
-          types: ["@webgpu/types"],
-          jsx: "preserve",
-          jsxImportSource: "@solidjs/web",
-          strict: true,
-          noUncheckedIndexedAccess: true,
-          noUnusedLocals: true,
-          noUnusedParameters: true,
-          noFallthroughCasesInSwitch: true,
-          skipLibCheck: true,
-          noEmit: true,
-        },
-        include: ["src/**/*.ts", "src/**/*.tsx", "worker/**/*.ts", ".hull-types/**/*.d.ts"],
-        exclude: ["dist", "node_modules"],
-      },
-      null,
-      2,
-    )}\n`,
-  );
-
-  writeExclusive(
-    join(dir, "vite.config.ts"),
-    `import { hull, hullCf } from "@hull-lang/vite";
-import solid from "@solidjs/vite-plugin";
-import { defineConfig } from "vite";
-
-export default defineConfig({
-  plugins: [
-    solid(),
-    hull(),
-    hullCf({
-      name: ${JSON.stringify(workerName)},
-      worker: "worker/index.ts",
-      runWorkerFirst: ["/api/*"],
-    }),
-  ],
-  build: {
-    outDir: "dist/public",
-    emptyOutDir: true,
-    target: "es2022",
-  },
-});
-`,
-  );
-
-  writeExclusive(
-    join(dir, "index.html"),
-    `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${workerName} — Solid 2 + Hull</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
-</html>
-`,
-  );
-
-  writeExclusive(
-    join(srcDir, "sim.hull"),
-    `@budget(hull_kb: 16, tables: 2)
-
-hull SimState[1] {
-  tick: i32
-  phase: f32
-}
-
-hull Samples[128] {
-  values: [128]f32
-}
-
-pub action step_wave(dt: f32) effects pure {
-  let next_phase = SimState.phase + dt * 2.4
-  SimState.phase = next_phase
-  SimState.tick += 1
-  for i in 0..128 {
-    let x = f32(i) * 0.12 + next_phase
-    Samples.values[i] = 0.5 + 0.35 * sin(x) + 0.12 * cos(x * 2.3)
-  }
-}
-`,
-  );
-
-  writeExclusive(
-    join(srcDir, "chart.hull"),
-    `theme Surface {
-  bg: #f8fafc
-  border: #e2e8f0
-  primary: #2563eb
-  accent: #0ea5e9
-  text: #0f172a
-  dark: {
-    bg: #0f172a
-    border: #1e293b
-    primary: #3b82f6
-    accent: #38bdf8
-    text: #f8fafc
-  }
-}
-
-hull LiveWave[128] {
-  values: [128]f32
-}
-
-view WaveChart(s: LiveWave) uses Surface {
-  @gpu Canvas(label: "Live Hull Wave", role: Img, bg: Surface.bg, border: Surface.border, height: 260) {
-    Path(data: s.values, reduce: minmax(128), stroke: Surface.primary, fill_top: Surface.primary, fill_bottom: Surface.bg)
-  }
-}
-`,
-  );
-
-  writeExclusive(
-    join(srcDir, "App.tsx"),
-    `import { createHullStage } from "@hull-lang/sdk/solid";
-import { createSignal } from "solid-js";
-import { createHullHost } from "./chart.hull?gpu";
-import { createProgramStreaming } from "./sim.hull?wasm";
-
-export function App() {
-  let canvasEl: HTMLCanvasElement | undefined;
-  const [tick, setTick] = createSignal(0);
-  const [backend, setBackend] = createSignal("booting");
-
-  const stage = createHullStage(
-    () => canvasEl,
-    async (el, { signal, fallback }) => {
-      const host = createHullHost(el, { dark: true });
-      const disposeHost = () => host.dispose();
-      signal.addEventListener("abort", disposeHost, { once: true });
-
-      let handle: Awaited<typeof host.ready>;
-      let prog: Awaited<ReturnType<typeof createProgramStreaming>>;
-      try {
-        [handle, prog] = await Promise.all([host.ready, createProgramStreaming()]);
-      } catch (err) {
-        signal.removeEventListener("abort", disposeHost);
-        host.dispose();
-        throw err;
-      }
-      signal.removeEventListener("abort", disposeHost);
-
-      if (signal.aborted || !handle || host.disposed) {
-        host.dispose();
-        prog.dispose();
-        if (!signal.aborted && !handle) fallback("GPU host unavailable");
-        return;
-      }
-
-      setBackend(handle.getStats().backend);
-
-      // Fixed-timestep loop invariant across 30/60/120 Hz displays;
-      // automatically stops when teardown runs on unmount or route change.
-      const loop = prog.createFixedLoop({
-        hz: 60,
-        maxSubsteps: 4,
-        idleFps: 15,
-        step: (dt) => prog.actions.step_wave(dt),
-        render: ({ stepsRan }) => {
-          if (signal.aborted || handle.disposed || stepsRan === 0) return;
-          handle.setSeries(prog.tables.Samples.values);
-          setTick(prog.tables.SimState.tick[0] ?? 0);
-        },
-      });
-      loop.start();
-
-      return () => {
-        loop.dispose();
-        host.dispose();
-        prog.dispose();
-      };
-    },
-  );
-
-  return (
-    <main class="page">
-      <header class="hdr">
-        <h1>${workerName}</h1>
-        <span class="pill">
-          {stage.status() === "fallback" ? "FALLBACK" : backend().toUpperCase()} · tick {tick()}
-        </span>
-      </header>
-      <p class="sub">
-        Solid 2 + Vite 8 + <code>@hull-lang/sdk</code> + <code>.hull?wasm</code> +{" "}
-        <code>.hull?gpu</code> with strict generated <code>.d.ts</code> and 1-command Cloudflare
-        deploy.
-      </p>
-      <canvas ref={canvasEl} class="stage" aria-label="Live Hull WebGPU Wave" />
-    </main>
-  );
-}
-`,
-  );
-
-  writeExclusive(
-    join(srcDir, "main.tsx"),
-    `import { render } from "@solidjs/web";
-import { App } from "./App";
-import "./styles.css";
-
-const root = document.getElementById("root");
-if (root) render(() => <App />, root);
-`,
-  );
-
-  writeExclusive(
-    join(srcDir, "styles.css"),
-    `:root {
-  color-scheme: dark;
-  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
-  background: #090d16;
-  color: #f8fafc;
-}
-body { margin: 0; }
-.page { max-width: 880px; margin: 0 auto; padding: 32px 20px; }
-.hdr { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.hdr h1 { margin: 0; font-size: 1.5rem; }
-.pill {
-  font-family: ui-monospace, SFMono-Regular, monospace;
-  font-size: 0.75rem;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: #1e293b;
-  color: #38bdf8;
-  border: 1px solid #334155;
-}
-.sub { color: #94a3b8; margin: 10px 0 20px; }
-.sub code { color: #e2e8f0; background: #1e293b; padding: 2px 6px; border-radius: 4px; }
-.stage {
-  display: block;
-  width: 100%;
-  height: 280px;
-  border-radius: 12px;
-  border: 1px solid #1e293b;
-}
-`,
-  );
-
-  writeExclusive(
-    join(workerDir, "index.ts"),
-    `export interface AssetsFetcher {
-  fetch(request: Request): Promise<Response>;
-}
-
-export interface Env {
-  ASSETS: AssetsFetcher;
-  HULL_ENV?: string;
-}
-
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/api/health") {
-      return Response.json({ ok: true, app: ${JSON.stringify(workerName)}, env: env.HULL_ENV ?? "dev" });
+  for (const entry of entries) {
+    if (entry.relPath === "package.json") {
+      writeExclusive(entry.dstPath, pkgContent);
+      continue;
     }
-    if (url.pathname.startsWith("/api/")) {
-      return Response.json({ error: "not_found" }, { status: 404 });
-    }
-    return env.ASSETS.fetch(request);
-  },
-};
-`,
-  );
+    const raw = readFileSync(entry.srcPath, "utf8");
+    writeExclusive(entry.dstPath, renderTemplateText(raw, workerName, defaultAppName));
+  }
 
-  writeExclusive(
-    join(dir, ".gitignore"),
-    `node_modules/
-dist/
-.cloudflare/
-.hull-cache/
-.hull-types/
-.hull-cf.local.json
-`,
-  );
-
-  return { dir, workerName };
+  return { dir, workerName, template };
 }

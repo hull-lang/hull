@@ -16,6 +16,7 @@
   },
   "files": [
     "dist",
+    "templates",
     "LICENSE",
     "README.md"
   ],
@@ -39,7 +40,7 @@
     "hull-vite": "./dist/cli.js"
   },
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/cf.ts src/runtime.ts --target=node --outdir=dist --external=vite --external=@hull-lang/sdk && bun build src/bin.ts --target=node --outfile=dist/cli.js --external=vite --external=@hull-lang/sdk --banner='#!/usr/bin/env node' && chmod +x dist/cli.js && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "build": "rm -rf dist && bun build src/index.ts src/cf.ts src/runtime.ts --target=node --outdir=dist --external=vite --external=@hull-lang/sdk && bun build src/bin.ts --target=node --outfile=dist/cli.js --external=vite --external=@hull-lang/sdk --banner='#!/usr/bin/env node' && chmod +x dist/cli.js && tsc -p tsconfig.build.json --emitDeclarationOnly && node -e \"const fs=require('node:fs'),path=require('node:path');if(fs.existsSync('../../templates')){fs.rmSync('templates',{recursive:true,force:true});fs.cpSync('../../templates','templates',{recursive:true,filter:(p)=>{const b=path.basename(p);return b!=='node_modules'&&b!=='dist'&&b!=='.cloudflare'&&!b.startsWith('.hull');}});}\"",
     "prepack": "bun run build",
     "typecheck": "tsc --noEmit",
     "test": "bun test",

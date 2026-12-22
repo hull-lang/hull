@@ -1,0 +1,24 @@
+theme Surface {
+  bg: #f8fafc
+  border: #e2e8f0
+  primary: #2563eb
+  accent: #0ea5e9
+  text: #0f172a
+  dark: {
+    bg: #0f172a
+    border: #1e293b
+    primary: #3b82f6
+    accent: #38bdf8
+    text: #f8fafc
+  }
+}
+
+hull LiveWave[128] {
+  values: [128]f32
+}
+
+view WaveChart(s: LiveWave) uses Surface {
+  @gpu Canvas(label: "Live Hull Wave", role: Img, bg: Surface.bg, border: Surface.border, height: 260) {
+    Path(data: s.values, reduce: minmax(128), stroke: Surface.primary, fill_top: Surface.primary, fill_bottom: Surface.bg)
+  }
+}

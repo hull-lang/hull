@@ -3,7 +3,12 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deployToCloudflare } from "./cf";
 import { generateHullTypes } from "./dts";
-import { scaffoldHullViteSite } from "./init";
+import {
+  HULL_TEMPLATES,
+  isHullTemplateName,
+  scaffoldHullViteSite,
+  type HullTemplateName,
+} from "./init";
 import { formatPerfHelp, formatPerfTable, parsePerfArgs, runPerfGate } from "./perf";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -13,7 +18,8 @@ export function formatCliHelp(): string {
   return `hull-vite — Solid 2 + Vite 8 + Hull + Cloudflare CLI
 
 Usage:
-  hull-vite init <dir> [--name=<worker-name>]   Scaffold a new Solid 2 + Vite 8 + Hull + CF site
+  hull-vite init <dir> [--template=${HULL_TEMPLATES.join("|")}] [--name=<worker-name>]
+                                                Scaffold a new Solid 2 + Vite 8 + Hull + CF site
   hull-vite types [root]                        Generate strict .hull-types/hull-modules.d.ts
   hull-vite deploy [root] [--skip-build]        Build (types + tsc + vite build) and deploy via cf --prebuilt
   hull-vite perf [target] [options]             Fail-closed Retina 120 Hz + soak WebGPU perf gate
@@ -25,6 +31,63 @@ function parseFlag(args: readonly string[], prefix: string): string | undefined 
     if (arg.startsWith(prefix)) return arg.slice(prefix.length);
   }
   return undefined;
+}
+
+interface ParsedInitArgs {
+  readonly targetDir: string | undefined;
+  readonly workerName: string | undefined;
+  readonly template: string | undefined;
+  readonly error: string | undefined;
+}
+
+function parseInitArgs(args: readonly string[]): ParsedInitArgs {
+  let targetDir: string | undefined;
+  let workerName: string | undefined;
+  let template: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg) continue;
+    if (arg.startsWith("--template=")) {
+      template = arg.slice("--template=".length);
+    } else if (arg.startsWith("-t=")) {
+      template = arg.slice("-t=".length);
+    } else if (arg === "--template" || arg === "-t") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        return {
+          targetDir,
+          workerName,
+          template,
+          error: `Missing value for ${arg}. Valid templates: ${HULL_TEMPLATES.join(", ")}`,
+        };
+      }
+      template = next;
+      i += 1;
+    } else if (arg.startsWith("--name=")) {
+      workerName = arg.slice("--name=".length);
+    } else if (arg === "--name") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        return { targetDir, workerName, template, error: "Missing value for --name" };
+      }
+      workerName = next;
+      i += 1;
+    } else if (arg.startsWith("-")) {
+      return { targetDir, workerName, template, error: `Unknown flag for init: ${arg}` };
+    } else if (targetDir === undefined) {
+      targetDir = arg;
+    } else {
+      return {
+        targetDir,
+        workerName,
+        template,
+        error: `Unexpected positional argument for init: ${arg}`,
+      };
+    }
+  }
+
+  return { targetDir, workerName, template, error: undefined };
 }
 
 export async function runCli(
@@ -39,20 +102,38 @@ export async function runCli(
   }
 
   if (cmd === "init") {
-    const targetDir = args[1];
-    if (!targetDir || targetDir.startsWith("-")) {
-      console.error("Usage: hull-vite init <dir> [--name=<worker-name>]");
+    const parsed = parseInitArgs(args.slice(1));
+    if (parsed.error) {
+      console.error(parsed.error);
       return 1;
     }
-    const workerName = parseFlag(args.slice(2), "--name=");
+    if (!parsed.targetDir) {
+      console.error(
+        `Usage: hull-vite init <dir> [--template=${HULL_TEMPLATES.join("|")}] [--name=<worker-name>]`,
+      );
+      return 1;
+    }
+    let template: HullTemplateName = "minimal";
+    if (parsed.template !== undefined) {
+      if (!isHullTemplateName(parsed.template)) {
+        console.error(
+          `Unknown template "${parsed.template}". Valid templates: ${HULL_TEMPLATES.join(", ")}`,
+        );
+        return 1;
+      }
+      template = parsed.template;
+    }
     const res = scaffoldHullViteSite({
-      targetDir,
-      ...(workerName !== undefined ? { workerName } : {}),
+      targetDir: parsed.targetDir,
+      template,
+      ...(parsed.workerName !== undefined ? { workerName: parsed.workerName } : {}),
       pluginDir,
     });
-    console.log(`Created Solid 2 + Vite 8 + Hull site at ${res.dir} (worker: ${res.workerName})`);
     console.log(
-      `\nNext steps:\n  cd ${targetDir}\n  bun install\n  bun run dev\n  bun run deploy\n\nAgent skills:\n  npx skills add hull-lang/skills`,
+      `Created Solid 2 + Vite 8 + Hull (${res.template}) site at ${res.dir} (worker: ${res.workerName})`,
+    );
+    console.log(
+      `\nNext steps:\n  cd ${parsed.targetDir}\n  bun install\n  bun run dev\n  bun run deploy\n\nAgent skills:\n  npx skills add hull-lang/skills`,
     );
     return 0;
   }

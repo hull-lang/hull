@@ -1,0 +1,20 @@
+@budget(hull_kb: 16, tables: 2)
+
+hull SimState[1] {
+  tick: i32
+  phase: f32
+}
+
+hull Samples[128] {
+  values: [128]f32
+}
+
+pub action step_wave(dt: f32) effects pure {
+  let next_phase = SimState.phase + dt * 2.4
+  SimState.phase = next_phase
+  SimState.tick += 1
+  for i in 0..128 {
+    let x = f32(i) * 0.12 + next_phase
+    Samples.values[i] = 0.5 + 0.35 * sin(x) + 0.12 * cos(x * 2.3)
+  }
+}

@@ -1,0 +1,134 @@
+@budget(hull_kb: 16, tables: 2)
+
+hull Camera[1] {
+  aspect: f32
+  eye_x: f32
+  eye_y: f32
+  eye_z: f32
+  time: f32
+  view_proj: [16]f32
+}
+
+hull Instances[256] {
+  hue: [256]f32
+  phase: [256]f32
+  px: [256]f32
+  py: [256]f32
+  pz: [256]f32
+  rx: [256]f32
+  ry: [256]f32
+  scale: [256]f32
+}
+
+pub @shared fn wave_height(gx: f32, gz: f32, t: f32, phase: f32) -> f32 {
+  let dist = sqrt(gx * gx + gz * gz)
+  let ripple = sin(dist * 0.72 - t * 2.1 + phase) * 0.85
+  let cross_wave = cos(gx * 0.42 + t * 1.15) * sin(gz * 0.42 - t * 0.95) * 0.45
+  return ripple + cross_wave
+}
+
+pub @shared fn orbit_tilt(gx: f32, gz: f32, t: f32) -> f32 {
+  return 0.45 * sin(gx * 0.35 + gz * 0.25 + t * 1.35)
+}
+
+pub action set_camera(yaw: f32, pitch: f32, dist: f32, aspect: f32) effects pure {
+  let clamped_pitch = clamp(pitch, -1.35, 1.35)
+  let clamped_dist = clamp(dist, 5.0, 42.0)
+  let safe_aspect = max(aspect, 0.25)
+
+  let cp = cos(clamped_pitch)
+  let sp = sin(clamped_pitch)
+  let cy = cos(yaw)
+  let sy = sin(yaw)
+
+  let ex = clamped_dist * cp * sy
+  let ey = clamped_dist * sp
+  let ez = clamped_dist * cp * cy
+
+  let fx = -ex / clamped_dist
+  let fy = -ey / clamped_dist
+  let fz = -ez / clamped_dist
+
+  let r_len = sqrt(fz * fz + fx * fx)
+  let mut rx: f32 = 1.0
+  let mut rz: f32 = 0.0
+  if r_len > 0.0001 {
+    rx = -fz / r_len
+    rz = fx / r_len
+  }
+
+  let ux = -rz * fy
+  let uy = rz * fx - rx * fz
+  let uz = rx * fy
+
+  let tx = -(rx * ex + rz * ez)
+  let ty = -(ux * ex + uy * ey + uz * ez)
+  let tz = fx * ex + fy * ey + fz * ez
+
+  let f_scale = cos(0.42) / sin(0.42)
+  let sx = f_scale / safe_aspect
+  let sy_proj = f_scale
+  let near_z: f32 = 0.2
+  let far_z: f32 = 120.0
+  let sz = far_z / (near_z - far_z)
+  let tw = far_z * near_z / (near_z - far_z)
+
+  Camera.len = 1
+  Camera.aspect = safe_aspect
+  Camera.eye_x = ex
+  Camera.eye_y = ey
+  Camera.eye_z = ez
+
+  Camera.view_proj[0] = sx * rx
+  Camera.view_proj[1] = sy_proj * ux
+  Camera.view_proj[2] = -sz * fx
+  Camera.view_proj[3] = fx
+
+  Camera.view_proj[4] = 0.0
+  Camera.view_proj[5] = sy_proj * uy
+  Camera.view_proj[6] = -sz * fy
+  Camera.view_proj[7] = fy
+
+  Camera.view_proj[8] = sx * rz
+  Camera.view_proj[9] = sy_proj * uz
+  Camera.view_proj[10] = -sz * fz
+  Camera.view_proj[11] = fz
+
+  Camera.view_proj[12] = sx * tx
+  Camera.view_proj[13] = sy_proj * ty
+  Camera.view_proj[14] = sz * tz + tw
+  Camera.view_proj[15] = -tz
+}
+
+pub action init_scene() effects pure {
+  Camera.len = 1
+  Camera.time = 0.0
+  Instances.len = 256
+  for i in 0..256 {
+    let gx = f32(i % 16) - 7.5
+    let gz = f32(i / 16) - 7.5
+    let radial = sqrt(gx * gx + gz * gz)
+    let phase = radial * 0.22
+    Instances.px[i] = gx * 1.18
+    Instances.pz[i] = gz * 1.18
+    Instances.phase[i] = phase
+    Instances.hue[i] = fract(0.56 + radial * 0.032)
+    Instances.scale[i] = 0.72 + 0.16 * cos(radial * 0.45)
+    Instances.py[i] = wave_height(gx, gz, 0.0, phase)
+    Instances.rx[i] = orbit_tilt(gx, gz, 0.0)
+    Instances.ry[i] = phase * 0.5
+  }
+}
+
+pub action step_scene(dt: f32) effects pure {
+  let next_t = Camera.time + dt
+  Camera.time = next_t
+  for i in 0..256 {
+    let gx = f32(i % 16) - 7.5
+    let gz = f32(i / 16) - 7.5
+    let phase = Instances.phase[i]
+    Instances.py[i] = wave_height(gx, gz, next_t, phase)
+    Instances.rx[i] = orbit_tilt(gx, gz, next_t)
+    Instances.ry[i] = next_t * 0.65 + phase
+  }
+}

@@ -157,5 +157,5 @@ export type {
 } from "./perf";
 export { deployToCloudflare, hullCf, resolveCfBin, stageCloudflarePrebuilt } from "./cf";
 export type { HullCfOptions } from "./cf";
-export { scaffoldHullViteSite } from "./init";
-export type { ScaffoldOptions } from "./init";
+export { HULL_TEMPLATES, isHullTemplateName, scaffoldHullViteSite } from "./init";
+export type { HullTemplateName, ScaffoldOptions } from "./init";

@@ -1,0 +1,95 @@
+@budget(hull_kb: 256, tables: 2)
+
+hull Params[1] {
+  aspect: f32
+  color_shift: f32
+  damping: f32
+  dt: f32
+  time: f32
+  vortex: f32
+}
+
+hull Particles[8192] {
+  age: [8192]f32
+  energy: [8192]f32
+  px: [8192]f32
+  py: [8192]f32
+  vx: [8192]f32
+  vy: [8192]f32
+}
+
+pub @shared fn curl_x(x: f32, y: f32, t: f32, vortex: f32) -> f32 {
+  let r2 = x * x + y * y + 0.14
+  let swirl = -y * vortex / r2
+  let wave = -1.05 * sin(x * 2.5 + t * 0.65) * sin(y * 2.5 - t * 0.45)
+  let pull = -x * 0.28
+  return swirl + wave * 0.65 + pull
+}
+
+pub @shared fn curl_y(x: f32, y: f32, t: f32, vortex: f32) -> f32 {
+  let r2 = x * x + y * y + 0.14
+  let swirl = x * vortex / r2
+  let wave = -1.05 * cos(x * 2.5 + t * 0.65) * cos(y * 2.5 - t * 0.45)
+  let pull = -y * 0.28
+  return swirl + wave * 0.65 + pull
+}
+
+pub action init_particles() effects pure {
+  Params.len = 1
+  Params.aspect = 1.6
+  Params.color_shift = 0.15
+  Params.damping = 0.988
+  Params.dt = 0.008333334
+  Params.time = 0.0
+  Params.vortex = 1.35
+  Particles.len = 8192
+  for i in 0..8192 {
+    let fi = f32(i)
+    let angle = fi * 2.3999632
+    let radius = 0.12 + 0.78 * sqrt((fi + 0.5) / 8192.0)
+    let x = cos(angle) * radius
+    let y = sin(angle) * radius
+    Particles.px[i] = x
+    Particles.py[i] = y
+    Particles.vx[i] = -y * 0.55
+    Particles.vy[i] = x * 0.55
+    Particles.age[i] = fract(fi * 0.61803399)
+    Particles.energy[i] = 0.45
+  }
+}
+
+pub @compute(64) fn step_particles(gid: u32, p: mut Particles, cfg: Params) {
+  let dt = cfg.dt
+  let t = cfg.time
+  let mut x = p.px[gid]
+  let mut y = p.py[gid]
+  let mut vx = p.vx[gid]
+  let mut vy = p.vy[gid]
+  let mut age = p.age[gid] + dt * 0.16
+
+  let ax = curl_x(x, y, t, cfg.vortex)
+  let ay = curl_y(x, y, t, cfg.vortex)
+  vx = (vx + ax * dt * 2.2) * cfg.damping
+  vy = (vy + ay * dt * 2.2) * cfg.damping
+  x += vx * dt
+  y += vy * dt
+
+  let speed = sqrt(vx * vx + vy * vy)
+  let out_of_bounds = abs(x) > 1.35 or abs(y) > 1.35
+  if age >= 1.0 or out_of_bounds {
+    let seed = f32(gid) * 2.3999632 + t * 1.7
+    let r = 0.14 + 0.36 * fract(sin(seed * 12.9898) * 43758.5453)
+    x = cos(seed) * r
+    y = sin(seed) * r
+    vx = -y * 0.6
+    vy = x * 0.6
+    age = fract(age)
+  }
+
+  p.px[gid] = x
+  p.py[gid] = y
+  p.vx[gid] = vx
+  p.vy[gid] = vy
+  p.age[gid] = age
+  p.energy[gid] = clamp(speed * 0.65, 0.08, 1.4)
+}
