@@ -60,16 +60,19 @@ pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
     };
 
     const n = lifter.nodes.items.len;
-    const slots = try fc.gpa.alloc(u32, 3 * n);
+    const slots = try fc.gpa.alloc(u32, 4 * n);
     defer fc.gpa.free(slots);
     @memset(slots, none);
     var em: Emitter = .{
         .fc = fc,
         .fb = FuncBuilder.init(fc.gpa),
         .nodes = lifter.nodes.items,
+        .reds = lifter.reds.items,
+        .shifted_bounds = lifter.shifted_bounds.items,
         .uses = slots[0..n],
         .lanes = slots[n .. 2 * n],
-        .counts = slots[2 * n ..],
+        .counts = slots[2 * n .. 3 * n],
+        .base_ptrs = slots[3 * n ..],
     };
     defer em.fb.deinit();
     try em.emitMainLoop(loop, lifter.min_cap);
@@ -81,12 +84,18 @@ const Emitter = struct {
     fc: *FuncCompiler,
     fb: FuncBuilder,
     nodes: []const vec.Node,
+    reds: []const vec.Reduction,
+    shifted_bounds: []const vec.ShiftedBound,
     /// Reads of each node by live nodes.
     uses: []u32,
     /// `v128` local that holds the lanes of a node, else `none`.
     lanes: []u32,
     /// `i32` local that holds a hoisted shift count, else `none`.
     counts: []u32,
+    /// `i32` local that holds a hoisted shifted-load byte offset (`base << 2`), else `none`.
+    base_ptrs: []u32,
+    /// `v128` accumulator locals for each `f32` sum reduction.
+    red_vecs: [4]u32 = @splat(none),
     ptr: u32 = none,
     v128_used: usize = 0,
 
@@ -111,6 +120,34 @@ const Emitter = struct {
         }
         try fb.localSet(end);
 
+        // Clamp `end` against every shifted `base + iv < cap` bound (avail = base <u cap ? cap - base : 0).
+        if (self.shifted_bounds.len > 0) {
+            const tmp_base = try self.fc.allocLocal(.i32);
+            const tmp_avail = try self.fc.allocLocal(.i32);
+            for (self.shifted_bounds) |sb| {
+                try self.emitScalar(sb.base);
+                try fb.localTee(tmp_base);
+                try fb.i32Const(@intCast(sb.cap));
+                try fb.i32LtU();
+                try fb.ifBlock(.i32);
+                try fb.i32Const(@intCast(sb.cap));
+                try fb.localGet(tmp_base);
+                try fb.i32Sub();
+                try fb.elseBlock();
+                try fb.i32Const(0);
+                try fb.end();
+                try fb.localSet(tmp_avail);
+
+                try fb.localGet(end);
+                try fb.localGet(tmp_avail);
+                try fb.localGet(end);
+                try fb.localGet(tmp_avail);
+                try fb.i32LtS();
+                try fb.select();
+                try fb.localSet(end);
+            }
+        }
+
         // if (iv <u rows and iv <s end): a negative or late start stays scalar
         try fb.localGet(iv);
         try fb.i32Const(@intCast(min_cap));
@@ -121,7 +158,7 @@ const Emitter = struct {
         try fb.i32And();
         try fb.ifBlock(.void);
 
-        if (min_cap >= min_peel_rows) try self.peelToAlignment(loop, end);
+        if (min_cap >= min_peel_rows and self.reds.len == 0 and self.shifted_bounds.len == 0) try self.peelToAlignment(loop, end);
 
         // ptr = iv * 4; iv += (end - iv) & -4; end = iv * 4
         try fb.localGet(iv);
@@ -146,6 +183,11 @@ const Emitter = struct {
         try fb.i32LtU();
         try fb.ifBlock(.void);
         try self.hoistInvariants();
+        for (self.reds, 0..) |_, ri| {
+            self.red_vecs[ri] = try self.takeV128();
+            try fb.v128Const(.{0} ** 16);
+            try fb.localSet(self.red_vecs[ri]);
+        }
         try fb.loop(.void);
         try self.emitIteration();
         try fb.localGet(self.ptr);
@@ -157,6 +199,23 @@ const Emitter = struct {
         try fb.i32LtU();
         try fb.brIf(0);
         try fb.end();
+        for (self.reds, 0..) |r, ri| {
+            const rv = self.red_vecs[ri];
+            try fb.localGet(r.slot);
+            try fb.localGet(rv);
+            try fb.f32x4ExtractLane(0);
+            try fb.localGet(rv);
+            try fb.f32x4ExtractLane(1);
+            try fb.f32Add();
+            try fb.localGet(rv);
+            try fb.f32x4ExtractLane(2);
+            try fb.localGet(rv);
+            try fb.f32x4ExtractLane(3);
+            try fb.f32Add();
+            try fb.f32Add();
+            try fb.f32Add();
+            try fb.localSet(r.slot);
+        }
         try fb.end();
         try fb.end();
     }
@@ -200,11 +259,13 @@ const Emitter = struct {
     /// Operands come before their users, so one reverse pass finds all live nodes.
     fn countUses(self: *Emitter) void {
         @memset(self.uses, 0);
+        for (self.reds) |r| self.uses[r.term] += 1;
         var i = self.nodes.len;
         while (i > 0) {
             i -= 1;
             if (!self.isLiveOp(i)) continue;
             const n = self.nodes[i];
+            if (n.kind == .vec and n.op == @intFromEnum(Simd.v128_load)) continue;
             for ([_]u32{ n.a, n.b, if (isTernary(n)) n.c else none }) |arg| {
                 if (arg != none) self.uses[arg] += 1;
             }
@@ -228,10 +289,24 @@ const Emitter = struct {
     fn hoistInvariants(self: *Emitter) error{OutOfMemory}!void {
         for (self.nodes, 0..) |n, id| {
             if (!self.isLiveOp(id)) continue;
+            if (n.kind == .vec and n.op == @intFromEnum(Simd.v128_load)) {
+                if (n.a != none) try self.hoistBasePtr(n.a);
+                continue;
+            }
             if (n.a != none) try self.hoistSplat(n.a);
             if (n.b != none) try if (isShift(n)) self.hoistCount(n.b) else self.hoistSplat(n.b);
             if (isTernary(n) and n.c != none) try self.hoistSplat(n.c);
         }
+        for (self.reds) |r| try self.hoistSplat(r.term);
+    }
+
+    fn hoistBasePtr(self: *Emitter, id: u32) error{OutOfMemory}!void {
+        if (self.base_ptrs[id] != none) return;
+        self.base_ptrs[id] = try self.fc.allocLocal(.i32);
+        try self.emitScalar(id);
+        try self.fb.i32Const(2);
+        try self.fb.i32Shl();
+        try self.fb.localSet(self.base_ptrs[id]);
     }
 
     fn hoistSplat(self: *Emitter, id: u32) error{OutOfMemory}!void {
@@ -291,6 +366,12 @@ const Emitter = struct {
                 try self.fb.localSet(self.lanes[id]);
             }
         }
+        for (self.reds, 0..) |r, ri| {
+            try self.fb.localGet(self.red_vecs[ri]);
+            try self.emitLanes(r.term);
+            try self.fb.f32x4Add();
+            try self.fb.localSet(self.red_vecs[ri]);
+        }
     }
 
     fn emitLanes(self: *Emitter, id: u32) error{OutOfMemory}!void {
@@ -299,6 +380,10 @@ const Emitter = struct {
         const op: Simd = @enumFromInt(n.op);
         if (op == .v128_load) {
             try self.fb.localGet(self.ptr);
+            if (n.a != none) {
+                try self.fb.localGet(self.base_ptrs[n.a]);
+                try self.fb.i32Add();
+            }
             return self.fb.v128Load(2, n.imm);
         }
         try self.emitLanes(n.a);

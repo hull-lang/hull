@@ -52,7 +52,6 @@ const scalar_cases = [_]Case{
     .{ .body = "T.a[i] = T.a[i - 1]" },
     .{ .body = "T.a[i] = T.a[i + 1] * dt" },
     .{ .body = "T.b[i] = T.a[i]\n T.a[i + 1] = T.b[i]" },
-    .{ .pre = "let mut sum = 0.0", .body = "sum += T.a[i]", .post = "P.out = sum" },
     .{ .pre = "let mut sum: f32 = 1.0", .body = "sum += T.b[i]\n T.a[i] = sum" },
     .{ .pre = "let mut last = 0.0", .body = "last = T.b[i]\n T.a[i] = last", .post = "P.out = last" },
     .{ .body = "if T.b[i] > 0.0 { T.a[i] = T.b[i] }" },
