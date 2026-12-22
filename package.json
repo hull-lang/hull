@@ -9,6 +9,8 @@
     "test:js": "bun --cwd js/hull-sdk test && bun --cwd js/hull-vite test",
     "test:libs": "sh scripts/test-libs.sh",
     "test:zig": "zig build test --summary all",
-    "test:all": "bun run build:zig && bun run test:zig && bun run build:js && bun run typecheck:js && bun run test:js && bun run test:libs"
+    "test:all": "bun run build:zig && bun run test:zig && bun run build:js && bun run typecheck:js && bun run test:js && bun run test:libs",
+    "release:check": "node scripts/release-version.mjs --check",
+    "release:bump": "node scripts/release-version.mjs --bump"
   }
 }

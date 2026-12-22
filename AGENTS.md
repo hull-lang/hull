@@ -49,10 +49,18 @@ Install `hull` via `curl -fsSL https://hull-lang.org/install.sh | sh` (or let `@
 - Run shell commands plainly — no `mktemp`/temp-redirect/`rm -f` chains.
 - State **Verified** (exact commands run) vs **Not verified** explicitly on every task.
 
+## Branch, PR & Release Discipline
+
+- **`main` is protected:** never push directly to `main`. Land every change via a feature branch + Pull Request with a Conventional Commit title (`feat`, `fix`, `perf`, `security`, `docs`, `chore`), an appropriate release category label (`enhancement`, `performance`, `bug`, `security`, `documentation`, `breaking`, `release`), passing `Build & Test (ubuntu-latest)` CI, and **squash merge**.
+- **Deterministic releases:** read [docs/RELEASING.md](docs/RELEASING.md) and [.agents/skills/hull-release/SKILL.md](.agents/skills/hull-release/SKILL.md) before cutting any release. Always use `bun run release:bump X.Y.Z` + `bun run release:check X.Y.Z` so `packages/hull-cli/src/main.zig`, `js/hull-sdk/package.json`, `js/hull-vite/package.json`, and `templates/*/package.json` stay in lockstep.
+- **Supply-chain security:** never publish binaries or npm packages locally; never tag unmerged commits; never delete or force-move a published `v*` tag (fix forward via PR + patch release). Release notes are generated automatically from merged PRs (`.github/release.yml`), optional `docs/releases/vX.Y.Z.md` highlights, and `SHA256SUMS.txt` via `scripts/build-release-notes.mjs`.
+
 ## Canonical Docs
 
 - [docs/README.md](docs/README.md) — Repository documentation index.
+- [docs/RELEASING.md](docs/RELEASING.md) — PR workflow, lockstep versioning, security gates, and automated release runbook.
 - [docs/zig-0.16-guide.md](docs/zig-0.16-guide.md) — Verified Zig 0.16 stdlib idioms.
 - [README.md](README.md) — Project overview, 3-repo ecosystem, CLI surface, and benchmarks.
 - [.agents/skills/hull-dev/SKILL.md](.agents/skills/hull-dev/SKILL.md) — Portable Hull + Solid 2 + Vite 8 (`@hull-lang/vite`, `@hull-lang/sdk`, `prog.simd`, `@shared fn`) authoring skill.
 - [.agents/skills/hull-verify-gpu/SKILL.md](.agents/skills/hull-verify-gpu/SKILL.md) — Portable 3-tier verification, `hull vqa`, and Retina 120 Hz perf gate skill.
+- [.agents/skills/hull-release/SKILL.md](.agents/skills/hull-release/SKILL.md) — Maintainer release runbook and supply-chain security checklist.

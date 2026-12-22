@@ -5,6 +5,12 @@ on:
     branches:
       - main
   pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -29,6 +35,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Verify lockstep versions across CLI, JS packages, and templates
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p 'require("./js/hull-sdk/package.json").version')
+          node scripts/release-version.mjs --check "${VERSION}"
 
       - name: Install JS workspace dependencies
         run: bun install

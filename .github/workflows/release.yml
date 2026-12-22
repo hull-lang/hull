@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.5.0)"
         required: true
         type: string
 
@@ -19,23 +19,31 @@ jobs:
     name: Verify versions & run full test suite
     runs-on: ubuntu-latest
     steps:
-      - name: Validate release tag
+      - name: Validate release tag format
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          case "${RELEASE_TAG}" in
-            v?*) ;;
-            *)
-              echo "ERROR: release tag must start with 'v' (got '${RELEASE_TAG}')" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: release tag must match vX.Y.Z[-pre] (got '${RELEASE_TAG}')" >&2
+            exit 1
+          fi
 
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify release commit is on origin/main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "ERROR: release tag commit $(git rev-parse --short HEAD) is not an ancestor of origin/main." >&2
+            echo "Merge your release PR into main first, then tag main." >&2
+            exit 1
+          fi
 
       - name: Setup Zig 0.16.0
         uses: mlugg/setup-zig@v2
@@ -47,28 +55,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify package versions match release tag
+      - name: Verify all versions match release tag
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          EXPECTED_VERSION="${RELEASE_TAG#v}"
-          node -e '
-            const fs = require("node:fs");
-            const expected = process.argv[1];
-            const sdk = JSON.parse(fs.readFileSync("js/hull-sdk/package.json", "utf8"));
-            const vite = JSON.parse(fs.readFileSync("js/hull-vite/package.json", "utf8"));
-            if (sdk.version !== expected) {
-              throw new Error(`js/hull-sdk version (${sdk.version}) !== tag version (${expected})`);
-            }
-            if (vite.version !== expected) {
-              throw new Error(`js/hull-vite version (${vite.version}) !== tag version (${expected})`);
-            }
-            if (vite.hullVersion !== expected) {
-              throw new Error(`js/hull-vite hullVersion (${vite.hullVersion}) !== tag version (${expected})`);
-            }
-            console.log(`Verified versions match ${expected}: @hull-lang/sdk@${sdk.version}, @hull-lang/vite@${vite.version} (hullVersion=${vite.hullVersion})`);
-          ' "${EXPECTED_VERSION}"
+          node scripts/release-version.mjs --check "${RELEASE_TAG}"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -80,7 +72,17 @@ jobs:
         run: zig build test --summary all
 
       - name: Build ReleaseFast binary for JS and library tests
-        run: zig build -Doptimize=ReleaseFast
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=ReleaseFast
+          ACTUAL_VER=$(./zig-out/bin/hull version)
+          EXPECTED_VER="hull ${RELEASE_TAG#v}"
+          if [ "${ACTUAL_VER}" != "${EXPECTED_VER}" ]; then
+            echo "ERROR: binary reported '${ACTUAL_VER}', expected '${EXPECTED_VER}'" >&2
+            exit 1
+          fi
 
       - name: Build and typecheck JS packages
         run: |
@@ -160,6 +162,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release tag with history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
@@ -178,12 +191,28 @@ jobs:
             > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Build deterministic release notes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          node scripts/build-release-notes.mjs \
+            --tag "${RELEASE_TAG}" \
+            --dist dist \
+            --out dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
           fail_on_unmatched_files: true
-          generate_release_notes: true
           files: |
             dist/hull-aarch64-macos.tar.gz
             dist/hull-x86_64-linux.tar.gz
@@ -218,7 +247,7 @@ jobs:
           bun install
           bun run build:js
 
-      - name: Pack npm tarballs and verify zero workspace:* refs
+      - name: Pack npm tarballs and verify hygiene
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
@@ -239,6 +268,12 @@ jobs:
             echo "ERROR: ${VITE_TGZ} still contains unresolved workspace: dependency!" >&2
             exit 1
           fi
+          for tgz in "${SDK_TGZ}" "${VITE_TGZ}"; do
+            if tar -tzf "${tgz}" | grep -Eq '(^|/)(\.env|\.npmrc|id_rsa|.*\.pem)$'; then
+              echo "ERROR: ${tgz} contains forbidden secret/env file!" >&2
+              exit 1
+            fi
+          done
           node -e '
             const { execFileSync } = require("node:child_process");
             const expected = process.argv[2];
@@ -249,6 +284,12 @@ jobs:
             const cliHead = execFileSync("tar", ["-xOzf", process.argv[1], "package/dist/cli.js"], { encoding: "utf8" }).slice(0, 32);
             if (!cliHead.startsWith("#!/usr/bin/env node")) {
               throw new Error("dist/cli.js missing #!/usr/bin/env node shebang");
+            }
+            const files = execFileSync("tar", ["-tzf", process.argv[1]], { encoding: "utf8" }).split("\n");
+            for (const tpl of ["minimal", "compute-vfx", "3d-scene"]) {
+              if (!files.includes(`package/templates/${tpl}/_gitignore`)) {
+                throw new Error(`Missing package/templates/${tpl}/_gitignore in tarball`);
+              }
             }
           ' "${VITE_TGZ}" "${EXPECTED_VERSION}"
           ls -lh dist-npm
@@ -262,15 +303,19 @@ jobs:
           EXPECTED_VERSION="${RELEASE_TAG#v}"
           SDK_TGZ="${PWD}/dist-npm/hull-lang-sdk-${EXPECTED_VERSION}.tgz"
           VITE_TGZ="${PWD}/dist-npm/hull-lang-vite-${EXPECTED_VERSION}.tgz"
+          NPM_TAG="latest"
+          if [[ "${EXPECTED_VERSION}" == *-* ]]; then
+            NPM_TAG="next"
+          fi
 
           if npm view "@hull-lang/sdk@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
             echo "@hull-lang/sdk@${EXPECTED_VERSION} is already published; skipping."
           else
-            npm publish "${SDK_TGZ}" --access public --provenance
+            npm publish "${SDK_TGZ}" --access public --tag "${NPM_TAG}" --provenance
           fi
 
           if npm view "@hull-lang/vite@${EXPECTED_VERSION}" version >/dev/null 2>&1; then
             echo "@hull-lang/vite@${EXPECTED_VERSION} is already published; skipping."
           else
-            npm publish "${VITE_TGZ}" --access public --provenance
+            npm publish "${VITE_TGZ}" --access public --tag "${NPM_TAG}" --provenance
           fi
