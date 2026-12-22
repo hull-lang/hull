@@ -16,11 +16,7 @@ cd my-hull-app && bun install && bun run dev
 bun run deploy
 ```
 
-Or clone any starter directly from GitHub (`minimal`, `compute-vfx`, `3d-scene` — see [`templates/README.md`](../../templates/README.md)):
-
-```bash
-npx giget@latest gh:hull-lang/hull/templates/compute-vfx my-vfx
-```
+See [`templates/README.md`](../../templates/README.md) for all three starters (`minimal`, `compute-vfx`, `3d-scene`) and direct GitHub clone instructions.
 
 When `hull` is not found via `HULL_BIN`, workspace `zig-out/bin/hull`, or `PATH`, `@hull-lang/vite` automatically downloads and SHA-256-verifies the matching release binary into `~/.cache/hull/bin/<version>/hull` (disable with `HULL_NO_DOWNLOAD=1`).
 

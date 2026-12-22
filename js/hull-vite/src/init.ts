@@ -126,9 +126,11 @@ function collectTemplateEntries(
   const names = readdirSync(curDir).sort((a, b) => a.localeCompare(b));
   for (const name of names) {
     if (shouldSkipTemplateEntry(name)) continue;
+    const outName = name === "_gitignore" ? ".gitignore" : name;
     const relPath = relDir.length > 0 ? join(relDir, name) : name;
+    const dstRelPath = relDir.length > 0 ? join(relDir, outName) : outName;
     const srcPath = join(templateRoot, relPath);
-    const dstPath = join(targetRoot, relPath);
+    const dstPath = join(targetRoot, dstRelPath);
     const st = lstatSync(srcPath);
     if (st.isSymbolicLink()) {
       throw new Error(`Refusing to copy symlink from template: ${srcPath}`);

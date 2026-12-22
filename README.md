@@ -12,18 +12,17 @@
 ```sh
 curl -fsSL https://hull-lang.org/install.sh | sh     # Install the single-binary `hull` CLI (or let @hull-lang/vite auto-fetch it)
 npx skills add hull-lang/skills                      # Install portable agent skills (hull-dev, hull-verify-gpu)
-npx --package @hull-lang/vite hull-vite init my-app --template=minimal   # Or --template=compute-vfx | 3d-scene
-npx giget@latest gh:hull-lang/hull/templates/compute-vfx my-vfx          # Or clone any starter directly from GitHub
+npx --package @hull-lang/vite hull-vite init my-app --template=minimal   # Starters: minimal | compute-vfx | 3d-scene
 zig build -Doptimize=ReleaseFast                     # Or build `hull` from source (Zig 0.16)
 ```
 
 ### Starter Templates ([`templates/`](templates/README.md))
 
-| Template | Stack | Scaffold / Clone |
+| Template | Stack | Command |
 | :--- | :--- | :--- |
-| **`minimal`** *(default)* | Solid 2 + Vite 8 + `.hull?wasm` + `.hull?gpu` chart | `hull-vite init my-app --template=minimal` · `npx giget@latest gh:hull-lang/hull/templates/minimal my-app` |
-| **`compute-vfx`** | `@compute(64)` + `@shared fn` + `// @hull-structs` + 8,192 GPU particles | `hull-vite init my-vfx --template=compute-vfx` · `npx giget@latest gh:hull-lang/hull/templates/compute-vfx my-vfx` |
-| **`3d-scene`** | 256 instanced 3D cubes, `depth24plus`, Wasm orbit camera, ACES tone map | `hull-vite init my-scene --template=3d-scene` · `npx giget@latest gh:hull-lang/hull/templates/3d-scene my-scene` |
+| **`minimal`** *(default)* | Solid 2 + Vite 8 + `.hull?wasm` + `.hull?gpu` chart | `npx --package @hull-lang/vite hull-vite init my-app --template=minimal` |
+| **`compute-vfx`** | `@compute(64)` + `@shared fn` + `// @hull-structs` + 8,192 GPU particles | `npx --package @hull-lang/vite hull-vite init my-vfx --template=compute-vfx` |
+| **`3d-scene`** | 256 instanced 3D cubes, `depth24plus`, Wasm orbit camera, ACES tone map | `npx --package @hull-lang/vite hull-vite init my-scene --template=3d-scene` |
 
 ## Two Ways to Use Hull
 
