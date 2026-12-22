@@ -17,7 +17,7 @@ view HeatmapChart(title: Str, subtitle: Str, badge: Str, data: HeatCells) uses C
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "heatmap",

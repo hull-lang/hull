@@ -1,7 +1,7 @@
 // Live 65,536-Particle GPU-Resident Flow-Field Demo:
 // 1 MiB flat SoA `Particles[65536, ring]` slab + 512 KiB `FieldGrid[32768]` trail grid
-// evolved 100% in GPU storage buffers via `@gpu ComputePass` (`dispatchWorkgroups(1024)`)
-// and rendered in the same `GPUCommandEncoder` via `@gpu ShaderPass` on 1 `GPUDevice`.
+// evolved 100% in GPU storage buffers via `@canvas ComputePass` (`dispatchWorkgroups(1024)`)
+// and rendered in the same `GPUCommandEncoder` via `@canvas ShaderPass` on 1 `GPUDevice`.
 
 budget {
   cold_bytes: 96KB
@@ -385,7 +385,7 @@ view ComputeFlowApp(
       }
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: FlowTheme.bg,
       border: FlowTheme.border,
       label: "Live 65,536-particle GPU-resident curl flow-field canvas",
@@ -394,7 +394,7 @@ view ComputeFlowApp(
       shadow: FlowTheme.shadow_sm,
       style: FlowViewport,
     ) {
-      @gpu ComputePass(
+      @canvas ComputePass(
         aux: field,
         count: 65536,
         mode: "integrate",
@@ -403,7 +403,7 @@ view ComputeFlowApp(
         workgroup: 64,
       )
 
-      @gpu ComputePass(
+      @canvas ComputePass(
         count: 32768,
         mode: "decay",
         source: field,

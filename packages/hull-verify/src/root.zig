@@ -109,7 +109,7 @@ pub fn verifyWithOptions(
     // Pass 6: App-layer routes, optimistic actions, and query target verifier
     try app_check.check(gpa, source, unit, sink);
 
-    // Pass 7: GPU-composited motion enforcement & @gpu theme token verifier
+    // Pass 7: GPU-composited motion enforcement & @canvas theme token verifier
     try motion_check.check(gpa, source, unit, options.gpu_only_motion, sink);
 
     // Pass 8: Default-ON WCAG 2.1 AA/AAA accessibility verifier (+ tree-inherited contrast prover)

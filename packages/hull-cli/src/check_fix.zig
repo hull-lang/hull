@@ -296,7 +296,7 @@ test "slab check --json --fix applies all 6 safe lint quick-fixes and reports fi
         \\  @dom Stack(role: Main, style: Wide) {
         \\    Button(label: "Save")
         \\    Button(action: bump, label: "Bump")
-        \\    @gpu Canvas(role: Img) { Path(data: m.x) }
+        \\    @canvas Canvas(role: Img) { Path(data: m.x) }
         \\  }
         \\}
         \\

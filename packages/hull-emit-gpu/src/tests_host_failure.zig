@@ -12,8 +12,8 @@ const SOURCE =
     \\hull Feeds[4] { glow: [4]u8, dim: [4]u8 }
     \\view Wall(f: Feeds) uses Ui {
     \\  @dom Stack(dir: Col, label: "Walls") {
-    \\    @gpu Canvas(label: "Left", role: Img, bg: Ui.bg) { MediaQuad(table: Feeds, border: Ui.border) }
-    \\    @gpu Canvas(label: "Right", role: Img, bg: Ui.bg) { MediaQuad(table: Feeds, border: Ui.border) }
+    \\    @canvas Canvas(label: "Left", role: Img, bg: Ui.bg) { MediaQuad(table: Feeds, border: Ui.border) }
+    \\    @canvas Canvas(label: "Right", role: Img, bg: Ui.bg) { MediaQuad(table: Feeds, border: Ui.border) }
     \\  }
     \\}
 ;

@@ -27,7 +27,7 @@ view GaugeChart(
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "gauge",

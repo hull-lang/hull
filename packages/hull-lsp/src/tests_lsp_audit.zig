@@ -58,7 +58,7 @@ const CANONICAL_APP =
     \\  @dom Stack(dir: Col, pad: 16px, role: Main) {
     \\    Heading(label: "Telemetry")
     \\    Button(action: bump, label: "Refresh")
-    \\    @gpu Canvas(label: "Plot", role: Img, width: 320px, height: 180px) {
+    \\    @canvas Canvas(label: "Plot", role: Img, width: 320px, height: 180px) {
     \\      each v in s.vals {
     \\        Circle(x: v.x, y: v.y, r: 2px)
     \\      }

@@ -15,7 +15,7 @@ view Sparkline(title: Str, metric: Str, delta: Str, data: SparkSeries, stroke_co
 
     Text(style: SparkValue, value: metric)
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "sparkline",

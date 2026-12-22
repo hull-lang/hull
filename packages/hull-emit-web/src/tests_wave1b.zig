@@ -90,21 +90,21 @@ test "P0 #12: counter.hull first click increments 0 -> 1; multi-table + Str dryR
     );
 }
 
-test "P0 #13 & P1 #14 & P1 #17: strict @gpu Canvas predicate, canonical GPU order, and single Button type" {
+test "P0 #13 & P1 #14 & P1 #17: strict @canvas Canvas predicate, canonical GPU order, and single Button type" {
     const gpa = std.testing.allocator;
     const src =
         \\hull S[16, ring] { vals: [16]f32 }
         \\view Shell(s: S) {
         \\  @dom Stack(role: Main, label: "Shell") {
-        \\    @gpu Canvas(label: "ShellMini", role: Img) { Path(data: s.vals, reduce: minmax(8)) }
+        \\    @canvas Canvas(label: "ShellMini", role: Img) { Path(data: s.vals, reduce: minmax(8)) }
         \\    Canvas(label: "Plain2D")
-        \\    @gpu Stack(label: "GpuStack") { Text(value: "KeptChild") }
+        \\    @canvas Stack(label: "GpuStack") { Text(value: "KeptChild") }
         \\    Button(type: "Submit", label: "Send")
         \\    Outlet()
         \\  }
         \\}
         \\view PageA(s: S) {
-        \\  @gpu Canvas(label: "PageAPlot", role: Img) { Path(data: s.vals, reduce: minmax(8)) }
+        \\  @canvas Canvas(label: "PageAPlot", role: Img) { Path(data: s.vals, reduce: minmax(8)) }
         \\}
         \\route "/" { view: PageA, layout: Shell }
     ;
@@ -123,7 +123,7 @@ test "P0 #13 & P1 #14 & P1 #17: strict @gpu Canvas predicate, canonical GPU orde
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<canvas data-hull-gpu=\"1\" role=\"img\" aria-label=\"PageAPlot\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "data-hull-gpu=\"2\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<canvas role=\"img\" aria-label=\"Plain2D\"></canvas>") != null);
-    // @gpu Stack must keep its children instead of collapsing into an empty <canvas>
+    // @canvas Stack must keep its children instead of collapsing into an empty <canvas>
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "KeptChild") != null);
     // Button(type: "Submit") emits ONE lowercased type="submit" attribute
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<button type=\"submit\" aria-label=\"Send\">Send</button>") != null);

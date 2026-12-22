@@ -86,7 +86,7 @@ const FIXTURE_LINE_CHART =
     \\}
     \\view LineChartView(wf: WaveformSamples, ls: LineSeries) {
     \\  @dom Stack(dir: Col, role: Main, label: "Line Chart") {
-    \\    @gpu Canvas(label: "Waveform", role: Img, h: 320px) {
+    \\    @canvas Canvas(label: "Waveform", role: Img, h: 320px) {
     \\      Line(source: ls, x: x, y: y)
     \\    }
     \\  }
@@ -313,7 +313,7 @@ test "security H-2: capability ceiling bypasses (inline Hitch, data-hull-hitch, 
         .{ .src = "view V { @dom Stack(data_hull_hitch: \"Clipboard\") {} }", .expect_hitch = true },
         .{ .src = "view V { @dom Stack(data-hull-hitch: \"Clipboard\") {} }", .expect_hitch = true },
         .{ .src = "view V { @dom Stack(data-hull-hitch-props: \"{}\") {} }", .expect_hitch = true },
-        // 3. Implicit Canvas(...) without @gpu annotation and data-hull-gpu passthrough
+        // 3. Implicit Canvas(...) without @canvas annotation and data-hull-gpu passthrough
         .{ .src = "view V { @dom Stack { Canvas(label: \"Sneaky\") {} } }", .expect_gpu = true },
         .{ .src = "view V { Canvas(label: \"Bare\") {} }", .expect_gpu = true },
         .{ .src = "view V { @dom Stack(data_hull_gpu: \"0\") {} }", .expect_gpu = true },

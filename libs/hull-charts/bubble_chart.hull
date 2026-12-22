@@ -20,7 +20,7 @@ view BubbleChart(title: Str, subtitle: Str, badge: Str, data: BubblePoints) uses
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "bubble",

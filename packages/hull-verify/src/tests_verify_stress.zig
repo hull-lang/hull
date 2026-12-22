@@ -48,7 +48,7 @@ fn inferCaps(src: []const u8, unit: *const syntax.ParsedUnit) Caps {
                 for (bt..et) |i| if (tags[i] == .annotation) {
                     const a = syntax.lexer.sliceOf(src, &unit.tokens, i);
                     if (std.mem.eql(u8, a, "@dom")) { caps.dom = true; saw = true; }
-                    else if (std.mem.eql(u8, a, "@gpu")) { caps.gpu = true; saw = true; }
+                    else if (std.mem.eql(u8, a, "@canvas")) { caps.gpu = true; saw = true; }
                 };
                 if (!saw) caps.dom = true;
             },
@@ -138,7 +138,7 @@ const MEGA_VALID_SRC =
     \\    Button(action: step_nav, label: "Step", style: ChipStyle(Tone.Ok))
     \\    Button(action: flush_cam, label: "Flush")
     \\    each r in nav @window(slots: 8, row_height: 32px) { Text(label: "Row", value: nav.speed[r.slot]) }
-    \\    @gpu Canvas(label: "Track", role: Img, bg: Deck.surface) { Path(data: nav.speed, stroke: Deck.primary) }
+    \\    @canvas Canvas(label: "Track", role: Img, bg: Deck.surface) { Path(data: nav.speed, stroke: Deck.primary) }
     \\  }
     \\}
     \\route "/deck" { preload: FeedQ, view: DeckView }
@@ -276,7 +276,7 @@ test "M115 stress 4: capability seal matrix (pure/ui/charts/app) & hitch boundar
     for ([_]struct { src: []const u8, allow: [4]bool }{
         .{ .src = "hull M[4] { x: [4]f32 }\naction inc(m: mut M) effects pure { m.x[0] += 1.0 }", .allow = .{ true, true, true, true } },
         .{ .src = "hull M[4] { x: u32 }\nview V(m: M) { @dom Stack(role: Main) { Text(label: \"X\", value: m.x) } }\nroute \"/\" { view: V }", .allow = .{ false, true, true, true } },
-        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @gpu Canvas(label: \"C\", role: Img) { Path(data: m.x) } } }", .allow = .{ false, false, true, true } },
+        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @canvas Canvas(label: \"C\", role: Img) { Path(data: m.x) } } }", .allow = .{ false, false, true, true } },
         .{ .src = "hull M[4] { x: u32 }\nwire Api { get g \"/g\" -> M }\nquery Q from Api.g -> M { key_by: id }", .allow = .{ false, false, false, true } },
         .{ .src = "hull Store[4] persist { x: [4]u32 }", .allow = .{ false, false, false, true } },
         .{ .src = "hitch Native { op tick(n: u32) -> unit }\nhull M[4] { x: u32 }\naction go(m: mut M) effects Native { emit Native.tick(m.x) }", .allow = .{ false, false, false, true } },

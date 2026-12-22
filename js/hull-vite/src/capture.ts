@@ -425,7 +425,7 @@ interface LoadedSceneFactory {
 }
 
 const VITE_HULL_IMPORT_RE =
-  /(?:from\s+|import\s*\(\s*)["'][^"']*(?:\.hull\?(?:wasm|gpu|sim|structs|compute|render)|\.wgsl(?:\?raw)?)["']/;
+  /(?:from\s+|import\s*\(\s*)["'][^"']*(?:\.hull\?(?:wasm|canvas|gpu|sim|structs|compute|render)|\.wgsl(?:\?raw)?)["']/;
 
 function needsViteModuleLoader(entryPath: string): boolean {
   const ext = extname(entryPath).toLowerCase();

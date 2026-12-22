@@ -1,5 +1,5 @@
-//! Pure Layer 1 Composable `@gpu ComputePass` -> Apple Metal Shading Language (MSL) Compiler.
-//! Detects `@gpu ComputePass(...)` / `ComputePass(...)` directly from `ParsedUnit` + `IrModule`.
+//! Pure Layer 1 Composable `@canvas ComputePass` -> Apple Metal Shading Language (MSL) Compiler.
+//! Detects `@canvas ComputePass(...)` / `ComputePass(...)` directly from `ParsedUnit` + `IrModule`.
 //! Strict tree-shaking: emits 0 bytes when no `ComputePass` is declared.
 //! Pure Layer 1 invariant: imports ONLY `std`, `slab_syntax`, `slab_ir`, and `native_slab_c`.
 

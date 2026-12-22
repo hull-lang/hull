@@ -1,5 +1,5 @@
 //! Tests for 250k+ Row SoA Scaling, Generic Enum Column Lookup, Zero-Overhead Inline `view`
-//! Composition + `Slot()`, Semantic HTML Primitives, and `@gpu Canvas` Placeholders (`tests_compose.zig`).
+//! Composition + `Slot()`, Semantic HTML Primitives, and `@canvas Canvas` Placeholders (`tests_compose.zig`).
 
 const std = @import("std");
 const syntax = @import("hull_syntax");
@@ -111,7 +111,7 @@ test "zero-overhead inline view composition, Slot() splicing, nested params, roo
     try std.testing.expect(std.mem.indexOf(u8, rec_bundle.html, "<section>") != null);
 }
 
-test "semantic HTML primitives, standard pass-through attributes, and @gpu Canvas placeholder without mark leaks" {
+test "semantic HTML primitives, standard pass-through attributes, and @canvas Canvas placeholder without mark leaks" {
     const gpa = std.testing.allocator;
     const src =
         \\hull FormState { accepted: bool, busy: bool, menu_open: bool, volume: u32 }
@@ -130,7 +130,7 @@ test "semantic HTML primitives, standard pass-through attributes, and @gpu Canva
         \\    Combobox(label: "Filter", open: false) { Text(role: Option, value: "Alpha") }
         \\    Separator(orientation: Vertical) Progress(label: "Upload", value: 65) Avatar(label: "User avatar", fallback: "UA")
         \\    Table(label: "Metrics") { Text(role: Row, value: "Row 1") }
-        \\    @gpu Canvas(label: "Telemetry sparkline", role: Img, data_chart: "cpu") { Rect(x: 0, y: 0) Path(d: "M0 0 L10 10") MediaQuad(slot: 0) }
+        \\    @canvas Canvas(label: "Telemetry sparkline", role: Img, data_chart: "cpu") { Rect(x: 0, y: 0) Path(d: "M0 0 L10 10") MediaQuad(slot: 0) }
         \\  }
         \\}
     ;
@@ -158,7 +158,7 @@ test "semantic HTML primitives, standard pass-through attributes, and @gpu Canva
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<span role=\"img\" aria-label=\"User avatar\">UA</span>") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<div role=\"table\" aria-label=\"Metrics\">") != null);
 
-    // @gpu Canvas placeholder emits <canvas data-hull-gpu="0" ...> without leaking internal GPU marks
+    // @canvas Canvas placeholder emits <canvas data-hull-gpu="0" ...> without leaking internal GPU marks
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "<canvas data-hull-gpu=\"0\" role=\"img\" aria-label=\"Telemetry sparkline\" tabindex=\"0\" data-chart=\"cpu\"></canvas>") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "Rect") == null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.html, "Path") == null);

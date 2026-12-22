@@ -248,7 +248,7 @@ fn scanViewSurface(source: []const u8, tokens: *const lexer.TokenList, body_star
             if (std.mem.eql(u8, ann, "@dom")) {
                 caps.uses_dom = true;
                 saw_surface = true;
-            } else if (std.mem.eql(u8, ann, "@gpu")) {
+            } else if (std.mem.eql(u8, ann, "@canvas")) {
                 caps.uses_gpu = true;
                 saw_surface = true;
             }

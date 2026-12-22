@@ -1,4 +1,4 @@
-//! Pure Layer 1 `hull-emit-gpu` Composable `@gpu Canvas` + 6-Mark Tree-Shaken Compiler.
+//! Pure Layer 1 `hull-emit-gpu` Composable `@canvas Canvas` + 6-Mark Tree-Shaken Compiler.
 //! Lowers `slab_ir.IrModule` (`ir.themes`, `ir.gpu_canvases`, `ir.gpu_features`) into:
 //! - Tree-shaken WGSL 1.0 module containing ONLY marks used in the `.hull` module
 //! - Shared-device multi-canvas 3-tier ES module (`webgpu -> webgl2 -> canvas2d`)

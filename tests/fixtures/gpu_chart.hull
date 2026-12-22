@@ -1,5 +1,5 @@
 // Streaming WebGPU / WGSL telemetry chart backed by a 65,536-sample
-// power-of-2 SoA ring buffer, semantic light/dark theme, and composable `@dom` + `@gpu Canvas`.
+// power-of-2 SoA ring buffer, semantic light/dark theme, and composable `@dom` + `@canvas Canvas`.
 
 budget {
   cold_bytes: 12KB
@@ -68,7 +68,7 @@ view TelemetryChart(samples: Samples) uses Ui {
       Text(label: "Series capacity", role: Status, value: "65,536 samples")
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: Ui.surface,
       border: Ui.border,
       label: "Live telemetry waveform",

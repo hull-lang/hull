@@ -18,7 +18,7 @@ view BarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) uses Chart
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "bar",
@@ -57,7 +57,7 @@ view StackedBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) use
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "stacked_bar",
@@ -97,7 +97,7 @@ view GroupedBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) use
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "grouped_bar",
@@ -136,7 +136,7 @@ view HorizontalBarChart(title: Str, subtitle: Str, badge: Str, data: BarSeries) 
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "horizontal_bar",

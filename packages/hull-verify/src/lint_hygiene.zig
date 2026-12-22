@@ -2,7 +2,7 @@
 //! - `E_UNUSED_STYLE`: private `style` in a routed entry module never referenced elsewhere
 //! - `E_UNKNOWN_STYLE`: `style: Ident` / `style: Ident(...)` in a `view` referencing an undeclared style
 //! - `E_UNUSED_ACTION`: private `action` in a view/route entry module never referenced elsewhere
-//! - `E_MISSING_LABEL`: `@gpu Canvas`, `Input`, `Textarea`, or `Select` missing `label:` / `aria_label:` / `aria_labelledby:`
+//! - `E_MISSING_LABEL`: `@canvas Canvas`, `Input`, `Textarea`, or `Select` missing `label:` / `aria_label:` / `aria_labelledby:`
 //! - `E_UNREACHABLE_CODE`: statement after an unconditional `return` in the same `{ ... }` block
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, `layout.zig`, `scan.zig`, `lint_hygiene_styles.zig`.
 
@@ -132,7 +132,7 @@ fn checkViewLabels(gpa: std.mem.Allocator, source: []const u8, tokens: *const To
         var report_tok = i;
         if (is_canvas) {
             const prev = scan.prevNonComment(tags, i, start) orelse continue;
-            if (tags[prev] != .annotation or !std.mem.eql(u8, lexer.sliceOf(source, tokens, prev), "@gpu")) continue;
+            if (tags[prev] != .annotation or !std.mem.eql(u8, lexer.sliceOf(source, tokens, prev), "@canvas")) continue;
             report_tok = prev;
         } else if (scan.prevNonComment(tags, i, start)) |prev| {
             if (tags[prev] == .dot) continue;
@@ -143,7 +143,7 @@ fn checkViewLabels(gpa: std.mem.Allocator, source: []const u8, tokens: *const To
         const rp = scan.findMatchingParen(tags, lp, end) orelse continue;
 
         if (!propsHaveAccessibleLabel(source, tokens, lp + 1, rp)) {
-            const display = if (is_canvas) "@gpu Canvas" else elem;
+            const display = if (is_canvas) "@canvas Canvas" else elem;
             const bs = starts[report_tok];
             const be: u32 = @intCast(lexer.tokenEnd(source, .ident, starts[i]));
             const msg = try sink.allocPrint(gpa, "{s} is missing an accessible label (`label:`, `aria_label:`, or `aria_labelledby:`)", .{display});
@@ -298,9 +298,9 @@ test "lint_hygiene: positive + negative for E_UNUSED_STYLE, E_UNUSED_ACTION, E_M
         .{ .src = "hull S { x: u32 }\naction ghost(s: mut S) effects pure { s.x += 1 }\nview V(s: S) { @dom Stack(role: Main) { Text(label: \"X\", value: s.x) } }", .code = "E_UNUSED_ACTION" },
         .{ .src = "hull S { x: u32 }\naction dead_rec(s: mut S, n: u32) effects pure { if n > 0 { dead_rec(s, n - 1) } }\nview V(s: S) { @dom Stack(role: Main) { Text(label: \"X\", value: s.x) } }\nroute \"/\" { view: V }", .code = "E_UNUSED_ACTION" },
         .{ .src = "hull S { filter: u32 }\naction filter(s: mut S) effects pure { s.filter += 1 }\nview V(s: S) { @dom Stack(role: Main) { Text(label: \"F\", value: s.filter) } }\nroute \"/\" { view: V }", .code = "E_UNUSED_ACTION" },
-        // 3. E_MISSING_LABEL: @gpu Canvas, Input, Textarea, Select (including placeholder-only and empty "")
-        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @gpu Canvas(role: Img) { Path(data: m.x) } } }", .code = "E_MISSING_LABEL" },
-        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @gpu Canvas(placeholder: \"nope\", role: Img) { Path(data: m.x) } } }", .code = "E_MISSING_LABEL" },
+        // 3. E_MISSING_LABEL: @canvas Canvas, Input, Textarea, Select (including placeholder-only and empty "")
+        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @canvas Canvas(role: Img) { Path(data: m.x) } } }", .code = "E_MISSING_LABEL" },
+        .{ .src = "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) { @canvas Canvas(placeholder: \"nope\", role: Img) { Path(data: m.x) } } }", .code = "E_MISSING_LABEL" },
         .{ .src = "view V() { @dom Stack(role: Main) { Input(placeholder: \"Email\", type: \"email\") } }", .code = "E_MISSING_LABEL" },
         .{ .src = "view V() { @dom Stack(role: Main) { Input(label: \"   \", type: \"text\") } }", .code = "E_MISSING_LABEL" },
         .{ .src = "view V() { @dom Stack(role: Main) { Textarea(placeholder: \"Bio\") } }", .code = "E_MISSING_LABEL" },
@@ -330,7 +330,7 @@ test "lint_hygiene: positive + negative for E_UNUSED_STYLE, E_UNUSED_ACTION, E_M
         "hull S { n: u32 }\naction helper(s: mut S) effects pure { s.n += 1 }\naction live_rec(s: mut S) effects pure { helper(s)\n if s.n < 5 { live_rec(s) } }\naction on_c(s: mut S) effects pure { s.n += 1 }\naction on_p(s: mut S) effects pure { s.n += 1 }\naction on_ch(s: mut S) effects pure { s.n += 1 }\naction on_sub(s: mut S) effects pure { s.n += 1 }\naction tested(s: mut S) effects pure { s.n = 0 }\naction benched(s: mut S) effects pure { s.n += 1 }\naction fuzzed(s: mut S) effects pure { s.n += 1 }\nview V(s: S) { @dom Stack(role: Main) { Button(action: live_rec, label: \"Go\") Button(on_click: on_c, label: \"C\") Button(on_press: on_p, label: \"P\") Button(on_change: on_ch, label: \"Ch\") Button(on_submit: on_sub, label: \"Sub\") } }\nroute \"/\" { view: V }\ntest \"t\" { let s = S { n: 1 }\n dispatch tested(s) }\nbench \"b\" { let s = S { n: 1 }\n dispatch benched(s) }\nfuzz \"f\" (n: u32) { let s = S { n: n }\n dispatch fuzzed(s) }",
         "hull S { n: u32 }\naction ingest(s: mut S) -> u32 effects pure { return s.n }\nview V(s: S) { @dom Stack(role: Main) { Text(label: \"N\", value: s.n) } }",
         // Accessible Canvas, Input, Textarea, Select with label / aria_label / aria-labelledby
-        "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) {\n  @gpu Canvas(aria_label: \"Chart\", role: Img) { Path(data: m.x) }\n  Input(aria-label: \"Email\", type: \"email\")\n  Text(id: \"bio-lbl\", value: \"Bio\")\n  Textarea(aria_labelledby: \"bio-lbl\")\n  Select(label: \"Country\")\n} }",
+        "hull M[4, ring] { x: [4]f32 }\nview V(m: M) { @dom Stack(role: Main) {\n  @canvas Canvas(aria_label: \"Chart\", role: Img) { Path(data: m.x) }\n  Input(aria-label: \"Email\", type: \"email\")\n  Text(id: \"bio-lbl\", value: \"Bio\")\n  Textarea(aria_labelledby: \"bio-lbl\")\n  Select(label: \"Country\")\n} }",
         // Reachable code after guarded return, multi-line return expr, and match-arm returns
         "hull S { x: u32 }\naction ok(s: mut S, n: u32) -> u32 effects pure {\n  if n == 0 { return 0 }\n  match n {\n    1 => return 1\n    2 => { return 2 }\n  }\n  return s.x +\n    n\n}",
     };

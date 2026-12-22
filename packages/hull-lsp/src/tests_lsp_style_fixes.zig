@@ -195,7 +195,7 @@ test "lsp_hover_extra: @embed(...) JSON-RPC hover documents compile-time embeddi
     const src =
         \\hull P[8, ring] { v: [8]f32 }
         \\view ShaderView(p: P) {
-        \\  @gpu Canvas(label: "Ocean", role: Img) {
+        \\  @canvas Canvas(label: "Ocean", role: Img) {
         \\    ShaderPass(mode: "procedural", camera: Camera2D, source: p, wgsl: @embed("./shaders/ocean.wgsl"))
         \\  }
         \\}

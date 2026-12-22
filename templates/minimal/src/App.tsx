@@ -1,6 +1,6 @@
 import { createHullStage } from "@hull-lang/sdk/solid";
 import { createSignal } from "solid-js";
-import { createHullHost } from "./chart.hull?gpu";
+import { createHullHost } from "./chart.hull?canvas";
 import { createProgramStreaming } from "./sim.hull?wasm";
 
 export function App() {
@@ -68,7 +68,7 @@ export function App() {
       </header>
       <p class="sub">
         Solid 2 + Vite 8 + <code>@hull-lang/sdk</code> + <code>.hull?wasm</code> +{" "}
-        <code>.hull?gpu</code> with strict generated <code>.d.ts</code> and 1-command Cloudflare
+        <code>.hull?canvas</code> with strict generated <code>.d.ts</code> and 1-command Cloudflare
         deploy.
       </p>
       <canvas ref={canvasEl} class="stage" aria-label="Live Hull WebGPU Wave" />

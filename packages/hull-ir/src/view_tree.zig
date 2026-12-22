@@ -186,7 +186,7 @@ fn lowerBlockChildren(gpa: std.mem.Allocator, source: []const u8, unit: *const s
         if (tag == .comment) { i += 1; continue; }
         if (tag == .annotation) {
             const ann = lexer.sliceOf(source, tokens, i);
-            if (std.mem.eql(u8, ann, "@gpu")) pending_gpu = true else if (std.mem.eql(u8, ann, "@dom")) pending_gpu = false;
+            if (std.mem.eql(u8, ann, "@canvas")) pending_gpu = true else if (std.mem.eql(u8, ann, "@dom")) pending_gpu = false;
             i += 1;
             continue;
         }

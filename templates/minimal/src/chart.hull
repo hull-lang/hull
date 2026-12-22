@@ -18,7 +18,7 @@ hull LiveWave[128] {
 }
 
 view WaveChart(s: LiveWave) uses Surface {
-  @gpu Canvas(label: "Live Hull Wave", role: Img, bg: Surface.bg, border: Surface.border, height: 260) {
+  @canvas Canvas(label: "Live Hull Wave", role: Img, bg: Surface.bg, border: Surface.border, height: 260) {
     Path(data: s.values, reduce: minmax(128), stroke: Surface.primary, fill_top: Surface.primary, fill_bottom: Surface.bg)
   }
 }

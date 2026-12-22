@@ -30,7 +30,7 @@ npx skills add hull-lang/skills
 
 ```tsx
 import { createHullStage } from "@hull-lang/sdk/solid";
-import { createHullHost } from "./chart.hull?gpu";
+import { createHullHost } from "./chart.hull?canvas";
 import { createProgramStreaming, HULL_LAYOUT } from "./sim.hull?wasm";
 import shaderCode, { ENTRY_POINTS, BINDINGS, ENTRY_BINDINGS, STRUCT_SIZES } from "./shaders/ocean.wgsl";
 import {
@@ -42,7 +42,7 @@ import {
 ```
 
 - **`.hull?wasm`** — compiles `--target=wasm --format=esm`, strips the duplicate main program inline base64 Wasm while emitting a content-hashed `.wasm` asset (`wasmUrl`), defaults `createProgramStreaming()` to `wasmUrl`, and preserves `SIMD_WASM_BYTES` and `prog.simd` (`HullSimdKernels`) intact.
-- **`.hull?gpu`** — compiles `--target=gpu --format=esm`, exports `wgsl`, and defaults `createHullHost()` / `mountHullGpu()` to the compiled shader.
+- **`.hull?canvas`** — compiles `--target=canvas --format=esm`, exports `wgsl`, and defaults `createHullHost()` / `mountHullGpu()` to the compiled shader.
 - **`.hull?sim`** — compiles `--target=sim` binary delta / rollback codecs.
 - **`.hull?structs`** — exports canonical WGSL storage struct declarations matching `HULL_LAYOUT` plus compiled `@shared fn` pure math functions.
 - **`.hull?compute`** — exports the `compute.wgsl` module that `hull` generates from `@compute(N) fn` kernels, with the same `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, and `STRUCT_SIZES` exports as a `.wgsl` import. Binding names are `_tbl_<Table>`, so pass `{ _tbl_Bodies: bodiesBuffer }` to `createShaderBindGroup`. The import fails if the file has no `@compute fn`. Kernels can access `f32`, `i32`, `u32`, `Handle`, and vector-component columns only.

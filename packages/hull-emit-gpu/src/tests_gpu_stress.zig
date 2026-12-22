@@ -155,14 +155,14 @@ test "stress 1: 25-canvas single-GPUDevice scaling, unique WGSL entry points/str
         \\
     );
     for (0..25) |idx| {
-        try src.print(gpa, "view Cv{d}(s: Samples, b: Bars, c: Candles, p: Pts, sl: Slices, pt: Particles) uses Stress {{\n  @gpu Canvas(label: \"Canvas {d}\", role: Img, width: 320px, height: 180px, bg: Stress.surface) {{\n", .{ idx, idx });
+        try src.print(gpa, "view Cv{d}(s: Samples, b: Bars, c: Candles, p: Pts, sl: Slices, pt: Particles) uses Stress {{\n  @canvas Canvas(label: \"Canvas {d}\", role: Img, width: 320px, height: 180px, bg: Stress.surface) {{\n", .{ idx, idx });
         if (idx < 5) try src.appendSlice(gpa, "    Path(data: s.values, reduce: minmax(64), stroke: Stress.primary, fill_from: Stress.primary, fill_to: Stress.surface, hover: Stress.accent)\n")
         else if (idx < 9) try src.appendSlice(gpa, "    each r in b.val { Rect(x: r.x, y: r.y, w: r.w, h: r.h, fill: Stress.bull) }\n")
         else if (idx < 12) try src.appendSlice(gpa, "    each k in c.close { Segment(x0: k.x, y0: k.low, x1: k.x, y1: k.high, stroke: Stress.border, width: 1)\n      Rect(x: k.x, y: k.open, w: 6, h: k.body, fill: Stress.bull) }\n")
         else if (idx < 15) try src.appendSlice(gpa, "    each q in p.x { Circle(x: q.x, y: q.y, r: 4, fill: Stress.accent) }\n")
         else if (idx < 18) try src.appendSlice(gpa, "    each a in sl.val { Arc(cx: 90, cy: 90, r_inner: 30, r_outer: 70, start: a.a0, end: a.a1, fill: Stress.primary) }\n")
         else if (idx < 22) try src.print(gpa, "    ShaderPass(mode: \"procedural\", camera: Camera2D, cam_x: {d}, source: pt)\n", .{idx * 10})
-        else try src.appendSlice(gpa, "    @gpu ComputePass(source: pt, workgroup: 64, mode: \"integrate\")\n    ShaderPass(mode: \"procedural\", camera: Camera2D, source: pt)\n");
+        else try src.appendSlice(gpa, "    @canvas ComputePass(source: pt, workgroup: 64, mode: \"integrate\")\n    ShaderPass(mode: \"procedural\", camera: Camera2D, source: pt)\n");
         try src.appendSlice(gpa, "  }\n}\n");
     }
 
@@ -219,32 +219,32 @@ test "stress 2: complete bidirectional WGSL tree-shaking matrix & ComputePass-be
     const Case = struct { src: []const u8, must_wgsl: []const []const u8, forbid_wgsl: []const []const u8, forbid_js: []const []const u8, cp_order: bool = false };
     const cases = [_]Case{
         .{
-            .src = "theme T { bg: #f8fafc, primary: #0ea5e9, accent: #10b981, surface: #ffffff }\nhull S[128, ring] { v: [128]f32 }\nview P(s: S) uses T { @gpu Canvas(label: \"P\", role: Img, bg: T.bg) { Path(data: s.v, reduce: minmax(32), stroke: T.primary) } }\n",
+            .src = "theme T { bg: #f8fafc, primary: #0ea5e9, accent: #10b981, surface: #ffffff }\nhull S[128, ring] { v: [128]f32 }\nview P(s: S) uses T { @canvas Canvas(label: \"P\", role: Img, bg: T.bg) { Path(data: s.v, reduce: minmax(32), stroke: T.primary) } }\n",
             .must_wgsl = &.{ "fn vs_path", "fn fs_path", "fn decimate_minmax", "struct SceneU", "struct Bucket" },
             .forbid_wgsl = &.{ "vs_media_quad", "vs_sp_", "fs_sp_", "cs_cp_", "Camera2D", "ComputeU", "vs_sdf_rect", "vs_segment", "vs_circle", "vs_arc" },
             .forbid_js = &.{ "vs_media_quad", "setCamera", "Camera2D", "_cpPipelines", "_cpSeeded", "createMediaTable" },
         },
         .{
-            .src = "theme T { bg: #09090b, border: #27272a, accent: #10b981, radius_md: 8px }\nhull Streams[9, reject] { fps: [9]u16 }\nview M(s: Streams) uses T { @gpu Canvas(label: \"W\", role: Region, bg: T.bg) { MediaQuad(table: Streams, radius: T.radius_md, border: T.border, glow_color: T.accent, fit: cover) } }\n",
+            .src = "theme T { bg: #09090b, border: #27272a, accent: #10b981, radius_md: 8px }\nhull Streams[9, reject] { fps: [9]u16 }\nview M(s: Streams) uses T { @canvas Canvas(label: \"W\", role: Region, bg: T.bg) { MediaQuad(table: Streams, radius: T.radius_md, border: T.border, glow_color: T.accent, fit: cover) } }\n",
             .must_wgsl = &.{ "fn vs_media_quad", "fn fs_media_quad", "struct MediaU", "texture_external", "fn sdRoundedBox" },
             .forbid_wgsl = &.{ "vs_path", "fs_path", "cs_cp_", "vs_sp_", "Camera2D", "ComputeU", "vs_sdf_rect", "vs_segment", "vs_circle", "vs_arc", "decimate_minmax" },
             .forbid_js = &.{ "vs_path", "beginComputePass", "dispatchWorkgroups", "setCamera", "_cpPipelines", "createRingSlab" },
         },
         .{
-            .src = "theme T { bg: #08111f, primary: #38bdf8, accent: #34d399, border: #1e293b }\nhull P[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }\nview C(p: P) uses T { @gpu Canvas(label: \"S\", role: Img, bg: T.bg) { @gpu ComputePass(source: p, workgroup: 64, mode: \"integrate\")\n  ShaderPass(source: p, camera: Camera2D, mode: \"procedural\") } }\n",
+            .src = "theme T { bg: #08111f, primary: #38bdf8, accent: #34d399, border: #1e293b }\nhull P[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }\nview C(p: P) uses T { @canvas Canvas(label: \"S\", role: Img, bg: T.bg) { @canvas ComputePass(source: p, workgroup: 64, mode: \"integrate\")\n  ShaderPass(source: p, camera: Camera2D, mode: \"procedural\") } }\n",
             .must_wgsl = &.{ "fn cs_cp_0", "struct ComputeU", "cp_src", "fn vs_sp_0", "fn fs_sp_0", "struct Camera2D" },
             .forbid_wgsl = &.{ "vs_media_quad", "vs_path", "vs_sdf_rect", "vs_segment", "vs_circle", "vs_arc", "decimate_minmax" },
             .forbid_js = &.{ "vs_media_quad", "createMediaTable", "createRingSlab", "vs_path" },
             .cp_order = true,
         },
         .{
-            .src = "theme T { bg: #fafafa, bar: #16a34a }\nhull B[32] { v: [32]f32 }\nview R(b: B) uses T { @gpu Canvas(label: \"R\", role: Img, bg: T.bg) { each r in b.v { Rect(x: r.x, y: r.y, w: r.w, h: r.h, fill: T.bar) } } }\n",
+            .src = "theme T { bg: #fafafa, bar: #16a34a }\nhull B[32] { v: [32]f32 }\nview R(b: B) uses T { @canvas Canvas(label: \"R\", role: Img, bg: T.bg) { each r in b.v { Rect(x: r.x, y: r.y, w: r.w, h: r.h, fill: T.bar) } } }\n",
             .must_wgsl = &.{ "fn vs_sdf_rect", "fn fs_sdf_rect", "fn sdRoundedBox" },
             .forbid_wgsl = &.{ "vs_path", "vs_media_quad", "vs_sp_", "cs_cp_", "Camera2D", "ComputeU", "vs_segment", "vs_circle", "vs_arc" },
             .forbid_js = &.{ "vs_media_quad", "setCamera", "_cpPipelines", "beginComputePass" },
         },
         .{
-            .src = "theme T { bg: #fafafa, dot: #0ea5e9 }\nhull A[16] { v: [16]f32 }\nview D(a: A) uses T { @gpu Canvas(label: \"A\", role: Img, bg: T.bg) { each x in a.v { Arc(cx: 80, cy: 80, r_inner: 20, r_outer: 60, start: x.a0, end: x.a1, fill: T.dot) } } }\n",
+            .src = "theme T { bg: #fafafa, dot: #0ea5e9 }\nhull A[16] { v: [16]f32 }\nview D(a: A) uses T { @canvas Canvas(label: \"A\", role: Img, bg: T.bg) { each x in a.v { Arc(cx: 80, cy: 80, r_inner: 20, r_outer: 60, start: x.a0, end: x.a1, fill: T.dot) } } }\n",
             .must_wgsl = &.{ "fn vs_arc", "fn fs_arc" },
             .forbid_wgsl = &.{ "vs_path", "vs_media_quad", "vs_sp_", "cs_cp_", "Camera2D", "ComputeU", "vs_sdf_rect", "vs_segment", "vs_circle" },
             .forbid_js = &.{ "vs_media_quad", "setCamera", "_cpPipelines", "beginComputePass" },
@@ -278,8 +278,8 @@ test "stress 3: 10x deterministic BLAKE3 WGSL + JS emission parity & zero-leak f
         \\hull Series[128, ring] { v: [128]f32 }
         \\hull Items[64] { v: [64]f32 }
         \\view Full(pt: Particles, fc: Forces, sr: Series, it: Items) uses Det {
-        \\  @gpu Canvas(label: "Full Determinism", role: Img, width: 960px, height: 600px, bg: Det.bg) {
-        \\    @gpu ComputePass(source: pt, aux: fc, workgroup: 64, wgsl: "source[idx] = source[idx] + aux[idx] * dt;")
+        \\  @canvas Canvas(label: "Full Determinism", role: Img, width: 960px, height: 600px, bg: Det.bg) {
+        \\    @canvas ComputePass(source: pt, aux: fc, workgroup: 64, wgsl: "source[idx] = source[idx] + aux[idx] * dt;")
         \\    ShaderPass(mode: "procedural", camera: Camera2D, source: pt, forces: fc)
         \\    Path(data: sr.v, reduce: minmax(64), stroke: Det.primary, fill_from: Det.primary, fill_to: Det.surface, hover: Det.accent)
         \\    each x in it.v { Rect(x: x.x, y: x.y, w: x.w, h: x.h, fill: Det.bull)

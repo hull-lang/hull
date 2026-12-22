@@ -6,83 +6,83 @@
       "version": "0.1.0",
       "capabilities": ["dom", "gpu", "pure"],
       "total_hull_bytes": 860964,
-      "package_blake3": "22b6f7353e491abe7e43019ce56fef413dd035dbf881f48454207bd3c8b2bf28",
+      "package_blake3": "0f611e6463c6893b0b1b306c2d7ae187dbaa6e446829e48ebd4a42f66cf5b164",
       "modules": [
         {
           "path": "area_chart.hull",
-          "blake3": "58b44fa5f9e0411994031b270c3e2abc1b9f201d4fa7c9cd5797584274e1c5ae",
+          "blake3": "b4fefc4969ad98a96cb48078eb352bf11706cab2fdda29d507fac5c68e2aff57",
           "hull_bytes": 20496,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "bar_chart.hull",
-          "blake3": "fcc407a2a96a60eafd817cce4eabca53b34cc01d9925971f8ed5d1325871b123",
+          "blake3": "f49511e7d04b2b26683e4289e48a6919a4c7de9c445fa4b20d2b3b517e78cc12",
           "hull_bytes": 1164,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "bubble_chart.hull",
-          "blake3": "aac87814666baa0bea23eec07237d60177ec1f8dc2a95d2228b1ae3b268ec6d7",
+          "blake3": "28f9271668ab843783b1c69205887a61d8297328b7f53a212b3b880852e34f12",
           "hull_bytes": 8716,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "candlestick_chart.hull",
-          "blake3": "82b3f88450c84b8777e8f264e3aba2c4d0c28cf9b49334c9e339125c32bfd659",
+          "blake3": "a991811fbd3ef3a7207e0b2e781ba7d930ab291f06dda852907806677920acdf",
           "hull_bytes": 5132,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "funnel_chart.hull",
-          "blake3": "2acd1d1cf54e22feef2bc94fb8dbf13f451410af07bcfe8ea4f9634a80bec5a9",
+          "blake3": "bf4546ae758a82e5e425794ffde145190ce06892b3e0db40c5aa6f5d1f58b48a",
           "hull_bytes": 1420,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "gauge_chart.hull",
-          "blake3": "2ad493e8a4b1e26328e67d0676a4f6736f07836f588877c791b9d873d1fce7ef",
+          "blake3": "34472a60c59ed4853a1e16e1979ff01890ed4b9a9c9bacfabfe14961b451d5d1",
           "hull_bytes": 32,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "heatmap_chart.hull",
-          "blake3": "fa886ae76acb7546697983421c9c43018f700b8f534ff6195e695fb25d634469",
+          "blake3": "b7b426dceec5e39f71cb21fb692523c6dcba167328f50d51f6318d67070748c7",
           "hull_bytes": 4108,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "line_chart.hull",
-          "blake3": "ada94b632b48b2a56eeffdd4d0c8a0dd428b1944240f8c3f764f4924a197db56",
+          "blake3": "0aebe6cac1c9eaeaeedde514f5caff329d3d0b8c148478cf94c3d614d47f6d69",
           "hull_bytes": 798752,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "radar_chart.hull",
-          "blake3": "17ea3246d15ea79fd9c97f9ad2851917225ede366627c4dd961a77a04c160b5e",
+          "blake3": "fa42b0d9ef190c60e15b2752ab98fc9c667e5c0014ce4426a8a076eacb6ad7c6",
           "hull_bytes": 2572,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "radial_chart.hull",
-          "blake3": "be603e15d11f01258659a3181bc160c3a223349647fa7fcc8c55df7540059356",
+          "blake3": "3ee1ceb65288c4157408d46b11afa3d2d31aa2d421d682ce569d1e083a160626",
           "hull_bytes": 268,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "scatter_chart.hull",
-          "blake3": "ccbea8a569eb0d402c90ad03eab72c721f79d230dfe5e0f19543ff29ee7ea04a",
+          "blake3": "54edb900a70c855517e378a62f11448ce195f34127be98c08d9faedf6d0f8d79",
           "hull_bytes": 8716,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "sparkline.hull",
-          "blake3": "4be1c850d33a55a61b8738f9791896ad747ba5f0d211483759047302dbdd64d4",
+          "blake3": "17579a9bdc5013d94922bb614a0df8a00df2443cca2c4fdcd4b19400565c8b5f",
           "hull_bytes": 2064,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "stacked_bar_chart.hull",
-          "blake3": "d3735f36bbea4665698c2a66a67e05fc9db4f74586ac810b5f265930fe7126e3",
+          "blake3": "adbcbac4e3829221de9b3eed817761bb631d2d0961295505cc231ec49e092471",
           "hull_bytes": 1292,
           "capabilities": ["dom", "gpu", "pure"]
         },
@@ -94,13 +94,13 @@
         },
         {
           "path": "treemap_chart.hull",
-          "blake3": "2585431f22058b832523dc81084d69531fea23271ac700835063a219967eac51",
+          "blake3": "9603bc2faa78e27e2c2594615af4d94acceb61460b4e1db830483bc7581028b2",
           "hull_bytes": 3340,
           "capabilities": ["dom", "gpu", "pure"]
         },
         {
           "path": "waterfall_chart.hull",
-          "blake3": "a75f3b66bb891fe865689e091072fe19da51260aa2fac01ffc2858302f70dac9",
+          "blake3": "e60ef7340bf26643bc0f5fd17a457f1ccd78cc8f6c0cef959db8b85fc8504045",
           "hull_bytes": 2892,
           "capabilities": ["dom", "gpu", "pure"]
         }

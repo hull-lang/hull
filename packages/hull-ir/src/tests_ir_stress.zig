@@ -59,7 +59,7 @@ const MEGA_IR_SRC =
     \\    each row in m.by_score @window(slots: 16, overscan: 2, row_height: 36px) {
     \\      Stack(dir: Row, selected: m.selected == some(row)) { Button(action: kick_sync(row), label: "Toggle") }
     \\    }
-    \\    @gpu Canvas(label: "Trend", role: Img, bg: Palette.bg) {
+    \\    @canvas Canvas(label: "Trend", role: Img, bg: Palette.bg) {
     \\      Path(data: m.score, x: m.hits, y: m.score, reduce: minmax(64), stroke: Palette.accent)
     \\    }
     \\  }
@@ -296,9 +296,9 @@ test "M126.3 40-variant malformed/incomplete AST lowering safety" {
         "wire W { base_url: 123\n @idempotent\n get \"/x\" (a: -> \n post p (x: u8\n ws -> [16]u8 }",
         "query Q(a: u32 from W. @stale(99999999999999999999m) @retry(99999) @gc() @cursor()\nstream S from -> @batch(99999999) @reconnect(bad)",
         "theme T { a: #12, b: shadow(1px, rgba(1, 2, c: -px, d: rgba(, dark { e: #gggggg, f: }",
-        "view A() { B() }\nview B() { A() }\nview C() { @gpu Canvas { Path(data: missing.x) } }",
+        "view A() { B() }\nview B() { A() }\nview C() { @canvas Canvas { Path(data: missing.x) } }",
         "view V(t: Missing) { @dom Stack(a: == some(r), label: \"{unclosed\", text: \"{}\", action: f() { when { each in @window(slots: bad { Button( } } }",
-        "view G() { @gpu Canvas(pad: (bad, 1px, 2px, 3px, 4px), bg: NoTheme.tok) { each x in {\n when {\n Path(reduce: minmax(, stroke_width: bad)\n Rect(\n Circle()\n UnknownMark(a: 1) } }",
+        "view G() { @canvas Canvas(pad: (bad, 1px, 2px, 3px, 4px), bg: NoTheme.tok) { each x in {\n when {\n Path(reduce: minmax(, stroke_width: bad)\n Rect(\n Circle()\n UnknownMark(a: 1) } }",
         "action a(x: mut Missing) effects @serial( on_err: { = 1\n ] = 2\n let\n let tmp = x.order[\n x.order[0] = x.order[\n insert( }",
         "machine M { initial: Ghost\n state A { on -> \n on E -> Missing do \n entry: \n exit: }\n @terminal state }\n state B {",
         "machine M { state S { on E -> S, on E -> Nope } }\nmachine M { initial: X }",
@@ -308,7 +308,7 @@ test "M126.3 40-variant malformed/incomplete AST lowering safety" {
         "}}}}))))]]]] slab A[4] { x: u8 }",
         "hull Opt[8] { a: ?[8]u64, b: ?Untrusted(Arena(64)), c: ?Handle(Opt), d: ?unit }",
         "hull Wide[4] { c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8, c7: u8, c8: u8, c9: u8, c10: u8, c11: u8, c12: u8, c13: u8, c14: u8, c15: u8, c16: u8, c17: u8, c18: u8, c19: u8, c20: u8, c21: u8, c22: u8, c23: u8, c24: u8, c25: u8, c26: u8, c27: u8, c28: u8, c29: u8 }\naction w(t: mut Wide) { t.c29 = 1 }\nview Wv(t: Wide) { Text(label: \"{t.c29}\") }",
-        "view Legacy() { @gpu Chart(data: bad, timestamps: .) @gpu MediaWall(fps: ., speaking: x) }",
+        "view Legacy() { @canvas Chart(data: bad, timestamps: .) @canvas MediaWall(fps: ., speaking: x) }",
     };
     comptime std.debug.assert(cases.len == 29);
     for (0..40) |idx| {

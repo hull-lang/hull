@@ -295,7 +295,7 @@ test "stress 4: 10x fresh-allocator SVG snapshot and A11y JSON byte-for-byte BLA
         \\      Slider(id: "sl-0", label: "Threshold", min: "0", max: "100", step: "5", value: "65")
         \\      Progress(id: "pr-0", label: "Coverage", aria_valuenow: "80")
         \\    }
-        \\    @gpu Canvas(id: "wave", label: "Latency Wave", role: Img, bg: Brand.bg, h: 180px) {
+        \\    @canvas Canvas(id: "wave", label: "Latency Wave", role: Img, bg: Brand.bg, h: 180px) {
         \\      Path(data: t.val, x: t.ts, y: t.val, reduce: minmax(32), stroke: Brand.primary)
         \\    }
         \\    Dialog(id: "overlay", open: true, label: "Live Audit") {

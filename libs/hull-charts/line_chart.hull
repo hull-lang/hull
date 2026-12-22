@@ -23,7 +23,7 @@ view LineChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) uses Cha
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "line",
@@ -61,7 +61,7 @@ view AreaChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) uses Cha
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "area",
@@ -101,7 +101,7 @@ view MultiSeriesChart(title: Str, subtitle: Str, badge: Str, data: LineSeries) u
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "multi_area",
@@ -144,7 +144,7 @@ view StreamingWaveformChart(title: Str, subtitle: Str, badge: Str, data: Wavefor
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "waveform",

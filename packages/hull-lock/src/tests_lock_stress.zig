@@ -71,13 +71,13 @@ fn buildModuleSource(gpa: std.mem.Allocator, pkg_id: usize, mod_id: usize, id: u
         0 => try std.fmt.allocPrint(gpa, "enum E{d} {{ A, B }}\nhull S{d}[{d}, ring] {{ v: [{d}]u32 }}\naction f{d}(s: mut S{d}) effects pure {{ s.v[0] = 1 }}", .{ id, id, cap, cap, id, id }),
         1 => if (mod_id % 3 == 0) try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]u32 }}", .{ id, cap, cap })
             else try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]u32 }}\nview V{d}(s: S{d}) {{ @dom div {{ text(\"ok\") }} }}", .{ id, cap, cap, id, id }),
-        2 => if (mod_id % 2 == 0) try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]f32 }}\nview V{d}(s: S{d}) {{ @gpu canvas {{}} }}", .{ id, cap, cap, id, id })
-            else try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]f32 }}\nview V{d}(s: S{d}) {{ @dom div {{}} @gpu canvas {{}} }}", .{ id, cap, cap, id, id }),
+        2 => if (mod_id % 2 == 0) try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]f32 }}\nview V{d}(s: S{d}) {{ @canvas canvas {{}} }}", .{ id, cap, cap, id, id })
+            else try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]f32 }}\nview V{d}(s: S{d}) {{ @dom div {{}} @canvas canvas {{}} }}", .{ id, cap, cap, id, id }),
         else => switch (mod_id % 4) {
             0 => try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]u32 }}\nwire W{d} {{ get x \"/x/{d}\" -> S{d} }}\nquery Q{d} from W{d}.x -> S{d} {{ key_by: v }}", .{ id, cap, cap, id, id, id, id, id, id }),
             1 => try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] persist {{ v: [{d}]u64 }}", .{ id, cap, cap }),
             2 => try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] {{ v: [{d}]u32 }}\nhitch H{d} {{ op ping() -> unit }}\naction a{d}(s: mut S{d}) effects H{d} {{ s.v[0] = 1 }}", .{ id, cap, cap, id, id, id, id }),
-            else => try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] persist {{ v: [{d}]f32 }}\nwire W{d} {{ post p \"/p/{d}\" -> unit }}\nhitch H{d} {{ op ping() -> unit }}\nview V{d}(s: S{d}) {{ @dom div {{}} @gpu canvas {{}} }}\naction a{d}(s: mut S{d}) optimistic effects W{d}.p {{ s.v[0] = 1 }}", .{ id, cap, cap, id, id, id, id, id, id, id, id }),
+            else => try std.fmt.allocPrint(gpa, "hull S{d}[{d}, ring] persist {{ v: [{d}]f32 }}\nwire W{d} {{ post p \"/p/{d}\" -> unit }}\nhitch H{d} {{ op ping() -> unit }}\nview V{d}(s: S{d}) {{ @dom div {{}} @canvas canvas {{}} }}\naction a{d}(s: mut S{d}) optimistic effects W{d}.p {{ s.v[0] = 1 }}", .{ id, cap, cap, id, id, id, id, id, id, id, id }),
         },
     };
     defer gpa.free(body);
@@ -219,11 +219,11 @@ test "M120 stress 3: capability escalation & seal violation matrix across pure/u
     const matrix = [_]struct { seal: Caps, src: []const u8, esc: Caps }{
         .{ .seal = SEAL_PURE, .src = "hull S[4] { x: [4]u32 }\nview V(s: S) { @dom div {} }", .esc = .{ .uses_dom = true } },
         .{ .seal = SEAL_PURE, .src = "route Home \"/\" -> V", .esc = .{ .uses_dom = true } },
-        .{ .seal = SEAL_PURE, .src = "hull S[4] { x: [4]f32 }\nview V(s: S) { @gpu canvas {} }", .esc = .{ .uses_gpu = true } },
+        .{ .seal = SEAL_PURE, .src = "hull S[4] { x: [4]f32 }\nview V(s: S) { @canvas canvas {} }", .esc = .{ .uses_gpu = true } },
         .{ .seal = SEAL_PURE, .src = "wire Api { get p \"/p\" -> unit }", .esc = .{ .uses_net = true } },
         .{ .seal = SEAL_PURE, .src = "hull C[4, ring] persist { x: [4]u8 }", .esc = .{ .uses_persist = true } },
         .{ .seal = SEAL_PURE, .src = "hitch Fs { op read() -> unit }", .esc = .{ .uses_hitch = true } },
-        .{ .seal = SEAL_UI, .src = "hull S[4] { x: [4]f32 }\nview V(s: S) { @gpu canvas {} }", .esc = .{ .uses_gpu = true } },
+        .{ .seal = SEAL_UI, .src = "hull S[4] { x: [4]f32 }\nview V(s: S) { @canvas canvas {} }", .esc = .{ .uses_gpu = true } },
         .{ .seal = SEAL_UI, .src = "wire Api { post p \"/p\" -> unit }", .esc = .{ .uses_net = true } },
         .{ .seal = SEAL_UI, .src = "query Q from Api.list -> S { key_by: id }", .esc = .{ .uses_net = true } },
         .{ .seal = SEAL_UI, .src = "stream St from Api.ws -> S { decode: Ev }", .esc = .{ .uses_net = true } },
@@ -239,7 +239,7 @@ test "M120 stress 3: capability escalation & seal violation matrix across pure/u
         .{ .seal = SEAL_APP, .src = "action esc(s: mut S) effects Native { s.x = 1 }", .esc = .{ .uses_hitch = true } },
     };
     const clean_pure = try lock.auditSource(gpa, "m.hull", "hull S[4] { x: [4]u32 }");
-    const app_ok = try lock.auditSource(gpa, "app.hull", "hull S[4, ring] persist { x: [4]f32 }\nwire W { get p \"/p\" -> S }\nview V(s: S) { @dom div {} @gpu canvas {} }");
+    const app_ok = try lock.auditSource(gpa, "app.hull", "hull S[4, ring] persist { x: [4]f32 }\nwire W { get p \"/p\" -> S }\nview V(s: S) { @dom div {} @canvas canvas {} }");
     try lock.enforceCeiling(&app_ok, SEAL_APP);
     for (matrix) |v| {
         const clean_lock = try lock.generateLockfile(gpa, &.{.{ .name = "target", .allowed_caps = v.seal, .modules = &.{clean_pure} }});
@@ -344,5 +344,5 @@ test "M120 stress 4: 30 malformed/duplicate lockfile fuzz cases + 10x fresh-allo
         }
         try std.testing.expectEqual(std.heap.Check.ok, iter_dbg.deinit());
     }
-    try std.testing.expectEqualStrings("23307486dcd39640471af30a609cae20a3c81a662f35b29ed5650f490f3ce083", &lock.lockfile.hexEncode32(baseline_digest));
+    try std.testing.expectEqualStrings("5fa94745b565f6367141c73a6076993d08e230934800042698fb328d5b911321", &lock.lockfile.hexEncode32(baseline_digest));
 }

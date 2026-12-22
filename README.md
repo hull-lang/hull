@@ -20,7 +20,7 @@ zig build -Doptimize=ReleaseFast                     # Or build `hull` from sour
 
 | Template | Stack | Command |
 | :--- | :--- | :--- |
-| **`minimal`** *(default)* | Solid 2 + Vite 8 + `.hull?wasm` + `.hull?gpu` chart | `npx --package @hull-lang/vite hull-vite init my-app --template=minimal` |
+| **`minimal`** *(default)* | Solid 2 + Vite 8 + `.hull?wasm` + `.hull?canvas` chart | `npx --package @hull-lang/vite hull-vite init my-app --template=minimal` |
 | **`compute-vfx`** | `gpu hull` + `@compute(64)` + `rand_f32` + `@shared fn` + 8,192 GPU particles | `npx --package @hull-lang/vite hull-vite init my-vfx --template=compute-vfx` |
 | **`3d-scene`** | 256 instanced 3D cubes, `depth24plus`, Wasm orbit camera, ACES tone map | `npx --package @hull-lang/vite hull-vite init my-scene --template=3d-scene` |
 
@@ -47,7 +47,7 @@ Hull is split into two honest layers so you adopt only what your workload needs:
 ```ts
 import { onSettled } from "solid-js";
 import { createProgram, HULL_LAYOUT } from "./sim.hull?wasm";   // typed via program.d.ts
-import { createHullHost } from "./chart.hull?gpu";              // typed via gpu.d.ts
+import { createHullHost } from "./chart.hull?canvas";           // typed via canvas.d.ts
 
 onSettled(() => {
   const prog = createProgram();
@@ -75,7 +75,7 @@ Hull is organized as one core monorepo plus portable agent skills and the docume
 3. **1-for-1 CPU ↔ Wasm ↔ GPU Memory & Typed Host Interop.** Flat SoA `hull` tables compile to:
    - **Wasm 2.0 + SIMD128 (`--target=wasm`):** `program.wasm`, `program.js` (`createProgram`, `createProgramFromBytes`, `createProgramStreaming`, zero-copy `prog.simd` bound to `prog.memory`, zero-alloc `prog.createFixedLoop`, idempotent `dispose()`), strict zero-`any` `program.d.ts`, and byte-exact `structs.wgsl` (`// @hull-structs`) including pure `@shared fn` math (with deterministic, trap-free `pow`, `exp`, `sin`, `cos`, `sqrt`, `atan2`, and zero JS `Math` imports) compiled identically to both Wasm32 and WGSL. Files with `@compute fn` kernels also get `compute.wgsl`.
    - **Kernels from one source (`@compute(x[, y[, z]]) fn` + `atomic_add` + `gpu hull`):** 1D/2D/3D workgroup functions over `hull` and `gpu hull` (0 B Wasm RAM) tables emit verified `compute.wgsl` + matching Wasm32 actions, with `atomic_add` and deterministic bit-exact `hash_u32`/`rand_f32`/`wrapping_*` math across Wasm, WGSL, and Rust. See [Compute kernels](docs/README.md#compute-kernels) for exact limits.
-   - **WebGPU Compute & Render (`--target=gpu`):** tree-shaken WGSL (`@gpu ComputePass`, `ShaderPass`, `Camera2D`, workspace-jailed `@embed("relative/path.wgsl")`, SDF marks, `MediaQuad`), offline `<5 ms` WGSL verifier + fragment-cost analyzer (`hull check --wgsl --json`), leak-free `mountHullGpu` / `createHullHost`, and strict zero-`any` `gpu.d.ts`.
+   - **WebGPU Canvas & Compute (`--target=canvas`):** tree-shaken WGSL (`@canvas ComputePass`, `ShaderPass`, `Camera2D`, workspace-jailed `@embed("relative/path.wgsl")`, SDF marks, `MediaQuad`), offline `<5 ms` WGSL verifier + fragment-cost analyzer (`hull check --wgsl --json`), leak-free `mountHullGpu` / `createHullHost`, and strict zero-`any` `canvas.d.ts`.
    - **Native Rust GPU Hosts Layout (`--target=rust`):** `hull_layout.rs` (`#[repr(C, align(16))]` structs with compile-time `size_of` / `offset_of!` assertions, zero-dep `as_bytes(&self)` views, and Rust-lowered `@shared fn` math) + byte-identical `structs.wgsl`, plus `hull check --wgsl --rust-out=bindings.rs` for zero-drift Rust bind-group constants.
    - **Apple Silicon Metal (`--target=native`):** native `kernel void` shaders (`MTLStorageModeShared`) with bit-exact IEEE-754 parity.
 4. **Deterministic Multiplayer Simulation (`--target=sim`).** Zero-DOM `sim.mjs`, quantized fixed-byte delta codecs (`16–26 B/entity`), fixed-timestep `stepFrame`, FNV-1a `stateHash`, spatial hash grid (`queryRadius`/`queryCone`/`packAoiDelta`), and 64-tick client-prediction rollback.
@@ -99,7 +99,7 @@ hull check [--budget] [--layout] [--wgsl] [--rust-out=<file.rs>] [--json] [--fix
 hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
 hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
 hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
-hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|rust|arm64|x64|sim] [--debug] [--trace=f.json]
+hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|rust|arm64|x64|sim] [--debug] [--trace=f.json]
 hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--dump=<offset:len> --out=<file>] [--hash] [--json]
 hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
 hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
@@ -115,10 +115,10 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
 
 | Target | Emitted Artifacts | Description |
 | :--- | :--- | :--- |
-| `web` (default) | `index.html`, `app.css`, `app.js`, `manifest.json`, route chunks (+ `gpu.*` if `@gpu` used) | Zero-hydration SSR + deduplicated atomic CSS + flat SoA DOM runtime (`--format=app\|esm`) |
-| `gpu` | `index.html` (`app`), `chart.wgsl`, `gpu.js`, `gpu.d.ts` | Single-pass WebGPU (`ComputePass`, `ShaderPass`, `Camera2D`, SDF marks, WebGL2/Canvas2D fallback) + leak-free `mountHullGpu` / `createHullHost` |
-| `gpu-media` | `index.html` (`app`), `media.wgsl`, `media.js`, `media.d.ts` | Multi-feed hardware video wall (`importExternalTexture`, 0 layout reflows, 1:1 `VideoFrame.close()`) |
-| `native` | `shaders.metal`, `native_app.m`, `native-manifest.json` | Native Apple Metal render & `@gpu ComputePass` (`kernel void`) shaders + Objective-C host bundle |
+| `web` (default) | `index.html`, `app.css`, `app.js`, `manifest.json`, route chunks (+ `canvas.*` if `@canvas` used) | Zero-hydration SSR + deduplicated atomic CSS + flat SoA DOM runtime (`--format=app\|esm`) |
+| `canvas` | `index.html` (`app`), `canvas.wgsl`, `canvas.js`, `canvas.d.ts` | Single-pass WebGPU (`ComputePass`, `ShaderPass`, `Camera2D`, SDF marks, WebGL2/Canvas2D fallback) + leak-free `mountHullGpu` / `createHullHost` |
+| `canvas-media` | `index.html` (`app`), `media.wgsl`, `media.js`, `media.d.ts` | Multi-feed hardware video wall (`importExternalTexture`, 0 layout reflows, 1:1 `VideoFrame.close()`) |
+| `native` | `shaders.metal`, `native_app.m`, `native-manifest.json` | Native Apple Metal render & `@canvas ComputePass` (`kernel void`) shaders + Objective-C host bundle |
 | `wasm` | `soa_simd.wasm`, `soa_simd.js`, `program.wasm`, `program.js`, `program.d.ts`, `structs.wgsl` (+ `compute.wgsl` if `@compute` used) | Direct WebAssembly 2.0 + SIMD128 emitter, built-in zero-copy `prog.simd`, zero-`any` `.d.ts`, streaming loader, idempotent `dispose()`, 1-for-1 WGSL structs |
 | `rust` | `hull_layout.rs`, `structs.wgsl` (+ `compute.wgsl` if `@compute` used) | Zero-dep `#[repr(C, align(16))]` Rust SoA structs with compile-time `size_of`/`offset_of!` proofs, `as_bytes()` slices, `@shared fn` Rust math, and byte-identical `structs.wgsl` for native Rust GPU hosts |
 | `arm64` | `hull_native` (`16,400 B` raw Mach-O) | Direct Apple Silicon ARM64 & 128-bit NEON SIMD Mach-O machine-code emitter (zero LLVM, zero C, zero linker) |
@@ -148,7 +148,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
    ├── hull-vqa           (Tier-0 framebuffer/SSIM/SoA-projection + dirty-rect contact-sheet PNG verifier)
    ├── hull-sim           (deterministic SoA simulator, differential ref oracle, machine fuzzing)
    ├── hull-emit-web      (resumable SSR HTML, atomic CSS, SoA dirty-bitmask JS, route chunks)
-   ├── hull-emit-gpu      (tree-shaken WGSL, static WGSL/perf verifier, WebGPU/WebGL2 render & compute, mountHullGpu/createHullHost, gpu.d.ts)
+   ├── hull-emit-gpu      (tree-shaken WGSL, static WGSL/perf verifier, WebGPU/WebGL2 render & compute, mountHullGpu/createHullHost, canvas.d.ts)
    ├── hull-emit-native   (Metal render + ComputePass MSL shaders & Objective-C native host emitter)
    ├── hull-emit-wasm     (direct Wasm 2.0 + SIMD128 emitter, built-in prog.simd, program.js/program.d.ts, structs.wgsl)
    ├── hull-emit-rust     (zero-dep #[repr(C)] Rust SoA layout, @shared fn, and WGSL binding constants emitter)
@@ -200,7 +200,7 @@ Every command supports `--debug` (pass waterfall, `TracingAllocator` stats, `per
 
 ### 3. WebGPU App Bundles & Clean-Room Retina (`1728×1117 @2x`) vs. Three.js / Babylon.js / Bevy
 
-Core `@hull-lang/sdk`: `21.3 KB` raw / **`7.2 KB` Brotli**; `--target=gpu` (`gpu_chart.hull`): `19.3 KB` raw / **`8.9 KB` Brotli**. Clean-room Vite 8 apps built from identical prompts and measured locally in Chromium Retina (`3456×2234`):
+Core `@hull-lang/sdk`: `21.3 KB` raw / **`7.2 KB` Brotli**; `--target=canvas` (`gpu_chart.hull`): `19.3 KB` raw / **`8.9 KB` Brotli**. Clean-room Vite 8 apps built from identical prompts and measured locally in Chromium Retina (`3456×2234`):
 
 | Workload (Chromium Retina `3456×2234`) | Hull Bundle (Brotli) | Three.js Bundle (Brotli) | Hull Sim (300 ticks) & FPS | Three.js Sim (300 ticks) & FPS | Delta / Notes |
 | :--- | ---: | ---: | :--- | :--- | :--- |
@@ -214,7 +214,7 @@ Core `@hull-lang/sdk`: `21.3 KB` raw / **`7.2 KB` Brotli**; `--target=gpu` (`gpu
 
 | Library | Bundle / Memory | Throughput & Verification | Source & Scope |
 | :--- | :--- | :--- | :--- |
-| **Hull `libs/hull-charts`** (`line_chart.hull` `--target=gpu`) | **`10.4 KB` Brotli** (`gpu.js` `8.9 KB` + `chart.wgsl` `1.5 KB`); `861 KB` total SoA across all 16 chart modules | 250k-point 512-bucket Wasm SIMD128 `simd_minmax_f32` decimation in **`0.020 ms`** (**`12.6B` pts/s**); all 16 modules audited in **`6.70 ms`**; BLAKE3 lock verified in **`2.07 ms`** | Local M4 Max |
+| **Hull `libs/hull-charts`** (`line_chart.hull` `--target=canvas`) | **`10.4 KB` Brotli** (`canvas.js` `8.9 KB` + `canvas.wgsl` `1.5 KB`); `861 KB` total SoA across all 16 chart modules | 250k-point 512-bucket Wasm SIMD128 `simd_minmax_f32` decimation in **`0.020 ms`** (**`12.6B` pts/s**); all 16 modules audited in **`6.70 ms`**; BLAKE3 lock verified in **`2.07 ms`** | Local M4 Max |
 | **[uPlot](https://github.com/leeoniya/uPlot)** | `~50 KB` bundle; `12.3 MB` RAM streaming (vs. Chart.js `77 MB` / ECharts `85 MB`) | `25 ms` cold render (`166,650` pts) | Author-published baseline |
 | **Plotly.js** | `~1.4 MB` gzip | Full-featured interactive SVG/WebGL plotting suite | Author-published baseline |
 | **[ChartGPU](https://github.com/ChartGPU/ChartGPU)** | WebGPU charting library | `1M+` pts @ `60 FPS` WebGPU | Author-published baseline |
@@ -271,7 +271,7 @@ Apple M4 Max macOS ARM64 (`CNTVCT_EL0 / CNTFRQ_EL0` hardware counter, zero LLVM/
 
 ### 8. Direct Apple M4 Max Metal Compute
 
-Direct `@gpu ComputePass` (`cs_cp_0`, `990 B` MSL, `0` errors / `0` warnings, `MTLStorageModeShared`) over **65,536 particles × 1,000 frames** (`2.10 GB` total traffic):
+Direct `@canvas ComputePass` (`cs_cp_0`, `990 B` MSL, `0` errors / `0` warnings, `MTLStorageModeShared`) over **65,536 particles × 1,000 frames** (`2.10 GB` total traffic):
 
 | Metric | Metal GPU Kernel | Metal End-to-End Wall | CPU Reference | Parity Proof |
 | :--- | ---: | ---: | ---: | :--- |
@@ -316,9 +316,9 @@ hull fmt --check tests/fixtures/counter.hull
 hull check --budget --layout --json tests/fixtures/task_board.hull
 hull check --wgsl --json shader.wgsl
 
-# Build targets (web, gpu, gpu-media, native, wasm, arm64, x64, sim)
+# Build targets (web, canvas, canvas-media, native, wasm, arm64, x64, sim)
 hull build tests/fixtures/styled_controls.hull --out=dist/web
-hull build tests/fixtures/gpu_compute_flow.hull --target=gpu --format=esm --out=dist/gpu
+hull build tests/fixtures/gpu_compute_flow.hull --target=canvas --format=esm --out=dist/canvas
 hull build tests/fixtures/counter.hull --target=wasm --out=dist/wasm
 hull build tests/fixtures/counter.hull --target=x64 --out=dist/x64
 hull build tests/fixtures/counter.hull --target=sim --out=dist/sim

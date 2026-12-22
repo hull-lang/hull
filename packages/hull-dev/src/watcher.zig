@@ -84,7 +84,7 @@ pub const CompileResult = struct {
     }
 };
 
-/// Runs parse -> verify -> lower IR (for `@gpu` WGSL) -> emitWebBundle -> HMR injection.
+/// Runs parse -> verify -> lower IR (for `@canvas` WGSL) -> emitWebBundle -> HMR injection.
 pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u64) !CompileResult {
     const t0 = sys.nowMonotonic(io);
 
@@ -336,7 +336,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
         \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
         \\    Text(label: "Count", role: Status, value: c.value)
         \\    Button(action: inc, label: "Inc")
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: c.samples, reduce: minmax(64), stroke: Base.primary)
         \\    }
         \\  }
@@ -360,7 +360,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
         \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
         \\    Text(label: "Count", role: Status, value: c.value)
         \\    Button(action: inc, label: "Inc")
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: c.samples, reduce: minmax(64), stroke: Base.primary)
         \\    }
         \\  }
@@ -370,7 +370,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
     defer s2.deinit(gpa);
     try std.testing.expect(s2 == .compiled and s2.compiled.kind == .css_hot);
 
-    // 2. @gpu Canvas / WGSL mark edit (slab & JS unchanged!) -> gpu_hot!
+    // 2. @canvas Canvas / WGSL mark edit (slab & JS unchanged!) -> gpu_hot!
     const v3_gpu =
         \\theme Base { bg: #111827, primary: #2563eb, accent: #10b981, pad_md: 16px }
         \\hull Counter[64, ring] { step: i32, value: i32, samples: [64]f32 }
@@ -379,7 +379,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
         \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
         \\    Text(label: "Count", role: Status, value: c.value)
         \\    Button(action: inc, label: "Inc")
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
         \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
         \\    }
@@ -401,7 +401,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
         \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
         \\    Text(label: "Count", role: Status, value: c.value)
         \\    Button(action: inc, label: "Inc")
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
         \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
         \\    }
@@ -421,7 +421,7 @@ test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload
         \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
         \\    Text(label: "Count", role: Status, value: c.value)
         \\    Button(action: inc, label: "Inc")
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
         \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
         \\    }

@@ -126,7 +126,7 @@ test "formatHmrBroadcast emits valid JSON for all 4 tiers and hmr_client handles
         \\hull Series[64, ring] { val: [64]f32 }
         \\view App(s: Series) uses Base {
         \\  @dom Stack(dir: Col, role: Main) {
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
         \\      Path(data: s.val, reduce: minmax(64), stroke: Base.primary)
         \\    }
         \\  }
@@ -165,8 +165,8 @@ test "formatHmrBroadcast emits valid JSON for all 4 tiers and hmr_client handles
     defer p_rel.deinit();
     try std.testing.expectEqualStrings("reload", p_rel.value.object.get("type").?.string);
 
-    // /gpu.wgsl is also served over HTTP
-    var r_wgsl = try dispatchRequestBytes(gpa, assets, "GET /gpu.wgsl HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    // /canvas.wgsl is also served over HTTP
+    var r_wgsl = try dispatchRequestBytes(gpa, assets, "GET /canvas.wgsl HTTP/1.1\r\nHost: localhost\r\n\r\n");
     defer r_wgsl.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, r_wgsl.http_response, "fs_path") != null);
 }

@@ -39,7 +39,7 @@ test "@embed shader.wgsl with comments, quotes, newlines compiles through syntax
         \\view WaveScene(f: Fleet) uses Sea {
         \\  @dom Stack(dir: Col, pad: 16px, role: Main, bg: Sea.bg) {
         \\    Text(value: "@embed(\"literal_not_expanded.wgsl\")")
-        \\    @gpu Canvas(label: "Ocean Shader", role: Img, width: 640px, height: 360px, bg: Sea.bg) {
+        \\    @canvas Canvas(label: "Ocean Shader", role: Img, width: 640px, height: 360px, bg: Sea.bg) {
         \\      ShaderPass(
         \\        mode: "procedural",
         \\        camera: Camera2D,
@@ -102,8 +102,8 @@ test "@embed supports sibling relative paths inside workspace and deduplicates e
     try sys.ensureDir(io, dir ++ "/shaders");
     try sys.writeFile(io, dir ++ "/.config.hull", "config {}\n");
     try sys.writeFile(io, dir ++ "/shaders/shared.wgsl", "return vec4<f32>(1.0, 0.5, 0.25, 1.0);\n");
-    try sys.writeFile(io, dir ++ "/pages/panel.hull", "hull P[8, ring] { v: [8]f32 }\nview Panel(p: P) { @gpu Canvas(label: \"P\", role: Img) { ShaderPass(mode: \"procedural\", camera: Camera2D, source: p, wgsl: @embed(\"../shaders/shared.wgsl\")) } }\n");
-    try sys.writeFile(io, dir ++ "/main.hull", "use \"./pages/panel\"\nview Main(p: P) { @gpu Canvas(label: \"M\", role: Img) { ShaderPass(mode: \"procedural\", camera: Camera2D, source: p, wgsl: @embed(\"shaders/shared.wgsl\")) } }\n");
+    try sys.writeFile(io, dir ++ "/pages/panel.hull", "hull P[8, ring] { v: [8]f32 }\nview Panel(p: P) { @canvas Canvas(label: \"P\", role: Img) { ShaderPass(mode: \"procedural\", camera: Camera2D, source: p, wgsl: @embed(\"../shaders/shared.wgsl\")) } }\n");
+    try sys.writeFile(io, dir ++ "/main.hull", "use \"./pages/panel\"\nview Main(p: P) { @canvas Canvas(label: \"M\", role: Img) { ShaderPass(mode: \"procedural\", camera: Camera2D, source: p, wgsl: @embed(\"shaders/shared.wgsl\")) } }\n");
 
     var linked = try module_loader.loadLinkedSource(io, gpa, dir ++ "/main.hull", null);
     defer linked.deinit(gpa);

@@ -27,7 +27,7 @@ view WaterfallChart(title: Str, subtitle: Str, badge: Str, data: WaterfallSteps)
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "waterfall",

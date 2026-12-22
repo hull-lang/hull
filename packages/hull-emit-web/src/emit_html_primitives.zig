@@ -1,4 +1,4 @@
-//! Semantic HTML Primitives, `@gpu Canvas` Placeholders, and Standard Attribute Pass-Through
+//! Semantic HTML Primitives, `@canvas Canvas` Placeholders, and Standard Attribute Pass-Through
 //! (`emit_html_primitives.zig`). Imported by `emit_html_render.zig`.
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, `slab_ir`, and local emitters.
 
@@ -166,7 +166,7 @@ fn resolveNumOrDefault(r: anytype, prop: ?PropSpan, frame: ?*const ComposeFrame,
     return r.gpa.dupe(u8, def);
 }
 
-/// Emits specialized semantic HTML primitives and `@gpu Canvas` placeholders.
+/// Emits specialized semantic HTML primitives and `@canvas Canvas` placeholders.
 /// Returns `true` if handled, `false` to fall back to `emit_html_render`.
 pub fn tryEmitPrimitive(
     r: anytype,

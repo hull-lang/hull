@@ -108,7 +108,7 @@ machine JobFlow {
 view StudioBoard(m: Metrics) uses Studio {
   @dom Stack(dir: Col, role: Main) {
     Heading(label: "Native Parity Studio")
-    @gpu Canvas(label: "All Marks", role: Img, bg: Studio.surface, border: Studio.border, radius: Studio.radius_md, shadow: Studio.shadow_sm) {
+    @canvas Canvas(label: "All Marks", role: Img, bg: Studio.surface, border: Studio.border, radius: Studio.radius_md, shadow: Studio.shadow_sm) {
       Path(data: m.values, reduce: minmax(64), stroke: Studio.primary, fill_from: Studio.primary, fill_to: Studio.surface, hover: Studio.accent, width: Studio.stroke_w)
       Rect(x: 40, y: 40, w: 110, h: 72, fill: Studio.primary, radius: Studio.radius_md, border: Studio.border, border_width: 2px)
       Segment(x0: 32, y0: 310, x1: 580, y1: 64, stroke: Studio.accent, width: 3px)
@@ -136,7 +136,7 @@ slab Cards[32] {
 }
 
 view RectCard(c: Cards) uses Minimal {
-  @gpu Canvas(label: "Rect Tree Shake", role: Img, bg: Minimal.surface, border: Minimal.border, radius: Minimal.radius_md) {
+  @canvas Canvas(label: "Rect Tree Shake", role: Img, bg: Minimal.surface, border: Minimal.border, radius: Minimal.radius_md) {
     Rect(x: 160, y: 80, w: 320, h: 200, fill: Minimal.primary, radius: Minimal.radius_md, border: Minimal.border, border_width: 2px)
   }
 }

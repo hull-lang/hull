@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Early beta — very unstable.** Hull is under active, rapid development. Chart modules, `.hull` syntax, and GPU mark APIs will change or break without notice. This repository is **not accepting external contributors or pull requests** yet.
 
-Pure `.hull` SDF anti-aliased WebGPU charting library (**16 modules** sharing a single `GPUDevice`, zero DOM layout thrashing, zero `.zig` files). Built strictly on generic `@gpu Canvas` marks (`Path`, `Rect`, `Segment`, `Circle`, `Arc`) with live semantic light/dark theming and BLAKE3 capability-sealed supply-chain verification (`--seal=charts`, `["dom", "gpu", "pure"]`, `860,964 B` total SoA hull budget).
+Pure `.hull` SDF anti-aliased WebGPU charting library (**16 modules** sharing a single `GPUDevice`, zero DOM layout thrashing, zero `.zig` files). Built strictly on generic `@canvas Canvas` marks (`Path`, `Rect`, `Segment`, `Circle`, `Arc`) with live semantic light/dark theming and BLAKE3 capability-sealed supply-chain verification (`--seal=charts`, `["dom", "gpu", "pure"]`, `860,964 B` total SoA hull budget).
 
 ```sh
 hull fmt --check *.hull
@@ -53,10 +53,10 @@ use "hull-charts/heatmap_chart"
 
 ### From Solid 2 / React / Vite (`@hull-lang/vite`)
 
-Import any chart module via a relative path with `?gpu` and mount it onto a canvas sharing one `GPUDevice` (`.config.hull` package names apply to `.hull` `use` imports; Vite `?gpu` imports resolve relative to the importing file):
+Import any chart module via a relative path with `?canvas` and mount it onto a canvas sharing one `GPUDevice` (`.config.hull` package names apply to `.hull` `use` imports; Vite `?canvas` imports resolve relative to the importing file):
 
 ```ts
-import { createHullHost } from "../libs/hull-charts/line_chart.hull?gpu";
+import { createHullHost } from "../libs/hull-charts/line_chart.hull?canvas";
 
 const host = createHullHost(canvasEl, { dark: true });
 // On unmount:

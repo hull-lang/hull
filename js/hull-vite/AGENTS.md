@@ -5,7 +5,7 @@ Vite 8 plugin, Solid 2 scaffolder, `hull-vite` CLI, offline WGSL reflection load
 ## Module Map
 
 - `src/index.ts` — Public exports for `@hull-lang/vite`, `./cf`, and `./runtime`.
-- `src/plugin.ts` & `src/compiler.ts` — Resolves `.hull?wasm`, `.hull?gpu`, `.hull?sim`, `.hull?structs` via `hull build` with content-hashed `.hull-cache/`, stripping main inline Wasm base64 while preserving `SIMD_WASM_BYTES` and `prog.simd`.
+- `src/plugin.ts` & `src/compiler.ts` — Resolves `.hull?wasm`, `.hull?canvas`, `.hull?sim`, `.hull?structs`, `.hull?compute`, `.hull?render` via `hull build` with content-hashed `.hull-cache/`, stripping main inline Wasm base64 while preserving `SIMD_WASM_BYTES` and `prog.simd`.
 - `src/wgsl.ts` — Expands `// @hull-structs "./sim.hull"`, runs `hull check --wgsl --json`, emits `ENTRY_POINTS`, `BINDINGS`, `STRUCT_SIZES`, and `FRAG_COSTS`.
 - `src/dts.ts` — `hull-vite types` scanner writing strict zero-`any` `.hull-types/hull-modules.d.ts`.
 - `src/runtime.ts` — Re-exports `@hull-lang/sdk` WebGPU and host runtime primitives (`createFixedStepLoop`, `dispatchChainedCompute`, `createGpuPassTimer`, `installGpuLeakGuard`, etc.).

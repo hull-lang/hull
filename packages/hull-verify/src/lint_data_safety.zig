@@ -5,7 +5,7 @@
 //! - `E_UNUSED_MACHINE`: private `machine` in a view/route entry module with zero external
 //!   identifier or string-binding (`"Name"`, `"Name:EVENT"`) references
 //! - `E_UNUSED_TABLE`: private `slab` table in a view/route entry module with zero external
-//!   references (action/view params, `@gpu`, `wire`/`query`/`stream`, `test`/`bench`/`fuzz`)
+//!   references (action/view params, `@canvas`, `wire`/`query`/`stream`, `test`/`bench`/`fuzz`)
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, `layout.zig`, `scan.zig`.
 
 const std = @import("std");
@@ -303,7 +303,7 @@ test "lint_data_safety: E_DIV_BY_ZERO, E_EMPTY_ENUM, E_DUPLICATE_ENUM_VARIANT, E
         "enum Color { Red, Green, Blue }\nenum Msg { Ping(u32), Pong(u32) }\nenum Code { Ok = 0, Err = 1 }",
         "machine Door { initial: Closed\n state Closed { on OPEN -> Open }\n state Open { on CLOSE -> Closed } }\nmachine Lock { initial: Locked\n state Locked { on UNLOCK -> Unlocked }\n state Unlocked { on LOCK -> Locked } }\npub machine PubM { initial: A\n @terminal state A {} }\npub slab PubTbl[8] { x: [8]u32 }\nhull Presence[8, ring] @crdt(lww) { x: [8]f32 }\nview V() { @dom Stack(role: Main) { Text(data_hull_machine: \"Lock\", value: \"L\") Button(data_hull_send: \"Door:OPEN\", label: \"Open\") } }\nroute \"/\" { view: V }",
         "// @module acme-kit/lib.hull\nmachine LibMachine { initial: A\n @terminal state A {} }\nhull LibTable[8] { x: [8]u32 }\n// @module app/main.hull\nview V() { @dom Stack(role: Main) { Text(value: \"App\") } }\nroute \"/\" { view: V }",
-        "hull Ships[4, ring] { x: [4]f32 }\nhull GpuTbl[4, ring] { x: [4]f32 }\nhull QueryTbl[4] { id: [4]u32 }\nhull StreamTbl[4, ring] { v: [4]u32 }\nhull TestTbl[4] { n: [4]u32 }\nhull BenchTbl[4] { n: [4]u32 }\nhull FuzzTbl[4] { n: [4]u32 }\nwire Api { get list \"/api/q\" -> QueryTbl\n ws feed \"/ws/s\" -> StreamTbl }\nquery Q from Api.list -> QueryTbl { key_by: id }\nstream S from Api.feed -> StreamTbl { decode: Ev }\naction step(ships: mut Ships) effects pure { ships.x[0] = 1.0 }\nview V(ships: Ships) { @dom Stack(role: Main) { Button(action: step, label: \"Go\") @gpu Canvas(label: \"Map\", role: Img, table: GpuTbl) { Path(data: ships.x) } } }\nroute \"/\" { view: V }\ntest \"t\" { let t = TestTbl { n: 0 }\n assert t.n[0] == 0 }\nbench \"b\" { let b = BenchTbl { n: 0 }\n assert b.n[0] == 0 }\nfuzz \"f\" (n: u32) { let f = FuzzTbl { n: n }\n assert f.n[0] == n }",
+        "hull Ships[4, ring] { x: [4]f32 }\nhull GpuTbl[4, ring] { x: [4]f32 }\nhull QueryTbl[4] { id: [4]u32 }\nhull StreamTbl[4, ring] { v: [4]u32 }\nhull TestTbl[4] { n: [4]u32 }\nhull BenchTbl[4] { n: [4]u32 }\nhull FuzzTbl[4] { n: [4]u32 }\nwire Api { get list \"/api/q\" -> QueryTbl\n ws feed \"/ws/s\" -> StreamTbl }\nquery Q from Api.list -> QueryTbl { key_by: id }\nstream S from Api.feed -> StreamTbl { decode: Ev }\naction step(ships: mut Ships) effects pure { ships.x[0] = 1.0 }\nview V(ships: Ships) { @dom Stack(role: Main) { Button(action: step, label: \"Go\") @canvas Canvas(label: \"Map\", role: Img, table: GpuTbl) { Path(data: ships.x) } } }\nroute \"/\" { view: V }\ntest \"t\" { let t = TestTbl { n: 0 }\n assert t.n[0] == 0 }\nbench \"b\" { let b = BenchTbl { n: 0 }\n assert b.n[0] == 0 }\nfuzz \"f\" (n: u32) { let f = FuzzTbl { n: n }\n assert f.n[0] == n }",
     }) |src| {
         var u = try syntax.parseUnit(gpa, src); defer u.deinit(gpa);
         var r = try root.verify(gpa, src, &u); defer r.deinit(gpa);

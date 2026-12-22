@@ -277,7 +277,7 @@ test "Wave 1E: slab vqa rejects NaN/Inf/OOB floats, fails on sudden_pop, and run
     try std.testing.expect(cs.get("bytes").?.integer <= vqa.DEFAULT_MAX_SHEET_BYTES);
 }
 
-test "Razor Cut + Tier-1 Host Interop: --target=wasm emits program.d.ts, --target=gpu --format=esm emits gpu.d.ts, worker/sync rejected" {
+test "Razor Cut + Tier-1 Host Interop: --target=wasm emits program.d.ts, --target=canvas --format=esm emits canvas.d.ts, worker/sync/gpu rejected" {
     const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-tier1-interop" };
     sys.deleteTreeBestEffort(io, dir);
     defer sys.deleteTreeBestEffort(io, dir);
@@ -326,7 +326,7 @@ test "Razor Cut + Tier-1 Host Interop: --target=wasm emits program.d.ts, --targe
         \\  values: [32]f32
         \\}
         \\view Wave(s: Series) uses Ui {
-        \\  @gpu Canvas(bg: Ui.bg, label: "Wave", role: Img) {
+        \\  @canvas Canvas(bg: Ui.bg, label: "Wave", role: Img) {
         \\    Path(data: s.values, reduce: minmax(16), stroke: Ui.primary)
         \\  }
         \\}
@@ -335,16 +335,16 @@ test "Razor Cut + Tier-1 Host Interop: --target=wasm emits program.d.ts, --targe
     const gpu_out = dir ++ "/out_gpu";
     var aw_g: Io.Writer.Allocating = .init(gpa);
     defer aw_g.deinit();
-    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ gpu_slab, "--target=gpu", "--format=esm", "--out=" ++ gpu_out }, &aw_g.writer, null));
-    const gpu_dts = try sys.readFileAlloc(io, gpa, gpu_out ++ "/gpu.d.ts");
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ gpu_slab, "--target=canvas", "--format=esm", "--out=" ++ gpu_out }, &aw_g.writer, null));
+    const gpu_dts = try sys.readFileAlloc(io, gpa, gpu_out ++ "/canvas.d.ts");
     defer gpa.free(gpu_dts);
     try std.testing.expect(std.mem.indexOf(u8, gpu_dts, "export function mountHullGpu(") != null);
     try std.testing.expect(std.mem.indexOf(u8, gpu_dts, "export function createHullHost(") != null);
     try std.testing.expect(std.mem.indexOf(u8, gpu_dts, "export interface HullGpuHandle {") != null);
     try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, gpu_out ++ "/index.html"));
 
-    // Razor Cut: removed --target=worker and --target=sync fail cleanly with E_CLI_ARGS
-    for ([_][]const u8{ "--target=worker", "--target=sync" }) |bad_tgt| {
+    // Razor Cut: removed --target=worker, --target=sync, --target=gpu, and --target=gpu-media fail cleanly with E_CLI_ARGS
+    for ([_][]const u8{ "--target=worker", "--target=sync", "--target=gpu", "--target=gpu-media" }) |bad_tgt| {
         var aw_bad: Io.Writer.Allocating = .init(gpa);
         defer aw_bad.deinit();
         try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{ wasm_slab, bad_tgt, "--out=" ++ dir ++ "/bad" }, &aw_bad.writer, null));

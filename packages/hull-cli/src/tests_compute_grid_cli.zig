@@ -101,7 +101,7 @@ test "targets that keep tables in CPU memory reject gpu hull" {
     try sys.ensureDir(io, dir);
     const path = dir ++ "/grid.hull";
     try sys.writeFile(io, path, SRC);
-    inline for (.{ "arm64", "gpu", "gpu-media", "native", "sim", "web", "x64" }) |target| {
+    inline for (.{ "arm64", "canvas", "canvas-media", "native", "sim", "web", "x64" }) |target| {
         try expectCmd(.build, &.{ path, "--target=" ++ target, "--out=" ++ dir ++ "/out" }, 1, "error[E_GPU_ONLY_TABLE] " ++ path ++ ":3:10:");
     }
 

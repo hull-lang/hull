@@ -351,7 +351,7 @@ fn checkSlabLimit(gpa: std.mem.Allocator, source: []const u8, slabs: []const lay
 fn checkIrLimits(gpa: std.mem.Allocator, source: []const u8, ir: *const ir_mod.IrModule, p: ParsedBudget, sink: DiagSink) !void {
     const specs = [_]struct { idx: usize, measured: usize, code: []const u8, key: []const u8, msg: []const u8, advice: []const u8 }{
         .{ .idx = 1, .measured = ir.tables.items.len, .code = "E_BUDGET_TABLES_EXCEEDED", .key = "tables", .msg = "slab table count exceeds declared @budget(tables) ceiling", .advice = "Merge or remove unused slab tables" },
-        .{ .idx = 2, .measured = ir.gpu_canvases.items.len, .code = "E_BUDGET_CANVASES_EXCEEDED", .key = "gpu_canvases", .msg = "@gpu canvas count exceeds declared @budget(gpu_canvases) ceiling", .advice = "Consolidate @gpu Canvas layers" },
+        .{ .idx = 2, .measured = ir.gpu_canvases.items.len, .code = "E_BUDGET_CANVASES_EXCEEDED", .key = "gpu_canvases", .msg = "@canvas count exceeds declared @budget(gpu_canvases) ceiling", .advice = "Consolidate @canvas Canvas layers" },
         .{ .idx = 3, .measured = ir.views.nodes.items.len, .code = "E_BUDGET_NODES_EXCEEDED", .key = "view_nodes", .msg = "static view node count exceeds declared @budget(view_nodes) ceiling", .advice = "Simplify view tree or virtualize lists with @window(...)" },
         .{ .idx = 4, .measured = ir.machines.items.len, .code = "E_BUDGET_MACHINES_EXCEEDED", .key = "machines", .msg = "state machine count exceeds declared @budget(machines) ceiling", .advice = "Consolidate state machines" },
     };
@@ -372,7 +372,7 @@ test "Pass 15 positive proof: @budget within all ceilings and route @budget igno
         \\machine Flow { initial: Idle state Idle { on GO -> Done } @terminal state Done {} }
         \\hull Candles[16, ring] { close: [16]f32 }
         \\hull Meta[8, ring] { flags: [8]u8 }
-        \\view Dash(candles: Candles) { @dom Stack(dir: Col, role: Main) { Heading(label: "Dash") @gpu Canvas(label: "Candles", role: Img, width: 320px, height: 180px) { each c in candles.close { Circle(x: c.x, y: c.y, r: 3px) } } } }
+        \\view Dash(candles: Candles) { @dom Stack(dir: Col, role: Main) { Heading(label: "Dash") @canvas Canvas(label: "Candles", role: Img, width: 320px, height: 180px) { each c in candles.close { Circle(x: c.x, y: c.y, r: 3px) } } } }
         \\route "/dash" { @budget(8KB), view: Dash }
     ;
     var unit = try syntax.parseUnit(gpa, src);
@@ -394,8 +394,8 @@ test "Pass 15 negative oracles: all E_BUDGET_* diagnostics + unified budget bloc
         .{
             .src = "@budget(gpu_canvases: 1)\nhull Pts[8, ring] { x: [8]f32 }\n" ++
                 "view V(pts: Pts) { @dom Stack(dir: Col) { " ++
-                "@gpu Canvas(label: \"A\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } " ++
-                "@gpu Canvas(label: \"B\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } } }",
+                "@canvas Canvas(label: \"A\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } " ++
+                "@canvas Canvas(label: \"B\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } } }",
             .code = "E_BUDGET_CANVASES_EXCEEDED",
             .line = 1,
             .col = 9,

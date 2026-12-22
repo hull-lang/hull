@@ -103,7 +103,7 @@ pub fn flagInvalidTokens(gpa: std.mem.Allocator, result: *ParseResult, source: [
             '$' => .{ .msg = "`$` sigils are not used in Hull", .tip = "Remove `$` — use plain identifiers or `\"{expr}\"` inside double-quoted strings." },
             '"' => .{ .msg = "unterminated string literal", .tip = "Close the string with a matching double quote `\"` on the same line." },
             '#' => .{ .msg = "invalid hex color literal", .tip = "Use 3, 6, or 8 hex digits after `#` (e.g. `#fff`, `#09090b`, or `#38bdf8ff`)." },
-            '@' => .{ .msg = "empty `@` annotation", .tip = "Follow `@` with an annotation name such as `@dom`, `@gpu`, `@window`, `@budget`, or `@terminal`." },
+            '@' => .{ .msg = "empty `@` annotation", .tip = "Follow `@` with an annotation name such as `@dom`, `@canvas`, `@compute`, `@window`, `@budget`, or `@terminal`." },
             else => .{ .msg = "unrecognized or unterminated token", .tip = "Check string quotes, hex colors (#rrggbb), or @annotation names (no `<...>` generics or `$` sigils)." },
         };
         try appendDiag(gpa, result, source, bs, be, "E_LEX_INVALID", info.msg, "", info.tip, info.fix);

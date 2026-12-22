@@ -282,7 +282,7 @@ pub fn buildCompletionsJson(gpa: std.mem.Allocator, src: []const u8, unit: *cons
     }
     if (dot_theme == null) {
         for (KEYWORDS) |kw| try appendComp(gpa, &out, &count, kw, 14, "Slab keyword");
-        for (GPU_MARKS) |m| try appendComp(gpa, &out, &count, m, 7, "@gpu mark");
+        for (GPU_MARKS) |m| try appendComp(gpa, &out, &count, m, 7, "@canvas mark");
         for (UNITS) |u| try appendComp(gpa, &out, &count, u, 11, "dimensional unit (zero-cost)");
         for (ANNOTATIONS) |a| try appendComp(gpa, &out, &count, a, 14, "Slab annotation");
         for (BEHAVIORS) |b| try appendComp(gpa, &out, &count, b, 12, "atomic behavior");

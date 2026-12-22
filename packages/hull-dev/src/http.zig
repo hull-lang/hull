@@ -213,7 +213,7 @@ pub fn resolvePath(assets: *const AssetBundle, path: []const u8) ResolvedAsset {
     if (std.mem.eql(u8, path, "/manifest.json")) {
         return .{ .status = 200, .reason = "OK", .content_type = mimeType(".json"), .body = assets.manifest_json };
     }
-    if (std.mem.eql(u8, path, "/gpu.wgsl") and assets.gpu_wgsl.len > 0) {
+    if (std.mem.eql(u8, path, "/canvas.wgsl") and assets.gpu_wgsl.len > 0) {
         return .{ .status = 200, .reason = "OK", .content_type = "text/plain; charset=utf-8", .body = assets.gpu_wgsl };
     }
     for (assets.chunks.items) |chunk| {
