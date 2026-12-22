@@ -33,6 +33,8 @@ hull-vite types --check && tsc --noEmit
 hull-vite smoke --json
 ```
 
+*(If using the opt-in `@hull-lang/engine` game layer, also verify game slabs via `core/host/inspect.ts` `look`/`fork`/`diff` and `tsc -b --force`; see [hull-engine](../hull-engine/SKILL.md).)*
+
 ### What `hull check --wgsl --json` Enforces
 
 - **Hard errors (`ok: false`, exit 1):**

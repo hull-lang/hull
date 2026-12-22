@@ -14,11 +14,12 @@ curl -fsSL https://hull-lang.org/install.sh | sh   # Optional: @hull-lang/vite a
 npx skills add hull-lang/skills
 ```
 
-**3-Repo Ecosystem:** `hull-lang/hull` (monorepo: `packages/` compiler, `js/hull-sdk`, `js/hull-vite`, `libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts`), `hull-lang/skills`, and `hull-lang/hull-site`.
+**Ecosystem:** `hull-lang/hull` (monorepo: `packages/` compiler, `js/hull-sdk`, `js/hull-vite`, `libs/hull-3d`, `libs/hull-physics`, `libs/hull-charts`), `hull-lang/hull-engine` (opt-in game engine layer `@hull-lang/engine`), `hull-lang/skills`, and `hull-lang/hull-site`.
 
-**Two-Layer Model:**
+**Two-Layer Model (+ Opt-In Game Engine):**
 - **Pure GPU shader / visual apps** can adopt `@hull-lang/sdk` + `@hull-lang/vite` + offline `<5 ms` `hull check --wgsl` + `hull vqa` + `hull-vite perf` (120 Hz Retina leak gate) directly without writing `.hull` kernels.
 - **Simulations, 3D/CAD, physics, charts, and multiplayer games** author `.hull` kernels for flat SoA Wasm 2.0/SIMD128 (`0 B/frame` GC, built-in zero-copy `prog.simd`), one layout shared across Wasm SIMD + WGSL (`// @hull-structs`) + zero-`any` TypeScript (`.d.ts`) + deterministic binary rollback (`--target=sim`), and `<5 ms` static proofs (`preventer`, `hull-prover`, `@budget`, `@unit`).
+- **Opt-in game engine (`@hull-lang/engine`):** When building a 2D, isometric, 3D, RL-bot, or multiplayer game, load [hull-engine](../hull-engine/SKILL.md) for a canonical SoA world slab, 3D physics, 5-mode camera, GPU frustum culling, preset sky/water/particle passes, Wasm SIMD128 MLP inference, rollback netcode, and the `inspect.ts` CLI (never required for pure shader, CAD, or simulation apps).
 - Keep domain packages (`hull-3d`, `hull-physics`, `hull-charts`) in 100% pure `.hull` user-space — never push domain logic into the compiler or bolt on sidecar JS/CSS.
 
 ---
