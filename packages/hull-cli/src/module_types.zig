@@ -152,3 +152,8 @@ pub fn appendExtBuf(buf: *[512]u8, gpa: std.mem.Allocator, s: []const u8) !struc
     }
     return .{ .slice = try std.fmt.allocPrint(gpa, "{s}.hull", .{s}), .owned = true };
 }
+
+pub fn specColumn(line: []const u8, spec: []const u8) u32 {
+    if (std.mem.indexOf(u8, line, spec)) |idx| return @intCast(idx + 1);
+    return 1;
+}

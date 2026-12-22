@@ -136,7 +136,7 @@ pub fn printUsage(w: anytype) !void {
         \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
         \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim|rust] [--debug] [--trace=f.json]
-        \\  hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--json]
+        \\  hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--json]
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
         \\  hull verify [--debug] <file.hull...>

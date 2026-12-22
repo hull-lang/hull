@@ -1,123 +1,21 @@
 //! Workspace `.config.hull` discovery and strict parser (Layer 2).
 //! Walks upward from `dirname(entry_path)` (falling back to cwd) looking for
-//! `.config.hull`, resolving configured `packages` relative to the config dir.
+//! `.config.hull`, resolving configured `packages` relative to the config dir
+//! and optional `[layers]` / `layers { ... }` architectural DAG rules.
 //! Rejects unknown keys/sections, malformed strings, bad suffixes, negatives,
 //! and integer overflows with structured `error.InvalidConfig` diagnostics.
 
 const std = @import("std");
 const Io = std.Io;
 const sys = @import("hull_sys");
-const verify_mod = @import("hull_verify");
+const ct = @import("config_types.zig");
 
-pub const ConfigErrorInfo = struct {
-    path: ?[]u8 = null,
-    message: ?[]u8 = null,
-    line: u32 = 1,
-    col: u32 = 1,
-
-    pub fn deinit(self: *ConfigErrorInfo, gpa: std.mem.Allocator) void {
-        if (self.path) |p| gpa.free(p);
-        if (self.message) |m| gpa.free(m);
-        self.* = .{};
-    }
-
-    fn set(self: *ConfigErrorInfo, gpa: std.mem.Allocator, path: []const u8, line: u32, col: u32, msg: []u8) void {
-        if (self.path) |p| gpa.free(p);
-        if (self.message) |m| gpa.free(m);
-        self.path = gpa.dupe(u8, path) catch null;
-        self.message = msg;
-        self.line = line;
-        self.col = col;
-    }
-};
-
-pub const A11yConfig = struct {
-    contrast: ?[]u8 = null,
-    min_font_px: ?u32 = null,
-    min_tap_px: ?u32 = null,
-    focus_ring: ?[]u8 = null,
-    heading_order: ?bool = null,
-
-    pub fn deinit(self: *A11yConfig, gpa: std.mem.Allocator) void {
-        if (self.contrast) |s| gpa.free(s);
-        if (self.focus_ring) |s| gpa.free(s);
-        self.* = .{};
-    }
-};
-
-pub const MotionConfig = struct { gpu_only: bool = true, max_duration_ms: ?u32 = null };
-
-pub const BudgetConfig = struct {
-    cold_bytes: ?u64 = null,
-    hull_bytes: ?u64 = null,
-    hull_kb: ?u64 = null,
-    tables: ?u32 = null,
-    gpu_canvases: ?u32 = null,
-    view_nodes: ?u32 = null,
-    machines: ?u32 = null,
-    max_dom_nodes: ?u32 = null,
-    max_dirty_ops: ?u32 = null,
-
-    pub fn effectiveSlabBytes(self: BudgetConfig) ?u64 {
-        const kb_bytes: ?u64 = if (self.hull_kb) |kb| std.math.mul(u64, kb, 1024) catch null else null;
-        if (self.hull_bytes) |sb| {
-            if (kb_bytes) |kb| return @min(sb, kb);
-            return sb;
-        }
-        return kb_bytes;
-    }
-
-    pub fn toVerifyBudget(self: BudgetConfig) verify_mod.budget_proof.BudgetConfig {
-        return .{
-            .hull_bytes = self.effectiveSlabBytes(),
-            .cold_bytes = self.cold_bytes,
-            .tables = self.tables,
-            .gpu_canvases = self.gpu_canvases,
-            .view_nodes = self.view_nodes,
-            .machines = self.machines,
-        };
-    }
-};
-
-pub const SlabConfig = struct {
-    config_dir: ?[]u8 = null,
-    packages: std.StringHashMapUnmanaged([]u8) = .empty,
-    a11y: A11yConfig = .{},
-    motion: MotionConfig = .{},
-    budget: BudgetConfig = .{},
-    strict: bool = false,
-    strict_lint: bool = true,
-
-    pub fn deinit(self: *SlabConfig, gpa: std.mem.Allocator) void {
-        if (self.config_dir) |d| gpa.free(d);
-        var it = self.packages.iterator();
-        while (it.next()) |e| {
-            gpa.free(e.key_ptr.*);
-            gpa.free(e.value_ptr.*);
-        }
-        self.packages.deinit(gpa);
-        self.a11y.deinit(gpa);
-        self.* = .{};
-    }
-
-    pub fn toVerifyOptions(self: *const SlabConfig) verify_mod.VerifyOptions {
-        var opts: verify_mod.VerifyOptions = .{
-            .gpu_only_motion = self.motion.gpu_only,
-            .strict_lint = self.strict_lint,
-        };
-        if (self.a11y.contrast) |c| {
-            if (std.ascii.eqlIgnoreCase(c, "off") or std.ascii.eqlIgnoreCase(c, "none")) opts.a11y.contrast = .off else if (std.ascii.eqlIgnoreCase(c, "warn")) opts.a11y.contrast = .warn else if (std.ascii.eqlIgnoreCase(c, "aaa")) opts.a11y.contrast = .aaa else if (std.ascii.eqlIgnoreCase(c, "aa")) opts.a11y.contrast = .aa;
-        }
-        if (self.a11y.min_font_px) |v| opts.a11y.min_font_px = @floatFromInt(v);
-        if (self.a11y.min_tap_px) |v| opts.a11y.min_tap_px = @floatFromInt(v);
-        if (self.a11y.focus_ring) |fr| {
-            if (std.ascii.eqlIgnoreCase(fr, "off") or std.ascii.eqlIgnoreCase(fr, "none")) opts.a11y.focus_ring = .off else if (std.ascii.eqlIgnoreCase(fr, "warn")) opts.a11y.focus_ring = .warn else if (std.ascii.eqlIgnoreCase(fr, "error")) opts.a11y.focus_ring = .error_level;
-        }
-        if (self.a11y.heading_order) |ho| opts.a11y.heading_order = ho;
-        opts.budget = self.budget.toVerifyBudget();
-        return opts;
-    }
-};
+pub const ConfigErrorInfo = ct.ConfigErrorInfo;
+pub const A11yConfig = ct.A11yConfig;
+pub const MotionConfig = ct.MotionConfig;
+pub const BudgetConfig = ct.BudgetConfig;
+pub const SlabConfig = ct.SlabConfig;
+pub const LayerRule = ct.LayerRule;
 
 pub fn loadNearestConfig(io: Io, gpa: std.mem.Allocator, entry_path: []const u8) !SlabConfig {
     return loadNearestConfigWithError(io, gpa, entry_path, null);
@@ -252,7 +150,7 @@ const Parser = struct {
         const start = self.pos;
         while (self.pos < self.src.len) : (self.pos += 1) {
             const c = self.src[self.pos];
-            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ':' or c == '{' or c == '}' or c == ',' or c == '"') break;
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ':' or c == '{' or c == '}' or c == '[' or c == ']' or c == ',' or c == '"') break;
             if (c == '/' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '/') break;
         }
         if (self.pos == start) return self.fail(at, "unexpected character `{c}` in .config.hull", .{self.src[at]});
@@ -273,6 +171,116 @@ const Parser = struct {
         return .{ .key = key, .val = val, .key_pos = key_pos, .val_pos = val_pos };
     }
 
+    fn parseStrArray(self: *Parser, field: []const u8, out: *std.ArrayList([]u8)) !void {
+        self.skipWs();
+        if (!self.consume('[')) return self.fail(self.pos, "expected `[` for `{s}` list", .{field});
+        while (true) {
+            self.skipWs();
+            if (self.pos >= self.src.len) return self.fail(self.pos, "unclosed `[` in `{s}` list", .{field});
+            if (self.consume(']')) return;
+            const at = self.pos;
+            const val = try self.readAtom();
+            if (val.len == 0) return self.fail(at, "empty entry in `{s}` list", .{field});
+            const dup = try self.gpa.dupe(u8, val);
+            errdefer self.gpa.free(dup);
+            try out.append(self.gpa, dup);
+        }
+    }
+
+    fn parseLayerBody(self: *Parser, cfg: *SlabConfig, name: []const u8, name_pos: usize) !void {
+        if (name.len == 0) return self.fail(name_pos, "layer name must not be empty", .{});
+        for (cfg.layers.items) |existing| {
+            if (std.mem.eql(u8, existing.name, name)) return self.fail(name_pos, "duplicate layer `{s}`", .{name});
+        }
+        var dir_val: ?[]u8 = null;
+        errdefer if (dir_val) |d| self.gpa.free(d);
+        var allow: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (allow.items) |a| self.gpa.free(a);
+            allow.deinit(self.gpa);
+        }
+        var deny_libs: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (deny_libs.items) |d| self.gpa.free(d);
+            deny_libs.deinit(self.gpa);
+        }
+        var data_only = false;
+
+        while (true) {
+            self.skipWs();
+            if (self.pos >= self.src.len) return self.fail(self.pos, "unclosed `{{` in layer `{s}`", .{name});
+            if (self.consume('}')) break;
+            const key_pos = self.pos;
+            const key = try self.readAtom();
+            self.skipWs();
+            if (!self.consume(':')) return self.fail(self.pos, "expected `:` after `layer.{s}.{s}`", .{ name, key });
+            self.skipWs();
+            const val_pos = self.pos;
+            if (std.mem.eql(u8, key, "dir")) {
+                const v = try self.readAtom();
+                if (v.len == 0) return self.fail(val_pos, "layer `{s}` `dir` must not be empty", .{name});
+                try replaceStr(self.gpa, &dir_val, v);
+            } else if (std.mem.eql(u8, key, "allow")) {
+                try self.parseStrArray("allow", &allow);
+            } else if (std.mem.eql(u8, key, "deny_libs")) {
+                try self.parseStrArray("deny_libs", &deny_libs);
+            } else if (std.mem.eql(u8, key, "data_only")) {
+                const v = try self.readAtom();
+                data_only = parseBoolStrict(v) orelse return self.fail(val_pos, "invalid boolean `{s}` for `layer.{s}.data_only`", .{ v, name });
+            } else return self.fail(key_pos, "unknown key `{s}` in layer `{s}`", .{ key, name });
+        }
+
+        const dir_owned = dir_val orelse return self.fail(name_pos, "layer `{s}` is missing required `dir` key", .{name});
+        dir_val = null;
+        errdefer self.gpa.free(dir_owned);
+        const name_owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(name_owned);
+        const allow_slice: [][]u8 = if (allow.items.len > 0) try allow.toOwnedSlice(self.gpa) else blk: {
+            allow.deinit(self.gpa);
+            break :blk &.{};
+        };
+        errdefer {
+            for (allow_slice) |a| self.gpa.free(a);
+            if (allow_slice.len > 0) self.gpa.free(allow_slice);
+        }
+        const deny_slice: [][]u8 = if (deny_libs.items.len > 0) try deny_libs.toOwnedSlice(self.gpa) else blk: {
+            deny_libs.deinit(self.gpa);
+            break :blk &.{};
+        };
+        errdefer {
+            for (deny_slice) |d| self.gpa.free(d);
+            if (deny_slice.len > 0) self.gpa.free(deny_slice);
+        }
+        try cfg.layers.append(self.gpa, .{
+            .name = name_owned,
+            .dir = dir_owned,
+            .allow = allow_slice,
+            .deny_libs = deny_slice,
+            .data_only = data_only,
+        });
+    }
+
+    fn parseLayers(self: *Parser, cfg: *SlabConfig) !void {
+        while (true) {
+            self.skipWs();
+            if (self.pos >= self.src.len) return self.fail(self.pos, "unclosed `{{` in `layers` section", .{});
+            if (self.consume('}')) return;
+            const pos0 = self.pos;
+            const first = try self.readAtom();
+            self.skipWs();
+            if (std.mem.eql(u8, first, "layer") and (self.pos >= self.src.len or self.src[self.pos] != '{')) {
+                const name_pos = self.pos;
+                const lname = try self.readAtom();
+                self.skipWs();
+                if (!self.consume('{')) return self.fail(self.pos, "expected `{{` after layer `{s}`", .{lname});
+                try self.parseLayerBody(cfg, lname, name_pos);
+            } else {
+                if (!self.consume('{')) return self.fail(self.pos, "expected `{{` after layer `{s}`", .{first});
+                try self.parseLayerBody(cfg, first, pos0);
+            }
+        }
+    }
+
     fn parseRoot(self: *Parser, cfg: *SlabConfig, config_dir: []const u8, has_wrapper: bool) !void {
         while (true) {
             self.skipWs();
@@ -284,10 +292,24 @@ const Parser = struct {
                 if (!has_wrapper) return self.fail(self.pos - 1, "unexpected `}}` in .config.hull", .{});
                 return;
             }
+            if (self.consume('[')) {
+                const sec_pos = self.pos;
+                const sec = try self.readAtom();
+                self.skipWs();
+                if (!self.consume(']')) return self.fail(self.pos, "expected `]` after `[{s}`", .{sec});
+                if (!std.mem.eql(u8, sec, "layers")) return self.fail(sec_pos, "unknown config section `[{s}]`", .{sec});
+                continue;
+            }
             const key_pos = self.pos;
             const key = try self.readAtom();
             self.skipWs();
-            if (self.consume(':')) {
+            if (std.mem.eql(u8, key, "layer") and self.pos < self.src.len and self.src[self.pos] != ':' and self.src[self.pos] != '{') {
+                const name_pos = self.pos;
+                const lname = try self.readAtom();
+                self.skipWs();
+                if (!self.consume('{')) return self.fail(self.pos, "expected `{{` after layer `{s}`", .{lname});
+                try self.parseLayerBody(cfg, lname, name_pos);
+            } else if (self.consume(':')) {
                 self.skipWs();
                 const val_pos = self.pos;
                 const val = try self.readAtom();
@@ -297,7 +319,7 @@ const Parser = struct {
                     cfg.strict_lint = parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict_lint` (expected `true` or `false`)", .{val});
                 } else return self.fail(key_pos, "unknown config key `{s}`", .{key});
             } else if (self.consume('{')) {
-                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
+                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
             } else return self.fail(self.pos, "expected `:` or `{{` after config key `{s}`", .{key});
         }
     }

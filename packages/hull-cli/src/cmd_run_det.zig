@@ -1,0 +1,323 @@
+//! Determinism verification passes for `hull run`:
+//! - `--rollback-check=<reset_fn>:<step_fn>:<ticks>:<depth>`: snapshots full Wasm
+//!   linear memory at `ticks - depth`, advances `depth` ticks, restores snapshot,
+//!   replays `depth` ticks, and asserts 100% byte-identical memory.
+//! - `--reset-leak-check=<reset_fn>:<step_fn>`: snapshots memory after `reset_fn`,
+//!   runs 10 ticks of `step_fn`, calls `reset_fn` again, and asserts zero leaked bytes.
+
+const std = @import("std");
+const Io = std.Io;
+const sys = @import("hull_sys");
+const vm = @import("hull_wasm_vm");
+const json_out = @import("json_out.zig");
+
+pub const RESET_LEAK_TICKS: u32 = 10;
+
+pub const FnSpec = struct {
+    name: []const u8,
+    raw_args: []const u8,
+};
+
+pub const RollbackSpec = struct {
+    reset: FnSpec,
+    step: FnSpec,
+    ticks: u32,
+    depth: u32,
+};
+
+pub const ResetLeakSpec = struct {
+    reset: FnSpec,
+    step: FnSpec,
+};
+
+pub const MemDiff = struct {
+    diff_bytes: usize = 0,
+    first_diff_offset: ?usize = null,
+};
+
+pub const RollbackReport = struct {
+    ok: bool,
+    ticks: u32,
+    depth: u32,
+    diff: MemDiff,
+    expected_fnv1a: u64,
+    actual_fnv1a: u64,
+    expected_sha256: [64]u8,
+    actual_sha256: [64]u8,
+    elapsed_us: u64,
+};
+
+pub const ResetLeakReport = struct {
+    ok: bool,
+    ticks: u32 = RESET_LEAK_TICKS,
+    diff: MemDiff,
+    fresh_fnv1a: u64,
+    after_fnv1a: u64,
+    fresh_sha256: [64]u8,
+    after_sha256: [64]u8,
+    elapsed_us: u64,
+};
+
+fn parseFnSpec(raw: []const u8) ?FnSpec {
+    if (raw.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, raw, '(')) |lp| {
+        if (lp == 0 or raw[raw.len - 1] != ')') return null;
+        return .{ .name = raw[0..lp], .raw_args = raw[lp + 1 .. raw.len - 1] };
+    }
+    return .{ .name = raw, .raw_args = "" };
+}
+
+pub fn parseRollbackSpec(raw: []const u8) ?RollbackSpec {
+    var it = std.mem.splitScalar(u8, raw, ':');
+    const p0 = it.next() orelse return null;
+    const p1 = it.next() orelse return null;
+    const p2 = it.next() orelse return null;
+    const p3 = it.next() orelse return null;
+    if (it.next() != null) return null;
+    const reset = parseFnSpec(p0) orelse return null;
+    const step = parseFnSpec(p1) orelse return null;
+    const ticks = std.fmt.parseInt(u32, p2, 10) catch return null;
+    const depth = std.fmt.parseInt(u32, p3, 10) catch return null;
+    if (ticks == 0 or depth == 0 or depth > ticks) return null;
+    return .{ .reset = reset, .step = step, .ticks = ticks, .depth = depth };
+}
+
+pub fn parseResetLeakSpec(raw: []const u8) ?ResetLeakSpec {
+    var it = std.mem.splitScalar(u8, raw, ':');
+    const p0 = it.next() orelse return null;
+    const p1 = it.next() orelse return null;
+    if (it.next() != null) return null;
+    const reset = parseFnSpec(p0) orelse return null;
+    const step = parseFnSpec(p1) orelse return null;
+    return .{ .reset = reset, .step = step };
+}
+
+pub fn parseArgsForType(gpa: std.mem.Allocator, raw_args: []const u8, params: []const vm.ValType) ![]vm.Value {
+    const trimmed = std.mem.trim(u8, raw_args, " \t");
+    if (trimmed.len == 0) {
+        if (params.len != 0) return error.ArityMismatch;
+        return try gpa.alloc(vm.Value, 0);
+    }
+    var vals: std.ArrayList(vm.Value) = .empty;
+    errdefer vals.deinit(gpa);
+    var it = std.mem.splitScalar(u8, trimmed, ',');
+    var idx: usize = 0;
+    while (it.next()) |part| : (idx += 1) {
+        if (idx >= params.len) return error.ArityMismatch;
+        const tok = std.mem.trim(u8, part, " \t");
+        if (tok.len == 0) return error.InvalidArgValue;
+        const v: vm.Value = switch (params[idx]) {
+            .i32 => .{ .i32 = std.fmt.parseInt(i32, tok, 0) catch return error.InvalidArgValue },
+            .i64 => .{ .i64 = std.fmt.parseInt(i64, tok, 0) catch return error.InvalidArgValue },
+            .f32 => .{ .f32 = std.fmt.parseFloat(f32, tok) catch return error.InvalidArgValue },
+            .f64 => .{ .f64 = std.fmt.parseFloat(f64, tok) catch return error.InvalidArgValue },
+            .v128 => return error.InvalidArgValue,
+        };
+        try vals.append(gpa, v);
+    }
+    if (vals.items.len != params.len) return error.ArityMismatch;
+    return vals.toOwnedSlice(gpa);
+}
+
+fn resolveFnArgs(
+    gpa: std.mem.Allocator,
+    mod: *const vm.Module,
+    spec: FnSpec,
+    path: []const u8,
+    json_mode: bool,
+    stdout: anytype,
+) !?[]vm.Value {
+    const ft = mod.exportFuncType(spec.name) catch |err| {
+        try json_out.writeCliError(stdout, json_mode, "E_RUN_EXPORT", path, 1, 1, @errorName(err), "Verify the exported function name exists in the module.");
+        return null;
+    };
+    return parseArgsForType(gpa, spec.raw_args, ft.params) catch |err| {
+        const code = if (err == error.ArityMismatch) "E_RUN_ARITY" else "E_RUN_ARGS";
+        try json_out.writeCliError(stdout, json_mode, code, path, 1, 1, @errorName(err), "Match the exported function's parameter count and types.");
+        return null;
+    };
+}
+
+fn compareMemory(a: []const u8, b: []const u8) MemDiff {
+    const common = @min(a.len, b.len);
+    var diff: usize = if (a.len > b.len) a.len - b.len else b.len - a.len;
+    var first: ?usize = null;
+    for (0..common) |i| {
+        if (a[i] != b[i]) {
+            if (first == null) first = i;
+            diff += 1;
+        }
+    }
+    if (first == null and a.len != b.len) first = common;
+    return .{ .diff_bytes = diff, .first_diff_offset = first };
+}
+
+fn restoreMemorySnapshot(inst: *vm.Instance, snap: []const u8) void {
+    const mem = inst.memorySlice();
+    const n = @min(mem.len, snap.len);
+    @memcpy(mem[0..n], snap[0..n]);
+    if (mem.len > n) @memset(mem[n..], 0);
+}
+
+pub fn runRollbackCheck(
+    io: Io,
+    gpa: std.mem.Allocator,
+    mod: *const vm.Module,
+    inst: *vm.Instance,
+    spec: RollbackSpec,
+    path: []const u8,
+    json_mode: bool,
+    stdout: anytype,
+) !?RollbackReport {
+    const reset_args = (try resolveFnArgs(gpa, mod, spec.reset, path, json_mode, stdout)) orelse return null;
+    defer gpa.free(reset_args);
+    const step_args = (try resolveFnArgs(gpa, mod, spec.step, path, json_mode, stdout)) orelse return null;
+    defer gpa.free(step_args);
+
+    const t0 = sys.nowMonotonic(io);
+    try inst.resetState();
+    _ = inst.call(spec.reset.name, reset_args) catch |err| {
+        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Reset function trapped during `--rollback-check`.");
+        return null;
+    };
+    const prefix_ticks = spec.ticks - spec.depth;
+    for (0..prefix_ticks) |_| {
+        _ = inst.call(spec.step.name, step_args) catch |err| {
+            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped before snapshot during `--rollback-check`.");
+            return null;
+        };
+    }
+
+    const snap = try gpa.dupe(u8, inst.memorySliceConst());
+    defer gpa.free(snap);
+
+    for (0..spec.depth) |_| {
+        _ = inst.call(spec.step.name, step_args) catch |err| {
+            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during first rollback window.");
+            return null;
+        };
+    }
+    const run1 = try gpa.dupe(u8, inst.memorySliceConst());
+    defer gpa.free(run1);
+    const exp_fnv = try inst.fnv1aHash(0, run1.len);
+    const exp_sha = try inst.sha256Hex(0, run1.len);
+
+    restoreMemorySnapshot(inst, snap);
+    for (0..spec.depth) |_| {
+        _ = inst.call(spec.step.name, step_args) catch |err| {
+            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during rollback replay.");
+            return null;
+        };
+    }
+    const run2 = inst.memorySliceConst();
+    const act_fnv = try inst.fnv1aHash(0, run2.len);
+    const act_sha = try inst.sha256Hex(0, run2.len);
+    const diff = compareMemory(run1, run2);
+
+    return .{
+        .ok = diff.diff_bytes == 0 and run1.len == run2.len,
+        .ticks = spec.ticks,
+        .depth = spec.depth,
+        .diff = diff,
+        .expected_fnv1a = exp_fnv,
+        .actual_fnv1a = act_fnv,
+        .expected_sha256 = exp_sha,
+        .actual_sha256 = act_sha,
+        .elapsed_us = sys.elapsedUs(io, t0),
+    };
+}
+
+pub fn runResetLeakCheck(
+    io: Io,
+    gpa: std.mem.Allocator,
+    mod: *const vm.Module,
+    inst: *vm.Instance,
+    spec: ResetLeakSpec,
+    path: []const u8,
+    json_mode: bool,
+    stdout: anytype,
+) !?ResetLeakReport {
+    const reset_args = (try resolveFnArgs(gpa, mod, spec.reset, path, json_mode, stdout)) orelse return null;
+    defer gpa.free(reset_args);
+    const step_args = (try resolveFnArgs(gpa, mod, spec.step, path, json_mode, stdout)) orelse return null;
+    defer gpa.free(step_args);
+
+    const t0 = sys.nowMonotonic(io);
+    try inst.resetState();
+    _ = inst.call(spec.reset.name, reset_args) catch |err| {
+        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Initial reset trapped during `--reset-leak-check`.");
+        return null;
+    };
+    const fresh = try gpa.dupe(u8, inst.memorySliceConst());
+    defer gpa.free(fresh);
+    const fresh_fnv = try inst.fnv1aHash(0, fresh.len);
+    const fresh_sha = try inst.sha256Hex(0, fresh.len);
+
+    for (0..RESET_LEAK_TICKS) |_| {
+        _ = inst.call(spec.step.name, step_args) catch |err| {
+            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during `--reset-leak-check`.");
+            return null;
+        };
+    }
+    _ = inst.call(spec.reset.name, reset_args) catch |err| {
+        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Second reset trapped during `--reset-leak-check`.");
+        return null;
+    };
+    const after = inst.memorySliceConst();
+    const after_fnv = try inst.fnv1aHash(0, after.len);
+    const after_sha = try inst.sha256Hex(0, after.len);
+    const diff = compareMemory(fresh, after);
+
+    return .{
+        .ok = diff.diff_bytes == 0 and fresh.len == after.len,
+        .ticks = RESET_LEAK_TICKS,
+        .diff = diff,
+        .fresh_fnv1a = fresh_fnv,
+        .after_fnv1a = after_fnv,
+        .fresh_sha256 = fresh_sha,
+        .after_sha256 = after_sha,
+        .elapsed_us = sys.elapsedUs(io, t0),
+    };
+}
+
+pub fn writeJsonFields(w: anytype, rb: ?RollbackReport, rl: ?ResetLeakReport) !void {
+    if (rb) |r| {
+        try w.print(",\"rollback_check\":{{\"ok\":{s},\"ticks\":{d},\"depth\":{d},\"diff_bytes\":{d},\"first_diff_offset\":", .{
+            if (r.ok) "true" else "false", r.ticks, r.depth, r.diff.diff_bytes,
+        });
+        if (r.diff.first_diff_offset) |off| try w.print("{d}", .{off}) else try w.writeAll("null");
+        try w.print(",\"expected_fnv1a\":\"{x:0>16}\",\"actual_fnv1a\":\"{x:0>16}\",\"expected_sha256\":\"{s}\",\"actual_sha256\":\"{s}\",\"elapsed_us\":{d}}}", .{
+            r.expected_fnv1a, r.actual_fnv1a, &r.expected_sha256, &r.actual_sha256, r.elapsed_us,
+        });
+    }
+    if (rl) |r| {
+        try w.print(",\"reset_leak_check\":{{\"ok\":{s},\"ticks\":{d},\"diff_bytes\":{d},\"first_diff_offset\":", .{
+            if (r.ok) "true" else "false", r.ticks, r.diff.diff_bytes,
+        });
+        if (r.diff.first_diff_offset) |off| try w.print("{d}", .{off}) else try w.writeAll("null");
+        try w.print(",\"fresh_fnv1a\":\"{x:0>16}\",\"after_fnv1a\":\"{x:0>16}\",\"fresh_sha256\":\"{s}\",\"after_sha256\":\"{s}\",\"elapsed_us\":{d}}}", .{
+            r.fresh_fnv1a, r.after_fnv1a, &r.fresh_sha256, &r.after_sha256, r.elapsed_us,
+        });
+    }
+}
+
+pub fn writeHuman(w: anytype, path: []const u8, rb: ?RollbackReport, rl: ?ResetLeakReport) !void {
+    if (rb) |r| {
+        if (r.ok) {
+            try w.print("  rollback-check PASS (ticks={d}, depth={d}, sha256={s}, {d} us)\n", .{ r.ticks, r.depth, &r.actual_sha256, r.elapsed_us });
+        } else {
+            try w.print("error[E_RUN_ROLLBACK_MISMATCH] {s}:1:1: rollback replay diverged after {d} ticks ({d} bytes differ, first at offset {d})\n", .{
+                path, r.depth, r.diff.diff_bytes, r.diff.first_diff_offset orelse 0,
+            });
+        }
+    }
+    if (rl) |r| {
+        if (r.ok) {
+            try w.print("  reset-leak-check PASS (ticks={d}, sha256={s}, {d} us)\n", .{ r.ticks, &r.after_sha256, r.elapsed_us });
+        } else {
+            try w.print("error[E_RUN_RESET_LEAK] {s}:1:1: reset leaked state after {d} ticks ({d} bytes differ, first at offset {d})\n", .{
+                path, r.ticks, r.diff.diff_bytes, r.diff.first_diff_offset orelse 0,
+            });
+        }
+    }
+}

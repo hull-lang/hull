@@ -14,6 +14,7 @@ const vm = @import("hull_wasm_vm");
 const cli = @import("main.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
+const det = @import("cmd_run_det.zig");
 const json_out = @import("json_out.zig");
 
 const CallSpec = struct {
@@ -48,6 +49,8 @@ const RunOpts = struct {
     hash_range: ?ByteRange = null,
     dump_range: ?ByteRange = null,
     out_path: ?[]const u8 = null,
+    rollback_spec: ?det.RollbackSpec = null,
+    reset_leak_spec: ?det.ResetLeakSpec = null,
 };
 
 fn parseRange(spec: []const u8) ?ByteRange {
@@ -74,33 +77,6 @@ fn parseCallSpec(raw: []const u8) ?CallSpec {
     }
     if (base.len == 0) return null;
     return .{ .name = base, .raw_args = "", .repeat = repeat };
-}
-
-fn parseArgsForType(gpa: std.mem.Allocator, raw_args: []const u8, params: []const vm.ValType) ![]vm.Value {
-    const trimmed = std.mem.trim(u8, raw_args, " \t");
-    if (trimmed.len == 0) {
-        if (params.len != 0) return error.ArityMismatch;
-        return try gpa.alloc(vm.Value, 0);
-    }
-    var vals: std.ArrayList(vm.Value) = .empty;
-    errdefer vals.deinit(gpa);
-    var it = std.mem.splitScalar(u8, trimmed, ',');
-    var idx: usize = 0;
-    while (it.next()) |part| : (idx += 1) {
-        if (idx >= params.len) return error.ArityMismatch;
-        const tok = std.mem.trim(u8, part, " \t");
-        if (tok.len == 0) return error.InvalidArgValue;
-        const v: vm.Value = switch (params[idx]) {
-            .i32 => .{ .i32 = std.fmt.parseInt(i32, tok, 0) catch return error.InvalidArgValue },
-            .i64 => .{ .i64 = std.fmt.parseInt(i64, tok, 0) catch return error.InvalidArgValue },
-            .f32 => .{ .f32 = std.fmt.parseFloat(f32, tok) catch return error.InvalidArgValue },
-            .f64 => .{ .f64 = std.fmt.parseFloat(f64, tok) catch return error.InvalidArgValue },
-            .v128 => return error.InvalidArgValue,
-        };
-        try vals.append(gpa, v);
-    }
-    if (vals.items.len != params.len) return error.ArityMismatch;
-    return vals.toOwnedSlice(gpa);
 }
 
 fn loadWasmBytes(
@@ -257,6 +233,10 @@ pub fn runWasm(
         } else if (std.mem.startsWith(u8, a, "--out=")) {
             opts.out_path = a["--out=".len..];
             if (opts.out_path.?.len == 0) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`--out=` requires a non-empty file path", "Specify an output path.");
+        } else if (std.mem.startsWith(u8, a, "--rollback-check=")) {
+            opts.rollback_spec = det.parseRollbackSpec(a["--rollback-check=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--rollback-check=<reset_fn>:<step_fn>:<ticks>:<depth>`", "Require ticks >= 1, depth >= 1, and depth <= ticks.");
+        } else if (std.mem.startsWith(u8, a, "--reset-leak-check=")) {
+            opts.reset_leak_spec = det.parseResetLeakSpec(a["--reset-leak-check=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--reset-leak-check=<reset_fn>:<step_fn>`", "Pass `<reset_fn>:<step_fn>`.");
         } else if (std.mem.startsWith(u8, a, "-")) {
             return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", a, "Unknown flag for `hull run`.");
         } else if (opts.file_path == null) {
@@ -297,7 +277,7 @@ pub fn runWasm(
             try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_EXPORT", path, 1, 1, @errorName(err), "Verify the exported function name exists in the module.");
             return 1;
         };
-        const parsed_args = parseArgsForType(gpa, spec.raw_args, ft.params) catch |err| {
+        const parsed_args = det.parseArgsForType(gpa, spec.raw_args, ft.params) catch |err| {
             const code = if (err == error.ArityMismatch) "E_RUN_ARITY" else "E_RUN_ARGS";
             try json_out.writeCliError(stdout, opts.json_mode, code, path, 1, 1, @errorName(err), "Match the exported function's parameter count and types.");
             return 1;
@@ -369,8 +349,24 @@ pub fn runWasm(
         sha_hex = inst.sha256Hex(hash_off, hash_len) catch unreachable;
     }
 
+    var rollback_rep: ?det.RollbackReport = null;
+    if (opts.rollback_spec) |rbs| {
+        rollback_rep = (try det.runRollbackCheck(io, gpa, &mod, &inst, rbs, path, opts.json_mode, stdout)) orelse return 1;
+    }
+    var reset_leak_rep: ?det.ResetLeakReport = null;
+    if (opts.reset_leak_spec) |rls| {
+        reset_leak_rep = (try det.runResetLeakCheck(io, gpa, &mod, &inst, rls, path, opts.json_mode, stdout)) orelse return 1;
+    }
+    const rb_ok = if (rollback_rep) |r| r.ok else true;
+    const rl_ok = if (reset_leak_rep) |r| r.ok else true;
+    const all_ok = rb_ok and rl_ok;
+
     if (opts.json_mode) {
-        try json_out.writeJsonKv(stdout, "{\"ok\":true,\"file\":", path);
+        try stdout.print("{{\"ok\":{s}", .{if (all_ok) "true" else "false"});
+        if (!all_ok) {
+            try json_out.writeJsonKv(stdout, ",\"code\":", if (!rb_ok) "E_RUN_ROLLBACK_MISMATCH" else "E_RUN_RESET_LEAK");
+        }
+        try json_out.writeJsonKv(stdout, ",\"file\":", path);
         try stdout.print(",\"memory_bytes\":{d},\"calls\":[", .{mem.len});
         for (results, 0..) |cr, i| {
             if (i > 0) try stdout.writeByte(',');
@@ -391,6 +387,7 @@ pub fn runWasm(
                 hash_off, hash_len, fnv_val, &sha_hex,
             });
         }
+        try det.writeJsonFields(stdout, rollback_rep, reset_leak_rep);
         try stdout.writeAll("}\n");
     } else {
         try stdout.print("ran {s} (memory={d}B, total={d} us)\n", .{ path, mem.len, total_us });
@@ -411,6 +408,7 @@ pub fn runWasm(
         if (opts.want_hash) {
             try stdout.print("  hash [{d}..{d}]: fnv1a={x:0>16} sha256={s}\n", .{ hash_off, hash_off + hash_len, fnv_val, &sha_hex });
         }
+        try det.writeHuman(stdout, path, rollback_rep, reset_leak_rep);
     }
-    return 0;
+    return if (all_ok) 0 else 1;
 }
