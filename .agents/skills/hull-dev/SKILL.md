@@ -102,7 +102,7 @@ export default defineConfig({
 | Import Query | Compiles To | Key Exports |
 | :--- | :--- | :--- |
 | `./sim.hull?wasm` | `--target=wasm --format=esm` | `createProgram`, `createProgramFromBytes`, `createProgramStreaming`, `HULL_LAYOUT`, `WASM_BYTES`, `SIMD_WASM_BYTES`, `wasmUrl`, `wgslStructs` |
-| `./chart.hull?gpu` | `--target=gpu --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
+| `./chart.hull?canvas` | `--target=canvas --format=esm` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `--target=wasm` (`structs.wgsl`) | Raw WGSL struct source string |
 | `./sim.hull?compute` | `--target=wasm` (`compute.wgsl`) | `default` (code), `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES` (when `gpu hull` tables exist); bindings are named `_tbl_<Table>` |
@@ -134,7 +134,7 @@ export default defineConfig({
 - **Mount with `createHullStage` (backed by `onSettled`, not `onMount` in Solid 2):** Always pass the provided `AbortSignal` into `createGpuContext` / `createGpuGraph` / `createViewportHost` and return a cleanup function calling idempotent `loop.dispose()`, `graph.dispose()`, `ctx.dispose()`, and `prog.dispose()`.
 - **Use `flush()` sparingly:** Only when coordinating synchronous imperative DOM reads immediately after signal updates.
 - **Throttle HUD signal updates to ~10 Hz:** Never call reactive signal setters at 60–120 Hz inside the WebGPU/Wasm `render` callback; sample telemetry every `>= 100 ms` so DOM updates stay off the frame critical path.
-- **Mount `@gpu` chart canvases directly:** Use `createHullHost(canvas, { dark: true })` rather than imperative sidecar wrappers.
+- **Mount `@canvas` chart canvases directly:** Use `createHullHost(canvas, { dark: true })` rather than imperative sidecar wrappers.
 
 ```tsx
 import { createSignal } from "solid-js";

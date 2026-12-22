@@ -80,16 +80,16 @@ test "multi-canvas dashboard: 3 canvases (Path + Rect/Segment + MediaQuad) share
         \\hull Streams[9, reject] { fps: [9]u16 }
         \\view OpsDash(samples: Samples, candles: Candles, streams: Streams) uses Dash {
         \\  @dom Stack(dir: Col, label: "Ops") {
-        \\    @gpu Canvas(label: "Latency", role: Img, bg: Dash.surface, radius: Dash.radius_md) {
+        \\    @canvas Canvas(label: "Latency", role: Img, bg: Dash.surface, radius: Dash.radius_md) {
         \\      Path(data: samples.values, reduce: minmax(64), stroke: Dash.primary, fill_from: Dash.primary, fill_to: Dash.surface, hover: Dash.accent)
         \\    }
-        \\    @gpu Canvas(label: "Candles", role: Img, bg: Dash.surface) {
+        \\    @canvas Canvas(label: "Candles", role: Img, bg: Dash.surface) {
         \\      each c in candles.close {
         \\        Segment(x0: c.x, y0: c.low, x1: c.x, y1: c.high, stroke: Dash.border, width: 1)
         \\        Rect(x: c.x, y: c.open, w: 6, h: c.body, fill: Dash.bull, hover_fill: Dash.accent)
         \\      }
         \\    }
-        \\    @gpu Canvas(label: "Streams", role: Region, bg: Dash.bg, radius: Dash.radius_md) {
+        \\    @canvas Canvas(label: "Streams", role: Region, bg: Dash.bg, radius: Dash.radius_md) {
         \\      MediaQuad(table: Streams, radius: Dash.radius_md, border: Dash.border, glow_color: Dash.accent, fit: cover)
         \\    }
         \\  }

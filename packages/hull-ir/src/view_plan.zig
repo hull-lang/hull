@@ -374,16 +374,16 @@ test "view_plan orders shell canvases before outlet canvases and groups multiple
         \\hull Series[32, ring] { values: [32]f32 }
         \\view DocsShell(s: Series) {
         \\  @dom Stack(dir: Row) {
-        \\    @gpu Canvas(label: "ShellMini", role: Img) { Path(data: s.values, reduce: minmax(16)) }
+        \\    @canvas Canvas(label: "ShellMini", role: Img) { Path(data: s.values, reduce: minmax(16)) }
         \\    Outlet()
         \\  }
         \\}
         \\view AdminShell(s: Series) { @dom Stack(dir: Col) { Outlet() } }
         \\view Home(s: Series) {
-        \\  @gpu Canvas(label: "HomePlot", role: Img) { Path(data: s.values, reduce: minmax(16)) }
+        \\  @canvas Canvas(label: "HomePlot", role: Img) { Path(data: s.values, reduce: minmax(16)) }
         \\}
         \\view Admin(s: Series) {
-        \\  @gpu Canvas(label: "AdminPlot", role: Img) { Path(data: s.values, reduce: minmax(16)) }
+        \\  @canvas Canvas(label: "AdminPlot", role: Img) { Path(data: s.values, reduce: minmax(16)) }
         \\}
         \\view Login(s: Series) { @dom Section { Text(value: "Sign in") } }
         \\route "/" { view: Home, layout: DocsShell }

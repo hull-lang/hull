@@ -6,10 +6,12 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const trace = @import("hull_trace");
 const syntax = @import("hull_syntax");
+const verify_mod = @import("hull_verify");
 const sim_mod = @import("hull_sim");
 const slab_dev = @import("hull_dev");
 const headless = @import("hull_headless");
 const cli = @import("main.zig");
+const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
 
@@ -267,6 +269,26 @@ pub fn runRender(
         return 1;
     }
 
+    var cfg_err: config_loader.ConfigErrorInfo = .{};
+    defer cfg_err.deinit(gpa);
+    var cfg = config_loader.loadNearestConfigWithError(io, gpa, path, &cfg_err) catch |err| {
+        if (err == error.InvalidConfig) {
+            try stdout.print("error[E_CONFIG] {s}:{d}:{d}: {s}\n", .{ cfg_err.path orelse ".config.hull", cfg_err.line, cfg_err.col, cfg_err.message orelse "invalid .config.hull" });
+            return 1;
+        }
+        return err;
+    };
+    defer cfg.deinit(gpa);
+    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, cfg.toVerifyOptions());
+    defer vrep.deinit(gpa);
+    if (vrep.diagnostics.items.len > 0) {
+        for (vrep.diagnostics.items) |d| {
+            const loc = linked.mapLine(path, d.line);
+            try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+        }
+        return 1;
+    }
+
     const rtok = if (tracer) |tr| tr.begin("headless_render", "headless") else undefined;
     var res = try headless.renderHeadlessWithOptions(gpa, linked.source, &unit, .{
         .viewport = vp,
@@ -301,6 +323,20 @@ pub fn runRender(
         );
     }
     return 0;
+}
+
+test "hull render verifies source and rejects removed @gpu annotation" {
+    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-render-verify" };
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const bad = dir ++ "/old.hull";
+    try sys.writeFile(io, bad, "hull S[4, ring] { v: [4]f32 }\nview V(s: S) { @gpu Canvas(label: \"C\", role: Img) { Path(data: s.v) } }\n");
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try runRender(io, gpa, &.{ bad, "--a11y-json" }, &aw.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "E_UNKNOWN_ANNOTATION") != null);
 }
 
 test "loadDevSource frees the link metadata that `hull dev` does not use" {

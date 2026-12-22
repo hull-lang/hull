@@ -1,6 +1,6 @@
 //! Deterministic zero-browser SVG visual snapshot renderer for `HeadlessDom`.
 //! Uses resolved light/dark theme hex tokens, rounded rectangles, borders,
-//! focus rings, clipped text labels, and `@gpu Canvas` region diagrams in < 1 ms.
+//! focus rings, clipped text labels, and `@canvas Canvas` region diagrams in < 1 ms.
 
 const std = @import("std");
 const dom_sim = @import("dom_sim.zig");
@@ -129,7 +129,7 @@ fn renderNodeBox(
         try out.appendSlice(gpa, "\" stroke=\"");
         try writeXmlAttr(gpa, out, pal.gpu_stroke);
         try out.appendSlice(gpa, "\" stroke-width=\"1.5\"/>\n");
-        // Subtle deterministic waveform preview polyline inside @gpu Canvas
+        // Subtle deterministic waveform preview polyline inside @canvas Canvas
         const gx0 = r.x + 12.0;
         const gy_mid = r.y + r.h * 0.58;
         const gw = @max(r.w - 24.0, 20.0);

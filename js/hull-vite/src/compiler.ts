@@ -213,7 +213,7 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
   }
 }
 
-export type HullQueryTarget = "wasm" | "gpu" | "sim" | "structs" | "compute" | "render";
+export type HullQueryTarget = "wasm" | "canvas" | "sim" | "structs" | "compute" | "render";
 
 export interface ParsedHullId {
   readonly filePath: string;
@@ -242,7 +242,12 @@ export function parseHullImportId(id: string): ParsedHullId | null {
   const rawQuery = id.slice(qIdx + 1);
   const params = new URLSearchParams(rawQuery);
   if (params.has("wasm")) return { filePath, target: "wasm" };
-  if (params.has("gpu")) return { filePath, target: "gpu" };
+  if (params.has("canvas")) return { filePath, target: "canvas" };
+  if (params.has("gpu")) {
+    throw new Error(
+      `[hull-vite] \`.hull?gpu\` was renamed to \`.hull?canvas\` (in ${id}). Update the import query to \`?canvas\`.`,
+    );
+  }
   if (params.has("sim")) return { filePath, target: "sim" };
   if (params.has("structs")) return { filePath, target: "structs" };
   if (params.has("compute")) return { filePath, target: "compute" };
@@ -444,7 +449,7 @@ export function compileHullFile(opts: {
   const outDir = join(cacheBase, `${stem}-${pathHash}-${buildTarget}-${contentHash}`);
 
   const primaryJsFile =
-    buildTarget === "wasm" ? "program.js" : buildTarget === "gpu" ? "gpu.js" : "sim.mjs";
+    buildTarget === "wasm" ? "program.js" : buildTarget === "canvas" ? "canvas.js" : "sim.mjs";
   const primaryJsPath = join(outDir, primaryJsFile);
   const fallbackSimJsPath = buildTarget === "sim" ? join(outDir, "sim.js") : primaryJsPath;
 
@@ -467,7 +472,7 @@ export function compileHullFile(opts: {
   if (!existsSync(primaryJsPath) && !existsSync(fallbackSimJsPath)) {
     mkdirSync(outDir, { recursive: true });
     const args = ["build", absEntry, `--target=${buildTarget}`];
-    if (buildTarget === "wasm" || buildTarget === "gpu") {
+    if (buildTarget === "wasm" || buildTarget === "canvas") {
       args.push("--format=esm");
     }
     args.push(`--out=${outDir}`);
@@ -482,7 +487,7 @@ export function compileHullFile(opts: {
   const jsPath = existsSync(primaryJsPath) ? primaryJsPath : fallbackSimJsPath;
 
   let wgslPath: string | null = null;
-  if (buildTarget === "gpu" && existsSync(outDir)) {
+  if (buildTarget === "canvas" && existsSync(outDir)) {
     for (const f of readdirSync(outDir)) {
       if (f.endsWith(".wgsl")) {
         wgslPath = join(outDir, f);
@@ -494,8 +499,8 @@ export function compileHullFile(opts: {
   const dtsCandidate =
     buildTarget === "wasm"
       ? join(outDir, "program.d.ts")
-      : buildTarget === "gpu"
-        ? join(outDir, "gpu.d.ts")
+      : buildTarget === "canvas"
+        ? join(outDir, "canvas.d.ts")
         : join(outDir, "sim.d.ts");
   const wasmCandidate = join(outDir, "program.wasm");
   const structsCandidate = join(outDir, "structs.wgsl");

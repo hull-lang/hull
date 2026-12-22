@@ -204,8 +204,8 @@ test "M127-1: multi-surface complex app emission, alignment & C/ObjC/MSL structu
         \\hull Particles[256, ring] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }
         \\machine LinkState { initial: Down, state Down { on CONNECT -> Syncing }, state Syncing { on READY -> Live, on FAIL -> Down }, state Live { on DROP -> Down, on RESET -> Syncing } }
         \\view OpsDeck(t: Telemetry, o: Orders, p: Particles) uses Ops {
-        \\  @gpu Canvas(label: "Ops", role: Img, bg: Ops.surface, border: Ops.border, radius: Ops.radius_md, shadow: Ops.shadow_sm) {
-        \\    @gpu ComputePass(source: p, workgroup: 64, mode: "integrate")
+        \\  @canvas Canvas(label: "Ops", role: Img, bg: Ops.surface, border: Ops.border, radius: Ops.radius_md, shadow: Ops.shadow_sm) {
+        \\    @canvas ComputePass(source: p, workgroup: 64, mode: "integrate")
         \\    ShaderPass(mode: "procedural", camera: Camera2D, source: p)
         \\    Path(data: t.values, reduce: minmax(64), stroke: Ops.primary, fill_from: Ops.primary, fill_to: Ops.surface, hover: Ops.accent)
         \\    Rect(x: 24, y: 24, w: 120, h: 64, fill: Ops.primary, radius: Ops.radius_md)
@@ -257,10 +257,10 @@ test "M127-3: edge-case resilience (empty, pure-data, 4-canvas GPU & 250k-row So
         "theme M { bg: #09090b, surface: #18181b, primary: #38bdf8, accent: #34d399, border: #27272a, dark { bg: #030712, primary: #0ea5e9 } }\n" ++
             "hull Series[128, ring] { v: [128]f32 }\nhull Swarm[512] { x: [512]f32, y: [512]f32, vx: [512]f32, vy: [512]f32 }\nhull Grid[256] { d: [256]f32, e: [256]f32 }\n" ++
             "view V1(s: Series, p: Swarm, g: Grid) uses M {\n" ++
-            "  @gpu Canvas(label: \"C1\", role: Img, bg: M.bg) { Path(data: s.v, reduce: bin(64), stroke: M.primary) }\n" ++
-            "  @gpu Canvas(label: \"C2\", role: Img, bg: M.surface) { Rect(x: 10, y: 10, w: 80, h: 40, fill: M.primary), Rect(x: 110, y: 10, w: 80, h: 40, fill: M.accent), Segment(x0: 0, y0: 0, x1: 100, y1: 100, stroke: M.border, width: 2px) }\n" ++
-            "  @gpu Canvas(label: \"C3\", role: Img, bg: M.bg) { Circle(x: 80, y: 80, r: 20, fill: M.accent), Circle(x: 160, y: 80, r: 24, fill: M.primary), Arc(cx: 240, cy: 90, r_inner: 16, r_outer: 44, start: 0, end: 3.14, fill: M.primary) }\n" ++
-            "  @gpu Canvas(label: \"C4\", role: Img, bg: M.bg) { @gpu ComputePass(source: p, aux: g, workgroup: 64), @gpu ComputePass(source: g, workgroup: 32) }\n}\n",
+            "  @canvas Canvas(label: \"C1\", role: Img, bg: M.bg) { Path(data: s.v, reduce: bin(64), stroke: M.primary) }\n" ++
+            "  @canvas Canvas(label: \"C2\", role: Img, bg: M.surface) { Rect(x: 10, y: 10, w: 80, h: 40, fill: M.primary), Rect(x: 110, y: 10, w: 80, h: 40, fill: M.accent), Segment(x0: 0, y0: 0, x1: 100, y1: 100, stroke: M.border, width: 2px) }\n" ++
+            "  @canvas Canvas(label: \"C3\", role: Img, bg: M.bg) { Circle(x: 80, y: 80, r: 20, fill: M.accent), Circle(x: 160, y: 80, r: 24, fill: M.primary), Arc(cx: 240, cy: 90, r_inner: 16, r_outer: 44, start: 0, end: 3.14, fill: M.primary) }\n" ++
+            "  @canvas Canvas(label: \"C4\", role: Img, bg: M.bg) { @canvas ComputePass(source: p, aux: g, workgroup: 64), @canvas ComputePass(source: g, workgroup: 32) }\n}\n",
         "hull BigSlab[250000, ring] { score: [250000]f64, ts_ns: [250000]u64, row_id: [250000]u32, val: [250000]f32, delta: [250000]i16, flags: [250000]u8 }\n",
     };
     for (cases, 0..) |src, idx| {
@@ -295,13 +295,13 @@ test "M127-4: 10x fresh-allocator 32-byte BLAKE3 byte-for-byte determinism" {
         \\machine Nav { initial: Home, state Home { on GO -> Live }, state Live { on BACK -> Home } }
         \\machine Engine { initial: Cold, state Cold { on START -> Warm }, state Warm { on STOP -> Cold } }
         \\view DetApp(t: Telemetry, s: Swarm, a: Aux) uses Det {
-        \\  @gpu Canvas(label: "Main", role: Img, bg: Det.surface, border: Det.border) {
-        \\    @gpu ComputePass(source: s, aux: a, workgroup: 64, mode: "integrate")
+        \\  @canvas Canvas(label: "Main", role: Img, bg: Det.surface, border: Det.border) {
+        \\    @canvas ComputePass(source: s, aux: a, workgroup: 64, mode: "integrate")
         \\    ShaderPass(mode: "procedural", camera: Camera2D, source: s)
         \\    Path(data: t.val, reduce: minmax(64), stroke: Det.primary, fill_from: Det.primary, fill_to: Det.surface, hover: Det.accent)
         \\    Rect(x: 20, y: 20, w: 100, h: 60, fill: Det.primary, radius: Det.radius_md)
         \\  }
-        \\  @gpu Canvas(label: "Overlay", role: Img, bg: Det.bg, border: Det.border) {
+        \\  @canvas Canvas(label: "Overlay", role: Img, bg: Det.bg, border: Det.border) {
         \\    Segment(x0: 10, y0: 200, x1: 400, y1: 40, stroke: Det.border, width: 2px)
         \\    Circle(x: 200, y: 120, r: 28, fill: Det.accent, stroke: Det.primary)
         \\    Arc(cx: 360, cy: 120, r_inner: 18, r_outer: 46, start: 0, end: 4.0, fill: Det.primary)

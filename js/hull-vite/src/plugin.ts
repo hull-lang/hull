@@ -14,7 +14,7 @@ export interface HullPluginOptions {
   readonly checkWgsl?: boolean;
   /** Minify emitted WGSL strings during `vite build` (default: true; always off in `vite dev`). */
   readonly minifyWgsl?: boolean;
-  /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs|compute|render)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
+  /** Emit ambient TypeScript declarations for all `.hull?(wasm|canvas|sim|structs|compute|render)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
   readonly dts?: string | false;
 }
 
@@ -322,7 +322,7 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
         return rewriteHullWasmJs(jsSrc, wasmUrlExpr, stripInlineBase64);
       }
 
-      if (parsed.target === "gpu") {
+      if (parsed.target === "canvas") {
         const rawWgsl = compiled.wgslPath ? readFileSync(compiled.wgslPath, "utf8") : "";
         const wgslSrc = shouldMinifyWgsl ? minifyWgsl(rawWgsl) : rawWgsl;
         const rewritten = jsSrc.replace(

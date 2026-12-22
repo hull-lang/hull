@@ -1,4 +1,4 @@
-//! Composable `@gpu Canvas` & 6-mark GPU scene IR lowering with WGSL feature flags.
+//! Composable `@canvas Canvas` & 6-mark GPU scene IR lowering with WGSL feature flags.
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, and sibling IR modules.
 
 const std = @import("std");
@@ -368,16 +368,16 @@ test "gpu_scene lowers multi-canvas dashboard with exact WGSL feature flags" {
         \\hull Streams[16] { fps: [16]u16 }
         \\view Dashboard(candles: Candles, points: Points, streams: Streams) uses Ui {
         \\  @dom Stack(dir: Col) {
-        \\    @gpu Canvas(label: "Candles", role: Img, bg: Ui.surface, pad: (8px, 12px), width: 640px, height: 320px) {
+        \\    @canvas Canvas(label: "Candles", role: Img, bg: Ui.surface, pad: (8px, 12px), width: 640px, height: 320px) {
         \\      each c in candles.close {
         \\        Segment(x0: c.x, y0: c.low, x1: c.x, y1: c.high, stroke: Ui.border, width: 1px)
         \\        Rect(x: c.x, y: c.open, w: 6px, h: c.body, fill: Ui.bull, hover_fill: Ui.accent)
         \\      }
         \\    }
-        \\    @gpu Canvas(label: "Scatter", role: Img, height: 240px) {
+        \\    @canvas Canvas(label: "Scatter", role: Img, height: 240px) {
         \\      each p in points.x { Circle(x: p.x, y: p.y, r: 4px, fill: Ui.primary) }
         \\    }
-        \\    @gpu Canvas(label: "Wall", role: Region) {
+        \\    @canvas Canvas(label: "Wall", role: Region) {
         \\      each s in streams.fps { MediaQuad(x: s.x, y: s.y, w: s.w, h: s.h, radius: Ui.radius_md, glow: s.active, fit: Cover) }
         \\    }
         \\  }

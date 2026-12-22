@@ -222,13 +222,13 @@ test "P1 #19 & Invariant 10 #2: non-pow2 cap-100 Path slab rounds up cleanly, st
         \\hull Quads[9] { active: [9]u8 }
         \\view Mixed(c: Cap100, q: Quads) uses T {
         \\  @dom Stack {
-        \\    @gpu Canvas(label: "MinMax100", role: Img, bg: T.bg) {
+        \\    @canvas Canvas(label: "MinMax100", role: Img, bg: T.bg) {
         \\      Path(data: c.vals, reduce: minmax(32), stroke: T.primary)
         \\    }
-        \\    @gpu Canvas(label: "Bin100", role: Img, bg: T.bg) {
+        \\    @canvas Canvas(label: "Bin100", role: Img, bg: T.bg) {
         \\      Path(data: c.vals, reduce: bin(32), stroke: T.accent)
         \\    }
-        \\    @gpu Canvas(label: "Quads", role: Region, bg: T.bg) {
+        \\    @canvas Canvas(label: "Quads", role: Region, bg: T.bg) {
         \\      MediaQuad(table: Quads, border: T.border, glow_color: T.accent)
         \\    }
         \\  }

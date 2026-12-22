@@ -1,6 +1,6 @@
-//! Tier-1 Host Interop (`gpu.d.ts`) + 100-Cycle `mountHullGpu`/`dispose` Zero-Leak Lifecycle Tests.
+//! Tier-1 Host Interop (`canvas.d.ts`) + 100-Cycle `mountHullGpu`/`dispose` Zero-Leak Lifecycle Tests.
 //! Verifies:
-//! 1. Strict zero-`any` `gpu.d.ts` definitions (`HullGpuMountOptions`, `HullGpuHandle`, `HullGpuHost`, `mountHullGpu`, `createHullHost`)
+//! 1. Strict zero-`any` `canvas.d.ts` definitions (`HullGpuMountOptions`, `HullGpuHandle`, `HullGpuHost`, `mountHullGpu`, `createHullHost`)
 //! 2. 100-cycle `mountHullGpu` / `dispose` zero-leak proof (0 lingering ResizeObservers, 0 event listeners,
 //!    0 active rAF frames, 0 live GPUBuffers, 0 dead device.lost callbacks, idempotent double-dispose)
 //! 3. 100-cycle MediaQuad `mountHullGpu` / `dispose` proof (0 unclosed VideoFrames, 0 lingering rAFs)
@@ -30,7 +30,7 @@ fn containsStandaloneWord(haystack: []const u8, word: []const u8) bool {
     return false;
 }
 
-test "gpu.d.ts: strict zero-any TS definitions and full mountHullGpu/createHullHost surface" {
+test "canvas.d.ts: strict zero-any TS definitions and full mountHullGpu/createHullHost surface" {
     const gpa = std.testing.allocator;
     const src =
         \\theme Ui {
@@ -39,7 +39,7 @@ test "gpu.d.ts: strict zero-any TS definitions and full mountHullGpu/createHullH
         \\}
         \\hull Samples[64, ring] { values: [64]f32 }
         \\view Chart(s: Samples) uses Ui {
-        \\  @gpu Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
+        \\  @canvas Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
         \\    Path(data: s.values, reduce: minmax(32), stroke: Ui.primary)
         \\  }
         \\}
@@ -73,7 +73,7 @@ test "100-cycle mountHullGpu/dispose zero-leak lifecycle + device.lost + createH
         \\}
         \\hull Samples[64, ring] { values: [64]f32 }
         \\view Wave(s: Samples) uses Ui {
-        \\  @gpu Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
+        \\  @canvas Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
         \\    Path(data: s.values, reduce: minmax(32), stroke: Ui.primary, hover: Ui.accent)
         \\  }
         \\}
@@ -228,7 +228,7 @@ test "100-cycle MediaQuad mountHullGpu/dispose closes every VideoFrame and cance
         \\}
         \\hull Feeds[4] { glow: [4]u8, dim: [4]u8 }
         \\view Wall(f: Feeds) uses Ui {
-        \\  @gpu Canvas(label: "Wall", role: Img, width: 640px, height: 360px, bg: Ui.bg) {
+        \\  @canvas Canvas(label: "Wall", role: Img, width: 640px, height: 360px, bg: Ui.bg) {
         \\    MediaQuad(table: Feeds, glow: f.glow, dim: f.dim, border: Ui.border)
         \\  }
         \\}

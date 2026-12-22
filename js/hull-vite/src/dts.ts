@@ -10,7 +10,7 @@ import {
 import { buildWgslModuleDtsBody, processWgslFile } from "./wgsl";
 
 const IMPORT_SPEC_RE =
-  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|gpu|sim|structs|compute|render)[^"']*)["']/g;
+  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|canvas|gpu|sim|structs|compute|render)[^"']*)["']/g;
 const WGSL_SPEC_RE =
   /(?:from\s+|import\s*\(\s*)["']([^"']+\.wgsl)["']/g;
 const DEFAULT_SCAN_DIRS = ["src", "games", "parts", "core"] as const;
@@ -235,7 +235,7 @@ function formatHullModule(pattern: string, target: HullQueryTarget, rawDts: stri
         "$1wasmUrl?: string | URL",
       );
     body += "\n\nexport const wasmUrl: string;";
-  } else if (target === "gpu") {
+  } else if (target === "canvas") {
     body += "\n\nexport const wgsl: string;";
   }
   return wrapAmbientModule(pattern, body);

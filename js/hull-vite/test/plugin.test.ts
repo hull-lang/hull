@@ -570,7 +570,19 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
 
     execFileSync("bun", ["install"], { cwd: tmp, stdio: "pipe" });
     const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
-    expect(dtsRes.count).toBe(3); // sim.hull?wasm + chart.hull?gpu + custom.wgsl
+    expect(dtsRes.count).toBe(3); // sim.hull?wasm + chart.hull?canvas + custom.wgsl
+    expect(() => parseHullImportId("./chart.hull?gpu")).toThrow(".hull?canvas");
+    const badGpuTmp = "/tmp/hull-vite-test-removed-gpu-query";
+    rmSync(badGpuTmp, { recursive: true, force: true });
+    mkdirSync(join(badGpuTmp, "src"), { recursive: true });
+    writeFileSync(join(badGpuTmp, "src", "chart.hull"), "hull S[4] { v: [4]f32 }\n", "utf8");
+    writeFileSync(
+      join(badGpuTmp, "src", "entry.ts"),
+      'import { createHullHost } from "./chart.hull?gpu";\nexport { createHullHost };\n',
+      "utf8",
+    );
+    expect(() => generateHullTypes({ root: badGpuTmp, hullBin: HULL_BIN })).toThrow(".hull?canvas");
+    rmSync(badGpuTmp, { recursive: true, force: true });
     execFileSync("bun", ["run", "build"], {
       cwd: tmp,
       stdio: "pipe",

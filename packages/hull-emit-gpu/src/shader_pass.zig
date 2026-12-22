@@ -1,4 +1,4 @@
-//! Pure Layer 1 Composable `@gpu` `ShaderPass` + `Camera2D` Uniform & Storage Buffer Compiler.
+//! Pure Layer 1 Composable `@canvas` `ShaderPass` + `Camera2D` Uniform & Storage Buffer Compiler.
 //! Lowers `ShaderPass(...)` nodes directly from `ParsedUnit` + `IrModule` (zero `hull-ir` edits).
 //! Tree-shaken: emits 0 bytes of WGSL/JS when no `ShaderPass` is declared.
 //! Imports ONLY `std`, `slab_syntax`, `slab_ir`, and sibling `hull-emit-gpu` modules.

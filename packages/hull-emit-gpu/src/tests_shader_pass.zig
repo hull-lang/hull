@@ -1,4 +1,4 @@
-//! Comprehensive tests for composable `@gpu` `ShaderPass`, `Camera2D` uniforms,
+//! Comprehensive tests for composable `@canvas` `ShaderPass`, `Camera2D` uniforms,
 //! zero-copy SoA `@storage` buffer bindings, mixed `ShaderPass + Path + Circle` canvases,
 //! graceful WebGL2/Canvas2D fallback, and strict tree-shaking.
 //! Pure Layer 1 test suite using `std.testing.allocator` (zero memory leaks).
@@ -28,7 +28,7 @@ test "pure ShaderPass + Camera2D + 2 SoA storage buffers (Entities[256], Trails[
         \\hull Entities[256] { x: [256]f32, y: [256]f32, heading: [256]f32 }
         \\hull Trails[4096, ring] { pts: [4096]f32 }
         \\view Arena(entities: Entities, trails: Trails) uses Sea {
-        \\  @gpu Canvas(label: "Procedural Arena", role: Img, width: 960px, height: 600px, bg: Sea.bg) {
+        \\  @canvas Canvas(label: "Procedural Arena", role: Img, width: 960px, height: 600px, bg: Sea.bg) {
         \\    ShaderPass(
         \\      mode: "procedural",
         \\      camera: Camera2D,
@@ -169,7 +169,7 @@ test "mixed canvas: ShaderPass + built-in Path + Circle marks in ONE unified GPU
         \\hull Telemetry[64, ring] { values: [64]f32 }
         \\hull Markers[32] { x: [32]f32, y: [32]f32, r: [32]f32 }
         \\view Tactical(field: Field, tel: Telemetry, markers: Markers) uses Nav {
-        \\  @gpu Canvas(label: "Tactical", role: Img, width: 800px, height: 480px, bg: Nav.bg) {
+        \\  @canvas Canvas(label: "Tactical", role: Img, width: 800px, height: 480px, bg: Nav.bg) {
         \\    ShaderPass(mode: "procedural", camera: Camera2D, field: field)
         \\    Path(data: tel.values, reduce: minmax(32), stroke: Nav.primary)
         \\    Circle(x: markers.x, y: markers.y, r: markers.r, fill: Nav.accent)

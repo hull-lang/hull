@@ -17,7 +17,7 @@ view DonutChart(title: Str, subtitle: Str, badge: Str, data: RadialSlices) uses 
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "donut",
@@ -52,7 +52,7 @@ view RadialGauge(title: Str, subtitle: Str, badge: Str, data: RadialSlices) uses
       Badge(style: ChartBadge, value: badge)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: ChartTheme.surface_alt,
       border: ChartTheme.border,
       data_chart_kind: "gauge",

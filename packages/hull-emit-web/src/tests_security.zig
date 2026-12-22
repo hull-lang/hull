@@ -32,7 +32,7 @@ test "C-1: fallback role values are HTML-escaped on every element kind" {
         \\      Text(value: "menu")
         \\    }
         \\    Hitch(name: "w", role: "htc\" onclick=\"2")
-        \\    @gpu Canvas(role: "img\" onerror=\"3", label: "Plot")
+        \\    @canvas Canvas(role: "img\" onerror=\"3", label: "Plot")
         \\  }
         \\}
     ;

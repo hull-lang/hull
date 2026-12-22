@@ -35,7 +35,7 @@ test "lower supports composable views, new DOM primitives, Path/Arc/when marks, 
         \\  @dom Section {
         \\    Label(text: "Series")
         \\    Slot
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Brand.surface, pad_top: 4px, pad_bottom: 8px) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Brand.surface, pad_top: 4px, pad_bottom: 8px) {
         \\      Path(data: s.val, x: s.ts, y: s.val, reduce: minmax(256), stroke: Brand.bull, stroke_width: 2px, hover: s.val)
         \\      Path(data: s.val, reduce: bin(32), stroke: Brand.bear)
         \\      when s.val > 0 { Rect(x: 0, y: 0, w: 10, h: 10, fill: Brand.bull) }
@@ -125,10 +125,10 @@ test "gpu_scene expands composed chart views in rendered order and tree-shakes u
         \\}
         \\hull Series[64, ring] { values: [64]f32 }
         \\view UnusedArc() uses Palette {
-        \\  @gpu Canvas(label: "Unused", role: Img) { Arc(fill: Palette.s1) }
+        \\  @canvas Canvas(label: "Unused", role: Img) { Arc(fill: Palette.s1) }
         \\}
         \\view Spark(title: Str, data: Series, stroke_col: Str) uses Palette {
-        \\  @gpu Canvas(bg: Palette.surface, label: title, role: Img) {
+        \\  @canvas Canvas(bg: Palette.surface, label: title, role: Img) {
         \\    Path(data: data.values, reduce: minmax(64), stroke: stroke_col)
         \\  }
         \\}

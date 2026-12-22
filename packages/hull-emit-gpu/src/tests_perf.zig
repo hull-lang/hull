@@ -26,8 +26,8 @@ test "perf 1: contiguous SoA t.buf uploads zero-copy in both ComputePass and Sha
         \\hull ComputeParticles[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }
         \\hull RenderPts[256] { x: [256]f32, y: [256]f32 }
         \\view Swarm(p: ComputeParticles, r: RenderPts) uses Sim {
-        \\  @gpu Canvas(label: "Zero-Copy Sim", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
-        \\    @gpu ComputePass(source: ComputeParticles, workgroup: 64, mode: "integrate")
+        \\  @canvas Canvas(label: "Zero-Copy Sim", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
+        \\    @canvas ComputePass(source: ComputeParticles, workgroup: 64, mode: "integrate")
         \\    ShaderPass(source: ComputeParticles, extra: RenderPts, mode: "procedural")
         \\  }
         \\}
@@ -107,7 +107,7 @@ test "perf 2: Layer 1 pointer hit-test makes 0 getComputedStyle calls and inject
         \\}
         \\hull Samples[64, ring] { values: [64]f32 }
         \\view Chart(s: Samples) uses Ui {
-        \\  @gpu Canvas(label: "CPU", role: Img, width: 640px, height: 240px, bg: Ui.surface) {
+        \\  @canvas Canvas(label: "CPU", role: Img, width: 640px, height: 240px, bg: Ui.surface) {
         \\    Path(data: s.values, reduce: minmax(32), stroke: Ui.primary, hover: Ui.accent)
         \\  }
         \\}
@@ -167,8 +167,8 @@ test "perf 3: hidden canvases (offsetParent===null / 0x0 rect) do 0 GPU work and
         \\hull Bars[16] { x: [16]f32, y: [16]f32, w: [16]f32, h: [16]f32 }
         \\view Multi(s: Samples, b: Bars) uses Ui {
         \\  @dom Stack {
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
-        \\    @gpu Canvas(label: "Bars", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
+        \\    @canvas Canvas(label: "Bars", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
         \\  }
         \\}
     ;

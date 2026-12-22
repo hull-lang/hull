@@ -1,4 +1,4 @@
-//! CLI subcommand: `build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|gpu|gpu-media|native|wasm|arm64|x64|sim|rust]`.
+//! CLI subcommand: `build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|arm64|x64|sim|rust]`.
 //! Emits CSS, JS, manifest.json, content-hashed route chunks (enforcing route & cold_bytes budgets
 //! in memory BEFORE any filesystem mutation), resumable SSR `index.html`, or standalone bundles.
 
@@ -17,7 +17,7 @@ const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
 const cmd_targets = @import("cmd_targets.zig");
 
-const BuildTarget = enum { web, gpu, gpu_media, native, wasm, arm64, x64, sim, rust };
+const BuildTarget = enum { web, canvas, canvas_media, native, wasm, arm64, x64, sim, rust };
 
 fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, bytes: []const u8) !void {
     const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir, name });
@@ -112,8 +112,8 @@ pub fn runBuild(
             }
         } else if (std.mem.startsWith(u8, a, "--target=")) {
             const val = a["--target=".len..];
-            if (std.mem.eql(u8, val, "web")) target = .web else if (std.mem.eql(u8, val, "gpu")) target = .gpu else if (std.mem.eql(u8, val, "gpu-media")) target = .gpu_media else if (std.mem.eql(u8, val, "native")) target = .native else if (std.mem.eql(u8, val, "wasm")) target = .wasm else if (std.mem.eql(u8, val, "arm64")) target = .arm64 else if (std.mem.eql(u8, val, "x64")) target = .x64 else if (std.mem.eql(u8, val, "sim")) target = .sim else if (std.mem.eql(u8, val, "rust")) target = .rust else {
-                try stdout.print("error[E_CLI_ARGS]: unknown --target=`{s}` (expected `web`, `gpu`, `gpu-media`, `native`, `wasm`, `arm64`, `x64`, `sim`, or `rust`)\n", .{val});
+            if (std.mem.eql(u8, val, "web")) target = .web else if (std.mem.eql(u8, val, "canvas")) target = .canvas else if (std.mem.eql(u8, val, "canvas-media")) target = .canvas_media else if (std.mem.eql(u8, val, "native")) target = .native else if (std.mem.eql(u8, val, "wasm")) target = .wasm else if (std.mem.eql(u8, val, "arm64")) target = .arm64 else if (std.mem.eql(u8, val, "x64")) target = .x64 else if (std.mem.eql(u8, val, "sim")) target = .sim else if (std.mem.eql(u8, val, "rust")) target = .rust else {
+                try stdout.print("error[E_CLI_ARGS]: unknown --target=`{s}` (expected `web`, `canvas`, `canvas-media`, `native`, `wasm`, `arm64`, `x64`, `sim`, or `rust`)\n", .{val});
                 return 1;
             }
         } else if (std.mem.startsWith(u8, a, "--format=")) {
@@ -200,22 +200,22 @@ pub fn runBuild(
     if (target == .sim) return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, &linked, &unit, t0, stdout, tracer);
     if (target == .rust) return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, &linked, &unit, t0, stdout, tracer);
 
-    if (target == .gpu or target == .gpu_media) {
-        const is_media = target == .gpu_media;
-        const emit_tok = if (tracer) |tr| tr.begin(if (is_media) "emit_gpu_media" else "emit_gpu", "be") else undefined;
+    if (target == .canvas or target == .canvas_media) {
+        const is_media = target == .canvas_media;
+        const emit_tok = if (tracer) |tr| tr.begin(if (is_media) "emit_canvas_media" else "emit_canvas", "be") else undefined;
         var gbundle = try emit_gpu.emitGpuSceneBundle(gpa, src, &unit);
         defer gbundle.deinit(gpa);
         if (tracer) |tr| try tr.end(gpa, emit_tok);
 
         try sys.ensureDir(io, out_dir);
         if (format == .app) try writeOutFile(io, gpa, out_dir, "index.html", gbundle.html);
-        try writeOutFile(io, gpa, out_dir, if (is_media) "media.wgsl" else "chart.wgsl", gbundle.wgsl);
-        try writeOutFile(io, gpa, out_dir, if (is_media) "media.js" else "gpu.js", gbundle.js);
-        if (gbundle.dts.len > 0) try writeOutFile(io, gpa, out_dir, if (is_media) "media.d.ts" else "gpu.d.ts", gbundle.dts);
+        try writeOutFile(io, gpa, out_dir, if (is_media) "media.wgsl" else "canvas.wgsl", gbundle.wgsl);
+        try writeOutFile(io, gpa, out_dir, if (is_media) "media.js" else "canvas.js", gbundle.js);
+        if (gbundle.dts.len > 0) try writeOutFile(io, gpa, out_dir, if (is_media) "media.d.ts" else "canvas.d.ts", gbundle.dts);
         const elapsed_us = sys.elapsedUs(io, t0);
         try stdout.print(
             "built {s} -> {s}/ [{s}] (canvases={d}, html={d}B, wgsl={d}B, js={d}B, dts={d}B, table={s}, {s}={d}, {d} us)\n",
-            .{ path, out_dir, if (is_media) "gpu-media" else "gpu", gbundle.canvas_count, gbundle.html.len, gbundle.wgsl.len, gbundle.js.len, gbundle.dts.len, gbundle.table_name, if (is_media) "capacity" else "cap", gbundle.ring_capacity, elapsed_us },
+            .{ path, out_dir, if (is_media) "canvas-media" else "canvas", gbundle.canvas_count, gbundle.html.len, gbundle.wgsl.len, gbundle.js.len, gbundle.dts.len, gbundle.table_name, if (is_media) "capacity" else "cap", gbundle.ring_capacity, elapsed_us },
         );
         return 0;
     }
@@ -269,9 +269,9 @@ pub fn runBuild(
     try writeOutFile(io, gpa, out_dir, "app.js", bundle.js);
     try writeOutFile(io, gpa, out_dir, "manifest.json", bundle.manifest_json);
     if (gbundle.canvas_count > 0) {
-        try writeOutFile(io, gpa, out_dir, "gpu.wgsl", gbundle.wgsl);
-        try writeOutFile(io, gpa, out_dir, "gpu.js", gbundle.js);
-        if (gbundle.dts.len > 0) try writeOutFile(io, gpa, out_dir, "gpu.d.ts", gbundle.dts);
+        try writeOutFile(io, gpa, out_dir, "canvas.wgsl", gbundle.wgsl);
+        try writeOutFile(io, gpa, out_dir, "canvas.js", gbundle.js);
+        if (gbundle.dts.len > 0) try writeOutFile(io, gpa, out_dir, "canvas.d.ts", gbundle.dts);
     }
     for (bundle.chunks) |chunk| try writeOutFile(io, gpa, out_dir, chunk.name, chunk.content);
     try cleanReplacedManifestChunks(io, out_dir, prev_chunks.items, bundle.chunks);
@@ -280,7 +280,7 @@ pub fn runBuild(
     if (format == .app) {
         if (gbundle.canvas_count > 0) {
             try stdout.print(
-                "built {s} -> {s}/ [app+gpu] (html={d}B, css={d}B [{d} atomic classes], js={d}B, gpu={d}c/{d}B wgsl/{d}B js, chunks={d}, slab={d}B, slab_sig={s}, {d} us)\n",
+                "built {s} -> {s}/ [app+canvas] (html={d}B, css={d}B [{d} atomic classes], js={d}B, canvas={d}c/{d}B wgsl/{d}B js, chunks={d}, slab={d}B, slab_sig={s}, {d} us)\n",
                 .{ path, out_dir, final_html.len, bundle.css.len, bundle.atomic_class_count, bundle.js.len, gbundle.canvas_count, gbundle.wgsl.len, gbundle.js.len, bundle.chunks.len, vrep.total_hull_bytes, &bundle.slab_sig_hex, elapsed_us },
             );
         } else {
@@ -301,7 +301,7 @@ pub fn runBuild(
 fn injectGpuScripts(gpa: std.mem.Allocator, html: []const u8, wgsl: []const u8) ![]u8 {
     const snippet = try std.fmt.allocPrint(
         gpa,
-        "<script id=\"__hull_wgsl\" type=\"text/plain\">\n{s}</script><script type=\"module\" src=\"./gpu.js\"></script>",
+        "<script id=\"__hull_wgsl\" type=\"text/plain\">\n{s}</script><script type=\"module\" src=\"./canvas.js\"></script>",
         .{wgsl},
     );
     defer gpa.free(snippet);

@@ -165,7 +165,7 @@ test "emitNativeBundle tree-shakes MSL to Rect-only when only Rect is used" {
         \\}
         \\hull Cards[32] { score: [32]f32 }
         \\view RectOnly(cards: Cards) uses Ui {
-        \\  @gpu Canvas(label: "Rects", role: Img, bg: Ui.surface) {
+        \\  @canvas Canvas(label: "Rects", role: Img, bg: Ui.surface) {
         \\    Rect(x: 40, y: 40, w: 120, h: 80, fill: Ui.primary, radius: Ui.radius_md)
         \\  }
         \\}
@@ -217,7 +217,7 @@ test "emitNativeBundle emits all 5 marks, SoA offsets, 1-byte machine jump table
         \\  }
         \\}
         \\view MultiMark(t: Telemetry) uses Brand {
-        \\  @gpu Canvas(label: "Multi", role: Img, bg: Brand.surface, border: Brand.border) {
+        \\  @canvas Canvas(label: "Multi", role: Img, bg: Brand.surface, border: Brand.border) {
         \\    Path(data: t.values, reduce: minmax(64), stroke: Brand.primary)
         \\    Rect(x: 40, y: 40, w: 90, h: 60, fill: Brand.primary)
         \\    Segment(x0: 20, y0: 300, x1: 600, y1: 60, stroke: Brand.border, width: 2px)

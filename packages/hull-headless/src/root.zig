@@ -149,7 +149,7 @@ const FIXTURE_CC_SRC =
     \\view CommandCenterFixture(m: Metrics) uses Ops {
     \\  @dom Stack(dir: Col, gap: 12px, pad: 16px, role: Main, label: "Command Center") {
     \\    Heading(label: "Operations Overview")
-    \\    @gpu Canvas(label: "Telemetry Stream", role: Img, h: 320px, bg: Ops.bg, border: Ops.border) {
+    \\    @canvas Canvas(label: "Telemetry Stream", role: Img, h: 320px, bg: Ops.bg, border: Ops.border) {
     \\      Line(source: m, x: x, y: y, stroke: Ops.primary)
     \\    }
     \\  }

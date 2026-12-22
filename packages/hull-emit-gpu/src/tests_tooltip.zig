@@ -27,22 +27,22 @@ const MULTI_MARK_SRC =
     \\hull SimPts[64] { x: [64]f32, y: [64]f32 }
     \\view AllMarks(s: Samples, b: Bars, spn: Spans, p: Pts, sl: Slices, sp: SimPts) uses Ui {
     \\  @dom Stack(dir: Col) {
-    \\    @gpu Canvas(label: "Line", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
+    \\    @canvas Canvas(label: "Line", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
     \\      Path(data: s.values, reduce: minmax(32), stroke: Ui.primary, hover: Ui.accent)
     \\    }
-    \\    @gpu Canvas(label: "Rects", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
+    \\    @canvas Canvas(label: "Rects", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
     \\      Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary)
     \\    }
-    \\    @gpu Canvas(label: "Segs", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
+    \\    @canvas Canvas(label: "Segs", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
     \\      Segment(x0: spn.x0, y0: spn.y0, x1: spn.x1, y1: spn.y1, stroke: Ui.accent, width: 2)
     \\    }
-    \\    @gpu Canvas(label: "Circles", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
+    \\    @canvas Canvas(label: "Circles", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
     \\      Circle(x: p.x, y: p.y, r: p.r, fill: Ui.accent)
     \\    }
-    \\    @gpu Canvas(label: "Arcs", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
+    \\    @canvas Canvas(label: "Arcs", role: Img, width: 320px, height: 180px, bg: Ui.surface) {
     \\      Arc(cx: 160, cy: 90, r_inner: 30, r_outer: 70, start: sl.a0, end: sl.a1, fill: Ui.primary)
     \\    }
-    \\    @gpu Canvas(label: "Procedural", role: Img, width: 320px, height: 120px, bg: Ui.bg) {
+    \\    @canvas Canvas(label: "Procedural", role: Img, width: 320px, height: 120px, bg: Ui.bg) {
     \\      ShaderPass(mode: "procedural", camera: Camera2D, source: sp)
     \\    }
     \\  }
@@ -69,8 +69,8 @@ test "hit-test tree-shaking & Invariant 10 #1 purge: zero .hull-chart-*, _tOhlc,
         \\theme Sea { bg: #0c1929, primary: #38bdf8, accent: #34d399, border: #1e3a5f }
         \\hull Pts[64] { x: [64]f32, y: [64]f32, vx: [64]f32, vy: [64]f32 }
         \\view Sim(p: Pts) uses Sea {
-        \\  @gpu Canvas(label: "Sim", role: Img, bg: Sea.bg) {
-        \\    @gpu ComputePass(source: p, workgroup: 64, mode: "integrate")
+        \\  @canvas Canvas(label: "Sim", role: Img, bg: Sea.bg) {
+        \\    @canvas ComputePass(source: p, workgroup: 64, mode: "integrate")
         \\    ShaderPass(mode: "procedural", camera: Camera2D, source: p)
         \\  }
         \\}

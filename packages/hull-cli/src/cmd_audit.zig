@@ -434,7 +434,7 @@ test "slab audit fails fmt gate on unformatted source with exit 1 and valid JSON
     try std.testing.expect(!parsed.value.object.get("ok").?.bool and !fmt_gate.get("ok").?.bool and fmt_gate.get("diff_line").?.integer >= 1);
 }
 
-test "slab audit fails caps gate when --seal=pure is violated by @dom or @gpu module" {
+test "slab audit fails caps gate when --seal=pure is violated by @dom or @canvas module" {
     const io, const gpa = .{ std.testing.io, std.testing.allocator };
     var aw: Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

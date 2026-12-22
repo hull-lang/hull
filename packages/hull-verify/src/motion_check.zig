@@ -1,6 +1,7 @@
 //! Compile-time GPU motion & GPU theme-token verifier (`motion_check`):
 //! - `E_MOTION_LAYOUT_THRASH`: rejects layout-thrashing CSS props in `motion:` / `transition:`
-//! - `E_GPU_UNKNOWN_TOKEN`: verifies every `Theme.token` ref in `@gpu` elements & marks
+//! - `E_GPU_UNKNOWN_TOKEN`: verifies every `Theme.token` ref in `@canvas` elements & marks
+//! - `E_UNKNOWN_ANNOTATION`: rejects removed `@gpu` view annotation with `@canvas` auto-fix
 //! Pure Layer 1 module: imports ONLY `std` and `slab_syntax`.
 
 const std = @import("std");
@@ -62,7 +63,10 @@ pub fn check(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.Par
             if (gpu_only_motion) try checkMotionProps(gpa, source, tokens, bs, be, false, sink);
         } else if (k == .view) {
             if (gpu_only_motion) try checkMotionProps(gpa, source, tokens, bs, be, true, sink);
-            if (themes.items.len > 0) try checkGpuTokens(gpa, source, tokens, bs, be, themes.items, sink);
+            try checkRemovedGpuAnnotation(gpa, source, tokens, bs, be, sink);
+            if (themes.items.len > 0) try checkCanvasThemeTokens(gpa, source, tokens, bs, be, themes.items, sink);
+        } else if (k == .action) {
+            try checkRemovedGpuAnnotation(gpa, source, tokens, bs, be, sink);
         }
     }
 }
@@ -127,11 +131,32 @@ fn emitThrash(gpa: std.mem.Allocator, source: []const u8, bs: u32, be: u32, prop
     try sink.emit(gpa, source, bs, be, "E_MOTION_LAYOUT_THRASH", "layout-thrashing property forbidden in motion/transition declaration", ce, THRASH_TIP, null);
 }
 
-fn checkGpuTokens(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, end: usize, themes: []const ThemeTokens, sink: DiagSink) !void {
+fn checkRemovedGpuAnnotation(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, end: usize, sink: DiagSink) !void {
+    const tags, const starts = .{ tokens.items(.tag), tokens.items(.start) };
+    for (start..end) |i| {
+        if (tags[i] != .annotation) continue;
+        if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, i), "@gpu")) continue;
+        const bs = starts[i];
+        const be: u32 = @intCast(lexer.tokenEnd(source, .annotation, bs));
+        try sink.emit(
+            gpa,
+            source,
+            bs,
+            be,
+            "E_UNKNOWN_ANNOTATION",
+            "`@gpu` was renamed to `@canvas` for view canvases",
+            "`@gpu` is not a valid annotation; use `@canvas` for view canvases or `gpu hull` / `@compute` for GPU shaders",
+            "Replace `@gpu` with `@canvas`.",
+            .{ .start_byte = bs, .end_byte = be, .replacement = "@canvas" },
+        );
+    }
+}
+
+fn checkCanvasThemeTokens(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, end: usize, themes: []const ThemeTokens, sink: DiagSink) !void {
     const tags = tokens.items(.tag);
     var i = start;
     while (i < end) : (i += 1) {
-        if (tags[i] != .annotation or !std.mem.eql(u8, lexer.sliceOf(source, tokens, i), "@gpu")) continue;
+        if (tags[i] != .annotation or !std.mem.eql(u8, lexer.sliceOf(source, tokens, i), "@canvas")) continue;
         const elem_i = scan.skipComments(tags, i + 1, end);
         if (elem_i >= end or tags[elem_i] != .ident) continue;
         var cur = scan.skipComments(tags, elem_i + 1, end);
@@ -167,11 +192,11 @@ fn verifyThemeRefs(gpa: std.mem.Allocator, source: []const u8, tokens: *const To
             const valid = if (buf.items.len > 0) buf.items else "(none declared)";
             const m = suggest.findClosest(tok_name, theme.tokens.items);
             const fix = try suggest.makeFix(gpa, sink, tok_bs, be, m);
-            const ce = try sink.allocPrint(gpa, "unknown theme token '{s}.{s}' inside @gpu canvas", .{ tname, tok_name });
+            const ce = try sink.allocPrint(gpa, "unknown theme token '{s}.{s}' inside @canvas", .{ tname, tok_name });
             const base_tip = try sink.allocPrint(gpa, "Use a declared token from `{s}`: {s}.", .{ tname, valid });
             const prefix = try sink.allocPrint(gpa, "{s}.", .{tname});
             const tip = try suggest.tipWithSuggestion(gpa, sink, prefix, base_tip, m);
-            try sink.emit(gpa, source, bs, be, "E_GPU_UNKNOWN_TOKEN", "unknown theme token referenced in @gpu element", ce, tip, fix);
+            try sink.emit(gpa, source, bs, be, "E_GPU_UNKNOWN_TOKEN", "unknown theme token referenced in @canvas element", ce, tip, fix);
         }
         i += 2;
     }
@@ -194,13 +219,13 @@ fn skipLine(source: []const u8, tokens: *const TokenList, start: usize, limit: u
     return limit;
 }
 
-test "motion_check: positive GPU motion & valid @gpu tokens, negative layout thrash & unknown token" {
+test "motion_check: positive GPU motion & valid @canvas tokens, negative layout thrash, unknown token & removed @gpu" {
     const gpa = std.testing.allocator;
     const ok_src =
         \\theme Ui { surface: #fafafa, primary: #2563eb, dark { surface: #111114 } }
         \\hull Series[64, ring] { val: [64]f32 }
         \\style CardStyle uses Ui { transition: [transform, opacity, clip-path] 200ms EaseOut }
-        \\view App(s: Series) uses Ui { @dom Stack(label: "Main", role: Main, motion: dialog) { @gpu Canvas(label: "Chart", role: Img, bg: Ui.surface) { Path(data: s.val, stroke: Ui.primary) } } }
+        \\view App(s: Series) uses Ui { @dom Stack(label: "Main", role: Main, motion: dialog) { @canvas Canvas(label: "Chart", role: Img, bg: Ui.surface) { Path(data: s.val, stroke: Ui.primary) } } }
     ;
     var u_ok = try syntax.parseUnit(gpa, ok_src); defer u_ok.deinit(gpa);
     var r_ok = try @import("root.zig").verify(gpa, ok_src, &u_ok); defer r_ok.deinit(gpa);
@@ -212,10 +237,36 @@ test "motion_check: positive GPU motion & valid @gpu tokens, negative layout thr
     try std.testing.expect(r_tr.hasCode("E_MOTION_LAYOUT_THRASH"));
     try std.testing.expect(std.mem.indexOf(u8, r_tr.diagnostics.items[0].tip, "clip-path") != null);
 
-    const gpu_src = "theme Ui { surface: #fafafa, primary: #2563eb }\nhull S[64, ring] { v: [64]f32 }\nview App(s: S) uses Ui { @gpu Canvas(label: \"C\", role: Img, bg: Ui.nonexistent) { Path(stroke: Ui.missing) } }";
+    const gpu_src = "theme Ui { surface: #fafafa, primary: #2563eb }\nhull S[64, ring] { v: [64]f32 }\nview App(s: S) uses Ui { @canvas Canvas(label: \"C\", role: Img, bg: Ui.nonexistent) { Path(stroke: Ui.missing) } }";
     var u_gp = try syntax.parseUnit(gpa, gpu_src); defer u_gp.deinit(gpa);
     var r_gp = try @import("root.zig").verify(gpa, gpu_src, &u_gp); defer r_gp.deinit(gpa);
     try std.testing.expect(r_gp.hasCode("E_GPU_UNKNOWN_TOKEN"));
     try std.testing.expect(std.mem.indexOf(u8, r_gp.diagnostics.items[0].tip, "surface") != null);
     try std.testing.expect(std.mem.indexOf(u8, r_gp.diagnostics.items[0].tip, "primary") != null);
+
+    const removed_src = "hull S[8, ring] { v: [8]f32 }\nview Old(s: S) { @gpu Canvas(label: \"C\", role: Img) { Path(data: s.v) } }";
+    var u_rm = try syntax.parseUnit(gpa, removed_src); defer u_rm.deinit(gpa);
+    var r_rm = try @import("root.zig").verify(gpa, removed_src, &u_rm); defer r_rm.deinit(gpa);
+    try std.testing.expect(r_rm.hasCode("E_UNKNOWN_ANNOTATION"));
+    const rm_fix = r_rm.diagnostics.items[0].fix.?;
+    try std.testing.expectEqualStrings("@canvas", rm_fix.replacement);
+    try std.testing.expectEqualStrings("@gpu", removed_src[rm_fix.start_byte..rm_fix.end_byte]);
+
+    // Nested @gpu inside a themed @canvas body must NOT be skipped by theme scanning.
+    const nested_src =
+        \\theme Ui { bg: #09090b }
+        \\hull P[8] { x: [8]f32 }
+        \\view V(p: P) uses Ui { @canvas Canvas(label: "C", role: Img, bg: Ui.bg) { @gpu ComputePass(source: p, workgroup: 64) } }
+    ;
+    var u_ns = try syntax.parseUnit(gpa, nested_src); defer u_ns.deinit(gpa);
+    var r_ns = try @import("root.zig").verify(gpa, nested_src, &u_ns); defer r_ns.deinit(gpa);
+    try std.testing.expect(r_ns.hasCode("E_UNKNOWN_ANNOTATION"));
+    const ns_fix = r_ns.diagnostics.items[0].fix.?;
+    try std.testing.expectEqualStrings("@gpu", nested_src[ns_fix.start_byte..ns_fix.end_byte]);
+
+    // Removed @gpu inside an action body must also fail closed.
+    const act_src = "hull S[4] { x: [4]f32 }\naction bad(s: mut S) effects pure { @gpu s.x[0] = 1.0 }";
+    var u_ac = try syntax.parseUnit(gpa, act_src); defer u_ac.deinit(gpa);
+    var r_ac = try @import("root.zig").verify(gpa, act_src, &u_ac); defer r_ac.deinit(gpa);
+    try std.testing.expect(r_ac.hasCode("E_UNKNOWN_ANNOTATION"));
 }

@@ -91,7 +91,7 @@ test "hardening 2: SVG snapshot escapes XML special chars in text and color attr
         \\view SvgEscapeApp(s: Sig) {
         \\  @dom Stack(id: "root", dir: Col, pad: 16px, gap: 10px, role: Main) {
         \\    Button(id: "btn-xml", label: "A & B <C> 'D' \"E\" — 日本語テストテスト", w: 120px)
-        \\    @gpu Canvas(id: "gpu-xml", label: "Wave <1> & '2' \"3\"", role: Img, h: 120px) {
+        \\    @canvas Canvas(id: "gpu-xml", label: "Wave <1> & '2' \"3\"", role: Img, h: 120px) {
         \\      Path(data: s.val, x: s.ts, y: s.val)
         \\    }
         \\  }

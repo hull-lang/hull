@@ -88,7 +88,7 @@ test "SEC-4: non-finite floats (nan/inf) are sanitized in C11/ObjC & manifest JS
     const src =
         \\theme T { surface: #ffffff, primary: #2563eb }
         \\view V uses T {
-        \\  @gpu Canvas(label: "NanTest", role: Img, bg: T.surface) {
+        \\  @canvas Canvas(label: "NanTest", role: Img, bg: T.surface) {
         \\    Rect(x: nan, y: inf, w: -inf, h: 40, fill: T.primary, radius: nan)
         \\    Circle(x: inf, y: nan, r: nan, fill: T.primary)
         \\  }
@@ -186,8 +186,8 @@ test "SEC-7: ComputePass count clamping & multi-column (>4 cols) buffer sizing p
         \\  y: [128]f32
         \\}
         \\view S(s: Swarm) uses L {
-        \\  @gpu Canvas(label: "S", role: Img, bg: L.surface) {
-        \\    @gpu ComputePass(source: Swarm, workgroup: 64, count: 4294967295)
+        \\  @canvas Canvas(label: "S", role: Img, bg: L.surface) {
+        \\    @canvas ComputePass(source: Swarm, workgroup: 64, count: 4294967295)
         \\  }
         \\}
     ;

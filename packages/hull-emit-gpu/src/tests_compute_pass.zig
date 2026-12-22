@@ -1,4 +1,4 @@
-//! Tests for composable `@gpu` `ComputePass` (`var<storage, read_write>`),
+//! Tests for composable `@canvas` `ComputePass` (`var<storage, read_write>`),
 //! shared ComputePass + ShaderPass single-GPUDevice/single-GPUBuffer pipeline,
 //! `_cpSeeded` one-time upload + `state_rev` re-seed, custom inline `wgsl:` with `aux`,
 //! and strict 0-byte tree-shaking when unused.
@@ -28,8 +28,8 @@ test "ComputePass(mode: integrate) + ShaderPass share 1 GPUDevice, 1 GPUBuffer, 
         \\}
         \\hull Particles[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }
         \\view Swarm(particles: Particles) uses Sim {
-        \\  @gpu Canvas(label: "GPU Particle Sim", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
-        \\    @gpu ComputePass(source: Particles, workgroup: 64, mode: "integrate")
+        \\  @canvas Canvas(label: "GPU Particle Sim", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
+        \\    @canvas ComputePass(source: Particles, workgroup: 64, mode: "integrate")
         \\    ShaderPass(source: Particles, mode: "procedural")
         \\  }
         \\}
@@ -137,7 +137,7 @@ test "custom inline wgsl ComputePass with 2 storage buffers (source + aux) + Cir
         \\hull Bodies[256] { x: [256]f32, y: [256]f32, r: [256]f32 }
         \\hull Forces[256] { fx: [256]f32, fy: [256]f32 }
         \\view Physics(bodies: Bodies, forces: Forces) uses Lab {
-        \\  @gpu Canvas(label: "Custom Compute", role: Img, width: 640px, height: 480px, bg: Lab.bg) {
+        \\  @canvas Canvas(label: "Custom Compute", role: Img, width: 640px, height: 480px, bg: Lab.bg) {
         \\    ComputePass(
         \\      source: bodies, aux: forces, workgroup: 32, count: 128,
         \\      wgsl: "source[idx] = source[idx] + aux[idx] * dt; source[cap + idx] = source[cap + idx] + aux[cap + idx] * dt;"
@@ -234,7 +234,7 @@ test "single-pass compute coalescing: 3 consecutive ComputePasses share 1 beginC
         \\}
         \\hull Particles[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }
         \\view Multi(particles: Particles) uses Sim {
-        \\  @gpu Canvas(label: "Coalesced", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
+        \\  @canvas Canvas(label: "Coalesced", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
         \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] + dt;")
         \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] * 0.99;")
         \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] + 1.0;")

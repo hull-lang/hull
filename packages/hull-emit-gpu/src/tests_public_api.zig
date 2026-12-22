@@ -27,9 +27,9 @@ test "public API 1: __hullGpu.byId resolves by DOM id / data-chart-id with numbe
         \\hull Bars[16] { x: [16]f32, y: [16]f32, w: [16]f32, h: [16]f32 }
         \\view Dash(s: Samples, b: Bars) uses Ui {
         \\  @dom Stack {
-        \\    @gpu Canvas(label: "Frame Pacing", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
-        \\    @gpu Canvas(label: "Bench Bars", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
-        \\    @gpu Canvas(label: "Unnamed", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.accent) }
+        \\    @canvas Canvas(label: "Frame Pacing", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
+        \\    @canvas Canvas(label: "Bench Bars", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
+        \\    @canvas Canvas(label: "Unnamed", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.accent) }
         \\  }
         \\}
     ;
@@ -79,7 +79,7 @@ test "public API 2: api.setTheme(isDark) and api.setPalette({ bg, border, primar
         \\}
         \\hull Samples[64, ring] { values: [64]f32 }
         \\view Wave(s: Samples) uses Ui {
-        \\  @gpu Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
+        \\  @canvas Canvas(label: "Wave", role: Img, width: 640px, height: 240px, bg: Ui.bg) {
         \\    Path(data: s.values, reduce: minmax(32), stroke: Ui.primary, fill_from: Ui.primary, fill_to: Ui.bg, hover: Ui.accent)
         \\  }
         \\}
@@ -194,8 +194,8 @@ test "public API 3: shared ResizeObserver auto-resyncs resolution and redraws on
         \\hull Bars[16] { x: [16]f32, y: [16]f32, w: [16]f32, h: [16]f32 }
         \\view Layout(s: Samples, b: Bars) uses Ui {
         \\  @dom Stack {
-        \\    @gpu Canvas(label: "Main", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
-        \\    @gpu Canvas(label: "HiddenRoute", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
+        \\    @canvas Canvas(label: "Main", role: Img, bg: Ui.bg) { Path(data: s.values, reduce: minmax(32), stroke: Ui.primary) }
+        \\    @canvas Canvas(label: "HiddenRoute", role: Img, bg: Ui.bg) { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: Ui.primary) }
         \\  }
         \\}
     ;

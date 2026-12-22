@@ -1,4 +1,4 @@
-//! Multi-file `// @module` dependency tracker, composite BLAKE3 poller, and `@gpu` WGSL builder.
+//! Multi-file `// @module` dependency tracker, composite BLAKE3 poller, and `@canvas` WGSL builder.
 
 const std = @import("std");
 const Io = std.Io;
@@ -147,8 +147,8 @@ pub const GpuShaderArtifact = struct {
     }
 };
 
-/// Builds a deterministic WGSL shader artifact & BLAKE3 hash from lowered `@gpu Canvas` IR.
-/// Theme hex value edits alone do NOT alter `hash` (preserving `css_hot`), while any `@gpu Canvas`
+/// Builds a deterministic WGSL shader artifact & BLAKE3 hash from lowered `@canvas Canvas` IR.
+/// Theme hex value edits alone do NOT alter `hash` (preserving `css_hot`), while any `@canvas Canvas`
 /// mark, prop, feature, or layout change updates `wgsl` + `hash` to trigger `gpu_hot`.
 pub fn buildGpuWgsl(gpa: std.mem.Allocator, ir: *const ir_mod.IrModule) !GpuShaderArtifact {
     if (ir.gpu_canvases.items.len == 0) {

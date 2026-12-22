@@ -395,7 +395,7 @@ test "hull-lsp JSON-RPC: initialize, diagnostics, hover, definition, completion,
     defer p_udef.deinit();
     try std.testing.expectEqualStrings("file:///ws/app/tokens.hull", p_udef.value.object.get("result").?.object.get("uri").?.string);
 
-    // 6. Completion returns keywords, @gpu marks, atomic behaviors, motion presets, and Base.* tokens
+    // 6. Completion returns keywords, @canvas marks, atomic behaviors, motion presets, and Base.* tokens
     const comp_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"" ++ doc_uri ++ "\"},\"position\":{\"line\":4,\"character\":0}}}";
     const comp_resp = (try srv.handleMessage(gpa, comp_req)).?;
     defer gpa.free(comp_resp);

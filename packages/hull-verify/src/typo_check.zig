@@ -3,7 +3,7 @@
 //! - `E_UNKNOWN_COLUMN`: `tbl.col` on a typed `slab` param referencing an undeclared column
 //! - `E_UNKNOWN_ACTION`: `action:`/`on_click:`/`on_press:`/`on_change:`/`on_submit:`/`on_keydown:`
 //!   referencing an undeclared `action` in `view`
-//! - `E_UNKNOWN_TABLE`: mistyped `slab` table in `Handle(...)`, `@gpu Canvas(table: ...)`,
+//! - `E_UNKNOWN_TABLE`: mistyped `slab` table in `Handle(...)`, `@canvas Canvas(table: ...)`,
 //!   or `action`/`view` parameter type
 //! - `E_UNKNOWN_MACHINE` / `E_UNKNOWN_MACHINE_EVENT`: mistyped machine name or event in
 //!   `data_hull_machine:` / `data_hull_send: "Machine:EVENT"`
@@ -235,7 +235,7 @@ fn checkPropBinding(
         return;
     }
 
-    // 2. `@gpu Canvas(table: TableName)`
+    // 2. `@canvas Canvas(table: TableName)`
     if (propEqlNorm(raw_prop, "table") and slabs.len > 0 and tags[vs] == .ident and scan.skipComments(tags, vs + 1, ve) >= ve) {
         const tname = lexer.sliceOf(source, tokens, vs);
         if (tname.len > 0 and std.ascii.isUpper(tname[0]) and !inList(slabs, tname) and !inList(view_params, tname)) {

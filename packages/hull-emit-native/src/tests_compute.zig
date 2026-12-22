@@ -1,4 +1,4 @@
-//! M44 Tests: Native Apple Silicon Metal Compute Shaders (`@gpu ComputePass` -> MSL `kernel void`),
+//! M44 Tests: Native Apple Silicon Metal Compute Shaders (`@canvas ComputePass` -> MSL `kernel void`),
 //! strict tree-shaking, and live Apple M4 Max Metal GPU 65,536-particle 1,000-frame benchmark + parity proof.
 
 const std = @import("std");
@@ -22,8 +22,8 @@ const PARTICLES_65K_SLAB =
     \\  vy: [65536]f32
     \\}
     \\view ParticleSim(p: Particles) uses Lab {
-    \\  @gpu Canvas(label: "Particles", role: Img, bg: Lab.surface, border: Lab.border) {
-    \\    @gpu ComputePass(source: Particles, workgroup: 64, mode: "integrate")
+    \\  @canvas Canvas(label: "Particles", role: Img, bg: Lab.surface, border: Lab.border) {
+    \\    @canvas ComputePass(source: Particles, workgroup: 64, mode: "integrate")
     \\  }
     \\}
 ;
@@ -40,7 +40,7 @@ const PARTICLES_WITH_AUX_SLAB =
     \\  density: [1024]f32
     \\}
     \\view AuxSim(p: Particles, f: Field) uses Lab {
-    \\  @gpu Canvas(label: "AuxSim", role: Img, bg: Lab.surface) {
+    \\  @canvas Canvas(label: "AuxSim", role: Img, bg: Lab.surface) {
     \\    ComputePass(source: Particles, aux: Field, workgroup: 64, mode: "integrate")
     \\  }
     \\}

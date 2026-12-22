@@ -104,7 +104,7 @@ test "WGSL tree-shaking: Rect-only, Candlestick (Segment+Rect), Donut (Arc), Sca
         \\theme P { bar: #16a34a, bg: #f4f4f5, border: #d4d4d8 }
         \\hull Bars[64] { val: [64]f32 }
         \\view BarChart(bars: Bars) uses P {
-        \\  @gpu Canvas(label: "Bars", role: Img, bg: P.bg) {
+        \\  @canvas Canvas(label: "Bars", role: Img, bg: P.bg) {
         \\    each b in bars.val { Rect(x: b.x, y: b.y, w: b.w, h: b.h, fill: P.bar) }
         \\  }
         \\}
@@ -126,7 +126,7 @@ test "WGSL tree-shaking: Rect-only, Candlestick (Segment+Rect), Donut (Arc), Sca
         \\theme Fin { bull: #16a34a, wick: #71717a, bg: #111114 }
         \\hull Candles[128] { close: [128]f32 }
         \\view Candlestick(c: Candles) uses Fin {
-        \\  @gpu Canvas(label: "Candles", role: Img, bg: Fin.bg) {
+        \\  @canvas Canvas(label: "Candles", role: Img, bg: Fin.bg) {
         \\    each k in c.close {
         \\      Segment(x0: k.x, y0: k.low, x1: k.x, y1: k.high, stroke: Fin.wick, width: 1)
         \\      Rect(x: k.x, y: k.open, w: 6, h: k.body, fill: Fin.bull)
@@ -150,7 +150,7 @@ test "WGSL tree-shaking: Rect-only, Candlestick (Segment+Rect), Donut (Arc), Sca
         \\theme Pie { slice: #0ea5e9, bg: #fafafa }
         \\hull Slices[16] { val: [16]f32 }
         \\view Donut(s: Slices) uses Pie {
-        \\  @gpu Canvas(label: "Donut", role: Img, bg: Pie.bg) {
+        \\  @canvas Canvas(label: "Donut", role: Img, bg: Pie.bg) {
         \\    each x in s.val { Arc(cx: 120, cy: 120, r_inner: 40, r_outer: 90, start: x.a0, end: x.a1, fill: Pie.slice) }
         \\  }
         \\}
@@ -171,7 +171,7 @@ test "WGSL tree-shaking: Rect-only, Candlestick (Segment+Rect), Donut (Arc), Sca
         \\theme Plot { dot: #f59e0b, bg: #fafafa }
         \\hull Pts[64] { x: [64]f32 }
         \\view Scatter(p: Pts) uses Plot {
-        \\  @gpu Canvas(label: "Scatter", role: Img, bg: Plot.bg) {
+        \\  @canvas Canvas(label: "Scatter", role: Img, bg: Plot.bg) {
         \\    each q in p.x { Circle(x: q.x, y: q.y, r: 4, fill: Plot.dot) }
         \\  }
         \\}
@@ -184,13 +184,13 @@ test "WGSL tree-shaking: Rect-only, Candlestick (Segment+Rect), Donut (Arc), Sca
     try checkJsSyntax(scatter.js);
 }
 
-test "zero hardcoded default colors: changing Custom.bull updates emitted RGBA in gpu.js" {
+test "zero hardcoded default colors: changing Custom.bull updates emitted RGBA in canvas.js" {
     const gpa = std.testing.allocator;
     const src_a =
         \\theme Custom { bull: #123456, bg: #101010 }
         \\hull Items[16] { v: [16]f32 }
         \\view V(items: Items) uses Custom {
-        \\  @gpu Canvas(label: "Custom", role: Img, bg: Custom.bg) {
+        \\  @canvas Canvas(label: "Custom", role: Img, bg: Custom.bg) {
         \\    each x in items.v { Rect(x: 0, y: 0, w: 10, h: 10, fill: Custom.bull) }
         \\  }
         \\}
@@ -199,7 +199,7 @@ test "zero hardcoded default colors: changing Custom.bull updates emitted RGBA i
         \\theme Custom { bull: #654321, bg: #101010 }
         \\hull Items[16] { v: [16]f32 }
         \\view V(items: Items) uses Custom {
-        \\  @gpu Canvas(label: "Custom", role: Img, bg: Custom.bg) {
+        \\  @canvas Canvas(label: "Custom", role: Img, bg: Custom.bg) {
         \\    each x in items.v { Rect(x: 0, y: 0, w: 10, h: 10, fill: Custom.bull) }
         \\  }
         \\}
@@ -374,7 +374,7 @@ test "direct SoA-to-GPU binding (BarChart zero manual setRects) + rAF-batched th
         \\}
         \\hull Bars[64] { x: [64]f32, y: [64]f32, w: [64]f32, h: [64]f32 }
         \\view BarChart(bars: Bars) uses Ui {
-        \\  @gpu Canvas(label: "Bars", role: Img, bg: Ui.bg) {
+        \\  @canvas Canvas(label: "Bars", role: Img, bg: Ui.bg) {
         \\    Rect(x: bars.x, y: bars.y, w: bars.w, h: bars.h, fill: Ui.primary)
         \\  }
         \\}

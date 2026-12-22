@@ -108,7 +108,7 @@ test "M55 LSP hover on @budget(...) shows live metrics, headroom %, and config c
         \\view Dash(candles: Candles) {
         \\  @dom Stack(dir: Col, role: Main) {
         \\    Heading(label: "Dash")
-        \\    @gpu Canvas(label: "Candles", role: Img, width: 320px, height: 180px) {
+        \\    @canvas Canvas(label: "Candles", role: Img, width: 320px, height: 180px) {
         \\      each c in candles.close { Circle(x: c.x, y: c.y, r: 3px) }
         \\    }
         \\  }
@@ -159,7 +159,7 @@ test "M55 LSP codeAction quick-fixes all 5 E_BUDGET_*_EXCEEDED diagnostics and c
             .title_needle = "Raise @budget(tables) to 2",
         },
         .{
-            .src = "@budget(gpu_canvases: 1)\nhull Pts[8, ring] { x: [8]f32 }\nview V(pts: Pts) { @dom Stack(dir: Col) { @gpu Canvas(label: \"A\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } @gpu Canvas(label: \"B\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } } }",
+            .src = "@budget(gpu_canvases: 1)\nhull Pts[8, ring] { x: [8]f32 }\nview V(pts: Pts) { @dom Stack(dir: Col) { @canvas Canvas(label: \"A\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } @canvas Canvas(label: \"B\", role: Img) { each p in pts.x { Circle(x: p.x, y: p.y, r: 2px) } } } }",
             .code = "E_BUDGET_CANVASES_EXCEEDED",
             .title_needle = "Raise @budget(gpu_canvases) to 2",
         },

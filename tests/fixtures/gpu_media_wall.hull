@@ -1,5 +1,5 @@
 // Zero-copy WebGPU multi-tile media compositor backed by a bounded
-// 25-stream SoA table, semantic dark/light theme, `@dom` toolbar, and `@gpu Canvas`.
+// 25-stream SoA table, semantic dark/light theme, `@dom` toolbar, and `@canvas Canvas`.
 
 budget {
   cold_bytes: 12KB
@@ -126,7 +126,7 @@ view MediaWall(streams: Streams) uses Studio {
       Button(action: toggle_mute(0), label: "Mute", style: ToolbarBtn)
     }
 
-    @gpu Canvas(
+    @canvas Canvas(
       bg: Studio.bg,
       border: Studio.border,
       label: "Live media wall",

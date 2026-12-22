@@ -31,7 +31,7 @@ fn buildAppSource(gpa: std.mem.Allocator, c: AppCfg) ![]u8 {
         \\view App(c: Counter) uses Base {{ @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {{
         \\  Text(label: "Count", role: Status, value: c.value)
         \\  Button(action: inc, label: "{s}")
-        \\  @gpu Canvas(label: "Wave", role: Img, bg: Base.bg) {{ {s} }}
+        \\  @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {{ {s} }}
         \\}} }}
         \\{s}
     , .{ c.bg, c.pad_px, c.cap, c.extra, c.cap, c.inc_rhs, c.btn_label, c.gpu, c.routes });
@@ -339,7 +339,7 @@ test "M130 stress 4: 10x fresh-allocator 32-byte BLAKE3 HMR determinism" {
                 h.update(frame);
                 if (idx == 4) for ([_][]const u8{
                     "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "GET /app.css HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-                    "GET /gpu.wgsl HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "GET /manifest.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                    "GET /canvas.wgsl HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "GET /manifest.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
                     "GET /__hull_hmr HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
                 }) |req| {
                     var resp = try dev.dispatchRequestBytes(gpa, a, req); defer resp.deinit(gpa);
@@ -368,7 +368,7 @@ test "security H-4: DNS rebinding Host 403, CSWSH Origin 403, and WS client cap 
     for ([_][]const u8{
         "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n",
         "GET /app.js HTTP/1.1\r\nHost: localhost.evil.com:4173\r\n\r\n",
-        "GET /gpu.wgsl HTTP/1.1\r\nHost: 127.0.0.1.evil.com\r\n\r\n",
+        "GET /canvas.wgsl HTTP/1.1\r\nHost: 127.0.0.1.evil.com\r\n\r\n",
         "GET / HTTP/1.1\r\n\r\n",
         "GET /__hull_hmr HTTP/1.1\r\nHost: evil.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
     }) |raw| {

@@ -94,12 +94,12 @@ test "Levenshtein did-you-mean + one-shot auto-fix on unknown action handlers, c
         "Did you mean `Ui.primary`?",
     );
 
-    // 4. Unknown theme token in @gpu Canvas (`Ui.surfac` -> `Ui.surface`)
+    // 4. Unknown theme token in @canvas Canvas (`Ui.surfac` -> `Ui.surface`)
     try expectTypoAutoFix(
         gpa,
         \\theme Ui { surface: #fafafa, primary: #1e3a8a }
         \\hull Series[8, ring] { val: [8]f32 }
-        \\view Chart(s: Series) uses Ui { @dom Stack(role: Main) { @gpu Canvas(label: "Chart", role: Img, bg: Ui.surfac) { Path(data: s.val, stroke: Ui.primary) } } }
+        \\view Chart(s: Series) uses Ui { @dom Stack(role: Main) { @canvas Canvas(label: "Chart", role: Img, bg: Ui.surfac) { Path(data: s.val, stroke: Ui.primary) } } }
         \\route "/" { view: Chart }
         ,
         "E_GPU_UNKNOWN_TOKEN",

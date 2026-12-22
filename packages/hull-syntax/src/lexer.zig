@@ -17,7 +17,7 @@ pub const Tag = enum(u8) {
     number, // 42, 2_000_000_000, 12px, 150ms, 4KB, 1r, 0.9
     string, // "..."
     hex_color, // #09090b
-    annotation, // @dom, @gpu, @window, @after, @batch, @debounce, @throttle, @latest, @serial
+    annotation, // @dom, @canvas, @compute, @window, @after, @batch, @debounce, @throttle, @latest, @serial
     comment, // // ...
 
     // Top-level & declaration keywords (kw_pub..kw_none contiguous for isWordTag)
@@ -291,7 +291,7 @@ pub fn lex(gpa: std.mem.Allocator, source: []const u8) !TokenList {
             continue;
         }
 
-        // Annotation (`@dom`, `@gpu`, `@window`, `@after`, `@batch`, `@debounce`, `@idempotent`, etc.)
+        // Annotation (`@dom`, `@canvas`, `@compute`, `@window`, `@after`, `@batch`, `@debounce`, `@idempotent`, etc.)
         if (c == '@') {
             i += 1;
             const name_start = i;

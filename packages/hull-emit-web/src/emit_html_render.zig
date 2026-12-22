@@ -1,5 +1,5 @@
 //! Resumable SSR HTML View Renderer (`index.html`) with Zero-Overhead Inline `view`
-//! Composition, `Slot()` Expansion, Semantic UI Primitives, and `@gpu Canvas` Placeholders.
+//! Composition, `Slot()` Expansion, Semantic UI Primitives, and `@canvas Canvas` Placeholders.
 //! Pure Layer 1 module: imports ONLY `std`, `slab_syntax`, `slab_ir`, and local emitters.
 
 const std = @import("std");
@@ -91,7 +91,7 @@ const Renderer = struct {
             if (i >= limit) break;
             if (self.tags[i] == .annotation) {
                 const ann = self.slice(i);
-                if (std.mem.eql(u8, ann, "@gpu")) {
+                if (std.mem.eql(u8, ann, "@canvas")) {
                     pending_gpu = true;
                 } else if (std.mem.eql(u8, ann, "@dom")) {
                     pending_gpu = false;

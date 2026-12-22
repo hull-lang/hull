@@ -90,7 +90,7 @@ fn scanViewSurface(src: []const u8, tokens: *const lexer.TokenList, body_start: 
     for (body_start..end_tok) |i| if (tags[i] == .annotation) {
         const ann = lexer.sliceOf(src, tokens, i);
         if (std.mem.eql(u8, ann, "@dom")) { caps.uses_dom = true; saw_surface = true; }
-        else if (std.mem.eql(u8, ann, "@gpu")) { caps.uses_gpu = true; saw_surface = true; }
+        else if (std.mem.eql(u8, ann, "@canvas")) { caps.uses_gpu = true; saw_surface = true; }
     };
     if (!saw_surface) caps.uses_dom = true;
 }
@@ -275,7 +275,7 @@ fn checkLayout(src: []const u8, unit: *const syntax.ParsedUnit) LayoutCheck {
                 if (gpu_depth) |gd| if (gd == depth) { gpu_depth = null; };
                 depth -|= 1;
             } else if (tags[i] == .annotation) {
-                pending_gpu = std.mem.eql(u8, lexer.sliceOf(src, tokens, i), "@gpu");
+                pending_gpu = std.mem.eql(u8, lexer.sliceOf(src, tokens, i), "@canvas");
             } else if (tags[i] == .ident and i + 1 < limit and tags[i + 1] == .l_paren) {
                 const name = lexer.sliceOf(src, tokens, i);
                 if (name.len == 0 or name[0] < 'A' or name[0] > 'Z') continue;

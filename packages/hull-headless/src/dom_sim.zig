@@ -1,6 +1,6 @@
 //! Ultra-fast zero-browser flat-arena `HeadlessDom` instantiated directly from `slab_ir.IrModule`.
 //! Expands inline composable `view` + `Slot()`, `when` conditionals, `@window` virtualized pools,
-//! `@gpu Canvas` placeholders, semantic ARIA roles, behaviors, motion tags, and theme styles.
+//! `@canvas Canvas` placeholders, semantic ARIA roles, behaviors, motion tags, and theme styles.
 
 const std = @import("std");
 const syntax = @import("hull_syntax");

@@ -35,14 +35,14 @@ test "direct SoA binding: Path (ring subarray), Segment, Circle, Arc + rAF state
         \\hull Slices[16] { a0: [16]f32, a1: [16]f32 }
         \\view MultiSoa(samples: Samples, lines: Lines, pts: Pts, slices: Slices) uses Ui {
         \\  @dom Stack(dir: Col) {
-        \\    @gpu Canvas(label: "Wave", role: Img, bg: Ui.bg) {
+        \\    @canvas Canvas(label: "Wave", role: Img, bg: Ui.bg) {
         \\      Path(data: samples.values, reduce: minmax(32), stroke: Ui.primary)
         \\    }
-        \\    @gpu Canvas(label: "Geo", role: Img, bg: Ui.bg) {
+        \\    @canvas Canvas(label: "Geo", role: Img, bg: Ui.bg) {
         \\      Segment(x0: lines.x0, y0: lines.y0, x1: lines.x1, y1: lines.y1, stroke: Ui.border)
         \\      Circle(x: pts.x, y: pts.y, r: pts.r, fill: Ui.primary)
         \\    }
-        \\    @gpu Canvas(label: "Donut", role: Img, bg: Ui.bg) {
+        \\    @canvas Canvas(label: "Donut", role: Img, bg: Ui.bg) {
         \\      Arc(cx: 100, cy: 100, r_inner: 30, r_outer: 70, start: slices.a0, end: slices.a1, fill: Ui.accent)
         \\    }
         \\  }
@@ -140,8 +140,8 @@ test "rAF-batched theme swap skips procedural OffscreenCanvas repaint on externa
         \\hull Feeds[9, reject] { fps: [9]u16 }
         \\view Mixed(bars: Bars, feeds: Feeds) uses T {
         \\  @dom Stack(dir: Col) {
-        \\    @gpu Canvas(label: "Bars", role: Img, bg: T.bg) { Rect(x: bars.x, y: bars.y, w: bars.w, h: bars.h, fill: T.primary) }
-        \\    @gpu Canvas(label: "Feeds", role: Region, bg: T.bg) { MediaQuad(table: Feeds, border: T.border, glow_color: T.accent) }
+        \\    @canvas Canvas(label: "Bars", role: Img, bg: T.bg) { Rect(x: bars.x, y: bars.y, w: bars.w, h: bars.h, fill: T.primary) }
+        \\    @canvas Canvas(label: "Feeds", role: Region, bg: T.bg) { MediaQuad(table: Feeds, border: T.border, glow_color: T.accent) }
         \\  }
         \\}
     ;
