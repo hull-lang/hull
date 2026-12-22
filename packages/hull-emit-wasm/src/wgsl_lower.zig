@@ -18,7 +18,20 @@ const Expr = val.Expr;
 const Ty = val.Ty;
 pub const CompileError = ctx_mod.CompileError;
 
-/// A name that refers to a storage binding inside a `@compute fn`.
+pub const ShaderStage = enum { shared, compute, vertex, fragment };
+
+pub const VaryingField = struct {
+    name: []const u8,
+    ty: Ty,
+    attr: []const u8,
+};
+
+pub const VaryingStruct = struct {
+    name: []const u8,
+    fields: []const VaryingField,
+};
+
+/// A name that refers to a storage or uniform binding inside a GPU entry point.
 pub const TableAlias = struct {
     name: []const u8,
     binding: []const u8,
@@ -38,6 +51,7 @@ const Local = struct {
     ty: Ty,
     is_mut: bool,
     depth: u32,
+    struct_idx: ?u16 = null,
 };
 
 /// First failure. `message` and `hint` are static, so they outlive the lowering arena.
@@ -59,7 +73,10 @@ pub const Lowerer = struct {
     limit: usize,
     fns: []const FnSig,
     tables: []const TableAlias = &.{},
+    varyings: []const VaryingStruct = &.{},
+    stage: ShaderStage = .shared,
     ret_ty: Ty = .void_t,
+    ret_struct: ?u16 = null,
     locals: std.ArrayList(Local) = .empty,
     scope_depth: u32 = 0,
     loop_depth: u32 = 0,
@@ -150,12 +167,25 @@ pub const Lowerer = struct {
     }
 
     pub fn declareLocal(self: *Lowerer, name_tok: usize, ty: Ty, is_mut: bool) CompileError!void {
+        return self.declareLocalStruct(name_tok, ty, null, is_mut);
+    }
+
+    pub fn declareLocalStruct(self: *Lowerer, name_tok: usize, ty: Ty, struct_idx: ?u16, is_mut: bool) CompileError!void {
         const name = self.sliceAt(name_tok);
         try self.checkName(name_tok);
         if (self.findLocal(name)) |prev| if (prev.depth == self.scope_depth) {
             return self.unsupported(name_tok, "name is already declared in this scope", "WGSL does not allow two declarations of one name in a scope. Rename the second one.");
         };
-        try self.locals.append(self.arena, .{ .name = name, .ty = ty, .is_mut = is_mut, .depth = self.scope_depth });
+        try self.locals.append(self.arena, .{ .name = name, .ty = ty, .is_mut = is_mut, .depth = self.scope_depth, .struct_idx = struct_idx });
+    }
+
+    pub fn findVarying(self: *const Lowerer, name: []const u8) ?u16 {
+        for (self.varyings, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);
+        return null;
+    }
+
+    pub fn isRenderStage(self: *const Lowerer) bool {
+        return self.stage == .vertex or self.stage == .fragment;
     }
 
     /// Rejects names that WGSL reserves or that would shadow names in emitted code.
@@ -206,8 +236,8 @@ pub const Lowerer = struct {
     /// Implicit scalar conversion with the semantics of `FuncCompiler.coerce`.
     pub fn coerce(self: *Lowerer, tok: usize, e: Expr, to: Ty) CompileError!Expr {
         if (e.ty == to) return e;
-        const scalars = e.ty != .void_t and to != .void_t and e.ty.lanes() == 0 and to.lanes() == 0 and
-            e.ty != .mat4_t and to != .mat4_t;
+        const scalars = e.ty != .void_t and to != .void_t and e.ty != .struct_t and to != .struct_t and
+            e.ty.lanes() == 0 and to.lanes() == 0 and e.ty != .mat4_t and to != .mat4_t;
         if (!scalars) return self.fail(tok, error.TypeMismatch, "value has a different type than this position needs");
         if (e.value) |v| return self.coerceConst(tok, v, e.ty, to);
 

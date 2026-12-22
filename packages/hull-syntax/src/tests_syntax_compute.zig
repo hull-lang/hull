@@ -110,3 +110,45 @@ test "parses gpu hull as a contextual prefix and rejects CPU-only table features
         try std.testing.expectEqualStrings("E_SYNTAX_GPU_HULL", bad_unit.parse.diagnostics.items[0].code);
     }
 }
+
+test "parses uniform hull, @ephemeral hull, @varying struct, @vertex fn, and @fragment fn" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\uniform hull Frame[1] { view_proj: Mat4, time: f32 }
+        \\@ephemeral hull Particles[64] { pos: [64]Vec3 }
+        \\@varying struct VsOut {
+        \\  @builtin(position) clip_pos: Vec4
+        \\  @location(0) wp: Vec3
+        \\}
+        \\@vertex fn vs_main(@builtin(vertex_index) vi: u32, u: Frame) -> VsOut {
+        \\  return VsOut(Vec4(0.0), Vec3(0.0))
+        \\}
+        \\@fragment fn fs_main(fin: VsOut, @builtin(front_facing) front: bool, u: Frame) -> Vec4 {
+        \\  return Vec4(1.0)
+        \\}
+    ;
+    var unit = try root.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 5), unit.parse.decls.len);
+    try std.testing.expect(unit.parse.decls.items(.is_uniform)[0]);
+    try std.testing.expect(unit.parse.decls.items(.is_gpu_only)[0]);
+    try std.testing.expect(unit.parse.decls.items(.is_ephemeral)[1]);
+    try std.testing.expect(!unit.parse.decls.items(.is_gpu_only)[1]);
+    try std.testing.expect(unit.parse.decls.items(.is_varying)[2]);
+    try std.testing.expect(unit.parse.decls.items(.is_vertex)[3]);
+    try std.testing.expect(unit.parse.decls.items(.is_fragment)[4]);
+
+    const bads = [_]struct { src: []const u8, code: []const u8 }{
+        .{ .src = "@ephemeral fn f() {}", .code = "E_SYNTAX_EPHEMERAL" },
+        .{ .src = "@varying hull Foo { x: f32 }", .code = "E_SYNTAX_VARYING" },
+        .{ .src = "@vertex hull Foo { x: f32 }", .code = "E_SYNTAX_RENDER" },
+        .{ .src = "@vertex @fragment fn bad() {}", .code = "E_SYNTAX_RENDER" },
+    };
+    for (bads) |b| {
+        var bu = try root.parseUnit(gpa, b.src);
+        defer bu.deinit(gpa);
+        try std.testing.expect(bu.parse.diagnostics.items.len > 0);
+        try std.testing.expectEqualStrings(b.code, bu.parse.diagnostics.items[0].code);
+    }
+}

@@ -55,7 +55,7 @@ pub fn parseDecls(gpa: std.mem.Allocator, source: []const u8, tokens: *const Tok
         const kw = tags[idx];
         if (kw == .kw_use) { idx = try parseUseDecl(gpa, &result, source, tokens, pool, start_tok, idx, pref.is_pub); continue; }
         if (kw == .kw_budget) { idx = (try parseBudgetDecl(gpa, &result, source, tokens, pool, start_tok, idx, pref.is_pub)) orelse break; continue; }
-        const decl_kind = declKindAt(source, tokens, idx) orelse {
+        const decl_kind = declKindAt(source, tokens, idx, pref.is_varying) orelse {
             const bs = starts[idx];
             const tok_end: u32 = @intCast(lexer.tokenEnd(source, kw, bs));
             const h = hints.diagnoseTopLevel(source, tokens, idx, bs, tok_end);
@@ -268,6 +268,11 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
         .is_shared = pref.is_shared,
         .is_compute = pref.is_compute,
         .is_gpu_only = pref.is_gpu_only,
+        .is_uniform = pref.is_uniform,
+        .is_ephemeral = pref.is_ephemeral,
+        .is_varying = pref.is_varying,
+        .is_vertex = pref.is_vertex,
+        .is_fragment = pref.is_fragment,
         .workgroup_size = pref.workgroup_size,
         .name_id = name_id,
         .name_tok = name_tok,
@@ -322,16 +327,20 @@ fn keywordToDeclKind(kw: Tag) ?DeclKind {
     };
 }
 
-fn declKindAt(source: []const u8, tokens: *const TokenList, idx: usize) ?DeclKind {
+fn declKindAt(source: []const u8, tokens: *const TokenList, idx: usize, is_varying: bool) ?DeclKind {
     const kw = tokens.items(.tag)[idx];
     if (keywordToDeclKind(kw)) |dk| return dk;
-    if (kw == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "fn")) return .action;
+    if (kw == .ident) {
+        const w = lexer.sliceOf(source, tokens, idx);
+        if (std.mem.eql(u8, w, "fn")) return .action;
+        if (is_varying and std.mem.eql(u8, w, "struct")) return .spec;
+    }
     return null;
 }
 
 fn isTopLevelStartAt(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     const t = tokens.items(.tag)[idx];
-    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isGpuHullPrefix(source, tokens, idx) or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx) != null;
+    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isGpuHullPrefix(source, tokens, idx) or parse_attr.isUniformHullPrefix(source, tokens, idx) or parse_attr.isEphemeralAnnotation(source, tokens, idx) or parse_attr.isVaryingAnnotation(source, tokens, idx) or parse_attr.isVertexAnnotation(source, tokens, idx) or parse_attr.isFragmentAnnotation(source, tokens, idx) or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx, false) != null;
 }
 
 fn emitBlockChildren(gpa: std.mem.Allocator, result: *ParseResult, tags: []const Tag, start: usize, end: usize) !u16 {

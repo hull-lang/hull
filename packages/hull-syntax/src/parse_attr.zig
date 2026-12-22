@@ -21,25 +21,62 @@ pub const DeclPrefix = struct {
     is_shared: bool = false,
     is_compute: bool = false,
     is_gpu_only: bool = false,
+    is_uniform: bool = false,
+    is_ephemeral: bool = false,
+    is_varying: bool = false,
+    is_vertex: bool = false,
+    is_fragment: bool = false,
     workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
     shared_tok: u32 = 0,
     compute_tok: u32 = 0,
     gpu_tok: u32 = 0,
+    ephemeral_tok: u32 = 0,
+    varying_tok: u32 = 0,
+    stage_tok: u32 = 0,
     next_idx: usize = 0,
 };
 
 pub fn isSharedAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
-    return tokens.items(.tag)[idx] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "@shared");
+    return isAnn(source, tokens, idx, "@shared");
 }
 
 pub fn isComputeAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
-    return tokens.items(.tag)[idx] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "@compute");
+    return isAnn(source, tokens, idx, "@compute");
+}
+
+pub fn isEphemeralAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@ephemeral");
+}
+
+pub fn isVaryingAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@varying");
+}
+
+pub fn isVertexAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@vertex");
+}
+
+pub fn isFragmentAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@fragment");
+}
+
+fn isAnn(source: []const u8, tokens: *const TokenList, idx: usize, name: []const u8) bool {
+    return tokens.items(.tag)[idx] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), name);
 }
 
 /// True for the contextual `gpu` word of `gpu hull Name[Cap] { ... }`.
 pub fn isGpuHullPrefix(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isHullPrefixWord(source, tokens, idx, "gpu");
+}
+
+/// True for the contextual `uniform` word of `uniform hull Name[1] { ... }`.
+pub fn isUniformHullPrefix(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isHullPrefixWord(source, tokens, idx, "uniform");
+}
+
+fn isHullPrefixWord(source: []const u8, tokens: *const TokenList, idx: usize, word: []const u8) bool {
     const tags = tokens.items(.tag);
-    if (tags[idx] != .ident or !std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "gpu")) return false;
+    if (tags[idx] != .ident or !std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), word)) return false;
     const next = skipComments(tags, idx + 1);
     return next < tags.len and tags[next] == .kw_hull;
 }
@@ -155,6 +192,27 @@ pub fn parsePrefix(
             pref.is_gpu_only = true;
             pref.gpu_tok = @intCast(idx);
             idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_uniform and isUniformHullPrefix(source, tokens, idx)) {
+            pref.is_uniform = true;
+            pref.is_gpu_only = true;
+            pref.gpu_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_ephemeral and isEphemeralAnnotation(source, tokens, idx)) {
+            pref.is_ephemeral = true;
+            pref.ephemeral_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_varying and isVaryingAnnotation(source, tokens, idx)) {
+            pref.is_varying = true;
+            pref.varying_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_vertex and isVertexAnnotation(source, tokens, idx)) {
+            pref.is_vertex = true;
+            pref.stage_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_fragment and isFragmentAnnotation(source, tokens, idx)) {
+            pref.is_fragment = true;
+            pref.stage_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
         } else if (!pref.is_shared and isSharedAnnotation(source, tokens, idx)) {
             pref.is_shared = true;
             pref.shared_tok = @intCast(idx);
@@ -189,12 +247,20 @@ pub fn validatePrefixTarget(
             try emitDiag(gpa, result, source, starts[pref.compute_tok], starts[pref.compute_tok] + 8, "E_SYNTAX_COMPUTE", "dangling `@compute` annotation with no `fn` declaration", "", "Follow `@compute` with `fn name(gid: u32, ...) { ... }`.");
         } else if (pref.is_shared) {
             try emitDiag(gpa, result, source, starts[pref.shared_tok], starts[pref.shared_tok] + 7, "E_SYNTAX_SHARED", "dangling `@shared` annotation with no `fn` declaration", "", "Follow `@shared` with `fn name(...) -> Ret { ... }`.");
+        } else if (pref.is_vertex or pref.is_fragment) {
+            const len: u32 = if (pref.is_vertex) 7 else 9;
+            try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + len, "E_SYNTAX_RENDER", "dangling render stage annotation with no `fn` declaration", "", "Follow `@vertex` or `@fragment` with `fn name(...) -> Ret { ... }`.");
+        } else if (pref.is_varying) {
+            try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "dangling `@varying` annotation with no `struct` declaration", "", "Follow `@varying` with `struct Name { @builtin(position) ... }`.");
+        } else if (pref.is_ephemeral) {
+            try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "dangling `@ephemeral` annotation with no `hull` declaration", "", "Follow `@ephemeral` with `hull Name[Cap] { ... }`.");
         } else {
             try emitDiag(gpa, result, source, starts[start_tok], starts[start_tok] + 3, "E_SYNTAX_PUB", "dangling `pub` modifier with no declaration", "", "Follow `pub` with hull, action, fn, view, route, wire, query, stream, theme, style, enum, machine, hitch, or spec.");
         }
         return false;
     }
     const is_fn = tags[idx] == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "fn");
+    const is_struct = tags[idx] == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, idx), "struct");
     if (pref.is_shared and !is_fn) {
         try emitDiag(gpa, result, source, starts[pref.shared_tok], starts[pref.shared_tok] + 7, "E_SYNTAX_SHARED", "`@shared` can only annotate a `fn` declaration", "", "Place `@shared` directly before `fn name(...) -> Ret { ... }`.");
         pref.is_shared = false;
@@ -206,6 +272,25 @@ pub fn validatePrefixTarget(
     if (pref.is_compute and pref.is_shared) {
         try emitDiag(gpa, result, source, starts[pref.compute_tok], starts[pref.compute_tok] + 8, "E_SYNTAX_COMPUTE", "`@compute` and `@shared` cannot be combined on the same `fn`", "", "Use `@shared fn` for pure helper functions and `@compute fn` for GPU/CPU compute kernels.");
         pref.is_compute = false;
+    }
+    if ((pref.is_vertex or pref.is_fragment) and !is_fn) {
+        const len: u32 = if (pref.is_vertex) 7 else 9;
+        try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + len, "E_SYNTAX_RENDER", "`@vertex` and `@fragment` can only annotate a `fn` declaration", "", "Place `@vertex` or `@fragment` directly before `fn name(...) -> Ret { ... }`.");
+        pref.is_vertex = false;
+        pref.is_fragment = false;
+    }
+    if ((pref.is_vertex and pref.is_fragment) or ((pref.is_vertex or pref.is_fragment) and (pref.is_compute or pref.is_shared))) {
+        try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + 7, "E_SYNTAX_RENDER", "cannot combine multiple GPU stage annotations on the same `fn`", "", "Use one of `@shared`, `@compute`, `@vertex`, or `@fragment` per `fn`.");
+        pref.is_vertex = false;
+        pref.is_fragment = false;
+    }
+    if (pref.is_varying and !is_struct) {
+        try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "`@varying` can only annotate a `struct` declaration", "", "Write `@varying struct VsOut { @builtin(position) clip_pos: Vec4 }`.");
+        pref.is_varying = false;
+    }
+    if (pref.is_ephemeral and tags[idx] != .kw_hull) {
+        try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "`@ephemeral` can only annotate a `hull` declaration", "", "Write `@ephemeral hull Name[Cap] { ... }`.");
+        pref.is_ephemeral = false;
     }
     return true;
 }

@@ -165,7 +165,7 @@ test "gpu hull tables use no linear memory, export layout metadata, and have no 
         \\const p = createProgram();
         \\const v = HULL_LAYOUT.tables.Volume;
         \\assert.deepEqual(Object.keys(p.tables), ["A", "B"]);
-        \\assert.deepEqual(Object.keys(p.actions).sort(), ["last", "touch"]);
+        \\assert.deepEqual(Object.keys(p.actions).sort(), ["hull_reset_authoritative", "hull_slab_hash", "last", "touch"]);
         \\assert.equal(v.gpuOnly, true);
         \\assert.equal(v.byteLength, v.totalBytes);
         \\assert.equal(HULL_LAYOUT.gpuBytes, v.byteLength);

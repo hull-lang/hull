@@ -16,6 +16,7 @@ pub const Ty = enum {
     vec3_t,
     vec4_t,
     mat4_t,
+    struct_t,
 
     pub fn fromHull(name: []const u8) ?Ty {
         const map = std.StaticStringMap(Ty).initComptime(.{
@@ -37,6 +38,7 @@ pub const Ty = enum {
             .vec3_t => "vec3<f32>",
             .vec4_t => "vec4<f32>",
             .mat4_t => "mat4x4<f32>",
+            .struct_t => "struct",
         };
     }
 
@@ -90,6 +92,8 @@ pub const Expr = struct {
     place: Place = .none,
     /// WGSL place of an `atomic<T>` column cell. `text` is then its `atomicLoad`.
     atomic_place: ?[]const u8 = null,
+    /// Index into `Lowerer.varyings` when `ty == .struct_t`.
+    struct_idx: ?u16 = null,
 
     pub fn isNegative(self: Expr) bool {
         const v = self.value orelse return false;

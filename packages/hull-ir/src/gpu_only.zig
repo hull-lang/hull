@@ -64,7 +64,7 @@ pub fn tableRefTok(tables: anytype, source: []const u8, unit: *const syntax.Pars
 /// First token of a CPU declaration that names a `gpu hull` table or calls a kernel that names one.
 pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
     const decls = &unit.parse.decls;
-    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx]) return null;
+    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx]) return null;
     if (tableRefTok(tables, source, unit, decl_idx)) |tok| return tok;
 
     const tags = unit.tokens.items(.tag);

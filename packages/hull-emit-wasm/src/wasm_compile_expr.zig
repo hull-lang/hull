@@ -13,6 +13,8 @@ const ctx_mod = @import("wasm_compile_ctx.zig");
 const lit_mod = @import("wasm_literal.zig");
 const binop_mod = @import("wasm_compile_binop.zig");
 const call_mod = @import("wasm_compile_call.zig");
+const handle_mod = @import("wasm_compile_handle.zig");
+const match_mod = @import("wasm_compile_match.zig");
 
 const compute_sig = ir.compute_sig;
 const SlabType = pir.SlabType;
@@ -212,7 +214,15 @@ fn compileIfExpr(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
     fc.fb.code.items[bt_pos] = @intFromEnum(slabTypeToBlockType(res_ty));
     try fc.fb.end();
     fc.ctrl_depth -= 1;
-    return .{ .ty = res_ty, .is_handle = then_val.is_handle and else_val.is_handle };
+    handle_mod.checkHandleTarget(then_val.handle_target, else_val.is_handle, else_val.handle_target) catch |e| return fc.failAt(else_pos, e);
+    handle_mod.checkEnumCompat(then_val.enum_name, else_val.enum_name) catch |e| return fc.failAt(else_pos, e);
+    const same_handle = then_val.is_handle and else_val.is_handle;
+    return .{
+        .ty = res_ty,
+        .is_handle = same_handle,
+        .handle_target = if (same_handle) (then_val.handle_target orelse else_val.handle_target) else null,
+        .enum_name = if (then_val.enum_name != null and else_val.enum_name != null) then_val.enum_name else null,
+    };
 }
 
 fn compilePrimary(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
@@ -222,6 +232,7 @@ fn compilePrimary(fc: *FuncCompiler, hint: ?SlabType) CompileError!ExprVal {
         .kw_true => { fc.pos += 1; try fc.fb.i32Const(1); return .{ .ty = .bool_t }; },
         .kw_false, .kw_none => { fc.pos += 1; try fc.fb.i32Const(0); return .{ .ty = .bool_t }; },
         .kw_if => return compileIfExpr(fc, hint),
+        .kw_match => return match_mod.compileMatchExpr(fc, hint),
         .l_paren => {
             fc.pos += 1;
             const val = try compileExprPrec(fc, 1, hint);
@@ -249,7 +260,7 @@ fn compileIdentExpr(fc: *FuncCompiler) CompileError!ExprVal {
         if (fc.findLocal(name)) |loc| {
             if (loc.is_handle) {
                 try fc.fb.localGet(loc.slot);
-                return .{ .ty = loc.ty, .is_handle = true };
+                return .{ .ty = loc.ty, .is_handle = true, .handle_target = loc.handle_target };
             }
             return fc.failAt(name_pos, error.UnknownIdentifier);
         }
@@ -260,14 +271,14 @@ fn compileIdentExpr(fc: *FuncCompiler) CompileError!ExprVal {
         fc.pos += 1;
         if (fc.findEnumVariant(name, field)) |val| {
             try fc.fb.i32Const(val);
-            return .{ .ty = .u32_t };
+            return .{ .ty = .u32_t, .enum_name = fc.findEnum(name).?.name };
         }
         return fc.failAt(name_pos, error.UnknownIdentifier);
     }
 
     if (fc.findLocal(name)) |loc| {
         try fc.fb.localGet(loc.slot);
-        return .{ .ty = loc.ty, .is_handle = loc.is_handle };
+        return .{ .ty = loc.ty, .is_handle = loc.is_handle, .handle_target = loc.handle_target, .enum_name = loc.enum_name };
     }
     return fc.failAt(name_pos, error.UnknownIdentifier);
 }
@@ -305,11 +316,18 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
         } else {
             fc.skipComments();
             const idx_start = fc.pos;
-            try compileExprAs(fc, .i32_t);
+            const idx_val = try compileExprVal(fc, .i32_t);
             const idx_end = fc.pos;
             if (fc.peek() != .r_bracket) return error.InvalidSyntax;
             fc.pos += 1;
-            if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
+            if (idx_val.is_handle) {
+                handle_mod.checkHandleTarget(tbl.name, true, idx_val.handle_target) catch |e| return fc.failAt(idx_start, e);
+                try handle_mod.emitHandleCheckAndSlot(fc, tbl, col.len);
+            } else {
+                if (idx_val.ty == .void_t) return fc.failAt(idx_start, error.TypeMismatch);
+                try fc.coerce(idx_val.ty, .i32_t);
+                if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
+            }
             try fc.emitStrideScale(col.elem_size);
         }
     } else {
@@ -333,7 +351,12 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
         }
     }
     const ty = try fc.emitColLoad(col, col.abs_offset + folded_off + lane_off);
-    return .{ .ty = ty, .is_handle = col.elem_type == .handle_t };
+    return .{
+        .ty = ty,
+        .is_handle = col.elem_type == .handle_t,
+        .handle_target = col.handle_target,
+        .enum_name = col.enum_name,
+    };
 }
 
 /// Returns true if local `name` is never the target of an assignment in the current function body.

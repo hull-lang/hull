@@ -45,6 +45,10 @@ const Shape = enum {
     wrapping_add,
     wrapping_mul,
     wrapping_sub,
+    /// Fragment screen-space derivatives (`dpdx`, `dpdy`, `fwidth`): `f(T) -> T` for f32/vecN.
+    deriv,
+    bitcast_u32,
+    bitcast_f32,
 };
 
 const builtins = std.StaticStringMap(Shape).initComptime(.{
@@ -71,7 +75,9 @@ const builtins = std.StaticStringMap(Shape).initComptime(.{
     .{ "select", .select },             .{ "atomic_add", .atomic_add },
     .{ "hash_u32", .hash_u32 },         .{ "rand_f32", .rand_f32 },
     .{ "wrapping_add", .wrapping_add }, .{ "wrapping_mul", .wrapping_mul },
-    .{ "wrapping_sub", .wrapping_sub },
+    .{ "wrapping_sub", .wrapping_sub }, .{ "dpdx", .deriv },
+    .{ "dpdy", .deriv },                .{ "fwidth", .deriv },
+    .{ "bitcast_u32", .bitcast_u32 },   .{ "bitcast_f32", .bitcast_f32 },
 });
 
 /// Builtins that emitted code calls even when the `.hull` source does not name them.
@@ -89,6 +95,7 @@ pub fn parseCall(low: *Lowerer, name_tok: usize) CompileError!Expr {
     low.pos += 1;
     const name = low.sliceAt(name_tok);
     if (low.findFn(name)) |f| return parseUserCall(low, name_tok, f);
+    if (low.findVarying(name)) |vi| return parseVaryingCtor(low, name_tok, vi);
     if (Ty.fromHull(name)) |ty| {
         if (ty.lanes() > 0 or ty == .mat4_t) return parseConstructor(low, name_tok, ty);
         var e = try low.coerce(name_tok, try parseArg(low, ty), ty);
@@ -148,6 +155,20 @@ fn finish(low: *Lowerer, name_tok: usize, name: []const u8, ty: Ty, args: []cons
     return .{ .text = buf.items, .ty = ty, .stable = stable };
 }
 
+fn parseVaryingCtor(low: *Lowerer, name_tok: usize, vi: u16) CompileError!Expr {
+    const v = low.varyings[vi];
+    var args: std.ArrayList(Expr) = .empty;
+    for (v.fields, 0..) |f, i| {
+        if (i > 0) try expectComma(low);
+        if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+        try args.append(low.arena, try expr_mod.parseExprAs(low, f.ty));
+    }
+    try closeCall(low);
+    var res = try finish(low, name_tok, v.name, .struct_t, args.items);
+    res.struct_idx = vi;
+    return res;
+}
+
 /// `Vec3(x, y, z)`, `Vec3(xy, z)`, `Vec3(s)`, `Mat4(c0, c1, c2, c3)`, or 16 matrix scalars.
 fn parseConstructor(low: *Lowerer, name_tok: usize, ty: Ty) CompileError!Expr {
     var args: std.ArrayList(Expr) = .empty;
@@ -204,6 +225,16 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         .wrapping_add => return parseWrapping(low, tok, .add),
         .wrapping_mul => return parseWrapping(low, tok, .mul),
         .wrapping_sub => return parseWrapping(low, tok, .sub),
+        .deriv => {
+            if (low.stage != .fragment and low.stage != .shared) {
+                return low.unsupported(tok, "derivative builtins (`dpdx`, `dpdy`, `fwidth`) require a `@fragment fn`", "Call `dpdx`/`dpdy`/`fwidth` from a `@fragment fn` or a `@shared fn` helper.");
+            }
+            const a = try floatArg(low, try parseArg(low, .f32_t));
+            try closeCall(low);
+            return finish(low, tok, name, a.ty, &.{a});
+        },
+        .bitcast_u32 => return parseBitcast(low, tok, .u32_t, "u32"),
+        .bitcast_f32 => return parseBitcast(low, tok, .f32_t, "f32"),
         else => {},
     }
 
@@ -328,6 +359,20 @@ fn parseClamp(low: *Lowerer, tok: usize) CompileError!Expr {
     if (is_ordered or ty.lanes() > 0) return finish(low, tok, "clamp", ty, &args);
     const at_least = try finish(low, tok, "max", ty, args[0..2]);
     return finish(low, tok, "min", ty, &.{ at_least, args[2] });
+}
+
+fn parseBitcast(low: *Lowerer, tok: usize, out_ty: Ty, wgsl_ty: []const u8) CompileError!Expr {
+    const in_hint: Ty = if (out_ty == .u32_t) .f32_t else .u32_t;
+    const arg = try parseArg(low, in_hint);
+    try closeCall(low);
+    if (arg.ty != .f32_t and arg.ty != .i32_t and arg.ty != .u32_t) {
+        return low.fail(tok, error.TypeMismatch, "`bitcast` needs a 32-bit scalar (f32, i32, or u32)");
+    }
+    return .{
+        .text = try low.text("bitcast<{s}>({s})", .{ wgsl_ty, arg.text }),
+        .ty = out_ty,
+        .stable = arg.stable,
+    };
 }
 
 fn parseSelect(low: *Lowerer, tok: usize) CompileError!Expr {

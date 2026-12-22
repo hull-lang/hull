@@ -4,10 +4,14 @@
 //! Pure Layer 1: ZERO external deps, ZERO `slab_sys`.
 
 const syntax = @import("hull_syntax");
+const ir = @import("hull_ir");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const lit_mod = @import("wasm_literal.zig");
+const handle_mod = @import("wasm_compile_handle.zig");
+
+const AssignOp = ir.tok_util.AssignOp;
 
 const SlabType = pir.SlabType;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -141,6 +145,8 @@ fn resolveIntPair(fc: *FuncCompiler, lhs: ExprVal, rhs: ExprVal) CompileError!Sl
 }
 
 pub fn emitBinaryOp(fc: *FuncCompiler, op: BinOp, lhs: ExprVal, rhs: ExprVal) CompileError!ExprVal {
+    if (lhs.is_handle and rhs.is_handle) try handle_mod.checkHandleTarget(lhs.handle_target, true, rhs.handle_target);
+    try handle_mod.checkEnumCompat(lhs.enum_name, rhs.enum_name);
     switch (op) {
         .bit_and, .bit_or, .bit_xor, .shl, .shr => {
             if (lhs.ty.isFloat() or rhs.ty.isFloat()) return error.TypeMismatch;
@@ -272,4 +278,31 @@ fn emitFloatOp(fc: *FuncCompiler, op: BinOp, is_f64: bool) CompileError!ExprVal 
         .ge => { try ext.f32Ge(&fc.fb); return .{ .ty = .bool_t }; },
         else => error.TypeMismatch,
     };
+}
+
+pub fn emitCompoundOp(fc: *FuncCompiler, op: AssignOp, ty: SlabType) CompileError!void {
+    switch (ty) {
+        .f32_t => switch (op) {
+            .add => try fc.fb.f32Add(), .sub => try fc.fb.f32Sub(), .mul => try fc.fb.f32Mul(), .div => try ext.f32Div(&fc.fb),
+            else => return error.TypeMismatch,
+        },
+        .f64_t => switch (op) {
+            .add => try ext.f64Add(&fc.fb), .sub => try ext.f64Sub(&fc.fb), .mul => try ext.f64Mul(&fc.fb), .div => try ext.f64Div(&fc.fb),
+            else => return error.TypeMismatch,
+        },
+        .i64_t, .u64_t => switch (op) {
+            .add => try ext.i64Add(&fc.fb), .sub => try ext.i64Sub(&fc.fb), .mul => try ext.i64Mul(&fc.fb),
+            .div => if (ty == .u64_t) try ext.i64DivU(&fc.fb) else try ext.i64DivS(&fc.fb),
+            .xor => try ext.i64Xor(&fc.fb), .bit_or => try ext.i64Or(&fc.fb), .bit_and => try ext.i64And(&fc.fb),
+            .shl => try ext.i64Shl(&fc.fb), .shr => if (ty == .u64_t) try ext.i64ShrU(&fc.fb) else try ext.i64ShrS(&fc.fb),
+            .set => {},
+        },
+        else => switch (op) {
+            .add => try fc.fb.i32Add(), .sub => try fc.fb.i32Sub(), .mul => try ext.i32Mul(&fc.fb),
+            .div => if (ty == .u32_t) try ext.i32DivU(&fc.fb) else try ext.i32DivS(&fc.fb),
+            .xor => try ext.i32Xor(&fc.fb), .bit_or => try ext.i32Or(&fc.fb), .bit_and => try fc.fb.i32And(),
+            .shl => try fc.fb.i32Shl(), .shr => if (ty == .u32_t) try fc.fb.i32ShrU() else try ext.i32ShrS(&fc.fb),
+            .set => {},
+        },
+    }
 }

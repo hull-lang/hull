@@ -18,7 +18,9 @@ const bridge = @import("wasm_prog_bridge.zig");
 const dts_mod = @import("wasm_prog_dts.zig");
 const wgsl_structs_mod = @import("wgsl_structs.zig");
 const wgsl_compute_mod = @import("wgsl_compute_fn.zig");
+const wgsl_render_mod = @import("wgsl_render_fn.zig");
 const compute_dispatch = @import("wasm_compute_dispatch.zig");
+const hash_mod = @import("wasm_prog_hash.zig");
 
 const lexer = syntax.lexer;
 
@@ -30,6 +32,7 @@ pub const ProgramWasmBundle = struct {
     dts: []u8,
     wgsl_structs: []u8,
     compute_wgsl: ?[]u8 = null,
+    render_wgsl: ?[]u8 = null,
     func_count: u32,
     table_count: u32,
     total_hull_bytes: u32,
@@ -41,6 +44,7 @@ pub const ProgramWasmBundle = struct {
         gpa.free(self.dts);
         gpa.free(self.wgsl_structs);
         if (self.compute_wgsl) |cw| gpa.free(cw);
+        if (self.render_wgsl) |rw| gpa.free(rw);
     }
 };
 
@@ -397,6 +401,7 @@ pub fn compileProgramWasmWithDiag(
     }
 
     try compute_dispatch.emitComputeDispatchWrappers(gpa, &mod, &layout, funcs.items);
+    try hash_mod.emitStateHelpers(gpa, &mod, &layout, funcs.items);
 
     const wasm_bytes = try mod.finish();
     errdefer gpa.free(wasm_bytes);
@@ -413,12 +418,16 @@ pub fn compileProgramWasmWithDiag(
     const compute_wgsl = try wgsl_compute_mod.emitComputeWgsl(gpa, &layout, source, unit, diag_out);
     errdefer if (compute_wgsl) |cw| gpa.free(cw);
 
+    const render_wgsl = try wgsl_render_mod.emitRenderWgsl(gpa, &layout, source, unit, diag_out);
+    errdefer if (render_wgsl) |rw| gpa.free(rw);
+
     return .{
         .wasm_bytes = wasm_bytes,
         .bridge_js = bridge_js,
         .dts = dts,
         .wgsl_structs = wgsl_structs,
         .compute_wgsl = compute_wgsl,
+        .render_wgsl = render_wgsl,
         .func_count = @intCast(funcs.items.len),
         .table_count = @intCast(layout.tables.items.len),
         .total_hull_bytes = layout.total_bytes,

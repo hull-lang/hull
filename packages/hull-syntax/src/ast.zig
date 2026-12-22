@@ -107,6 +107,16 @@ pub const Decl = struct {
     is_compute: bool = false,
     /// `gpu hull`: the table has a WGSL layout and no bytes in Wasm linear memory.
     is_gpu_only: bool = false,
+    /// `uniform hull`: 16-byte std140 WGSL uniform struct with 0 B Wasm RAM.
+    is_uniform: bool = false,
+    /// `@ephemeral hull`: transient table excluded from canonical state hash/reset.
+    is_ephemeral: bool = false,
+    /// `@varying struct`: inter-stage vertex/fragment WGSL struct.
+    is_varying: bool = false,
+    /// `@vertex fn`: WGSL vertex shader entry point.
+    is_vertex: bool = false,
+    /// `@fragment fn`: WGSL fragment shader entry point.
+    is_fragment: bool = false,
     workgroup_size: [3]u32 = DEFAULT_WORKGROUP_SIZE,
     name_id: InternId,
     name_tok: u32,

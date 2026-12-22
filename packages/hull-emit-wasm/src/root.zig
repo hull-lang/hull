@@ -19,6 +19,8 @@ pub const wasm_prog_dts = @import("wasm_prog_dts.zig");
 pub const wgsl_structs = @import("wgsl_structs.zig");
 pub const wgsl_shared_fn = @import("wgsl_shared_fn.zig");
 pub const wgsl_compute_fn = @import("wgsl_compute_fn.zig");
+pub const wgsl_render_fn = @import("wgsl_render_fn.zig");
+pub const wasm_prog_hash = @import("wasm_prog_hash.zig");
 
 pub const CompileDiag = wasm_prog_emit.CompileDiag;
 pub const ProgramWasmBundle = wasm_prog_emit.ProgramWasmBundle;
@@ -49,14 +51,13 @@ pub fn emitWgslStructsWithShared(
 }
 
 /// Emits self-contained WGSL compute shaders (`compute.wgsl`) for `@compute fn` declarations.
-pub fn emitComputeWgsl(
-    gpa: std.mem.Allocator,
-    layout: *const wasm_prog_ir.SlabLayout,
-    source: []const u8,
-    unit: *const syntax.ParsedUnit,
-    diag_out: ?*CompileDiag,
-) !?[]u8 {
+pub fn emitComputeWgsl(gpa: std.mem.Allocator, layout: *const wasm_prog_ir.SlabLayout, source: []const u8, unit: *const syntax.ParsedUnit, diag_out: ?*CompileDiag) !?[]u8 {
     return wgsl_compute_fn.emitComputeWgsl(gpa, layout, source, unit, diag_out);
+}
+
+/// Emits self-contained WGSL 3D render shaders (`render.wgsl`) for `@vertex`/`@fragment fn` declarations.
+pub fn emitRenderWgsl(gpa: std.mem.Allocator, layout: *const wasm_prog_ir.SlabLayout, source: []const u8, unit: *const syntax.ParsedUnit, diag_out: ?*CompileDiag) !?[]u8 {
+    return wgsl_render_fn.emitRenderWgsl(gpa, layout, source, unit, diag_out);
 }
 
 /// Returns true if `unit` declares any top-level `action` or `fn` bodies compilable to Wasm32.
@@ -417,7 +418,6 @@ test "live Node SIMD128 extreme edge cases: all-zero, all-nonzero, subnormal/neg
 
 test {
     _ = @import("tests_auto_simd.zig");
-    _ = @import("tests_simd_reduce.zig");
     _ = @import("tests_physics.zig");
     _ = @import("tests_table_kernels.zig");
     _ = @import("tests_wasm_stress.zig");
@@ -425,10 +425,13 @@ test {
     _ = @import("tests_prog_regressions.zig");
     _ = @import("tests_prog_upgrades.zig");
     _ = @import("tests_prog_dts.zig");
+    _ = @import("tests_handles_match.zig");
     _ = @import("tests_shared_fn.zig");
     _ = @import("tests_compute_fn.zig");
     _ = @import("tests_compute_grid.zig");
     _ = @import("tests_wgsl_lower.zig");
+    _ = @import("tests_render_wgsl.zig");
+    _ = @import("tests_simd_reduce.zig");
     _ = @import("wasm_diag_text.zig");
     _ = @import("wgsl_value.zig");
 }

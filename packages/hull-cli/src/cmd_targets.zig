@@ -26,10 +26,19 @@ fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []con
 
 /// Writes `compute.wgsl`, or deletes the file of an earlier build when no `@compute fn` remains.
 fn writeComputeWgsl(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, compute_wgsl: ?[]const u8) !void {
-    if (compute_wgsl) |bytes| return writeOutFile(io, gpa, out_dir, "compute.wgsl", bytes);
+    return writeOptionalWgsl(io, gpa, out_dir, "compute.wgsl", compute_wgsl);
+}
+
+/// Writes `render.wgsl`, or deletes the file of an earlier build when no `@vertex`/`@fragment fn` remains.
+fn writeRenderWgsl(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, render_wgsl: ?[]const u8) !void {
+    return writeOptionalWgsl(io, gpa, out_dir, "render.wgsl", render_wgsl);
+}
+
+fn writeOptionalWgsl(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, wgsl: ?[]const u8) !void {
+    if (wgsl) |bytes| return writeOutFile(io, gpa, out_dir, name, bytes);
     const dir = try Io.Dir.cwd().openDir(io, out_dir, .{});
     defer dir.close(io);
-    dir.deleteFile(io, "compute.wgsl") catch |err| switch (err) {
+    dir.deleteFile(io, name) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -91,6 +100,7 @@ pub fn runExtraTarget(
             var prog_funcs: u32 = 0;
             var wgsl_structs_len: usize = 0;
             var compute_wgsl_len: usize = 0;
+            var render_wgsl_len: usize = 0;
             if (has_prog) {
                 var diag: emit_wasm.CompileDiag = .{};
                 var prog = emit_wasm.compileProgramWasmWithDiag(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
@@ -114,6 +124,8 @@ pub fn runExtraTarget(
                 }
                 if (prog.compute_wgsl) |cw| compute_wgsl_len = cw.len;
                 try writeComputeWgsl(io, gpa, out_dir, prog.compute_wgsl);
+                if (prog.render_wgsl) |rw| render_wgsl_len = rw.len;
+                try writeRenderWgsl(io, gpa, out_dir, prog.render_wgsl);
             } else if (ir.tables.items.len > 0) {
                 var layout = try emit_wasm.wasm_prog_ir.buildSlabLayout(gpa, src, unit, &ir, &.{});
                 defer layout.deinit(gpa);
@@ -122,13 +134,26 @@ pub fn runExtraTarget(
                 wgsl_structs_len = structs_wgsl.len;
                 try writeOutFile(io, gpa, out_dir, "structs.wgsl", structs_wgsl);
             }
-            if (!has_prog) try writeComputeWgsl(io, gpa, out_dir, null);
+            if (!has_prog) {
+                try writeComputeWgsl(io, gpa, out_dir, null);
+                try writeRenderWgsl(io, gpa, out_dir, null);
+            }
             if (tracer) |tr| try tr.end(gpa, tok);
 
             try writeOutFile(io, gpa, out_dir, "soa_simd.wasm", wasm_bytes);
             try writeOutFile(io, gpa, out_dir, "soa_simd.js", bridge_js);
             const elapsed_us = sys.elapsedUs(io, t0);
-            if (has_prog and compute_wgsl_len > 0) {
+            if (has_prog and compute_wgsl_len > 0 and render_wgsl_len > 0) {
+                try stdout.print(
+                    "built {s} -> {s}/ [wasm] (soa_simd.wasm={d}B, soa_simd.js={d}B, program.wasm={d}B, program.js={d}B, program.d.ts={d}B, structs.wgsl={d}B, compute.wgsl={d}B, render.wgsl={d}B, funcs={d}, {d} us)\n",
+                    .{ path, out_dir, wasm_bytes.len, bridge_js.len, prog_wasm_len, prog_js_len, prog_dts_len, wgsl_structs_len, compute_wgsl_len, render_wgsl_len, prog_funcs, elapsed_us },
+                );
+            } else if (has_prog and render_wgsl_len > 0) {
+                try stdout.print(
+                    "built {s} -> {s}/ [wasm] (soa_simd.wasm={d}B, soa_simd.js={d}B, program.wasm={d}B, program.js={d}B, program.d.ts={d}B, structs.wgsl={d}B, render.wgsl={d}B, funcs={d}, {d} us)\n",
+                    .{ path, out_dir, wasm_bytes.len, bridge_js.len, prog_wasm_len, prog_js_len, prog_dts_len, wgsl_structs_len, render_wgsl_len, prog_funcs, elapsed_us },
+                );
+            } else if (has_prog and compute_wgsl_len > 0) {
                 try stdout.print(
                     "built {s} -> {s}/ [wasm] (soa_simd.wasm={d}B, soa_simd.js={d}B, program.wasm={d}B, program.js={d}B, program.d.ts={d}B, structs.wgsl={d}B, compute.wgsl={d}B, funcs={d}, {d} us)\n",
                     .{ path, out_dir, wasm_bytes.len, bridge_js.len, prog_wasm_len, prog_js_len, prog_dts_len, wgsl_structs_len, compute_wgsl_len, prog_funcs, elapsed_us },
@@ -244,4 +269,71 @@ pub fn runExtraTarget(
             return 0;
         },
     }
+}
+
+test "build --target=wasm writes wgsl_check-clean render.wgsl and deletes stale render.wgsl when absent" {
+    const emit_gpu = @import("hull_emit_gpu");
+    const cmd_build = @import("cmd_build.zig");
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    const dir = ".hull/test-render-wgsl-cli";
+    const out_dir = dir ++ "/dist";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const src =
+        \\uniform hull FrameU[1] {
+        \\  view_proj: Mat4
+        \\  cam_pos: Vec3
+        \\  time: f32
+        \\}
+        \\hull Transforms[32] {
+        \\  model: [32]Mat4
+        \\  color: [32]Vec4
+        \\}
+        \\@varying struct VsOut {
+        \\  @builtin(position) clip_pos: Vec4
+        \\  @location(0) wp: Vec3
+        \\  @location(1) color: Vec4
+        \\}
+        \\@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, u: FrameU, t: Transforms) -> VsOut {
+        \\  let lp = Vec4(f32(vi & 1u), f32((vi >> 1u) & 1u), 0.0, 1.0)
+        \\  let wp = t.model[ii] * lp
+        \\  return VsOut(u.view_proj * wp, wp.xyz, t.color[ii])
+        \\}
+        \\@fragment fn fs_main(fin: VsOut, @builtin(front_facing) front: bool, u: FrameU) -> Vec4 {
+        \\  let fw = fwidth(fin.wp.x) + abs(dpdx(fin.wp.y)) + abs(dpdy(fin.wp.z))
+        \\  let bits = bitcast_u32(fw + u.time)
+        \\  let back = bitcast_f32(bits)
+        \\  if fin.color.a < 0.01 {
+        \\    discard
+        \\  }
+        \\  let k = if front { 1.0 } else { 0.5 }
+        \\  return Vec4(fin.color.rgb * k + Vec3(back * 0.0), fin.color.a)
+        \\}
+    ;
+    const fpath = dir ++ "/scene.hull";
+    try sys.writeFile(io, fpath, src);
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ out_dir }, &aw.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "render.wgsl=") != null);
+
+    const rw = try sys.readFileAlloc(io, gpa, out_dir ++ "/render.wgsl");
+    defer gpa.free(rw);
+    var rep = try emit_gpu.wgsl_check.check(gpa, rw);
+    defer rep.deinit(gpa);
+    for (rep.diagnostics.items) |d| std.debug.print("wgsl_check diag: {s}: {s}\n", .{ @tagName(d.code), d.message });
+    try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
+    try std.testing.expectEqual(@as(u32, 1), rep.vertex_eps);
+    try std.testing.expectEqual(@as(u32, 1), rep.fragment_eps);
+    try std.testing.expectEqual(@as(u32, 2), rep.bindings);
+
+    // Rebuilding without @vertex/@fragment deletes stale render.wgsl cleanly.
+    try sys.writeFile(io, fpath, "hull C[4] { x: [4]f32 }\npub action bump() { C.x[0] += 1.0 }\n");
+    var aw2: Io.Writer.Allocating = .init(gpa);
+    defer aw2.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ out_dir }, &aw2.writer, null));
+    try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, out_dir ++ "/render.wgsl"));
 }
