@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   compileHullFile,
   gpuTablesDts,
@@ -10,9 +10,10 @@ import {
 import { buildWgslModuleDtsBody, processWgslFile } from "./wgsl";
 
 const IMPORT_SPEC_RE =
-  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|gpu|sim|structs|compute)[^"']*)["']/g;
+  /(?:from\s+|import\s*\(\s*)["']([^"']+\.hull\?(?:wasm|gpu|sim|structs|compute|render)[^"']*)["']/g;
 const WGSL_SPEC_RE =
   /(?:from\s+|import\s*\(\s*)["']([^"']+\.wgsl)["']/g;
+const DEFAULT_SCAN_DIRS = ["src", "games", "parts", "core"] as const;
 
 interface DiscoveredHullImport {
   readonly specifier: string;
@@ -27,16 +28,20 @@ interface DiscoveredWgslImport {
   readonly absEntry: string;
 }
 
-function walkSourceFiles(dir: string, out: string[]): void {
+function walkSourceFiles(dir: string, out: string[], seen: Set<string>): void {
   if (!existsSync(dir)) return;
   for (const name of readdirSync(dir)) {
     if (name === "node_modules" || name === "dist" || name.startsWith(".")) continue;
     const full = join(dir, name);
     const st = statSync(full);
     if (st.isDirectory()) {
-      walkSourceFiles(full, out);
+      walkSourceFiles(full, out, seen);
     } else if (name.endsWith(".ts") || name.endsWith(".tsx") || name.endsWith(".mts")) {
-      out.push(full);
+      const abs = resolve(full);
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
     }
   }
 }
@@ -48,19 +53,51 @@ function toAmbientPattern(specifier: string): string {
   return `*${stripped}`;
 }
 
+function toPathQualifiedPattern(root: string, absEntry: string, target?: HullQueryTarget): string {
+  const rel = relative(root, absEntry).split(sep).join("/");
+  const cleanRel = rel.replace(/^(?:\.\.?\/)+/, "");
+  return target !== undefined ? `*${cleanRel}?${target}` : `*${cleanRel}`;
+}
+
+function resolveScanDirs(srcDir?: string, srcDirs?: readonly string[]): readonly string[] {
+  if (srcDirs !== undefined) return srcDirs;
+  if (srcDir !== undefined) return [srcDir];
+  return DEFAULT_SCAN_DIRS;
+}
+
 function discoverAllImports(
   root: string,
-  srcDir = "src",
+  scanDirs: readonly string[] = DEFAULT_SCAN_DIRS,
   includeWgsl = true,
 ): {
   readonly hull: readonly DiscoveredHullImport[];
   readonly wgsl: readonly DiscoveredWgslImport[];
 } {
+  const absRoot = resolve(root);
   const files: string[] = [];
-  walkSourceFiles(resolve(root, srcDir), files);
+  const seenFiles = new Set<string>();
+  for (const dir of scanDirs) {
+    walkSourceFiles(resolve(absRoot, dir), files, seenFiles);
+  }
 
-  const seenHull = new Map<string, DiscoveredHullImport>();
-  const seenWgsl = new Map<string, DiscoveredWgslImport>();
+  interface RawHullHit {
+    readonly specifier: string;
+    readonly rawPattern: string;
+    readonly absEntry: string;
+    readonly target: HullQueryTarget;
+  }
+
+  interface RawWgslHit {
+    readonly specifier: string;
+    readonly rawPattern: string;
+    readonly absEntry: string;
+  }
+
+  const rawHullHits: RawHullHit[] = [];
+  const rawWgslHits: RawWgslHit[] = [];
+  const hullTargetsByRawPattern = new Map<string, Set<string>>();
+  const wgslTargetsByRawPattern = new Map<string, Set<string>>();
+
   for (const file of files) {
     const text = readFileSync(file, "utf8");
     const fileDir = dirname(file);
@@ -75,19 +112,15 @@ function discoverAllImports(
         if (!parsed) continue;
         const absEntry = resolve(fileDir, parsed.filePath);
         if (!existsSync(absEntry)) continue;
-        const pattern = toAmbientPattern(specifier);
-        const existing = seenHull.get(pattern);
-        if (existing) {
-          if (existing.absEntry !== absEntry || existing.target !== parsed.target) {
-            throw new Error(
-              `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
-                `both ${existing.absEntry} and ${absEntry} map to the same TypeScript declaration. ` +
-                `Use distinct directory-qualified relative paths or filenames.`,
-            );
-          }
-          continue;
+        const rawPattern = toAmbientPattern(specifier);
+        const key = `${absEntry}\0${parsed.target}`;
+        let targets = hullTargetsByRawPattern.get(rawPattern);
+        if (!targets) {
+          targets = new Set<string>();
+          hullTargetsByRawPattern.set(rawPattern, targets);
         }
-        seenHull.set(pattern, { specifier, pattern, absEntry, target: parsed.target });
+        targets.add(key);
+        rawHullHits.push({ specifier, rawPattern, absEntry, target: parsed.target });
       }
     }
 
@@ -98,21 +131,63 @@ function discoverAllImports(
         if (!specifier) continue;
         const absEntry = resolve(fileDir, specifier);
         if (!existsSync(absEntry)) continue;
-        const pattern = toAmbientPattern(specifier);
-        const existing = seenWgsl.get(pattern);
-        if (existing) {
-          if (existing.absEntry !== absEntry) {
-            throw new Error(
-              `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
-                `both ${existing.absEntry} and ${absEntry} map to the same TypeScript declaration. ` +
-                `Use distinct directory-qualified relative paths or filenames.`,
-            );
-          }
-          continue;
+        const rawPattern = toAmbientPattern(specifier);
+        let targets = wgslTargetsByRawPattern.get(rawPattern);
+        if (!targets) {
+          targets = new Set<string>();
+          wgslTargetsByRawPattern.set(rawPattern, targets);
         }
-        seenWgsl.set(pattern, { specifier, pattern, absEntry });
+        targets.add(absEntry);
+        rawWgslHits.push({ specifier, rawPattern, absEntry });
       }
     }
+  }
+
+  const seenHull = new Map<string, DiscoveredHullImport>();
+  for (const hit of rawHullHits) {
+    const collides = (hullTargetsByRawPattern.get(hit.rawPattern)?.size ?? 0) > 1;
+    const pattern = collides
+      ? toPathQualifiedPattern(absRoot, hit.absEntry, hit.target)
+      : hit.rawPattern;
+    const existing = seenHull.get(pattern);
+    if (existing) {
+      if (existing.absEntry !== hit.absEntry || existing.target !== hit.target) {
+        throw new Error(
+          `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
+            `both ${existing.absEntry} and ${hit.absEntry} map to the same TypeScript declaration. ` +
+            `Use distinct directory-qualified relative paths or filenames.`,
+        );
+      }
+      continue;
+    }
+    seenHull.set(pattern, {
+      specifier: hit.specifier,
+      pattern,
+      absEntry: hit.absEntry,
+      target: hit.target,
+    });
+  }
+
+  const seenWgsl = new Map<string, DiscoveredWgslImport>();
+  for (const hit of rawWgslHits) {
+    const collides = (wgslTargetsByRawPattern.get(hit.rawPattern)?.size ?? 0) > 1;
+    const pattern = collides ? toPathQualifiedPattern(absRoot, hit.absEntry) : hit.rawPattern;
+    const existing = seenWgsl.get(pattern);
+    if (existing) {
+      if (existing.absEntry !== hit.absEntry) {
+        throw new Error(
+          `Ambient module pattern collision for ${JSON.stringify(pattern)}: ` +
+            `both ${existing.absEntry} and ${hit.absEntry} map to the same TypeScript declaration. ` +
+            `Use distinct directory-qualified relative paths or filenames.`,
+        );
+      }
+      continue;
+    }
+    seenWgsl.set(pattern, {
+      specifier: hit.specifier,
+      pattern,
+      absEntry: hit.absEntry,
+    });
   }
 
   return {
@@ -121,12 +196,18 @@ function discoverAllImports(
   };
 }
 
-export function discoverHullImports(root: string, srcDir = "src"): readonly DiscoveredHullImport[] {
-  return discoverAllImports(root, srcDir, false).hull;
+export function discoverHullImports(
+  root: string,
+  srcDir?: string,
+): readonly DiscoveredHullImport[] {
+  return discoverAllImports(root, resolveScanDirs(srcDir), false).hull;
 }
 
-export function discoverWgslImports(root: string, srcDir = "src"): readonly DiscoveredWgslImport[] {
-  return discoverAllImports(root, srcDir, true).wgsl;
+export function discoverWgslImports(
+  root: string,
+  srcDir?: string,
+): readonly DiscoveredWgslImport[] {
+  return discoverAllImports(root, resolveScanDirs(srcDir), true).wgsl;
 }
 
 function wrapAmbientModule(pattern: string, body: string): string {
@@ -163,6 +244,7 @@ function formatHullModule(pattern: string, target: HullQueryTarget, rawDts: stri
 export interface GenerateTypesOptions {
   readonly root: string;
   readonly srcDir?: string;
+  readonly srcDirs?: readonly string[];
   readonly outFile?: string;
   readonly hullBin?: string;
   readonly check?: boolean;
@@ -178,7 +260,7 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
   const includeWgsl = opts.checkWgsl ?? true;
   const { hull: imports, wgsl: wgslImports } = discoverAllImports(
     root,
-    opts.srcDir ?? "src",
+    resolveScanDirs(opts.srcDir, opts.srcDirs),
     includeWgsl,
   );
   const outFile = resolve(root, opts.outFile ?? ".hull-types/hull-modules.d.ts");
@@ -209,6 +291,29 @@ export function generateHullTypes(opts: GenerateTypesOptions): {
         wgslFile: compiled.wgslComputePath,
         checkHull: opts.check ?? false,
       });
+      blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed) + gpuTablesDts(processed.code)));
+      continue;
+    }
+    if (item.target === "render") {
+      if (!compiled.wgslRenderPath) {
+        throw new Error(
+          `${item.absEntry}: ?render import requires at least one \`@vertex fn\` or \`@fragment fn\` declaration`,
+        );
+      }
+      const processed = processWgslFile({
+        hullBin,
+        root,
+        wgslFile: compiled.wgslRenderPath,
+        checkHull: opts.check ?? false,
+      });
+      const hasRenderStage = processed.entryPoints.some(
+        (ep) => ep.stage === "vertex" || ep.stage === "fragment",
+      );
+      if (!hasRenderStage) {
+        throw new Error(
+          `${item.absEntry}: ?render import requires at least one \`@vertex\` or \`@fragment\` entry point in render.wgsl`,
+        );
+      }
       blocks.push(wrapAmbientModule(item.pattern, buildWgslModuleDtsBody(processed) + gpuTablesDts(processed.code)));
       continue;
     }

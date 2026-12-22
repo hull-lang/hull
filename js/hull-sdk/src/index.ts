@@ -31,6 +31,7 @@ export {
   type GpuPassTimerDeviceLike,
   type GpuPassTimerEncoderLike,
   type GpuPassTimerHandle,
+  type GpuPassTimerQueueLike,
   type GpuPassTimestampWrites,
   type GpuQuerySetLike,
   type GpuReadbackBufferLike,
@@ -72,6 +73,7 @@ export {
   type GpuGraphHandle,
   type GpuGraphSpec,
   type GpuGraphTargetContext,
+  type HullCpuTableColumnLayoutLike,
   type HullCpuTableLayoutLike,
   type HullGpuTableLayoutLike,
   type HullLayoutLike,
@@ -95,6 +97,7 @@ export {
   type TableBuffersHandle,
   type TableBuffersOptions,
   type TextureFactoryDeviceLike,
+  type UploadTableOptions,
 } from "./graph";
 
 export {
@@ -150,3 +153,30 @@ export {
   type ViewportUpdateSnapshot,
   type ViewportWindowLike,
 } from "./viewport_host";
+
+export {
+  BUFFER_INDIRECT,
+  INDIRECT_DRAW_STRIDE_BYTES,
+  createIndirectDrawBuffer,
+  drawIndexedIndirectBatch,
+  type IndirectDrawArgs,
+  type IndirectDrawBufferHandle,
+  type IndirectDrawBufferOptions,
+  type IndirectDrawDeviceLike,
+  type IndirectDrawQueueLike,
+  type IndirectRenderPassLike,
+} from "./indirect";
+
+export {
+  createStatefulHmrBridge,
+  migrateHullSlab,
+  type HullHmrModuleLike,
+  type HullHmrProgramLike,
+  type HullSlabColumnLayoutLike,
+  type HullSlabLayoutLike,
+  type HullSlabMigrationResult,
+  type HullSlabTableLayoutLike,
+  type StatefulHmrBridgeHandle,
+  type StatefulHmrBridgeOptions,
+  type StatefulHmrSwapResult,
+} from "./slab_hmr";

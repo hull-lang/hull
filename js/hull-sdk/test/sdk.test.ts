@@ -2,23 +2,29 @@ import { describe, expect, it } from "bun:test";
 import * as React from "react";
 import { createRoot, flush } from "solid-js";
 import {
+  BUFFER_INDIRECT,
+  INDIRECT_DRAW_STRIDE_BYTES,
   applyPanelViewport,
   compileShaders,
   createFixedStepLoop,
   createGpuContext,
   createGpuGraph,
   createGpuPassTimer,
+  createIndirectDrawBuffer,
   createMipPyramid,
   createMsaaTarget,
   createPingPongBuffers,
   createRenderBindGroup,
   createShaderBindGroup,
+  createStatefulHmrBridge,
   createTableBuffers,
   createViewportHost,
   createVolumePair,
   dispatchChainedCompute,
   dispatchCoalescedCompute,
+  drawIndexedIndirectBatch,
   installGpuLeakGuard,
+  migrateHullSlab,
   type BindGroupDescriptorLike,
   type BufferResourceLike,
   type ComputeDispatchSpec,
@@ -34,6 +40,8 @@ import {
   type GpuProviderLike,
   type GpuRenderPassDescriptorLike,
   type GpuUncapturedErrorEventLike,
+  type HullSlabLayoutLike,
+  type IndirectDrawArgs,
   type SamplerResourceLike,
   type ShaderBindingKind,
   type ShaderBindingMap,
@@ -155,6 +163,7 @@ interface MockGpuDevice extends GpuContextDeviceLike<GpuDeviceLostInfoLike, GpuE
       dataOffset?: number,
       size?: number,
     ): void;
+    submit(commandBuffers: Iterable<unknown>): void;
   };
   createShaderModule(descriptor: { readonly label?: string; readonly code: string }): MockShaderModule;
   createQuerySet(descriptor: {
@@ -224,6 +233,7 @@ function createMockWebGpu(opts: {
       writeBuffer(buffer, bufferOffset, data, dataOffset, size) {
         writeBufferCalls.push({ buffer, bufferOffset, data, dataOffset, size });
       },
+      submit() {},
     },
     addEventListener(_type, listener) {
       errorListeners.add(listener);
@@ -913,6 +923,7 @@ describe("createGpuPassTimer", () => {
       },
     };
     timer.resolve(encoder);
+    mock.device.queue.submit([]);
     timer.poll();
     await Promise.resolve();
     expect(timer.getPassUs()).toEqual({
@@ -972,6 +983,7 @@ describe("createGpuPassTimer", () => {
     };
 
     timer.resolve(encoder);
+    mock.device.queue.submit([]);
     timer.poll();
     await Promise.resolve();
 
@@ -982,6 +994,7 @@ describe("createGpuPassTimer", () => {
     // Second frame uses the alternate readback buffer (double-buffering)
     timer.resolve(encoder);
     expect(copies[0]).not.toBe(copies[1]);
+    mock.device.queue.submit([]);
     timer.poll();
     await Promise.resolve();
 
@@ -1015,6 +1028,98 @@ describe("createGpuPassTimer", () => {
     expect(() => createGpuPassTimer(mock.device, ["sim"])).toThrow("out of memory");
     expect(querySets.map((q) => q.destroyed)).toEqual([1]);
     expect(mock.createdBuffers.map((b) => b.destroyed)).toEqual([1, 1]);
+  });
+
+  it("throws fail-fast if poll() is called before device.queue.submit() both with and without timestamp-query", async () => {
+    const expectedErr =
+      "createGpuPassTimer.poll() called before device.queue.submit() — call poll() AFTER queue.submit()";
+
+    // (a1) With timestamp-query enabled: poll() before submit() must throw and never call mapAsync
+    const mockWithTs = createMockWebGpu({ adapterFeatures: ["timestamp-query"] });
+    mockWithTs.device.features.add("timestamp-query");
+    const origSubmitWithTs = mockWithTs.device.queue.submit;
+    let mapAsyncCalls = 0;
+    const origCreateBuf = mockWithTs.device.createBuffer;
+    mockWithTs.device.createBuffer = (desc) => {
+      const b = origCreateBuf(desc);
+      const origMap = b.mapAsync;
+      b.mapAsync = (mode, offset, size) => {
+        mapAsyncCalls += 1;
+        return origMap.call(b, mode, offset, size);
+      };
+      return b;
+    };
+
+    const timerWithTs = createGpuPassTimer(mockWithTs.device, ["sim"]);
+    const encoder = {
+      resolveQuerySet() {},
+      copyBufferToBuffer(_src: MockBuffer, _offset: number, dst: MockBuffer) {
+        new BigUint64Array(dst.data).set([100_000n, 250_000n]);
+      },
+    };
+    // Calling poll() before any resolve() is a safe no-op
+    expect(() => timerWithTs.poll()).not.toThrow();
+
+    timerWithTs.resolve(encoder);
+    expect(() => timerWithTs.poll()).toThrow(expectedErr);
+    expect(mapAsyncCalls).toBe(0);
+
+    // Submitting clears the unsubmitted state and lets poll() succeed cleanly
+    mockWithTs.device.queue.submit([]);
+    expect(() => timerWithTs.poll()).not.toThrow();
+    await Promise.resolve();
+    expect(mapAsyncCalls).toBe(1);
+    expect(timerWithTs.getPassUs().sim).toBeCloseTo(150, 4);
+
+    timerWithTs.dispose();
+    expect(mockWithTs.device.queue.submit).toBe(origSubmitWithTs);
+    for (const buf of mockWithTs.createdBuffers) {
+      expect(buf.destroyed).toBe(1);
+    }
+
+    // (a2) Without timestamp-query enabled: poll() before submit() STILL throws immediately!
+    const mockNoTs = createMockWebGpu({ adapterFeatures: [] });
+    const origSubmitNoTs = mockNoTs.device.queue.submit;
+    const timerNoTs = createGpuPassTimer(mockNoTs.device, ["sim", "draw"]);
+    expect(timerNoTs.supported).toBe(false);
+    expect(() => timerNoTs.poll()).not.toThrow();
+
+    timerNoTs.resolve(encoder);
+    expect(() => timerNoTs.poll()).toThrow(expectedErr);
+
+    mockNoTs.device.queue.submit([]);
+    expect(() => timerNoTs.poll()).not.toThrow();
+    timerNoTs.dispose();
+    expect(mockNoTs.device.queue.submit).toBe(origSubmitNoTs);
+
+    // (a3) Explicit markSubmitted() works even on a device without queue.submit
+    const noQueueDevice = {
+      features: new Set<string>(),
+      createQuerySet: mockNoTs.device.createQuerySet,
+      createBuffer: mockNoTs.device.createBuffer,
+    };
+    const manualTimer = createGpuPassTimer(noQueueDevice, ["sim"]);
+    manualTimer.resolve(encoder);
+    expect(() => manualTimer.poll()).toThrow(expectedErr);
+    manualTimer.markSubmitted();
+    expect(() => manualTimer.poll()).not.toThrow();
+    manualTimer.dispose();
+
+    // (a4) Overlapping timers share one queue wrapper and restore only when the last disposes
+    const mockShared = createMockWebGpu({ adapterFeatures: ["timestamp-query"] });
+    mockShared.device.features.add("timestamp-query");
+    const origSharedSubmit = mockShared.device.queue.submit;
+    const t1 = createGpuPassTimer(mockShared.device, ["a"]);
+    const wrappedOnce = mockShared.device.queue.submit;
+    const t2 = createGpuPassTimer(mockShared.device, ["b"]);
+    expect(mockShared.device.queue.submit).toBe(wrappedOnce);
+    t1.dispose();
+    expect(mockShared.device.queue.submit).toBe(wrappedOnce);
+    t2.resolve(encoder);
+    mockShared.device.queue.submit([]);
+    expect(() => t2.poll()).not.toThrow();
+    t2.dispose();
+    expect(mockShared.device.queue.submit).toBe(origSharedSubmit);
   });
 });
 
@@ -1318,6 +1423,122 @@ describe("graph helpers & createGpuGraph", () => {
     tables.destroy();
     expect(tables.buffers.Scene.destroyed).toBe(1);
     expect(tables.buffers.Bodies.destroyed).toBe(1);
+  });
+
+  it("createTableBuffers gates redundant uploads via revision, supports activeRows partial SoA uploads, and resets via resetRevisions()", () => {
+    const mock = createMockWebGpu();
+    const layout = {
+      tables: {
+        // Multi-column SoA table (capacity 2048): 64B header + x (8192B) + y (8192B) = 16448B
+        Particles: {
+          baseOffset: 128,
+          totalBytes: 64 + 8192 + 8192,
+          capacity: 2048,
+          columns: {
+            x: { offset: 128 + 64, relOffset: 64, bytes: 8192, elemSize: 4, len: 2048 },
+            y: { offset: 128 + 64 + 8192, relOffset: 64 + 8192, bytes: 8192, elemSize: 4, len: 2048 },
+          },
+        },
+        // Single-column SoA table (capacity 256): 32B header + val (1024B) = 1056B (coalesces header + col)
+        Flags: {
+          baseOffset: 20_000,
+          totalBytes: 32 + 1024,
+          capacity: 256,
+          columns: {
+            flag: { offset: 20_032, relOffset: 32, bytes: 1024, elemSize: 1, len: 256 },
+          },
+        },
+      },
+    } as const;
+
+    const tables = createTableBuffers(mock.device, layout, ["Particles", "Flags"] as const);
+    const backingA = new ArrayBuffer(32_768);
+    const backingB = new ArrayBuffer(32_768);
+    const progA = { memory: { buffer: backingA } };
+    const progB = { memory: { buffer: backingB } };
+
+    // 1. Revision-gated activeRows upload on multi-column SoA table (10 active rows out of 2048)
+    tables.uploadTable(progA, "Particles", { activeRows: 10, revision: 1 });
+    expect(mock.writeBufferCalls.length).toBe(3); // header + x[0..10) + y[0..10)
+    expect(mock.writeBufferCalls[0]).toEqual({
+      buffer: tables.buffers.Particles,
+      bufferOffset: 0,
+      data: backingA,
+      dataOffset: 128,
+      size: 64,
+    });
+    expect(mock.writeBufferCalls[1]).toEqual({
+      buffer: tables.buffers.Particles,
+      bufferOffset: 64,
+      data: backingA,
+      dataOffset: 128 + 64,
+      size: 40,
+    });
+    expect(mock.writeBufferCalls[2]).toEqual({
+      buffer: tables.buffers.Particles,
+      bufferOffset: 64 + 8192,
+      data: backingA,
+      dataOffset: 128 + 64 + 8192,
+      size: 40,
+    });
+
+    // 2. Same revision & same/smaller activeRows across 120 Hz interpolated frames -> 0 writes!
+    tables.uploadTable(progA, "Particles", { activeRows: 10, revision: 1 });
+    tables.uploadTable(progA, "Particles", { activeRows: 8, revision: 1 });
+    expect(mock.writeBufferCalls.length).toBe(3);
+
+    // 3. Growing activeRows at same revision -> re-uploads
+    tables.uploadTable(progA, "Particles", { activeRows: 15, revision: 1 });
+    expect(mock.writeBufferCalls.length).toBe(6);
+    expect(mock.writeBufferCalls[4]?.size).toBe(60);
+
+    // 4. Advancing revision with activeRows: 0 -> uploads header only (0 column writes)
+    tables.uploadTable(progA, "Particles", { activeRows: 0, revision: 2 });
+    expect(mock.writeBufferCalls.length).toBe(7);
+    expect(mock.writeBufferCalls[6]?.size).toBe(64);
+
+    // 5. resetRevisions() forces upload even with identical revision
+    tables.resetRevisions();
+    tables.uploadTable(progA, "Particles", { activeRows: 0, revision: 2 });
+    expect(mock.writeBufferCalls.length).toBe(8);
+
+    // 6. New backing ArrayBuffer (memory grow / HMR) invalidates cached revision automatically
+    tables.uploadTable(progB, "Particles", { activeRows: 0, revision: 2 });
+    expect(mock.writeBufferCalls.length).toBe(9);
+    expect(mock.writeBufferCalls[8]?.data).toBe(backingB);
+
+    // 7. Single-column table coalesces header + 4-byte-aligned activeRows into 1 writeBuffer call
+    //    5 bytes rounds up to 8 bytes -> 32 + 8 = 40 bytes total
+    tables.uploadTable(progA, "Flags", { activeRows: 5, revision: 1 });
+    expect(mock.writeBufferCalls.length).toBe(10);
+    expect(mock.writeBufferCalls[9]).toEqual({
+      buffer: tables.buffers.Flags,
+      bufferOffset: 0,
+      data: backingA,
+      dataOffset: 20_000,
+      size: 40,
+    });
+
+    // 8. Full-capacity activeRows uses single full-table writeBuffer
+    tables.uploadTable(progA, "Particles", { activeRows: 2048, revision: 3 });
+    expect(mock.writeBufferCalls.length).toBe(11);
+    expect(mock.writeBufferCalls[10]?.size).toBe(64 + 8192 + 8192);
+
+    // 9. uploadAll with revision skips unchanged tables on repeat calls
+    tables.resetRevisions();
+    const beforeAll = mock.writeBufferCalls.length;
+    tables.uploadAll(progA, { revision: 10 });
+    expect(mock.writeBufferCalls.length).toBe(beforeAll + 2);
+    tables.uploadAll(progA, { revision: 10 });
+    expect(mock.writeBufferCalls.length).toBe(beforeAll + 2);
+
+    // 10. Zero-arg uploadTable clears revision gate and always uploads
+    tables.uploadTable(progA, "Flags");
+    expect(mock.writeBufferCalls.length).toBe(beforeAll + 3);
+    tables.uploadTable(progA, "Flags", { revision: 10 });
+    expect(mock.writeBufferCalls.length).toBe(beforeAll + 4);
+
+    tables.destroy();
   });
 
   it("createTableBuffers allocates gpu hull tables from HULL_LAYOUT without Wasm memory", () => {
@@ -2721,6 +2942,28 @@ describe("framework lifecycle hooks", () => {
         timestampWrites: graph.timer.passWrites(0),
       });
       const host = createViewportHost(ctx, [{ id: "hero", element: panelEl }] as const);
+      const indirect = createIndirectDrawBuffer(_device, 16, { label: "mesh-draws" });
+      indirect.writeDraw(_device.queue, 0, {
+        indexCount: 36,
+        instanceCount: 4,
+        firstIndex: 0,
+        baseVertex: -2,
+        firstInstance: 1,
+      });
+      indirect.writeDraws(_device.queue, [{ indexCount: 12 }], 1);
+      indirect.resetCounts(_device.queue, 2);
+      const renderPass = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: _view,
+            loadOp: "clear",
+            storeOp: "store",
+          },
+        ],
+      });
+      drawIndexedIndirectBatch(renderPass, indirect, 2, 0);
+      renderPass.end();
+      indirect.dispose();
       void _view;
       void _sceneBuf;
       host.dispose();
@@ -2729,5 +2972,711 @@ describe("framework lifecycle hooks", () => {
       ctx.dispose();
     };
     expect(typeof verifyBrowserTypes).toBe("function");
+  });
+});
+
+// =============================================================================
+// Stateful HMR Slab Migration (`migrateHullSlab` + `createStatefulHmrBridge`)
+// =============================================================================
+
+describe("migrateHullSlab & createStatefulHmrBridge", () => {
+  it("performs bit-exact raw memcpy when layoutHash and totalBytes match", () => {
+    const layout: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "a1b2c3d4",
+      tables: {
+        Bodies: {
+          baseOffset: 64,
+          lenOffset: 64,
+          orderOffset: 72,
+          gensOffset: 80,
+          capacity: 4,
+          totalBytes: 64,
+          columns: {
+            x: { offset: 96, bytes: 16, elemSize: 4, len: 4, lanes: 1, elemType: "f32" },
+            y: { offset: 112, bytes: 16, elemSize: 4, len: 4, lanes: 1, elemType: "f32" },
+          },
+        },
+      },
+    };
+
+    const oldBytes = new Uint8Array(256);
+    for (let i = 0; i < 128; i++) oldBytes[i] = (i * 7 + 3) & 0xff;
+    oldBytes[200] = 0xde; // beyond totalBytes — must not be copied
+
+    const newBytes = new Uint8Array(256);
+    const res = migrateHullSlab(layout, oldBytes, layout, newBytes);
+
+    expect(res.mode).toBe("raw");
+    expect(res.copiedColumns).toEqual(["Bodies.x", "Bodies.y"]);
+    expect(res.skippedColumns).toEqual([]);
+    expect(Array.from(newBytes.subarray(0, 128))).toEqual(Array.from(oldBytes.subarray(0, 128)));
+    expect(newBytes[200]).toBe(0);
+  });
+
+  it("migrates matching tables (len, order, gens) and compatible columns across schema changes", () => {
+    const oldLayout: HullSlabLayoutLike = {
+      totalBytes: 256,
+      layoutHash: "hash-v1",
+      tables: {
+        Bodies: {
+          baseOffset: 64,
+          lenOffset: 64,
+          orderOffset: 72,
+          gensOffset: 80,
+          capacity: 4,
+          totalBytes: 128,
+          columns: {
+            x: { offset: 96, bytes: 16, elemSize: 4, len: 4, lanes: 1, elemType: "f32" },
+            kind: { offset: 112, bytes: 16, elemSize: 4, len: 4, lanes: 1, elemType: "i32" },
+            mass: { offset: 128, bytes: 16, elemSize: 4, len: 4, lanes: 1, elemType: "f32" },
+          },
+        },
+        GpuOnly: {
+          capacity: 64,
+          totalBytes: 256,
+          gpuOnly: true,
+          columns: {
+            v: { offset: 16, bytes: 256, elemSize: 4, len: 64 },
+          },
+        },
+      },
+    };
+
+    // New layout: Bodies shrinks capacity 4 -> 3, x moves offset, kind changes elemType i32 -> f32,
+    // mass keeps f32, added column `vy`, added brand-new table `Lights`
+    const newLayout: HullSlabLayoutLike = {
+      totalBytes: 320,
+      layoutHash: "hash-v2",
+      tables: {
+        Bodies: {
+          baseOffset: 64,
+          lenOffset: 64,
+          orderOffset: 72,
+          gensOffset: 78,
+          capacity: 3,
+          totalBytes: 128,
+          columns: {
+            x: { offset: 112, bytes: 12, elemSize: 4, len: 3, lanes: 1, elemType: "f32" },
+            kind: { offset: 128, bytes: 12, elemSize: 4, len: 3, lanes: 1, elemType: "f32" },
+            mass: { offset: 144, bytes: 12, elemSize: 4, len: 3, lanes: 1, elemType: "f32" },
+            vy: { offset: 160, bytes: 12, elemSize: 4, len: 3, lanes: 1, elemType: "f32" },
+          },
+        },
+        Lights: {
+          baseOffset: 208,
+          lenOffset: 208,
+          orderOffset: 216,
+          capacity: 2,
+          totalBytes: 64,
+          columns: {
+            intensity: { offset: 224, bytes: 8, elemSize: 4, len: 2, lanes: 1, elemType: "f32" },
+          },
+        },
+        GpuOnly: {
+          capacity: 64,
+          totalBytes: 256,
+          gpuOnly: true,
+          columns: {
+            v: { offset: 16, bytes: 256, elemSize: 4, len: 64 },
+          },
+        },
+      },
+    };
+
+    const oldBuf = new ArrayBuffer(256);
+    const oldDv = new DataView(oldBuf);
+    oldDv.setUint32(64, 4, true); // len = 4 (will clamp to new capacity 3)
+    new Uint16Array(oldBuf, 72, 4).set([2, 0, 3, 1]); // order
+    new Uint16Array(oldBuf, 80, 4).set([10, 20, 30, 40]); // gens
+    new Float32Array(oldBuf, 96, 4).set([1.5, 2.5, 3.5, 4.5]); // x
+    new Int32Array(oldBuf, 112, 4).set([7, 8, 9, 10]); // kind (i32)
+    new Float32Array(oldBuf, 128, 4).set([10.0, 20.0, 30.0, 40.0]); // mass
+
+    const newBuf = new ArrayBuffer(320);
+    const res = migrateHullSlab(oldLayout, oldBuf, newLayout, newBuf);
+
+    expect(res.mode).toBe("migrated");
+    expect(res.copiedColumns).toEqual(["Bodies.x", "Bodies.mass"]);
+    expect(res.skippedColumns).toEqual(["Bodies.kind", "Bodies.vy", "Lights.intensity"]);
+
+    const newDv = new DataView(newBuf);
+    expect(newDv.getUint32(64, true)).toBe(3); // clamped to new capacity 3
+    expect(Array.from(new Uint16Array(newBuf, 72, 3))).toEqual([2, 0, 1]); // filters out-of-bounds slot 3
+    expect(Array.from(new Uint16Array(newBuf, 78, 3))).toEqual([10, 20, 30]);
+    expect(Array.from(new Float32Array(newBuf, 112, 3))).toEqual([1.5, 2.5, 3.5]);
+    // Incompatible `kind` and new `vy` stay zero-initialized
+    expect(Array.from(new Float32Array(newBuf, 128, 3))).toEqual([0, 0, 0]);
+    expect(Array.from(new Float32Array(newBuf, 144, 3))).toEqual([10.0, 20.0, 30.0]);
+    expect(Array.from(new Float32Array(newBuf, 160, 3))).toEqual([0, 0, 0]);
+  });
+
+  it("hot-swaps modules via createStatefulHmrBridge, preserves state, and disposes cleanly", async () => {
+    const layoutV1: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "v1",
+      tables: {
+        State: {
+          baseOffset: 64,
+          lenOffset: 64,
+          capacity: 2,
+          totalBytes: 64,
+          columns: {
+            score: { offset: 80, bytes: 8, elemSize: 4, len: 2, elemType: "i32" },
+          },
+        },
+      },
+    };
+    const layoutV2: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "v2",
+      tables: {
+        State: {
+          baseOffset: 64,
+          lenOffset: 64,
+          capacity: 2,
+          totalBytes: 64,
+          columns: {
+            score: { offset: 96, bytes: 8, elemSize: 4, len: 2, elemType: "i32" },
+            combo: { offset: 104, bytes: 8, elemSize: 4, len: 2, elemType: "i32" },
+          },
+        },
+      },
+    };
+
+    let disposedV1 = 0;
+    let disposedV2 = 0;
+    const memV1 = new ArrayBuffer(128);
+    new DataView(memV1).setUint32(64, 2, true);
+    new Int32Array(memV1, 80, 2).set([42, 99]);
+
+    const memV2 = new ArrayBuffer(128);
+    const migrations: string[] = [];
+
+    const bridge = createStatefulHmrBridge({
+      onMigrate: (res) => migrations.push(`${res.mode}:${res.copiedColumns.join(",")}`),
+    });
+
+    const first = await bridge.swap({
+      HULL_LAYOUT: layoutV1,
+      async createProgramStreaming() {
+        return {
+          memory: { buffer: memV1 },
+          dispose() {
+            disposedV1 += 1;
+          },
+        };
+      },
+    });
+    expect(first.migration).toBeNull();
+    expect(disposedV1).toBe(0);
+
+    // Failed swap leaves the currently mounted program alive
+    await expect(
+      bridge.swap({
+        HULL_LAYOUT: layoutV2,
+        async createProgramStreaming() {
+          throw new Error("compile error");
+        },
+      }),
+    ).rejects.toThrow("compile error");
+    expect(disposedV1).toBe(0);
+    expect(bridge.current).toBe(first.program);
+
+    // Successful swap migrates score to new offset and disposes v1
+    const second = await bridge.swap({
+      HULL_LAYOUT: layoutV2,
+      async createProgramStreaming() {
+        return {
+          memory: { buffer: memV2 },
+          dispose() {
+            disposedV2 += 1;
+          },
+        };
+      },
+    });
+    expect(second.migration).toEqual({
+      mode: "migrated",
+      copiedColumns: ["State.score"],
+      skippedColumns: ["State.combo"],
+    });
+    expect(disposedV1).toBe(1);
+    expect(migrations).toEqual(["migrated:State.score"]);
+    expect(Array.from(new Int32Array(memV2, 96, 2))).toEqual([42, 99]);
+
+    bridge.dispose();
+    bridge.dispose();
+    expect(disposedV2).toBe(1);
+    expect(bridge.current).toBeNull();
+  });
+});
+
+// =============================================================================
+// Typed `drawIndexedIndirect` Buffer Helper
+// =============================================================================
+
+describe("createIndirectDrawBuffer & drawIndexedIndirectBatch", () => {
+  it("packs 20-byte records with signed baseVertex, batches writes, resets instanceCount, encodes draws, and disposes idempotently", () => {
+    const mock = createMockWebGpu();
+    const handle = createIndirectDrawBuffer(mock.device, 4, { label: "scene-indirect" });
+
+    expect(INDIRECT_DRAW_STRIDE_BYTES).toBe(20);
+    expect(handle.maxDraws).toBe(4);
+    expect(handle.byteLength).toBe(80);
+    expect(mock.createdBuffers.length).toBe(1);
+    expect(mock.createdBuffers[0]?.label).toBe("scene-indirect");
+    expect(mock.createdBuffers[0]?.size).toBe(80);
+    expect(mock.createdBuffers[0]?.usage).toBe(BUFFER_INDIRECT | 0x0080 | 0x0008);
+
+    // Single writeDraw with negative signed baseVertex
+    handle.writeDraw(mock.device.queue, 1, {
+      indexCount: 36,
+      instanceCount: 7,
+      firstIndex: 12,
+      baseVertex: -16,
+      firstInstance: 3,
+    });
+    expect(mock.writeBufferCalls.length).toBe(1);
+    const call0 = mock.writeBufferCalls[0];
+    expect(call0?.buffer).toBe(handle.buffer);
+    expect(call0?.bufferOffset).toBe(20);
+    expect(call0?.dataOffset).toBe(20);
+    expect(call0?.size).toBe(20);
+    if (call0) {
+      const slice = call0.data.slice(call0.dataOffset ?? 0, (call0.dataOffset ?? 0) + (call0.size ?? 0));
+      const u32 = new Uint32Array(slice);
+      const i32 = new Int32Array(slice);
+      expect(u32[0]).toBe(36);
+      expect(u32[1]).toBe(7);
+      expect(u32[2]).toBe(12);
+      expect(i32[3]).toBe(-16);
+      expect(u32[4]).toBe(3);
+    }
+
+    // Batch writeDraws at firstDraw = 0
+    const draws: readonly IndirectDrawArgs[] = [
+      { indexCount: 6, instanceCount: 2 },
+      { indexCount: 24, instanceCount: 5, firstIndex: 6, baseVertex: -4, firstInstance: 8 },
+    ];
+    handle.writeDraws(mock.device.queue, draws, 0);
+    expect(mock.writeBufferCalls.length).toBe(2);
+    const call1 = mock.writeBufferCalls[1];
+    expect(call1?.bufferOffset).toBe(0);
+    expect(call1?.size).toBe(40);
+    if (call1) {
+      const u32 = new Uint32Array(call1.data, 0, 10);
+      const i32 = new Int32Array(call1.data, 0, 10);
+      expect([u32[0], u32[1], u32[2], i32[3], u32[4]]).toEqual([6, 2, 0, 0, 0]);
+      expect([u32[5], u32[6], u32[7], i32[8], u32[9]]).toEqual([24, 5, 6, -4, 8]);
+    }
+
+    // resetCounts zeroes instanceCount while preserving mesh geometry fields in a single writeBuffer
+    handle.resetCounts(mock.device.queue, 2);
+    expect(mock.writeBufferCalls.length).toBe(3);
+    const call2 = mock.writeBufferCalls[2];
+    expect(call2?.bufferOffset).toBe(0);
+    expect(call2?.size).toBe(40);
+    if (call2) {
+      const u32 = new Uint32Array(call2.data, 0, 10);
+      const i32 = new Int32Array(call2.data, 0, 10);
+      expect([u32[0], u32[1], u32[2], i32[3], u32[4]]).toEqual([6, 0, 0, 0, 0]);
+      expect([u32[5], u32[6], u32[7], i32[8], u32[9]]).toEqual([24, 0, 6, -4, 8]);
+    }
+
+    // drawIndexedIndirectBatch emits exact byte offsets
+    const recorded: { readonly buf: unknown; readonly offset: number }[] = [];
+    const pass = {
+      drawIndexedIndirect(buf: MockBuffer, offset: number) {
+        recorded.push({ buf, offset });
+      },
+    };
+    drawIndexedIndirectBatch(pass, handle, 2, 1);
+    expect(recorded).toEqual([
+      { buf: handle.buffer, offset: 20 },
+      { buf: handle.buffer, offset: 40 },
+    ]);
+
+    // Bounds validation fails fast
+    expect(() => createIndirectDrawBuffer(mock.device, 0)).toThrow(RangeError);
+    expect(() => handle.writeDraw(mock.device.queue, 4, { indexCount: 3 })).toThrow(RangeError);
+    expect(() => handle.writeDraws(mock.device.queue, [{ indexCount: 3 }, { indexCount: 3 }], 3)).toThrow(RangeError);
+    expect(() => handle.resetCounts(mock.device.queue, 5)).toThrow(RangeError);
+    expect(() => drawIndexedIndirectBatch(pass, handle, 3, 2)).toThrow(RangeError);
+
+    // Idempotent dispose destroys underlying buffer once and ignores post-dispose writes
+    handle.dispose();
+    handle.dispose();
+    expect(handle.buffer.destroyed).toBe(1);
+    handle.writeDraw(mock.device.queue, 0, { indexCount: 3 });
+    handle.resetCounts(mock.device.queue, 1);
+    expect(mock.writeBufferCalls.length).toBe(3);
+  });
+
+  it("migrateHullSlab preserves high_water/free_count on same-cap migration and rebuilds free stack on cap change", () => {
+    const oldLayout: HullSlabLayoutLike = {
+      totalBytes: 64,
+      layoutHash: "aaaa1111aaaa1111",
+      tables: {
+        Ships: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "reject",
+          capacity: 4,
+          totalBytes: 48,
+          columns: {
+            hp: { offset: 24, bytes: 16, elemSize: 4, len: 4, elemType: "f32" },
+          },
+        },
+      },
+    };
+    const sameCapLayout: HullSlabLayoutLike = {
+      ...oldLayout,
+      layoutHash: "bbbb2222bbbb2222",
+    };
+    const biggerCapLayout: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "cccc3333cccc3333",
+      tables: {
+        Ships: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 24,
+          policy: "reject",
+          capacity: 8,
+          totalBytes: 72,
+          columns: {
+            hp: { offset: 40, bytes: 32, elemSize: 4, len: 8, elemType: "f32" },
+          },
+        },
+      },
+    };
+
+    // Simulate 3 inserts then deleting slot 1: len=2, high_water=3, free_count=1, order=[0, 2, ?, 1], gens=[1, 2, 1, 0]
+    const src = new Uint8Array(64);
+    const sv = new DataView(src.buffer);
+    sv.setUint32(0, 2, true);
+    sv.setUint16(4, 3, true); // high_water = 3
+    sv.setUint16(6, 1, true); // free_count = 1
+    sv.setUint16(8, 0, true);
+    sv.setUint16(10, 2, true);
+    sv.setUint16(14, 1, true); // free stack top at order[3] = slot 1
+    sv.setUint16(16, 1, true); // slot 0 live (odd)
+    sv.setUint16(18, 2, true); // slot 1 dead (even)
+    sv.setUint16(20, 1, true); // slot 2 live (odd)
+    sv.setFloat32(24, 99, true);
+    sv.setFloat32(32, 77, true);
+
+    // 1. Same-capacity layoutHash change preserves high_water=3, free_count=1, free stack slot 1
+    const dstSame = new Uint8Array(64);
+    const resSame = migrateHullSlab(oldLayout, src, sameCapLayout, dstSame);
+    expect(resSame.mode).toBe("migrated");
+    const dsv = new DataView(dstSame.buffer);
+    expect(dsv.getUint32(0, true)).toBe(2);
+    expect(dsv.getUint16(4, true)).toBe(3);
+    expect(dsv.getUint16(6, true)).toBe(1);
+    expect(dsv.getUint16(14, true)).toBe(1);
+
+    // 2. Capacity growth rebuilds free stack at tail of new order[cap-1] = slot 1
+    const dstBig = new Uint8Array(128);
+    const resBig = migrateHullSlab(oldLayout, src, biggerCapLayout, dstBig);
+    expect(resBig.mode).toBe("migrated");
+    const dbv = new DataView(dstBig.buffer);
+    expect(dbv.getUint32(0, true)).toBe(2);
+    expect(dbv.getUint16(4, true)).toBe(3);
+    expect(dbv.getUint16(6, true)).toBe(1);
+    expect(dbv.getUint16(8, true)).toBe(0);
+    expect(dbv.getUint16(10, true)).toBe(2);
+    expect(dbv.getUint16(8 + 7 * 2, true)).toBe(1); // free stack at order[cap-1]
+    expect(dbv.getFloat32(40, true)).toBe(99);
+    expect(dbv.getFloat32(48, true)).toBe(77);
+  });
+
+  it("migrateHullSlab rejects reordered/renamed enums, rejects handleTarget mismatches, safely shrinks wrapped .ring tables, and accepts buildHash", () => {
+    // (a) Enum variant order/name check + (b) Handle target check
+    const oldLayout: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "enum-handle-v1",
+      buildHash: "build-aaa",
+      enums: {
+        ShipState: ["Idle", "Active", "Sinking"],
+        Team: ["Blue", "Red"],
+      },
+      tables: {
+        Units: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "reject",
+          capacity: 4,
+          totalBytes: 128,
+          columns: {
+            state: { offset: 32, bytes: 4, elemSize: 1, len: 4, elemType: "u8", enumName: "ShipState" },
+            team: { offset: 48, bytes: 4, elemSize: 1, len: 4, elemType: "u8", enumName: "Team" },
+            target: { offset: 64, bytes: 16, elemSize: 4, len: 4, elemType: "u32", handleTarget: "Ships" },
+            owner: { offset: 80, bytes: 16, elemSize: 4, len: 4, elemType: "u32", handleTarget: "Players" },
+          },
+        },
+      },
+    };
+
+    const newLayout: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "enum-handle-v2",
+      buildHash: "build-bbb",
+      enums: {
+        // Reordered: Active <-> Sinking! Must NOT copy `state`
+        ShipState: ["Idle", "Sinking", "Active"],
+        // Identical: Team must copy cleanly
+        Team: ["Blue", "Red"],
+      },
+      tables: {
+        Units: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "reject",
+          capacity: 4,
+          totalBytes: 128,
+          columns: {
+            state: { offset: 32, bytes: 4, elemSize: 1, len: 4, elemType: "u8", enumName: "ShipState" },
+            team: { offset: 48, bytes: 4, elemSize: 1, len: 4, elemType: "u8", enumName: "Team" },
+            // Changed handleTarget: Ships -> Bullets! Must NOT copy `target`
+            target: { offset: 64, bytes: 16, elemSize: 4, len: 4, elemType: "u32", handleTarget: "Bullets" },
+            // Identical handleTarget: Players must copy cleanly
+            owner: { offset: 80, bytes: 16, elemSize: 4, len: 4, elemType: "u32", handleTarget: "Players" },
+          },
+        },
+      },
+    };
+
+    const src = new Uint8Array(128);
+    new DataView(src.buffer).setUint32(0, 2, true);
+    src.set([1, 2, 0, 0], 32); // state
+    src.set([1, 0, 1, 0], 48); // team
+    new Uint32Array(src.buffer, 64, 4).set([0x0001_0000, 0x0003_0001, 0, 0]); // target
+    new Uint32Array(src.buffer, 80, 4).set([0x0001_0002, 0x0001_0003, 0, 0]); // owner
+
+    const dst = new Uint8Array(128);
+    const res = migrateHullSlab(oldLayout, src, newLayout, dst);
+
+    expect(res.mode).toBe("migrated");
+    expect(res.copiedColumns).toEqual(["Units.team", "Units.owner"]);
+    expect(res.skippedColumns).toEqual(["Units.state", "Units.target"]);
+    // Skipped columns remain zeroed
+    expect(Array.from(dst.subarray(32, 36))).toEqual([0, 0, 0, 0]);
+    expect(Array.from(new Uint32Array(dst.buffer, 64, 4))).toEqual([0, 0, 0, 0]);
+    // Compatible columns copied bit-exact
+    expect(Array.from(dst.subarray(48, 52))).toEqual([1, 0, 1, 0]);
+    expect(Array.from(new Uint32Array(dst.buffer, 80, 4))).toEqual([0x0001_0002, 0x0001_0003, 0, 0]);
+
+    // (d) Same layoutHash + different buildHash still takes fast raw memcpy path
+    const codeOnlyDst = new Uint8Array(128);
+    const rawRes = migrateHullSlab(oldLayout, src, { ...oldLayout, buildHash: "build-ccc" }, codeOnlyDst);
+    expect(rawRes.mode).toBe("raw");
+    expect(Array.from(codeOnlyDst)).toEqual(Array.from(src));
+
+    // (c) Wrapped `.ring` table shrink (capacity 8 -> 4)
+    const oldRingLayout: HullSlabLayoutLike = {
+      totalBytes: 128,
+      layoutHash: "ring-v1",
+      tables: {
+        Trail: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 24,
+          policy: "ring",
+          capacity: 8,
+          totalBytes: 128,
+          columns: {
+            x: { offset: 48, bytes: 32, elemSize: 4, len: 8, elemType: "f32" },
+          },
+        },
+      },
+    };
+    const newRingLayout: HullSlabLayoutLike = {
+      totalBytes: 96,
+      layoutHash: "ring-v2",
+      tables: {
+        Trail: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "ring",
+          capacity: 4,
+          totalBytes: 96,
+          columns: {
+            x: { offset: 32, bytes: 16, elemSize: 4, len: 4, elemType: "f32" },
+          },
+        },
+      },
+    };
+
+    // Wrapped ring of cap 8 with len=6: order = [5, 6, 7, 0, 2, 4], ring_cursor = 5.
+    // Slot 1 has an orphaned live gen (odd=3) NOT in order; slots 0, 2 have live gens (odd=3, 5); slot 3 is dead (even=2).
+    const ringSrc = new Uint8Array(128);
+    const rsv = new DataView(ringSrc.buffer);
+    rsv.setUint32(0, 6, true); // oldLen = 6
+    rsv.setUint32(4, 5, true); // oldCursor = 5
+    new Uint16Array(ringSrc.buffer, 8, 8).set([5, 6, 7, 0, 2, 4, 0, 0]);
+    new Uint16Array(ringSrc.buffer, 24, 8).set([3, 3, 5, 2, 1, 1, 1, 1]);
+    new Float32Array(ringSrc.buffer, 48, 8).set([10, 20, 30, 40, 50, 60, 70, 80]);
+
+    const ringDst = new Uint8Array(96);
+    const ringRes = migrateHullSlab(oldRingLayout, ringSrc, newRingLayout, ringDst);
+
+    expect(ringRes.mode).toBe("migrated");
+    expect(ringRes.copiedColumns).toEqual(["Trail.x"]);
+    const rdv = new DataView(ringDst.buffer);
+    // Only slots < 4 from [5, 6, 7, 0, 2, 4] are [0, 2] -> newLen = 2, zero OOB indices!
+    expect(rdv.getUint32(0, true)).toBe(2);
+    expect(rdv.getUint32(4, true)).toBe(1); // 5 % 4 = 1
+    expect(Array.from(new Uint16Array(ringDst.buffer, 8, 4))).toEqual([0, 2, 0, 0]);
+    // Gens: slots 0 and 2 stay odd (3, 5); orphaned live slot 1 bumped to even (4); dead slot 3 stays even (2)
+    const dstGens = Array.from(new Uint16Array(ringDst.buffer, 16, 4));
+    expect(dstGens[0]).toBe(3);
+    expect((dstGens[1] ?? 1) & 1).toBe(0); // orphaned live gen cleared to dead (even)
+    expect(dstGens[2]).toBe(5);
+    expect(dstGens[3]).toBe(2);
+    expect(Array.from(new Float32Array(ringDst.buffer, 32, 4))).toEqual([10, 20, 30, 40]);
+  });
+
+  it("migrateHullSlab resets allocator metadata cleanly across policy changes (reject <-> ring)", () => {
+    const rejectLayout: HullSlabLayoutLike = {
+      totalBytes: 64,
+      layoutHash: "pol-reject-v1",
+      tables: {
+        Items: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "reject",
+          capacity: 4,
+          totalBytes: 48,
+          columns: {
+            v: { offset: 24, bytes: 16, elemSize: 4, len: 4, elemType: "u32" },
+          },
+        },
+      },
+    };
+    const ringLayout: HullSlabLayoutLike = {
+      totalBytes: 64,
+      layoutHash: "pol-ring-v2",
+      tables: {
+        Items: {
+          baseOffset: 0,
+          lenOffset: 0,
+          orderOffset: 8,
+          gensOffset: 16,
+          policy: "ring",
+          capacity: 4,
+          totalBytes: 48,
+          columns: {
+            v: { offset: 24, bytes: 16, elemSize: 4, len: 4, elemType: "u32" },
+          },
+        },
+      },
+    };
+
+    // reject table: len=2 (slots 0, 2 live), high_water=3, free_count=1 -> word at +4 is 65539, free stack at order[3]=1
+    const rejectSrc = new Uint8Array(64);
+    const rv = new DataView(rejectSrc.buffer);
+    rv.setUint32(0, 2, true);
+    rv.setUint16(4, 3, true);
+    rv.setUint16(6, 1, true);
+    new Uint16Array(rejectSrc.buffer, 8, 4).set([0, 2, 0, 1]);
+    new Uint16Array(rejectSrc.buffer, 16, 4).set([1, 2, 1, 0]);
+    new Uint32Array(rejectSrc.buffer, 24, 4).set([10, 0, 30, 0]);
+
+    const ringDst = new Uint8Array(64);
+    const toRing = migrateHullSlab(rejectLayout, rejectSrc, ringLayout, ringDst);
+    expect(toRing.mode).toBe("migrated");
+    const rdv = new DataView(ringDst.buffer);
+    expect(rdv.getUint32(0, true)).toBe(2);
+    expect(rdv.getUint32(4, true)).toBe(2); // newLen % 4 == 2, NOT 65539!
+    expect(Array.from(new Uint16Array(ringDst.buffer, 8, 4))).toEqual([0, 2, 0, 0]);
+
+    // Migrating ring -> reject rebuilds high_water=3, free_count=1, free stack slot 1 at order[3]
+    const backDst = new Uint8Array(64);
+    const toReject = migrateHullSlab(ringLayout, ringDst, rejectLayout, backDst);
+    expect(toReject.mode).toBe("migrated");
+    const bdv = new DataView(backDst.buffer);
+    expect(bdv.getUint32(0, true)).toBe(2);
+    expect(bdv.getUint16(4, true)).toBe(3);
+    expect(bdv.getUint16(6, true)).toBe(1);
+    expect(Array.from(new Uint16Array(backDst.buffer, 8, 4))).toEqual([0, 2, 0, 1]);
+  });
+
+  it("createGpuPassTimer leaks zero GPU resources when device.queue.submit is non-writable", () => {
+    const mock = createMockWebGpu();
+    mock.device.features.add("timestamp-query");
+    const createdQuerySets: MockQuerySet[] = [];
+    const origCreateQuerySet = mock.device.createQuerySet.bind(mock.device);
+    mock.device.createQuerySet = (desc) => {
+      const qs = origCreateQuerySet(desc);
+      createdQuerySets.push(qs);
+      return qs;
+    };
+    Object.defineProperty(mock.device.queue, "submit", {
+      value: () => {},
+      writable: false,
+      configurable: true,
+    });
+
+    expect(() => createGpuPassTimer(mock.device, ["sim", "render"])).toThrow();
+    const liveBuffers = mock.createdBuffers.filter((b) => b.destroyed === 0);
+    const liveQuerySets = createdQuerySets.filter((q) => q.destroyed === 0);
+    expect(liveBuffers.length).toBe(0);
+    expect(liveQuerySets.length).toBe(0);
+  });
+
+  it("createTableBuffers keeps partial activeRows writeBuffer sizes 4-byte aligned for sub-4-byte columns", () => {
+    const mock = createMockWebGpu();
+    const layout = {
+      tables: {
+        // Single-column 3-byte u8 column after 24-byte header (totalBytes = 32, 16B-aligned)
+        TinyFlags: {
+          baseOffset: 64,
+          totalBytes: 32,
+          capacity: 8,
+          columns: {
+            flag: { offset: 64 + 24, relOffset: 24, bytes: 3, elemSize: 1, len: 3 },
+          },
+        },
+        // Multi-column with 3-byte u8 column followed by 4-byte aligned column
+        MixedFlags: {
+          baseOffset: 128,
+          totalBytes: 48,
+          capacity: 8,
+          columns: {
+            flag: { offset: 128 + 24, relOffset: 24, bytes: 3, elemSize: 1, len: 3 },
+            val: { offset: 128 + 28, relOffset: 28, bytes: 12, elemSize: 4, len: 3 },
+          },
+        },
+      },
+    } as const;
+
+    const tables = createTableBuffers(mock.device, layout, ["TinyFlags", "MixedFlags"] as const);
+    const prog = { memory: { buffer: new ArrayBuffer(256) } };
+
+    tables.uploadTable(prog, "TinyFlags", { activeRows: 3, revision: 1 });
+    tables.uploadTable(prog, "MixedFlags", { activeRows: 3, revision: 1 });
+
+    expect(mock.writeBufferCalls.length).toBe(4); // 1 merged TinyFlags + (header + flag + val) for MixedFlags
+    for (const call of mock.writeBufferCalls) {
+      expect(call.size).toBeDefined();
+      expect((call.size ?? 0) % 4).toBe(0);
+    }
+    expect(mock.writeBufferCalls[0]?.size).toBe(28); // 24 header + 4 aligned flag bytes (not 27!)
+    expect(mock.writeBufferCalls[2]?.size).toBe(4); // 3 bytes rounded up to 4
+
+    tables.destroy();
   });
 });

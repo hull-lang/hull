@@ -16,6 +16,7 @@ export interface PerfCliOptions {
   readonly maxDrift: number;
   readonly minDriftDeltaMs?: number;
   readonly maxGpuLeak: number;
+  readonly minRtf?: number;
   readonly setupJs?: string;
   readonly json: boolean;
   readonly help: boolean;
@@ -56,6 +57,8 @@ export interface PerfGateThresholds {
   readonly maxGpuLeak: number;
   readonly maxBindGroupsPerFrame?: number;
   readonly minDriftDeltaMs?: number;
+  /** Optional minimum Real-Time Factor (`simElapsedMs / wallElapsedMs`, opt-in). */
+  readonly minRtf?: number;
 }
 
 export interface PerfSampleInput {
@@ -64,6 +67,10 @@ export interface PerfSampleInput {
   readonly heapBeforeBytes: number | null;
   readonly heapAfterBytes: number | null;
   readonly appPerf: unknown;
+  /** Optional simulation elapsed time in ms over the soak window (overrides `appPerf.simElapsedMs`). */
+  readonly simElapsedMs?: number | null;
+  /** Optional wall-clock elapsed time in ms over the soak window (defaults to sum of `deltasMs`). */
+  readonly wallElapsedMs?: number;
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
   readonly webgpuErrors: readonly string[];
@@ -75,6 +82,8 @@ export interface PerfGateEvaluation {
   readonly timing: PerfFrameTimingStats;
   readonly gpu: PerfGpuResourceDelta;
   readonly heapDeltaBytes: number | null;
+  /** Real-Time Factor (`simElapsedMs / wallElapsedMs`) when simulation elapsed telemetry is available. */
+  readonly rtf: number | null;
 }
 
 export interface PerfRunReport {
@@ -95,6 +104,7 @@ export interface PerfRunReport {
     readonly maxDrift: number;
     readonly minDriftDeltaMs: number;
     readonly maxGpuLeak: number;
+    readonly minRtf?: number;
   };
   readonly timing: PerfFrameTimingStats;
   readonly gpu: PerfGpuResourceDelta;
@@ -103,11 +113,32 @@ export interface PerfRunReport {
     readonly afterBytes: number | null;
     readonly deltaBytes: number | null;
   };
+  readonly rtf?: number | null;
   readonly appPerf: unknown;
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly string[];
   readonly webgpuErrors: readonly string[];
   readonly failures: readonly string[];
+}
+
+export interface PairedMedianOptions {
+  /** Confidence level in `(0, 1)` (default: `0.95`). */
+  readonly confidence?: number;
+  /** Minimum practical effect size in ms (default: `0`). */
+  readonly minEffectMs?: number;
+}
+
+export type PairedComparisonVerdict = "faster" | "slower" | "inconclusive";
+
+export interface PairedMedianComparisonResult {
+  readonly pairs: number;
+  readonly baselineMedianMs: number;
+  readonly candidateMedianMs: number;
+  readonly deltaMedianMs: number;
+  readonly ciLowMs: number;
+  readonly ciHighMs: number;
+  readonly ratio: number;
+  readonly significant: PairedComparisonVerdict;
 }
 
 const DEFAULT_MIN_DRIFT_MS = 0.5;
@@ -145,6 +176,7 @@ Options:
   --max-drift <ratio>     Maximum lateP50 / earlyP50 (default: 1.15)
   --min-drift-ms <ms>     Minimum p50 increase for drift failure (default: 0.5, use 0 for strict ratios)
   --max-gpu-leak <n>      Max allowed net live GPU texture/buffer growth (default: 0)
+  --min-rtf <ratio>       Optional min Real-Time Factor (simElapsedMs / wallElapsedMs)
   --setup-js <expr>       JS expression awaited after load, before warmup
   --json                  Emit machine-readable JSON report
   -h, --help              Show this help message
@@ -155,6 +187,7 @@ Fail-Closed Gates (exit 1 on any failure):
   3. liveTexturesDelta > max-gpu-leak || liveBuffersDelta > max-gpu-leak || bindGroups/frame > 2
   4. msaaStoreViolations > 0 (MSAA resolveTarget pass with storeOp: "store")
   5. consoleErrors > 0 || pageErrors > 0 || WebGPU validation errors > 0
+  6. (opt-in) --min-rtf set and RTF < min-rtf (or simElapsedMs unavailable)
 `;
 }
 
@@ -179,6 +212,7 @@ export function parsePerfArgs(argv: readonly string[]): PerfCliOptions {
   let maxDrift = DEFAULT_PERF_OPTIONS.maxDrift;
   let minDriftDeltaMs = DEFAULT_MIN_DRIFT_MS;
   let maxGpuLeak = DEFAULT_PERF_OPTIONS.maxGpuLeak;
+  let minRtf: number | undefined;
   let setupJs: string | undefined;
   let json = false;
   let help = false;
@@ -272,6 +306,12 @@ export function parsePerfArgs(argv: readonly string[]): PerfCliOptions {
           i = r.nextIdx;
           break;
         }
+        case "--min-rtf": {
+          const r = takeValue(flag, inlineVal, i);
+          minRtf = parseNumberFlag(flag, r.val, 0, false);
+          i = r.nextIdx;
+          break;
+        }
         case "--setup-js": {
           const r = takeValue(flag, inlineVal, i);
           setupJs = r.val;
@@ -307,6 +347,7 @@ export function parsePerfArgs(argv: readonly string[]): PerfCliOptions {
     maxDrift,
     minDriftDeltaMs,
     maxGpuLeak,
+    ...(minRtf !== undefined ? { minRtf } : {}),
     ...(setupJs !== undefined ? { setupJs } : {}),
     json,
     help,
@@ -379,6 +420,162 @@ export function computeFrameTimingStats(deltasMs: readonly number[]): PerfFrameT
   };
 }
 
+function extractSimElapsedMs(sample: PerfSampleInput): number | null {
+  if (typeof sample.simElapsedMs === "number" && Number.isFinite(sample.simElapsedMs)) {
+    return sample.simElapsedMs;
+  }
+  if (isRecord(sample.appPerf)) {
+    if (typeof sample.appPerf.simElapsedMs === "number" && Number.isFinite(sample.appPerf.simElapsedMs)) {
+      return sample.appPerf.simElapsedMs;
+    }
+    if (
+      typeof sample.appPerf.simElapsedSec === "number" &&
+      Number.isFinite(sample.appPerf.simElapsedSec)
+    ) {
+      return sample.appPerf.simElapsedSec * 1000;
+    }
+  }
+  return null;
+}
+
+function sumValidDeltasMs(deltasMs: readonly number[]): number {
+  let sum = 0;
+  for (const d of deltasMs) {
+    if (Number.isFinite(d) && d >= 0) sum += d;
+  }
+  return sum;
+}
+
+function exactMedian(sorted: readonly number[]): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  const mid = Math.floor(n / 2);
+  if (n % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
+/**
+ * Exact two-sided non-parametric sign-test order-statistic bounds (`[loIdx, hiIdx]`, 0-based)
+ * for a `(1 - alpha)` confidence interval of the median. Returns `null` when `n` is too small
+ * for even `[min, max]` to achieve `>= (1 - alpha)` coverage.
+ */
+function signTestBounds(
+  n: number,
+  alpha: number,
+): { readonly loIdx: number; readonly hiIdx: number } | null {
+  if (n <= 0) return null;
+  const halfAlpha = alpha / 2;
+  let logP = -n * Math.LN2;
+  let cdf = Math.exp(logP);
+  if (cdf > halfAlpha) return null;
+  let bestLo = 0;
+  const maxJ = Math.floor((n - 1) / 2);
+  for (let j = 1; j <= maxJ; j++) {
+    logP += Math.log(n - j + 1) - Math.log(j);
+    cdf += Math.exp(logP);
+    if (cdf <= halfAlpha) {
+      bestLo = j;
+    } else {
+      break;
+    }
+  }
+  return { loIdx: bestLo, hiIdx: n - 1 - bestLo };
+}
+
+/**
+ * Counterbalanced paired-difference median comparison with an exact non-parametric
+ * sign-test confidence interval (default 95%).
+ *
+ * Computes `d[i] = candidateMs[i] - baselineMs[i]` for each finite pair so shared thermal
+ * drift and scene variance cancel out, preventing naive pooled-frame false positives.
+ */
+export function pairedMedianComparison(
+  baselineMs: readonly number[],
+  candidateMs: readonly number[],
+  opts: PairedMedianOptions = {},
+): PairedMedianComparisonResult {
+  const confidence = opts.confidence ?? 0.95;
+  if (!Number.isFinite(confidence) || confidence <= 0 || confidence >= 1) {
+    throw new RangeError(`pairedMedianComparison requires confidence in (0, 1), got ${confidence}`);
+  }
+  const minEffectMs = opts.minEffectMs ?? 0;
+  if (!Number.isFinite(minEffectMs) || minEffectMs < 0) {
+    throw new RangeError(`pairedMedianComparison requires non-negative minEffectMs, got ${minEffectMs}`);
+  }
+
+  const pairCap = Math.min(baselineMs.length, candidateMs.length);
+  const validBase: number[] = [];
+  const validCand: number[] = [];
+  const deltas: number[] = [];
+
+  for (let i = 0; i < pairCap; i++) {
+    const b = baselineMs[i];
+    const c = candidateMs[i];
+    if (b === undefined || c === undefined || !Number.isFinite(b) || !Number.isFinite(c)) continue;
+    validBase.push(b);
+    validCand.push(c);
+    deltas.push(c - b);
+  }
+
+  const pairs = deltas.length;
+  if (pairs === 0) {
+    return {
+      pairs: 0,
+      baselineMedianMs: 0,
+      candidateMedianMs: 0,
+      deltaMedianMs: 0,
+      ciLowMs: 0,
+      ciHighMs: 0,
+      ratio: 1,
+      significant: "inconclusive",
+    };
+  }
+
+  const sortedBase = validBase.slice().sort((a, b) => a - b);
+  const sortedCand = validCand.slice().sort((a, b) => a - b);
+  const sortedDeltas = deltas.slice().sort((a, b) => a - b);
+
+  const baselineMedianMs = exactMedian(sortedBase);
+  const candidateMedianMs = exactMedian(sortedCand);
+  const deltaMedianMs = exactMedian(sortedDeltas);
+  const ratio = baselineMedianMs > 0 ? candidateMedianMs / baselineMedianMs : 1;
+
+  const bounds = signTestBounds(pairs, 1 - confidence);
+  if (bounds === null) {
+    return {
+      pairs,
+      baselineMedianMs,
+      candidateMedianMs,
+      deltaMedianMs,
+      ciLowMs: sortedDeltas[0] ?? 0,
+      ciHighMs: sortedDeltas[pairs - 1] ?? 0,
+      ratio,
+      significant: "inconclusive",
+    };
+  }
+
+  const ciLowMs = sortedDeltas[bounds.loIdx] ?? 0;
+  const ciHighMs = sortedDeltas[bounds.hiIdx] ?? 0;
+
+  let significant: PairedComparisonVerdict = "inconclusive";
+  if (ciHighMs < -minEffectMs) {
+    significant = "faster";
+  } else if (ciLowMs > minEffectMs) {
+    significant = "slower";
+  }
+
+  return {
+    pairs,
+    baselineMedianMs,
+    candidateMedianMs,
+    deltaMedianMs,
+    ciLowMs,
+    ciHighMs,
+    ratio,
+    significant,
+  };
+}
+
 export function evaluatePerfGates(
   sample: PerfSampleInput,
   thresholds: PerfGateThresholds,
@@ -395,6 +592,18 @@ export function evaluatePerfGates(
   const heapDeltaBytes =
     sample.heapBeforeBytes !== null && sample.heapAfterBytes !== null
       ? sample.heapAfterBytes - sample.heapBeforeBytes
+      : null;
+
+  const wallElapsedMs =
+    typeof sample.wallElapsedMs === "number" &&
+    Number.isFinite(sample.wallElapsedMs) &&
+    sample.wallElapsedMs > 0
+      ? sample.wallElapsedMs
+      : sumValidDeltasMs(sample.deltasMs);
+  const simElapsedMs = extractSimElapsedMs(sample);
+  const rtf =
+    simElapsedMs !== null && simElapsedMs >= 0 && wallElapsedMs > 0
+      ? simElapsedMs / wallElapsedMs
       : null;
 
   const maxBgPerFrame = thresholds.maxBindGroupsPerFrame ?? 2;
@@ -415,6 +624,18 @@ export function evaluatePerfGates(
     ) {
       failures.push(
         `FPS drift leak: late/early p50 ratio ${timing.driftRatio.toFixed(3)}x > ${thresholds.maxDrift.toFixed(2)}x (${timing.earlyP50Ms.toFixed(2)}ms -> ${timing.lateP50Ms.toFixed(2)}ms)`,
+      );
+    }
+  }
+
+  if (thresholds.minRtf !== undefined) {
+    if (rtf === null || simElapsedMs === null) {
+      failures.push(
+        `Real-time factor unavailable: --min-rtf (${thresholds.minRtf.toFixed(3)}x) requires simElapsedMs telemetry`,
+      );
+    } else if (rtf < thresholds.minRtf) {
+      failures.push(
+        `Real-time factor below threshold: RTF ${rtf.toFixed(3)}x < ${thresholds.minRtf.toFixed(3)}x (sim ${simElapsedMs.toFixed(1)}ms / wall ${wallElapsedMs.toFixed(1)}ms)`,
       );
     }
   }
@@ -462,6 +683,7 @@ export function evaluatePerfGates(
     timing,
     gpu,
     heapDeltaBytes,
+    rtf,
   };
 }
 
@@ -482,6 +704,11 @@ export function formatPerfTable(report: PerfRunReport): string {
   lines.push(
     `  Soak     : early p50 ${t.earlyP50Ms.toFixed(2)}ms -> late p50 ${t.lateP50Ms.toFixed(2)}ms | drift ${t.driftRatio.toFixed(3)}x (max ${report.config.maxDrift.toFixed(2)}x, min increase ${report.config.minDriftDeltaMs}ms)`,
   );
+  if (report.rtf !== undefined && report.rtf !== null) {
+    const minSuffix =
+      report.config.minRtf !== undefined ? ` (min ${report.config.minRtf.toFixed(3)}x)` : "";
+    lines.push(`  RTF      : ${report.rtf.toFixed(3)}x${minSuffix}`);
+  }
   lines.push(
     `  WebGPU   : devices=${g.devicesCreated} | liveTexDelta=${g.liveTexturesDelta} | liveBufDelta=${g.liveBuffersDelta} | bindGroups=${g.bindGroupsCreated} (${g.bindGroupsPerFrame.toFixed(2)}/f) | msaaStoreViolations=${g.msaaStoreViolations}`,
   );
@@ -1247,7 +1474,31 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
           const mem = performance && performance.memory;
           return mem && typeof mem.usedJSHeapSize === "number" ? mem.usedJSHeapSize : null;
         };
+        const readAppPerf = () => {
+          try {
+            if (typeof window !== "undefined" && window.__hullPerf !== undefined) {
+              return typeof window.__hullPerf === "function"
+                ? window.__hullPerf()
+                : window.__hullPerf;
+            }
+          } catch (_) {
+            return null;
+          }
+          return null;
+        };
+        const readSimElapsedMs = (perf) => {
+          if (!perf || typeof perf !== "object") return null;
+          if (typeof perf.simElapsedMs === "number" && Number.isFinite(perf.simElapsedMs)) {
+            return perf.simElapsedMs;
+          }
+          if (typeof perf.simElapsedSec === "number" && Number.isFinite(perf.simElapsedSec)) {
+            return perf.simElapsedSec * 1000;
+          }
+          return null;
+        };
         let heapBeforeBytes = null;
+        let simBeforeMs = null;
+        let wallElapsedMs = 0;
 
         const deltasMs = [];
         await new Promise((resolve) => {
@@ -1261,6 +1512,7 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
                 globalThis.__hullPerfGpuHook.resetBaseline();
               }
               heapBeforeBytes = readHeap();
+              simBeforeMs = readSimElapsedMs(readAppPerf());
               requestAnimationFrame(step);
               return;
             }
@@ -1268,6 +1520,7 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
             prev = now;
             if (dt >= 0) deltasMs.push(dt);
             if (now - start >= ${soakMs}) {
+              wallElapsedMs = now - start;
               resolve();
               return;
             }
@@ -1279,17 +1532,13 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
         const heapAfterBytes = readHeap();
         const gpuDelta = globalThis.__hullPerfGpuHook ? globalThis.__hullPerfGpuHook.getDelta() : null;
         const webgpuErrors = globalThis.__hullPerfGpuHook ? globalThis.__hullPerfGpuHook.validationErrors.slice() : [];
-        let appPerf = null;
-        try {
-          if (typeof window !== "undefined" && window.__hullPerf !== undefined) {
-            appPerf = typeof window.__hullPerf === "function"
-              ? window.__hullPerf()
-              : window.__hullPerf;
-          }
-        } catch (_) {
-          appPerf = null;
-        }
-        return { deltasMs, gpuDelta, webgpuErrors, heapBeforeBytes, heapAfterBytes, appPerf };
+        const appPerf = readAppPerf();
+        const simAfterMs = readSimElapsedMs(appPerf);
+        const simElapsedMs =
+          simBeforeMs !== null && simAfterMs !== null && simAfterMs >= simBeforeMs
+            ? simAfterMs - simBeforeMs
+            : simAfterMs;
+        return { deltasMs, wallElapsedMs, simElapsedMs, gpuDelta, webgpuErrors, heapBeforeBytes, heapAfterBytes, appPerf };
       })()`,
     );
 
@@ -1308,6 +1557,14 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
     }
     const heapBeforeBytes = typeof rec.heapBeforeBytes === "number" ? rec.heapBeforeBytes : null;
     const heapAfterBytes = typeof rec.heapAfterBytes === "number" ? rec.heapAfterBytes : null;
+    const wallElapsedMs =
+      typeof rec.wallElapsedMs === "number" && Number.isFinite(rec.wallElapsedMs) && rec.wallElapsedMs > 0
+        ? rec.wallElapsedMs
+        : undefined;
+    const simElapsedMs =
+      typeof rec.simElapsedMs === "number" && Number.isFinite(rec.simElapsedMs)
+        ? rec.simElapsedMs
+        : null;
 
     const minDriftDeltaMs = opts.minDriftDeltaMs ?? DEFAULT_MIN_DRIFT_MS;
     const evaluation = evaluatePerfGates(
@@ -1317,6 +1574,8 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
         heapBeforeBytes,
         heapAfterBytes,
         appPerf: rec.appPerf ?? null,
+        simElapsedMs,
+        ...(wallElapsedMs !== undefined ? { wallElapsedMs } : {}),
         consoleErrors,
         pageErrors,
         webgpuErrors,
@@ -1326,6 +1585,7 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
         maxDrift: opts.maxDrift,
         minDriftDeltaMs,
         maxGpuLeak: opts.maxGpuLeak,
+        ...(opts.minRtf !== undefined ? { minRtf: opts.minRtf } : {}),
       },
     );
 
@@ -1347,6 +1607,7 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
         maxDrift: opts.maxDrift,
         minDriftDeltaMs,
         maxGpuLeak: opts.maxGpuLeak,
+        ...(opts.minRtf !== undefined ? { minRtf: opts.minRtf } : {}),
       },
       timing: evaluation.timing,
       gpu: evaluation.gpu,
@@ -1355,6 +1616,7 @@ export async function runPerfGate(opts: PerfCliOptions): Promise<PerfRunReport> 
         afterBytes: heapAfterBytes,
         deltaBytes: evaluation.heapDeltaBytes,
       },
+      rtf: evaluation.rtf,
       appPerf: rec.appPerf ?? null,
       consoleErrors,
       pageErrors,

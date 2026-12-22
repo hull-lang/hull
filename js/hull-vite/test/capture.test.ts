@@ -10,17 +10,24 @@ import {
   formatCaptureReport,
   formatRecordHelp,
   formatRecordReport,
+  formatSmokeHelp,
+  formatSmokeReport,
   minifyWgsl,
   parseCaptureArgs,
   parseRecordArgs,
+  parseSmokeArgs,
   recordHeadlessVideo,
+  requestDawnDevice,
+  runDevSmokeCheck,
   unpackAlignedRgbaRows,
+  type DawnAdapterLike,
   type HeadlessCommandEncoderLike,
   type HeadlessDeviceLike,
   type HeadlessGpuErrorEventLike,
   type HeadlessReadbackBufferLike,
   type HeadlessTextureLike,
 } from "../src/index";
+import { runCli } from "../src/cli";
 import { encodeRgbaPng } from "../src/png";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..");
@@ -777,6 +784,138 @@ export async function createScene(ctx: { device: { createShaderModule(d: { code:
       expect(report.gpuResources.liveBuffers).toBe(0);
       expect(state.texturesCreated).toBe(state.texturesDestroyed);
       expect(state.buffersCreated).toBe(state.buffersDestroyed);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it("requests timestamp-query in requestDawnDevice when adapter supports it and omits it when absent", async () => {
+    const { device } = createFakeHeadlessDevice(16, 16);
+    const calls: (readonly string[] | undefined)[] = [];
+
+    const adapterWithTs: DawnAdapterLike = {
+      features: new Set(["timestamp-query", "rg11b10ufloat-renderable"]),
+      async requestDevice(desc) {
+        calls.push(desc?.requiredFeatures);
+        return device;
+      },
+    };
+    const dev1 = await requestDawnDevice(adapterWithTs);
+    expect(dev1).toBe(device);
+    expect(calls[0]).toEqual(["timestamp-query"]);
+
+    const adapterWithoutTs: DawnAdapterLike = {
+      features: new Set(["rg11b10ufloat-renderable"]),
+      async requestDevice(desc) {
+        calls.push(desc?.requiredFeatures);
+        return device;
+      },
+    };
+    const dev2 = await requestDawnDevice(adapterWithoutTs);
+    expect(dev2).toBe(device);
+    expect(calls[1]).toBeUndefined();
+
+    const adapterNoFeatures: DawnAdapterLike = {
+      async requestDevice(desc) {
+        calls.push(desc?.requiredFeatures);
+        return device;
+      },
+    };
+    await requestDawnDevice(adapterNoFeatures);
+    expect(calls[2]).toBeUndefined();
+  });
+
+  it("runDevSmokeCheck boots Vite on an ephemeral port, verifies HTTP 200 for / and entries, fails on broken modules, and wires hull-vite smoke CLI", async () => {
+    expect(parseSmokeArgs(["--help"]).help).toBe(true);
+    expect(formatSmokeHelp()).toContain("hull-vite smoke");
+    const parsed = parseSmokeArgs([
+      "/tmp/demo",
+      "--entry=/src/main.ts",
+      "--entry",
+      "/src/sim.hull?wasm",
+      "--timeout=5000",
+      "--no-config",
+      "--json",
+    ]);
+    expect(parsed.root).toBe("/tmp/demo");
+    expect(parsed.entryPaths).toEqual(["/src/main.ts", "/src/sim.hull?wasm"]);
+    expect(parsed.timeoutMs).toBe(5000);
+    expect(parsed.configFile).toBe(false);
+    expect(parsed.json).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "hull-smoke-test-"));
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>Smoke</title></head>
+  <body><script type="module" src="/src/main.ts"></script></body>
+</html>
+`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "src", "sim.hull"),
+        `hull State[1] {
+  tick: i32
+}
+pub action step() effects pure {
+  State.tick += 1
+}
+`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "src", "main.ts"),
+        `import { HULL_LAYOUT } from "./sim.hull?wasm";
+export const totalBytes = HULL_LAYOUT.totalBytes;
+`,
+        "utf8",
+      );
+
+      // Passing smoke check across /, /src/main.ts, and /src/sim.hull?wasm
+      const okReport = await runDevSmokeCheck({
+        root: dir,
+        entryPaths: ["/src/main.ts", "/src/sim.hull?wasm"],
+        timeoutMs: 10_000,
+        hullBin: LOCAL_HULL_BIN,
+      });
+      expect(okReport.ok).toBe(true);
+      expect(okReport.errors).toEqual([]);
+      expect(okReport.results.map((r) => [r.path, r.status, r.ok])).toEqual([
+        ["/", 200, true],
+        ["/src/main.ts", 200, true],
+        ["/src/sim.hull?wasm", 200, true],
+      ]);
+      expect(formatSmokeReport(okReport)).toContain("[hull-vite smoke] PASS");
+
+      // Failing smoke check when ?render is requested on a .hull without @vertex/@fragment
+      const failReport = await runDevSmokeCheck({
+        root: dir,
+        entryPaths: ["/src/sim.hull?render"],
+        timeoutMs: 10_000,
+        hullBin: LOCAL_HULL_BIN,
+      });
+      expect(failReport.ok).toBe(false);
+      expect(failReport.errors.length).toBeGreaterThan(0);
+      expect(failReport.results.find((r) => r.path === "/src/sim.hull?render")?.ok).toBe(false);
+      expect(formatSmokeReport(failReport)).toContain("[hull-vite smoke] FAIL");
+
+      // CLI wiring check (`hull-vite smoke`)
+      const prevBin = process.env.HULL_BIN;
+      process.env.HULL_BIN = LOCAL_HULL_BIN;
+      try {
+        const exitCode = await runCli(["smoke", dir, "--entry=/src/main.ts", "--json"]);
+        expect(exitCode).toBe(0);
+      } finally {
+        if (prevBin === undefined) {
+          delete process.env.HULL_BIN;
+        } else {
+          process.env.HULL_BIN = prevBin;
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

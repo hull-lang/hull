@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 import type { Plugin, ResolvedConfig } from "vite";
 import { compileHullFile, gpuTablesJs, parseHullImportId, resolveHullBin } from "./compiler";
@@ -14,7 +14,7 @@ export interface HullPluginOptions {
   readonly checkWgsl?: boolean;
   /** Minify emitted WGSL strings during `vite build` (default: true; always off in `vite dev`). */
   readonly minifyWgsl?: boolean;
-  /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs|compute)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
+  /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs|compute|render)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
   readonly dts?: string | false;
 }
 
@@ -91,6 +91,38 @@ export function loadHullComputeJs(opts: {
   return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
 }
 
+export function loadHullRenderJs(opts: {
+  readonly hullBin: string;
+  readonly root: string;
+  readonly entryFile: string;
+  readonly check: boolean;
+  readonly wgslRenderPath: string | null;
+  readonly minify?: boolean;
+  readonly warn?: (msg: string) => void;
+}): string {
+  if (!opts.wgslRenderPath) {
+    throw new Error(
+      `${opts.entryFile}: ?render import requires at least one \`@vertex fn\` or \`@fragment fn\` declaration`,
+    );
+  }
+  const processed = processWgslFile({
+    hullBin: opts.hullBin,
+    root: opts.root,
+    wgslFile: opts.wgslRenderPath,
+    checkHull: opts.check,
+    ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
+  });
+  const hasRenderStage = processed.entryPoints.some(
+    (ep) => ep.stage === "vertex" || ep.stage === "fragment",
+  );
+  if (!hasRenderStage) {
+    throw new Error(
+      `${opts.entryFile}: ?render import requires at least one \`@vertex\` or \`@fragment\` entry point in render.wgsl`,
+    );
+  }
+  return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
+}
+
 export function hull(options: HullPluginOptions = {}): Plugin {
   let config: ResolvedConfig | null = null;
   let hullBin = "";
@@ -139,15 +171,21 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       }
       const parsed = parseHullImportId(source);
       if (parsed) {
-        const baseDir = importer ? dirname(importer) : (config?.root ?? process.cwd());
-        const absPath = resolve(baseDir, parsed.filePath);
+        const root = config?.root ?? process.cwd();
+        const absPath =
+          parsed.filePath.startsWith("/") && !existsSync(parsed.filePath)
+            ? resolve(root, parsed.filePath.slice(1))
+            : resolve(importer ? dirname(importer) : root, parsed.filePath);
         return `${VIRTUAL_PREFIX}${absPath}?${parsed.target}`;
       }
       if (options.checkWgsl !== false) {
         const wgslParsed = parseWgslImportId(source);
         if (wgslParsed) {
-          const baseDir = importer ? dirname(importer) : (config?.root ?? process.cwd());
-          const absPath = resolve(baseDir, wgslParsed.filePath);
+          const root = config?.root ?? process.cwd();
+          const absPath =
+            wgslParsed.filePath.startsWith("/") && !existsSync(wgslParsed.filePath)
+              ? resolve(root, wgslParsed.filePath.slice(1))
+              : resolve(importer ? dirname(importer) : root, wgslParsed.filePath);
           return `${WGSL_VIRTUAL_PREFIX}${absPath}${wgslParsed.isRaw ? "?raw" : ""}`;
         }
       }
@@ -227,6 +265,18 @@ export function hull(options: HullPluginOptions = {}): Plugin {
         });
       }
 
+      if (parsed.target === "render") {
+        return loadHullRenderJs({
+          hullBin: hullBin || resolveHullBin(root, options.hullBin),
+          root,
+          entryFile: parsed.filePath,
+          check: options.check ?? false,
+          wgslRenderPath: compiled.wgslRenderPath,
+          minify: shouldMinifyWgsl,
+          warn: (msg) => (config ? config.logger.warn(msg) : console.warn(msg)),
+        });
+      }
+
       const jsSrc = readFileSync(compiled.jsPath, "utf8");
 
       if (parsed.target === "wasm") {
@@ -239,8 +289,8 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           );
           return `${rewritten}
 export const wasmUrl = "";
-export async function createProgramStreaming() {
-  return createProgramFromBytes(WASM_BYTES);
+export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
+  return createProgramFromBytes(WASM_BYTES, opts?.memory);
 }
 `;
         }

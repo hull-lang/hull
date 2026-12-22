@@ -147,11 +147,20 @@ export async function compileShaders<
 // Zero-Copy Hull Table Buffers
 // =============================================================================
 
+export interface HullCpuTableColumnLayoutLike {
+  readonly offset: number;
+  readonly relOffset?: number;
+  readonly bytes: number;
+  readonly elemSize: number;
+  readonly len: number;
+}
+
 export interface HullCpuTableLayoutLike {
   readonly baseOffset: number;
   readonly totalBytes: number;
   readonly capacity?: number;
   readonly gpuOnly?: false;
+  readonly columns?: Readonly<Record<string, HullCpuTableColumnLayoutLike>>;
 }
 
 /** A `gpu hull` table: a GPU buffer size with no bytes in Wasm memory. */
@@ -200,6 +209,20 @@ export interface TableBuffersOptions {
   readonly usage?: number;
 }
 
+export interface UploadTableOptions {
+  /**
+   * Number of active contiguous rows to upload instead of full table capacity.
+   * Requires `columns` metadata in the table layout; uploads the table header plus
+   * `[0..activeRows)` of each column (4-byte aligned for WebGPU `writeBuffer`).
+   */
+  readonly activeRows?: number;
+  /**
+   * Simulation tick/revision counter. Skips redundant `queue.writeBuffer` calls when
+   * unchanged across interpolated render frames for the same backing `ArrayBuffer`.
+   */
+  readonly revision?: number;
+}
+
 export interface TableBuffersHandle<
   TName extends string,
   TBuffer extends TableBufferLike = GPUBuffer,
@@ -209,9 +232,11 @@ export interface TableBuffersHandle<
    * Zero-copy upload of a single Hull table directly from Wasm linear memory.
    * Throws for a `gpu hull` table, which has no Wasm memory.
    */
-  uploadTable(prog: HullMemoryProgramLike, name: TName): void;
+  uploadTable(prog: HullMemoryProgramLike, name: TName, opts?: UploadTableOptions): void;
   /** Zero-copy upload of all managed Hull tables from Wasm memory. Skips `gpu hull` tables. */
-  uploadAll(prog: HullMemoryProgramLike): void;
+  uploadAll(prog: HullMemoryProgramLike, opts?: { readonly revision?: number }): void;
+  /** Clears cached revision gates so subsequent `uploadTable`/`uploadAll` calls always upload. */
+  resetRevisions(): void;
   /** Idempotently destroys every allocated GPU buffer. */
   destroy(): void;
 }
@@ -258,12 +283,25 @@ export function createTableBuffers<
   const usage = opts.usage ?? (BUFFER_STORAGE | BUFFER_COPY_DST);
   const mutableBuffers: Partial<Record<TName, TBuffer>> = {};
   const allBuffers: TBuffer[] = [];
-  const uploads: {
+  interface CpuColumnSlice {
+    readonly relOffset: number;
+    readonly bytes: number;
+    readonly elemSize: number;
+    readonly len: number;
+  }
+
+  interface CpuTableUploadEntry {
     readonly name: TName;
     readonly buffer: TBuffer;
     readonly baseOffset: number;
     readonly totalBytes: number;
-  }[] = [];
+    readonly capacity: number | undefined;
+    readonly headerBytes: number;
+    readonly columns: readonly CpuColumnSlice[];
+  }
+
+  const uploads: CpuTableUploadEntry[] = [];
+  const uploadByName = new Map<TName, CpuTableUploadEntry>();
 
   allocateAll((own) => {
     for (const name of tableNames) {
@@ -275,18 +313,139 @@ export function createTableBuffers<
       mutableBuffers[name] = buffer;
       allBuffers.push(buffer);
       if (table.gpuOnly) continue;
-      uploads.push({
+      const columns: CpuColumnSlice[] = [];
+      let minColRel = table.totalBytes;
+      if (table.columns) {
+        for (const colKey of Object.keys(table.columns)) {
+          const col = table.columns[colKey];
+          if (!col) continue;
+          const relOffset = col.relOffset ?? col.offset - table.baseOffset;
+          if (relOffset < 0 || relOffset > table.totalBytes) continue;
+          if (relOffset < minColRel) minColRel = relOffset;
+          columns.push({
+            relOffset,
+            bytes: col.bytes,
+            elemSize: col.elemSize,
+            len: col.len,
+          });
+        }
+      }
+      const headerBytes = columns.length > 0 ? Math.min(table.totalBytes, (minColRel + 3) & ~3) : table.totalBytes;
+      const entry: CpuTableUploadEntry = {
         name,
         buffer,
         baseOffset: table.baseOffset,
         totalBytes: table.totalBytes,
-      });
+        capacity: table.capacity,
+        headerBytes,
+        columns,
+      };
+      uploads.push(entry);
+      uploadByName.set(name, entry);
     }
   });
 
+  interface RevisionRecord {
+    readonly revision: number;
+    readonly activeRows: number;
+    readonly buffer: ArrayBuffer;
+  }
+
+  const lastUploaded = new Map<TName, RevisionRecord>();
   let destroyed = false;
 
-  const uploadTable = (prog: HullMemoryProgramLike, name: TName): void => {
+  const writeTableEntry = (
+    entry: CpuTableUploadEntry,
+    memBuf: ArrayBuffer,
+    opts?: UploadTableOptions,
+  ): void => {
+    const requestedRows =
+      opts?.activeRows !== undefined
+        ? Math.max(0, Math.floor(opts.activeRows))
+        : Number.POSITIVE_INFINITY;
+
+    if (opts?.revision !== undefined) {
+      const prev = lastUploaded.get(entry.name);
+      if (
+        prev !== undefined &&
+        prev.revision === opts.revision &&
+        prev.buffer === memBuf &&
+        requestedRows <= prev.activeRows
+      ) {
+        return;
+      }
+    }
+
+    const canPartialUpload =
+      opts?.activeRows !== undefined &&
+      entry.columns.length > 0 &&
+      (entry.capacity === undefined || requestedRows < entry.capacity) &&
+      (entry.totalBytes & 3) === 0 &&
+      (entry.headerBytes & 3) === 0 &&
+      entry.columns.every((c) => (c.relOffset & 3) === 0);
+
+    if (!canPartialUpload) {
+      device.queue.writeBuffer(entry.buffer, 0, memBuf, entry.baseOffset, entry.totalBytes);
+    } else if (
+      entry.columns.length === 1 &&
+      entry.columns[0] !== undefined &&
+      entry.columns[0].relOffset === entry.headerBytes
+    ) {
+      const col = entry.columns[0];
+      const colRows = Math.min(requestedRows, col.len);
+      const rawColBytes = Math.min(col.bytes, colRows * col.elemSize);
+      const alignedColBytes = (rawColBytes + 3) & ~3;
+      const maxSlice =
+        Math.min(entry.totalBytes, Math.max(0, memBuf.byteLength - entry.baseOffset)) & ~3;
+      const totalSlice = Math.min(maxSlice, entry.headerBytes + alignedColBytes);
+      if (totalSlice > 0) {
+        device.queue.writeBuffer(entry.buffer, 0, memBuf, entry.baseOffset, totalSlice);
+      }
+    } else {
+      if (entry.headerBytes > 0) {
+        device.queue.writeBuffer(entry.buffer, 0, memBuf, entry.baseOffset, entry.headerBytes);
+      }
+      for (let i = 0; i < entry.columns.length; i++) {
+        const col = entry.columns[i];
+        if (!col) continue;
+        const colRows = Math.min(requestedRows, col.len);
+        const rawColBytes = Math.min(col.bytes, colRows * col.elemSize);
+        if (rawColBytes <= 0) continue;
+        const alignedColBytes = (rawColBytes + 3) & ~3;
+        const maxColBytes =
+          Math.min(
+            entry.totalBytes - col.relOffset,
+            Math.max(0, memBuf.byteLength - (entry.baseOffset + col.relOffset)),
+          ) & ~3;
+        const colBytes = Math.min(alignedColBytes, maxColBytes);
+        if (colBytes > 0) {
+          device.queue.writeBuffer(
+            entry.buffer,
+            col.relOffset,
+            memBuf,
+            entry.baseOffset + col.relOffset,
+            colBytes,
+          );
+        }
+      }
+    }
+
+    if (opts?.revision !== undefined) {
+      lastUploaded.set(entry.name, {
+        revision: opts.revision,
+        activeRows: canPartialUpload ? requestedRows : Number.POSITIVE_INFINITY,
+        buffer: memBuf,
+      });
+    } else {
+      lastUploaded.delete(entry.name);
+    }
+  };
+
+  const uploadTable = (
+    prog: HullMemoryProgramLike,
+    name: TName,
+    opts?: UploadTableOptions,
+  ): void => {
     if (destroyed) return;
     const table = layout.tables[name];
     const buf = mutableBuffers[name];
@@ -296,22 +455,34 @@ export function createTableBuffers<
     if (table.gpuOnly) {
       throw new Error(`Hull table ${name} is \`gpu hull\`: it has no Wasm memory to upload`);
     }
-    device.queue.writeBuffer(buf, 0, prog.memory.buffer, table.baseOffset, table.totalBytes);
+    const entry = uploadByName.get(name);
+    if (!entry) {
+      throw new Error(`Unmanaged Hull table: ${name}`);
+    }
+    writeTableEntry(entry, prog.memory.buffer, opts);
   };
 
-  const uploadAll = (prog: HullMemoryProgramLike): void => {
+  const uploadAll = (
+    prog: HullMemoryProgramLike,
+    opts?: { readonly revision?: number },
+  ): void => {
     if (destroyed) return;
     const memBuf = prog.memory.buffer;
     for (let i = 0; i < uploads.length; i++) {
       const entry = uploads[i];
       if (!entry) continue;
-      device.queue.writeBuffer(entry.buffer, 0, memBuf, entry.baseOffset, entry.totalBytes);
+      writeTableEntry(entry, memBuf, opts);
     }
+  };
+
+  const resetRevisions = (): void => {
+    lastUploaded.clear();
   };
 
   const destroy = (): void => {
     if (destroyed) return;
     destroyed = true;
+    lastUploaded.clear();
     for (const buffer of allBuffers) buffer.destroy();
   };
 
@@ -319,6 +490,7 @@ export function createTableBuffers<
     buffers: mutableBuffers as { readonly [K in TName]: TBuffer },
     uploadTable,
     uploadAll,
+    resetRevisions,
     destroy,
   };
 }

@@ -20,6 +20,7 @@ import {
   type HullTemplateName,
 } from "./init";
 import { formatPerfHelp, formatPerfTable, parsePerfArgs, runPerfGate } from "./perf";
+import { formatSmokeHelp, formatSmokeReport, parseSmokeArgs, runDevSmokeCheck } from "./smoke";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_DIR = resolve(__dirname, "..");
@@ -30,11 +31,13 @@ export function formatCliHelp(): string {
 Usage:
   hull-vite init <dir> [--template=${HULL_TEMPLATES.join("|")}] [--name=<worker-name>]
                                                 Scaffold a new Solid 2 + Vite 8 + Hull + CF site
-  hull-vite types [root]                        Generate strict .hull-types/hull-modules.d.ts
+  hull-vite types [root] [--src-dir=<dir>] [--out=<file>] [--check]
+                                                Generate strict .hull-types/*.d.ts module declarations
   hull-vite deploy [root] [--skip-build]        Build (types + tsc + vite build) and deploy via cf --prebuilt
   hull-vite perf [target] [options]             Fail-closed Retina 120 Hz + soak WebGPU perf gate
   hull-vite capture <entry> [options]           Headless Dawn/Metal GPU snapshot & temporal VQA strip
   hull-vite record <entry> --out=<video.mp4>    Headless Dawn/Metal GPU MP4 recorder via ffmpeg pipe
+  hull-vite smoke [root] [options]              Boot Vite dev server on ephemeral port & verify HTTP 200
 `;
 }
 
@@ -151,8 +154,22 @@ export async function runCli(
   }
 
   if (cmd === "types") {
-    const root = resolve(args[1] && !args[1].startsWith("-") ? args[1] : process.cwd());
-    const res = generateHullTypes({ root });
+    const rest = args.slice(1);
+    const rootArg = rest.find((a) => !a.startsWith("-"));
+    const root = resolve(rootArg ?? process.cwd());
+    const srcDirs: string[] = [];
+    for (const a of rest) {
+      if (a.startsWith("--src-dir=")) srcDirs.push(a.slice("--src-dir=".length));
+    }
+    const outFile = parseFlag(rest, "--out=");
+    const check = rest.includes("--check");
+    const res = generateHullTypes({
+      root,
+      ...(srcDirs.length === 1 ? { srcDir: srcDirs[0] } : {}),
+      ...(srcDirs.length > 1 ? { srcDirs } : {}),
+      ...(outFile !== undefined ? { outFile } : {}),
+      ...(check ? { check: true } : {}),
+    });
     console.log(`[hull-vite] generated ${res.count} module declaration(s) -> ${res.outFile}`);
     return 0;
   }
@@ -216,6 +233,21 @@ export async function runCli(
       console.log(JSON.stringify(report, null, 2));
     } else {
       console.log(formatRecordReport(report));
+    }
+    return report.ok ? 0 : 1;
+  }
+
+  if (cmd === "smoke") {
+    const smokeOpts = parseSmokeArgs(args.slice(1));
+    if (smokeOpts.help) {
+      console.log(formatSmokeHelp());
+      return 0;
+    }
+    const report = await runDevSmokeCheck(smokeOpts);
+    if (smokeOpts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatSmokeReport(report));
     }
     return report.ok ? 0 : 1;
   }

@@ -7,7 +7,7 @@ import { createServer as createViteServer } from "vite";
 import { compileHullFile, parseHullImportId, resolveHullBin } from "../src/compiler.ts";
 import { generateHullTypes } from "../src/dts.ts";
 import { scaffoldHullViteSite } from "../src/init.ts";
-import { hull, loadHullComputeJs, rewriteHullWasmJs } from "../src/plugin.ts";
+import { hull, loadHullComputeJs, loadHullRenderJs, rewriteHullWasmJs } from "../src/plugin.ts";
 import {
   createRenderBindGroup,
   createShaderBindGroup,
@@ -633,7 +633,7 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
     expect(skipRes.count).toBe(1);
     expect(() => generateHullTypes({ root: tmp, hullBin: HULL_BIN, checkWgsl: true })).toThrow();
 
-    // 4. Ambient module pattern collision across two distinct files throws naming both paths
+    // 4. Colliding basenames across distinct directories upgrade to exact path-qualified ambient declarations
     const colRoot = "/tmp/hull-vite-test-collision";
     rmSync(colRoot, { recursive: true, force: true });
     mkdirSync(join(colRoot, "src", "a"), { recursive: true });
@@ -642,9 +642,12 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
     writeFileSync(join(colRoot, "src", "b", "sim.hull"), "hull B[1] { v: i32 }\n", "utf8");
     writeFileSync(join(colRoot, "src", "a", "one.ts"), 'import { HULL_LAYOUT } from "./sim.hull?wasm";\nexport { HULL_LAYOUT };\n', "utf8");
     writeFileSync(join(colRoot, "src", "b", "two.ts"), 'import { HULL_LAYOUT } from "./sim.hull?wasm";\nexport { HULL_LAYOUT };\n', "utf8");
-    expect(() => generateHullTypes({ root: colRoot, hullBin: HULL_BIN })).toThrow(
-      "Ambient module pattern collision",
-    );
+    const scopedRes = generateHullTypes({ root: colRoot, hullBin: HULL_BIN });
+    expect(scopedRes.count).toBe(2);
+    const scopedDts = readFileSync(scopedRes.outFile, "utf8");
+    expect(scopedDts).toContain('declare module "*src/a/sim.hull?wasm"');
+    expect(scopedDts).toContain('declare module "*src/b/sim.hull?wasm"');
+    expect(scopedDts).not.toContain('declare module "*sim.hull?wasm"');
 
     // 5. Package `use "pkg/mod"` via .config.hull invalidates cache on package edit
     const pkgRoot = "/tmp/hull-vite-test-pkg-deps";
@@ -910,6 +913,374 @@ export function allocate(device: GPUDevice): readonly GPUBuffer[] {
     const tsc = spawnSync("bun", ["x", "tsc", "-p", tmp], { cwd: PLUGIN_DIR, encoding: "utf8" });
     expect(tsc.stdout).toBe("");
     expect(tsc.status).toBe(0);
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("forwards opts.memory in SSR/test in-memory createProgramStreaming wrapper", async () => {
+    const tmp = "/tmp/hull-vite-test-ssr-memory";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    const entryFile = join(tmp, "src", "sim.hull");
+    writeFileSync(
+      entryFile,
+      "hull State[1] { value: i32 }\npub action bump() effects pure { State.value += 1 }\n",
+      "utf8",
+    );
+
+    const vite = await createViteServer({
+      root: tmp,
+      configFile: false,
+      mode: "test",
+      logLevel: "silent",
+      plugins: [hull({ hullBin: HULL_BIN, dts: false })],
+      server: { middlewareMode: true, ws: false, watch: null },
+    });
+
+    try {
+      const loaded = await vite.pluginContainer.load(`\0hull:${entryFile}?wasm`, { ssr: true });
+      const code = typeof loaded === "string" ? loaded : loaded?.code;
+      expect(code).toBeDefined();
+      if (!code) throw new Error("missing loaded code");
+      expect(code).toContain("createProgramFromBytes(WASM_BYTES, opts?.memory)");
+
+      const modFile = join(tmp, "ssr-sim.mjs");
+      writeFileSync(modFile, code, "utf8");
+      const mod: {
+        HULL_LAYOUT: {
+          readonly minPages: number;
+          readonly tables: { readonly State: { readonly columns: { readonly value: { readonly offset: number } } } };
+        };
+        createProgramStreaming: (
+          url?: string | URL,
+          opts?: { readonly memory?: WebAssembly.Memory },
+        ) => Promise<{
+          readonly memory: WebAssembly.Memory;
+          readonly tables: { readonly State: { readonly value: Int32Array } };
+          readonly actions: { readonly bump: () => void };
+          dispose(): void;
+        }>;
+      } = await import(`${modFile}?t=${Date.now()}`);
+
+      // Default call (no memory supplied) allocates fresh memory
+      const fresh = await mod.createProgramStreaming();
+      fresh.actions.bump();
+      expect(fresh.tables.State.value[0]).toBe(1);
+      fresh.dispose();
+
+      // Supplied WebAssembly.Memory is preserved and mutated in place
+      const sharedMem = new WebAssembly.Memory({ initial: mod.HULL_LAYOUT.minPages });
+      const valOff = mod.HULL_LAYOUT.tables.State.columns.value.offset;
+      new DataView(sharedMem.buffer).setInt32(valOff, 41, true);
+
+      const prog = await mod.createProgramStreaming(undefined, { memory: sharedMem });
+      expect(prog.memory).toBe(sharedMem);
+      expect(prog.tables.State.value[0]).toBe(41);
+      prog.actions.bump();
+      expect(prog.tables.State.value[0]).toBe(42);
+      expect(new DataView(sharedMem.buffer).getInt32(valOff, true)).toBe(42);
+      prog.dispose();
+    } finally {
+      await vite.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("supports .hull?render virtual module validation, reflection, GPU_TABLES, and strict fail-closed errors", async () => {
+    const tmp = "/tmp/hull-vite-test-hull-render";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+
+    expect(parseHullImportId("./scene.hull?render")).toEqual({
+      filePath: "./scene.hull",
+      target: "render",
+    });
+
+    const entryPath = join(tmp, "src", "scene.hull");
+    writeFileSync(
+      entryPath,
+      `hull Params[1] {
+  time: f32
+}
+gpu hull Sprites[32] {
+  x: [32]f32
+}
+pub action tick() effects pure {
+  Params.time += 0.016
+}
+`,
+      "utf8",
+    );
+
+    // Missing render.wgsl fails clearly
+    expect(() =>
+      loadHullRenderJs({
+        hullBin: HULL_BIN,
+        root: tmp,
+        entryFile: entryPath,
+        check: false,
+        wgslRenderPath: null,
+      }),
+    ).toThrow("@vertex fn");
+
+    // Compute-only WGSL fails ?render stage check
+    const computeOnlyPath = join(tmp, "compute_only.wgsl");
+    writeFileSync(
+      computeOnlyPath,
+      `@compute @workgroup_size(1)
+fn cs_only() {}
+`,
+      "utf8",
+    );
+    expect(() =>
+      loadHullRenderJs({
+        hullBin: HULL_BIN,
+        root: tmp,
+        entryFile: entryPath,
+        check: false,
+        wgslRenderPath: computeOnlyPath,
+      }),
+    ).toThrow("@vertex");
+
+    // Valid render.wgsl with @vertex, @fragment, and gpuOnly table header
+    const renderWgslPath = join(tmp, "render.wgsl");
+    writeFileSync(
+      renderWgslPath,
+      `// Table \`Sprites\`: capacity=32, gpuOnly, totalBytes=144
+struct SpritesSlab {
+  _len: u32,
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
+  x: array<f32, 32>,
+}
+
+struct Uniforms {
+  time: f32,
+  _pad0: f32,
+  _pad1: f32,
+  _pad2: f32,
+}
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> sprites: SpritesSlab;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(sprites.x[vi] + u.time * 0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(pos.x * 0.0 + u.time, 0.2, 0.4, 1.0);
+}
+`,
+      "utf8",
+    );
+
+    const loaded = loadHullRenderJs({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: entryPath,
+      check: false,
+      wgslRenderPath: renderWgslPath,
+    });
+    const modFile = join(tmp, "render-virtual.mjs");
+    writeFileSync(modFile, loaded, "utf8");
+    const mod: {
+      default: string;
+      ENTRY_POINTS: { readonly vs_main: string; readonly fs_main: string };
+      BINDINGS: { readonly u: { group: number; binding: number; kind: string }; readonly sprites: { group: number; binding: number; kind: string } };
+      ENTRY_BINDINGS: { readonly vs_main: ShaderBindingMap; readonly fs_main: ShaderBindingMap };
+      GPU_TABLES: { readonly Sprites: { capacity: number; totalBytes: number; gpuOnly: true; byteLength: number } };
+    } = await import(`${modFile}?t=${Date.now()}`);
+
+    expect(mod.default).toContain("@vertex");
+    expect(mod.default).toContain("@fragment");
+    expect(mod.ENTRY_POINTS).toEqual({ vs_main: "vs_main", fs_main: "fs_main" });
+    expect(mod.BINDINGS.u).toEqual({ group: 0, binding: 0, kind: "uniform" });
+    expect(mod.BINDINGS.sprites).toEqual({ group: 0, binding: 1, kind: "storage" });
+    expect(mod.ENTRY_BINDINGS.vs_main).toEqual({
+      u: { group: 0, binding: 0, kind: "uniform" },
+      sprites: { group: 0, binding: 1, kind: "storage" },
+    });
+    expect(mod.ENTRY_BINDINGS.fs_main).toEqual({
+      u: { group: 0, binding: 0, kind: "uniform" },
+    });
+    expect(mod.GPU_TABLES.Sprites).toEqual({
+      capacity: 32,
+      totalBytes: 144,
+      gpuOnly: true,
+      byteLength: 144,
+    });
+
+    // End-to-end Vite plugin + dts.ts `.hull?render` using compiled cache dir seeded with render.wgsl
+    const compiled = compileHullFile({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: entryPath,
+      target: "render",
+      check: false,
+    });
+    writeFileSync(join(compiled.outDir, "render.wgsl"), readFileSync(renderWgslPath, "utf8"), "utf8");
+    writeFileSync(
+      join(tmp, "src", "viewer.ts"),
+      'import renderCode, { ENTRY_BINDINGS, ENTRY_POINTS, GPU_TABLES } from "./scene.hull?render";\nexport { renderCode, ENTRY_BINDINGS, ENTRY_POINTS, GPU_TABLES };\n',
+      "utf8",
+    );
+
+    const dtsRes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    expect(dtsRes.count).toBe(1);
+    const dtsText = readFileSync(dtsRes.outFile, "utf8");
+    expect(dtsText).toContain('declare module "*scene.hull?render"');
+    expect(dtsText).toContain('readonly "vs_main": "vs_main"');
+    expect(dtsText).toContain('readonly "fs_main": "fs_main"');
+    expect(dtsText).toContain("export const GPU_TABLES:");
+
+    const vite = await createViteServer({
+      root: tmp,
+      configFile: false,
+      mode: "development",
+      logLevel: "silent",
+      plugins: [hull({ hullBin: HULL_BIN, dts: false })],
+      server: { middlewareMode: true, ws: false, watch: null },
+    });
+    try {
+      const loadedPlugin = await vite.pluginContainer.load(`\0hull:${entryPath}?render`);
+      const pluginCode = typeof loadedPlugin === "string" ? loadedPlugin : loadedPlugin?.code;
+      expect(pluginCode).toContain("ENTRY_BINDINGS");
+      expect(pluginCode).toContain("GPU_TABLES");
+      expect(pluginCode).toContain("vs_main");
+      expect(pluginCode).toContain("fs_main");
+    } finally {
+      await vite.close();
+    }
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("generateHullTypes scans src/, games/, parts/, and core/ and scopes colliding multi-game sim.hull & .wgsl declarations", () => {
+    const tmp = "/tmp/hull-vite-test-multigame-dts";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    mkdirSync(join(tmp, "games", "fleet"), { recursive: true });
+    mkdirSync(join(tmp, "games", "arena"), { recursive: true });
+    mkdirSync(join(tmp, "parts", "hud"), { recursive: true });
+    mkdirSync(join(tmp, "core"), { recursive: true });
+
+    writeFileSync(join(tmp, "games", "fleet", "sim.hull"), "hull Fleet[4] { hp: [4]f32 }\n", "utf8");
+    writeFileSync(join(tmp, "games", "arena", "sim.hull"), "hull Arena[4] { score: [4]i32 }\n", "utf8");
+    writeFileSync(join(tmp, "parts", "hud", "meter.hull"), "hull Meter[1] { pct: f32 }\n", "utf8");
+    writeFileSync(join(tmp, "core", "clock.hull"), "hull Clock[1] { tick: i32 }\n", "utf8");
+
+    const wgslSrc = `@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return vec4<f32>(p.x * 0.0, 0.5, 0.5, 1.0); }\n`;
+    writeFileSync(join(tmp, "games", "fleet", "shade.wgsl"), wgslSrc, "utf8");
+    writeFileSync(join(tmp, "games", "arena", "shade.wgsl"), wgslSrc, "utf8");
+
+    writeFileSync(
+      join(tmp, "games", "fleet", "stage.ts"),
+      'import { HULL_LAYOUT } from "./sim.hull?wasm";\nimport shade from "./shade.wgsl";\nexport { HULL_LAYOUT, shade };\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "games", "arena", "stage.ts"),
+      'import { HULL_LAYOUT } from "./sim.hull?wasm";\nimport shade from "./shade.wgsl";\nexport { HULL_LAYOUT, shade };\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "parts", "hud", "view.ts"),
+      'import { HULL_LAYOUT } from "./meter.hull?wasm";\nexport { HULL_LAYOUT };\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "core", "loop.ts"),
+      'import { HULL_LAYOUT } from "./clock.hull?wasm";\nexport { HULL_LAYOUT };\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "src", "index.ts"),
+      'import { HULL_LAYOUT } from "../games/fleet/sim.hull?wasm";\nexport { HULL_LAYOUT };\n',
+      "utf8",
+    );
+
+    const res = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    // 4 hull modules (games/fleet/sim, games/arena/sim, parts/hud/meter, core/clock) + 2 wgsl modules
+    expect(res.count).toBe(6);
+    const dts = readFileSync(res.outFile, "utf8");
+    // Colliding sim.hull and shade.wgsl are path-qualified instead of emitting colliding wildcards
+    expect(dts).toContain('declare module "*games/fleet/sim.hull?wasm"');
+    expect(dts).toContain('declare module "*games/arena/sim.hull?wasm"');
+    expect(dts).not.toContain('declare module "*sim.hull?wasm"');
+    expect(dts).toContain('declare module "*games/fleet/shade.wgsl"');
+    expect(dts).toContain('declare module "*games/arena/shade.wgsl"');
+    expect(dts).not.toContain('declare module "*shade.wgsl"');
+    // Non-colliding modules in parts/ and core/ are discovered and declared cleanly
+    expect(dts).toContain('declare module "*meter.hull?wasm"');
+    expect(dts).toContain('declare module "*clock.hull?wasm"');
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("modifying .config.hull invalidates the .checked cache key and re-runs hull check", () => {
+    const tmp = "/tmp/hull-vite-test-config-invalidation";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "core"), { recursive: true });
+    mkdirSync(join(tmp, "parts"), { recursive: true });
+
+    const cfgPath = join(tmp, ".config.hull");
+    const corePath = join(tmp, "core", "types.hull");
+    const partsPath = join(tmp, "parts", "move.hull");
+
+    writeFileSync(corePath, "hull CoreTypes[1] { tick: i32 }\n", "utf8");
+    writeFileSync(
+      partsPath,
+      'use "../core/types"\nhull Mover[1] { speed: f32 }\npub action step() effects pure { Mover.speed += 1.0 }\n',
+      "utf8",
+    );
+    writeFileSync(
+      cfgPath,
+      `config {
+  layers {
+    layer core { dir: "core", allow: ["core"] }
+    layer parts { dir: "parts", allow: ["core", "parts"] }
+  }
+}
+`,
+      "utf8",
+    );
+
+    const first = compileHullFile({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: partsPath,
+      target: "wasm",
+      check: true,
+    });
+    expect(first.deps).toContain(cfgPath);
+    expect(existsSync(join(first.outDir, ".checked"))).toBe(true);
+
+    // Tighten .config.hull so `parts` can no longer import `core`
+    writeFileSync(
+      cfgPath,
+      `config {
+  layers {
+    layer core { dir: "core", allow: ["core"] }
+    layer parts { dir: "parts", allow: ["parts"] }
+  }
+}
+`,
+      "utf8",
+    );
+
+    expect(() =>
+      compileHullFile({
+        hullBin: HULL_BIN,
+        root: tmp,
+        entryFile: partsPath,
+        target: "wasm",
+        check: true,
+      }),
+    ).toThrow();
 
     rmSync(tmp, { recursive: true, force: true });
   });
