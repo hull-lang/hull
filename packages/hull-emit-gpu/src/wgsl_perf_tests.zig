@@ -258,3 +258,41 @@ test "P1-5: helper call deduplicates live caller struct params AND parenthesized
     // i(1) + a(4) + b(4) + sum(4) + v(4) = 17 scalars (not 1+4+4+1+1 = 11!)
     try std.testing.expect(widths.peak_live_scalars >= 17);
 }
+
+test "wgsl_compute_perf: a block-local in a loop body is dead after its block, an outer local lives to the loop end" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+        \\@compute @workgroup_size(64)
+        \\fn blocks(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  for (var j = 0u; j < 64u; j += 2u) {
+        \\    { let m: mat4x4<f32> = mat4x4<f32>(buf[j], buf[j], buf[j], buf[j]); let n: mat4x4<f32> = m * 2.0; buf[j] = n[0]; }
+        \\    { let m: mat4x4<f32> = mat4x4<f32>(buf[j], buf[j], buf[j], buf[j]); let n: mat4x4<f32> = m * 3.0; buf[j] = n[0]; }
+        \\    { let m: mat4x4<f32> = mat4x4<f32>(buf[j], buf[j], buf[j], buf[j]); let n: mat4x4<f32> = m * 4.0; buf[j] = n[0]; }
+        \\  }
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn carried(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  var a: mat4x4<f32> = mat4x4<f32>(buf[0], buf[1], buf[2], buf[3]);
+        \\  var b: mat4x4<f32> = a * 2.0;
+        \\  var c: mat4x4<f32> = b * 2.0;
+        \\  for (var j = 0u; j < 64u; j += 1u) {
+        \\    { a = a + b; b = b + c; c = c + a; }
+        \\    { let m: mat4x4<f32> = mat4x4<f32>(buf[j], buf[j], buf[j], buf[j]); buf[j] = m[0]; }
+        \\  }
+        \\  buf[gid.x] = a[0];
+        \\}
+    ;
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 2), rep.compute_costs.items.len);
+    // Two live 16-scalar matrices, plus `j` and the parameter. Not six matrices.
+    const blocks = rep.compute_costs.items[0].peak_live_scalars;
+    try std.testing.expect(blocks >= 33 and blocks <= 40);
+    // `a`, `b`, and `c` stay live for the next pass while the second block runs.
+    const carried = rep.compute_costs.items[1].peak_live_scalars;
+    try std.testing.expect(carried >= 65);
+    try std.testing.expect(rep.hasCode(.compute_reg_pressure));
+}

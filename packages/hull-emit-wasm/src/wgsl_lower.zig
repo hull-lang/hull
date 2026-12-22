@@ -44,6 +44,8 @@ pub const FnSig = struct {
     name: []const u8,
     params: []const Ty,
     ret: Ty,
+    /// WGSL text that one call adds after inlining: this function and, for each call, its callees.
+    inlined_bytes: u64 = 0,
 };
 
 const Local = struct {
@@ -52,6 +54,7 @@ const Local = struct {
     is_mut: bool,
     depth: u32,
     struct_idx: ?u16 = null,
+    is_assigned: bool = false,
 };
 
 /// First failure. `message` and `hint` are static, so they outlive the lowering arena.
@@ -80,6 +83,12 @@ pub const Lowerer = struct {
     locals: std.ArrayList(Local) = .empty,
     scope_depth: u32 = 0,
     loop_depth: u32 = 0,
+    /// True after a `break` or `continue` that targets the innermost open loop.
+    has_loop_exit: bool = false,
+    /// Replaces constant-range `for` loops with copies of the body (see `wgsl_unroll.zig`).
+    unroll_loops: bool = false,
+    /// Helper text that the calls lowered so far add after inlining (sum of `FnSig.inlined_bytes`).
+    inlined_bytes: u64 = 0,
     loop_bound_count: u32 = 0,
     /// Number of `atomic_add` calls that are lowered so far.
     atomic_add_count: u32 = 0,
@@ -164,6 +173,18 @@ pub const Lowerer = struct {
             if (std.mem.eql(u8, self.locals.items[i].name, name)) return self.locals.items[i];
         }
         return null;
+    }
+
+    /// Records an assignment to the visible local `name`, if there is one.
+    pub fn markAssigned(self: *Lowerer, name: []const u8) void {
+        var i = self.locals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const local = &self.locals.items[i];
+            if (!std.mem.eql(u8, local.name, name)) continue;
+            local.is_assigned = true;
+            return;
+        }
     }
 
     pub fn declareLocal(self: *Lowerer, name_tok: usize, ty: Ty, is_mut: bool) CompileError!void {

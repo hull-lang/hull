@@ -10,6 +10,7 @@ const pir = @import("wasm_prog_ir.zig");
 const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const expr_mod = @import("wgsl_expr.zig");
+const unroll_mod = @import("wgsl_unroll.zig");
 
 const lexer = syntax.lexer;
 const AssignTok = ir.tok_util.AssignTok;
@@ -98,6 +99,7 @@ fn emitStmt(low: *Lowerer, depth: usize) CompileError!bool {
         if (std.mem.eql(u8, word, "break") or std.mem.eql(u8, word, "continue")) {
             low.pos += 1;
             if (low.loop_depth == 0) return low.fail(tok, error.InvalidSyntax, "`break` and `continue` need an enclosing loop");
+            low.has_loop_exit = true;
             try low.writeIndent(depth);
             try low.write("{s};\n", .{word});
             return false;
@@ -172,14 +174,19 @@ fn emitWhile(low: *Lowerer, depth: usize) CompileError!void {
     const cond = try parseCondition(low);
     try low.writeIndent(depth);
     try low.write("while ({s}) ", .{cond.text});
-    try emitLoopBody(low, depth);
+    _ = try emitLoopBody(low, depth);
 }
 
-fn emitLoopBody(low: *Lowerer, depth: usize) CompileError!void {
+/// Returns true if every pass runs to the end of the body: no `break`, `continue`, or final `return`.
+fn emitLoopBody(low: *Lowerer, depth: usize) CompileError!bool {
+    const outer = low.has_loop_exit;
+    defer low.has_loop_exit = outer;
+    low.has_loop_exit = false;
     low.loop_depth += 1;
-    _ = try emitBlock(low, depth);
+    const falls_through = try emitBlock(low, depth);
     low.loop_depth -= 1;
     try low.write("\n", .{});
+    return falls_through and !low.has_loop_exit;
 }
 
 /// `for i in a..b`. The loop variable is i32 and Wasm evaluates `b` once, before the first pass.
@@ -209,11 +216,30 @@ fn emitFor(low: *Lowerer, depth: usize) CompileError!void {
     defer low.popScope();
     try low.declareLocal(name_tok, .i32_t, true);
     const name = low.sliceAt(name_tok);
+    const header = low.out.items.len;
     try low.writeIndent(depth);
     try low.write("for (var {s}: i32 = {s}; {s} {s} {s}; {s} += 1) ", .{
         name, first.text, name, if (is_inclusive) "<=" else "<", bound, name,
     });
-    try emitLoopBody(low, depth);
+    const body = low.out.items.len + "{\n".len;
+    const outer_inlined = low.inlined_bytes;
+    low.inlined_bytes = 0;
+    const is_straight = try emitLoopBody(low, depth);
+    const inlined = low.inlined_bytes;
+    low.inlined_bytes = outer_inlined +| inlined;
+
+    const is_assigned = low.locals.items[low.locals.items.len - 1].is_assigned;
+    if (!low.unroll_loops or !is_straight or is_assigned) return;
+    const range = unroll_mod.Range.of(first, last, is_inclusive) orelse return;
+    const copies = try unroll_mod.unroll(low, .{
+        .name = name,
+        .range = range,
+        .header = header,
+        .body = body,
+        .inlined_bytes = inlined,
+        .depth = depth,
+    });
+    low.inlined_bytes = outer_inlined +| inlined *| copies;
 }
 
 fn emitReturn(low: *Lowerer, depth: usize) CompileError!void {
@@ -260,6 +286,7 @@ fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, tar
         .immutable_local => return low.failWith(target_tok, error.InvalidAssignTarget, "assignment to an immutable local or parameter", "Declare the local with `let mut`, or copy the parameter into one."),
         .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "assignment to a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
     }
+    low.markAssigned(low.sliceAt(target_tok));
 
     if (target.atomic_place) |place| return emitAtomicAssign(low, depth, op_tok, target.ty, place, assign);
 

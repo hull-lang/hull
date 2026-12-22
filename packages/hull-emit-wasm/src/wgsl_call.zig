@@ -6,6 +6,7 @@ const std = @import("std");
 const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const expr_mod = @import("wgsl_expr.zig");
+const rng = @import("wasm_rng.zig");
 
 const CompileError = low_mod.CompileError;
 const Expr = val.Expr;
@@ -137,6 +138,7 @@ fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!
         try args.append(low.arena, try expr_mod.parseExprAs(low, ty));
     }
     try closeCall(low);
+    low.inlined_bytes +|= f.inlined_bytes;
     var call = try finish(low, name_tok, f.name, f.ret, args.items);
     call.stable = false;
     return call;
@@ -218,6 +220,7 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
             if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
             const seed = try expr_mod.parseExprAs(low, .u32_t);
             try closeCall(low);
+            low.inlined_bytes +|= rng.WGSL_HASH_U32.len + if (shape == .rand_f32) rng.WGSL_RAND_F32.len else 0;
             const helper = if (shape == .hash_u32) "_hull_hash_u32" else "_hull_rand_f32";
             return finish(low, tok, helper, if (shape == .hash_u32) .u32_t else .f32_t, &.{seed});
         },

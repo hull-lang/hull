@@ -38,6 +38,7 @@ hull-vite smoke --json
 - **Hard errors (`ok: false`, exit 1):**
   - `E_WGSL_RESERVED_WORD` — WGSL §15.3 reserved identifiers (e.g., `filter`, `meta`, `mod`, `pass`, `range`, `ref`, `self`, `type`, `use`).
   - `E_WGSL_DUPLICATE_BINDING` — WGSL §13.3 per-entry-point `@group(g) @binding(b)` conflicts.
+  - `E_WGSL_DUPLICATE_DECLARATION` — two declarations of one name in the same function scope.
   - `E_WGSL_STORAGE_BUFFER_LIMIT` (`<= 8` per stage), `E_WGSL_STORAGE_TEXTURE_LIMIT` (`<= 4`), `E_WGSL_UNIFORM_BUFFER_LIMIT` (`<= 12`).
   - `E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS` — Core WebGPU allows `read_write` ONLY on `r32uint`, `r32sint`, `r32float`.
   - `E_WGSL_DERIVATIVE_UNIFORMITY` — `dpdx*`, `dpdy*`, `fwidth*`, `textureSample`, `textureSampleCompare`, `textureSampleBias` inside non-uniform control flow.

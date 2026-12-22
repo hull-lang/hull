@@ -99,12 +99,12 @@ test "loop variables are i32 and `len` converts from the u32 header field" {
         \\for j in 0..b.len {
         \\  if u32(j) != i { t += b.x[j] }
         \\}
-        \\for m in 0..=3 { t += f32(m) }
+        \\for m in 0..=p.n { t += f32(m) }
         \\b.vx[i] = t
     , &.{
         "for (var j: i32 = 0; j < i32(_tbl_Bodies._len); j += 1) {",
         "if (u32(j) != i) {",
-        "for (var m: i32 = 0; m <= 3; m += 1) {",
+        "for (var m: i32 = 0; m <= _hull_end_0; m += 1) {",
     });
     // The name ends in `u`, which selected a u32 loop variable before.
     try expectWgsl(

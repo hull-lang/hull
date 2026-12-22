@@ -4,7 +4,8 @@
 //!    `@fragment`, `@compute` + `@workgroup_size`), and duplicate `@group(g) @binding(b)`.
 //! 2. `derivative_uniformity`: derivative calls in control-flow blocks or after a non-uniform `return`
 //!    (see `wgsl_uniformity.zig`), unless `diagnostic(off, derivative_uniformity)` applies.
-//! 3. `var<uniform>` / `var<storage>` struct & array alignment rules via `wgsl_layout.zig`.
+//! 3. Duplicate declarations in one function scope (see `wgsl_scopes.zig`).
+//! 4. `var<uniform>` / `var<storage>` struct & array alignment rules via `wgsl_layout.zig`.
 
 const std = @import("std");
 const layout = @import("wgsl_layout.zig");
@@ -12,6 +13,7 @@ const bnd_chk = @import("wgsl_bindings.zig");
 const perf_chk = @import("wgsl_perf.zig");
 const compute_perf = @import("wgsl_compute_perf.zig");
 const uniformity = @import("wgsl_uniformity.zig");
+const scopes_chk = @import("wgsl_scopes.zig");
 
 pub const TypeLayout = layout.TypeLayout;
 pub const StructInfo = layout.StructInfo;
@@ -25,7 +27,7 @@ pub const Severity = enum { err, warning };
 
 pub const Code = enum {
     unbalanced_delimiter, invalid_entry_point, duplicate_entry_point, missing_workgroup_size,
-    duplicate_binding, duplicate_struct, derivative_uniformity, barrier_uniformity,
+    duplicate_binding, duplicate_struct, duplicate_declaration, derivative_uniformity, barrier_uniformity,
     uniform_array_stride, uniform_runtime_array, storage_runtime_array_position, uniform_struct_align,
     invalid_align_attr, invalid_binding_attr, reserved_word, storage_buffer_limit,
     storage_texture_limit, uniform_buffer_limit, unsupported_storage_texture_access,
@@ -352,6 +354,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
             if (lb < toks.len) {
                 const rb = findClose(toks, lb, .l_brace, .r_brace) orelse break;
                 try bnd_chk.checkFunctionDeclsReserved(gpa, toks, i, lb, rb, &rep, addDiag);
+                try scopes_chk.checkDuplicateDecls(gpa, toks, i, lb, rb, &rep, addDiag);
                 try fn_spans.append(gpa, .{ .name = fname, .is_entry = (stage != .none), .is_fragment = (stage == .fragment), .is_compute = (stage == .compute), .fn_kw = i, .body_l = lb, .body_r = rb, .loc = toks[i + 1].loc(), .diag_off = fn_diag_off });
                 stage = .none; stage_loc = null; has_wg_size = false; fn_diag_off = false;
                 i = rb + 1;
