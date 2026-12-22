@@ -204,3 +204,101 @@ test "derivative_uniformity accepts discard, uniform returns, and hoisted deriva
         try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
     }
 }
+
+test "compute barrier uniformity rejects non-uniform workgroupBarrier/storageBarrier and allows uniform barriers" {
+    const gpa = std.testing.allocator;
+    const bad_barriers = [_][]const u8{
+        // Branch conditioned on global_invocation_id
+        \\@compute @workgroup_size(64)
+        \\fn cs_div_gid(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  if (gid.x < 32u) { workgroupBarrier(); }
+        \\}
+        ,
+        // Else arm conditioned on local_invocation_id
+        \\@compute @workgroup_size(64)
+        \\fn cs_div_lid(@builtin(local_invocation_id) lid: vec3<u32>) {
+        \\  if (lid.x == 0u) { let a = 1u; _ = a; } else { storageBarrier(); }
+        \\}
+        ,
+        // Barrier after non-uniform early return
+        \\@compute @workgroup_size(64)
+        \\fn cs_early_ret(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  if (gid.x >= 100u) { return; }
+        \\  workgroupBarrier();
+        \\}
+        ,
+        // Barrier inside helper called from non-uniform branch (not suppressed by derivative_uniformity)
+        \\diagnostic(off, derivative_uniformity);
+        \\fn sync_step() { workgroupBarrier(); }
+        \\@compute @workgroup_size(64)
+        \\fn cs_helper(@builtin(local_invocation_index) li: u32) {
+        \\  if (li < 16u) { sync_step(); }
+        \\}
+        ,
+    };
+    for (bad_barriers) |src| {
+        var rep = try wchk.check(gpa, src);
+        defer rep.deinit(gpa);
+        try std.testing.expect(!rep.isOk());
+        try std.testing.expect(rep.hasCode(.barrier_uniformity));
+    }
+
+    const ok_barriers =
+        \\struct U { mode: u32, steps: u32 }
+        \\@group(0) @binding(0) var<uniform> u: U;
+        \\@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+        \\var<workgroup> tile: array<f32, 64>;
+        \\@compute @workgroup_size(64)
+        \\fn cs_reduce(
+        \\  @builtin(workgroup_id) wg: vec3<u32>,
+        \\  @builtin(local_invocation_id) lid: vec3<u32>,
+        \\) {
+        \\  tile[lid.x] = out[lid.x];
+        \\  workgroupBarrier();
+        \\  if (u.mode == 1u && wg.x == 0u) {
+        \\    for (var s = 32u; s > 0u; s >>= 1u) {
+        \\      if (lid.x < s) { tile[lid.x] += tile[lid.x + s]; }
+        \\      workgroupBarrier();
+        \\    }
+        \\    storageBarrier();
+        \\  }
+        \\}
+    ;
+    var r_ok = try wchk.check(gpa, ok_barriers);
+    defer r_ok.deinit(gpa);
+    try std.testing.expect(r_ok.isOk());
+    try std.testing.expect(!r_ok.hasCode(.barrier_uniformity));
+}
+
+test "P1-6 & P1-7: workgroupUniformLoad produces a uniform value AND requires uniform control flow" {
+    const gpa = std.testing.allocator;
+    const ok_uniform_load =
+        \\var<workgroup> shared_val: u32;
+        \\@compute @workgroup_size(64)
+        \\fn cs_uniform_load(@builtin(local_invocation_id) lid: vec3<u32>) {
+        \\  if (lid.x == 0u) { shared_val = 1u; }
+        \\  let x = workgroupUniformLoad(&shared_val);
+        \\  if (x > 0u) { workgroupBarrier(); }
+        \\  if (workgroupUniformLoad(&shared_val) > 0u) { storageBarrier(); }
+        \\}
+    ;
+    var r_ok = try wchk.check(gpa, ok_uniform_load);
+    defer r_ok.deinit(gpa);
+    try std.testing.expect(r_ok.isOk());
+    try std.testing.expect(!r_ok.hasCode(.barrier_uniformity));
+
+    const bad_uniform_load =
+        \\var<workgroup> shared_val: u32;
+        \\@compute @workgroup_size(64)
+        \\fn cs_bad_load(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  if (gid.x > 0u) {
+        \\    let x = workgroupUniformLoad(&shared_val);
+        \\    _ = x;
+        \\  }
+        \\}
+    ;
+    var r_bad = try wchk.check(gpa, bad_uniform_load);
+    defer r_bad.deinit(gpa);
+    try std.testing.expect(!r_bad.isOk());
+    try std.testing.expect(r_bad.hasCode(.barrier_uniformity));
+}

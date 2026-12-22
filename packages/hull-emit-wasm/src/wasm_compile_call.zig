@@ -11,6 +11,7 @@ const ctx_mod = @import("wasm_compile_ctx.zig");
 const expr = @import("wasm_compile_expr.zig");
 const lit_mod = @import("wasm_literal.zig");
 const atomic = @import("wasm_compile_atomic.zig");
+const select_mod = @import("wasm_compile_select.zig");
 const rng = @import("wasm_rng.zig");
 
 const SlabType = pir.SlabType;
@@ -52,6 +53,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
     }
 
     if (std.mem.eql(u8, name, "atomic_add")) return atomic.compileAtomicAdd(fc);
+    if (std.mem.eql(u8, name, "select")) return select_mod.compileSelect(fc);
     if (try rng.compileCall(fc, name)) |result| return result;
 
     // 1-arg float intrinsics

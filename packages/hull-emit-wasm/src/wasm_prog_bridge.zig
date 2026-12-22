@@ -167,6 +167,9 @@ pub fn emitProgramBridgeJs(
         } else {
             try appendFmt(gpa, &out, "    {s}: _ex.{s},\n", .{ f.name, f.name });
         }
+        if (pir.hasBatchDispatch(f, funcs)) {
+            try appendFmt(gpa, &out, "    {s}_dispatch: _ex.{s}_dispatch,\n", .{ f.name, f.name });
+        }
     }
     try out.appendSlice(gpa,
         \\  };

@@ -139,8 +139,9 @@ comptime {
 pub const S = enum(u8) {
     i8x16_splat = 0x0F, i16x8_splat = 0x10, i32x4_splat = 0x11, f32x4_splat = 0x13,
     f32x4_extract_lane = 0x1F,
-    i8x16_eq = 0x23, i16x8_le_u = 0x34, i32x4_eq = 0x37, f32x4_le = 0x45,
-    v128_not = 0x4D, v128_and = 0x4E, v128_or = 0x50, v128_xor = 0x51, v128_any_true = 0x53,
+    i8x16_eq = 0x23, i16x8_le_u = 0x34, i32x4_eq = 0x37,
+    f32x4_eq = 0x41, f32x4_ne = 0x42, f32x4_lt = 0x43, f32x4_gt = 0x44, f32x4_le = 0x45, f32x4_ge = 0x46,
+    v128_not = 0x4D, v128_and = 0x4E, v128_or = 0x50, v128_xor = 0x51, v128_bitselect = 0x52, v128_any_true = 0x53,
     i8x16_bitmask = 0x64, i16x8_bitmask = 0x84, i32x4_bitmask = 0xA4,
     f32x4_ceil = 0x67, f32x4_floor = 0x68, f32x4_trunc = 0x69, f32x4_nearest = 0x6A,
     i32x4_abs = 0xA0, i32x4_neg = 0xA1, i32x4_shl = 0xAB, i32x4_shr_s = 0xAC, i32x4_shr_u = 0xAD,
@@ -312,6 +313,7 @@ pub fn simdSig(s: S) Sig {
         .f32x4_ceil, .f32x4_floor, .f32x4_trunc, .f32x4_nearest => .{ .in = .v128, .n = 1, .out = .v128 },
         .f32x4_convert_i32x4_s, .f32x4_convert_i32x4_u => .{ .in = .v128, .n = 1, .out = .v128 },
         .v128_any_true, .i8x16_bitmask, .i16x8_bitmask, .i32x4_bitmask => .{ .in = .v128, .n = 1, .out = .i32 },
+        .v128_bitselect => .{ .in = .v128, .n = 3, .out = .v128 },
         else => .{ .in = .v128, .n = 2, .out = .v128 },
     };
 }

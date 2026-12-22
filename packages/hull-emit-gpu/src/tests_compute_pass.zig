@@ -221,3 +221,84 @@ test "tree-shaking proof: apps without ComputePass emit 0 bytes of ComputePass W
         try std.testing.expect(std.mem.indexOf(u8, media.js, tok) == null);
     }
 }
+
+test "single-pass compute coalescing: 3 consecutive ComputePasses share 1 beginComputePass/end and dedup setPipeline" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\theme Sim {
+        \\  bg: #08111f
+        \\  primary: #38bdf8
+        \\  accent: #34d399
+        \\  border: #1e293b
+        \\  dark { bg: #030712, primary: #0ea5e9, accent: #10b981, border: #0f172a }
+        \\}
+        \\hull Particles[256] { x: [256]f32, y: [256]f32, vx: [256]f32, vy: [256]f32 }
+        \\view Multi(particles: Particles) uses Sim {
+        \\  @gpu Canvas(label: "Coalesced", role: Img, width: 800px, height: 600px, bg: Sim.bg) {
+        \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] + dt;")
+        \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] * 0.99;")
+        \\    ComputePass(source: Particles, workgroup: 64, wgsl: "source[idx] = source[idx] + 1.0;")
+        \\    ShaderPass(source: Particles, mode: "procedural")
+        \\  }
+        \\}
+    ;
+    var bundle = try compileSrc(gpa, src);
+    defer bundle.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 3), bundle.compute_pass_count);
+    try tutil.checkJsSyntax(bundle.js);
+
+    const harness =
+        \\
+        \\import assert from "node:assert/strict";
+        \\const Particles = { cap: 256, count: 128, state_rev: 1, x: new Float32Array(256), y: new Float32Array(256), vx: new Float32Array(256), vy: new Float32Array(256) };
+        \\globalThis.__hull = { tables: { Particles } };
+        \\globalThis.window = { addEventListener() {} };
+        \\globalThis.GPUBufferUsage = { UNIFORM: 64, STORAGE: 128, COPY_DST: 8 };
+        \\globalThis.GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+        \\const frameOps = [];
+        \\let beginCpCalls = 0, endCpCalls = 0;
+        \\const sharedPipe = { ep: "cs_shared", getBindGroupLayout: () => ({}) };
+        \\Object.defineProperty(globalThis, "navigator", {
+        \\  configurable: true,
+        \\  value: { gpu: { getPreferredCanvasFormat: () => "bgra8unorm", requestAdapter: async () => ({ requestDevice: async () => ({
+        \\    createShaderModule: (d) => d, createBindGroupLayout: (d) => d, createPipelineLayout: (d) => d, createBuffer: (d) => ({ ...d }),
+        \\    createComputePipeline: (d) => d.compute.entryPoint === "cs_cp_2"
+        \\      ? { ep: d.compute.entryPoint, getBindGroupLayout: () => ({}) }
+        \\      : sharedPipe,
+        \\    createRenderPipeline: (d) => ({ ep: d.vertex.entryPoint, getBindGroupLayout: () => ({}) }),
+        \\    createBindGroup: (d) => d,
+        \\    queue: { writeBuffer() {}, submit() {} },
+        \\    createCommandEncoder: () => {
+        \\      const ops = []; frameOps.push(ops);
+        \\      return {
+        \\        beginComputePass: () => {
+        \\          beginCpCalls++;
+        \\          ops.push(["cp:begin"]);
+        \\          return {
+        \\            setPipeline(p) { ops.push(["cp:pipe", p.ep]); },
+        \\            setBindGroup() { ops.push(["cp:bg"]); },
+        \\            dispatchWorkgroups(n) { ops.push(["cp:dispatch", n]); },
+        \\            end() { endCpCalls++; ops.push(["cp:end"]); },
+        \\          };
+        \\        },
+        \\        beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() { ops.push(["rp:end"]); } }),
+        \\        finish: () => ({}),
+        \\      };
+        \\    },
+        \\  }) }) } },
+        \\});
+        \\const cv = { clientWidth: 800, clientHeight: 600, width: 800, height: 600, getContext: (k) => k === "webgpu" ? { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) } : null, addEventListener() {} };
+        \\const mgr = await initGpuRuntime({ wgsl: "/* wgsl */", canvases: { 0: { canvas: cv } } });
+        \\assert.equal(beginCpCalls, 1, "3 consecutive ComputePasses coalesce into exactly 1 beginComputePass");
+        \\assert.equal(endCpCalls, 1, "3 consecutive ComputePasses coalesce into exactly 1 end()");
+        \\assert.equal(mgr.byId(0).getStats().computeDispatches, 3);
+        \\const f0 = frameOps[0];
+        \\assert.deepEqual(f0.filter(x => x[0] === "cp:pipe"), [["cp:pipe", "cs_shared"], ["cp:pipe", "cs_cp_2"]], "identical consecutive pipelines deduplicated");
+        \\assert.equal(f0.filter(x => x[0] === "cp:dispatch").length, 3);
+        \\assert.ok(f0.findIndex(x => x[0] === "cp:end") < f0.findIndex(x => x[0] === "rp:end"));
+        \\
+    ;
+    const combined = try std.mem.concat(gpa, u8, &.{ bundle.js, harness });
+    defer gpa.free(combined);
+    try tutil.runNodeModule(&.{ "node", "--input-type=module" }, combined);
+}

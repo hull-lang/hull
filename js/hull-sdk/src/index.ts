@@ -19,6 +19,7 @@ export {
 
 export {
   dispatchChainedCompute,
+  dispatchCoalescedCompute,
   type CommandEncoderLike,
   type ComputeDispatchSpec,
   type ComputePassDescriptorLike,

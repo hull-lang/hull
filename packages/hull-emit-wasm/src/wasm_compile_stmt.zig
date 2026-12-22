@@ -382,10 +382,13 @@ fn compileTableAssign(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
             folded_off = k *| col.elem_size;
         } else {
             is_dyn_indexed = true;
+            fc.skipComments();
+            const idx_start = fc.pos;
             try expr.compileExprAs(fc, .i32_t);
+            const idx_end = fc.pos;
             if (fc.peek() != .r_bracket) return error.InvalidSyntax;
             fc.pos += 1;
-            try fc.emitBoundsCheck(col.len);
+            if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
             try fc.emitStrideScale(col.elem_size);
         }
     } else {

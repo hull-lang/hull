@@ -17,6 +17,7 @@ import {
   createViewportHost,
   createVolumePair,
   dispatchChainedCompute,
+  dispatchCoalescedCompute,
   installGpuLeakGuard,
   type BindGroupDescriptorLike,
   type BufferResourceLike,
@@ -608,6 +609,289 @@ describe("dispatchChainedCompute", () => {
     ];
     dispatchChainedCompute(encoder, specs);
     expect(received[0]).toBe(specs[0]);
+  });
+
+  it("forwards dynamicOffsets when present and omits third arg when absent", () => {
+    const bindCalls: { readonly index: number; readonly bg: string | null; readonly offsets: readonly number[] | undefined; readonly argCount: number }[] = [];
+    const encoder = {
+      beginComputePass() {
+        return {
+          setPipeline() {},
+          setBindGroup(index: number, bindGroup: string | null, dynamicOffsets?: readonly number[]) {
+            bindCalls.push({
+              index,
+              bg: bindGroup,
+              offsets: dynamicOffsets,
+              argCount: arguments.length,
+            });
+          },
+          dispatchWorkgroups() {},
+          end() {},
+        };
+      },
+    };
+
+    const offsets0 = [256];
+    const offsets2 = [0, 512];
+    const specs: ComputeDispatchSpec<string, string, string>[] = [
+      {
+        label: "dyn",
+        pipeline: "p0",
+        bindGroups: ["bg0", "bg1", "bg2"],
+        dynamicOffsets: [offsets0, undefined, offsets2],
+        workgroups: [8],
+      },
+    ];
+
+    dispatchChainedCompute(encoder, specs);
+
+    expect(bindCalls).toEqual([
+      { index: 0, bg: "bg0", offsets: offsets0, argCount: 3 },
+      { index: 1, bg: "bg1", offsets: undefined, argCount: 2 },
+      { index: 2, bg: "bg2", offsets: offsets2, argCount: 3 },
+    ]);
+  });
+});
+
+// =============================================================================
+// 2b. dispatchCoalescedCompute (single-pass batching + dedup)
+// =============================================================================
+
+describe("dispatchCoalescedCompute", () => {
+  function createRecordingEncoder() {
+    const passes: MockComputePassRecord[] = [];
+    const encoder = {
+      beginComputePass(descriptor?: { readonly label?: string; readonly timestampWrites?: unknown }) {
+        const record: MockComputePassRecord = { descriptor, ops: [] };
+        passes.push(record);
+        return {
+          setPipeline(pipeline: string) {
+            record.ops.push(`pipeline:${pipeline}`);
+          },
+          setBindGroup(index: number, bindGroup: string | null, dynamicOffsets?: readonly number[]) {
+            if (dynamicOffsets !== undefined) {
+              record.ops.push(`bg:${index}:${bindGroup}:[${dynamicOffsets.join(",")}]`);
+            } else {
+              record.ops.push(`bg:${index}:${bindGroup}`);
+            }
+          },
+          dispatchWorkgroups(x: number, y?: number, z?: number) {
+            record.ops.push(`dispatch:${x},${y},${z}`);
+          },
+          end() {
+            record.ops.push("end");
+          },
+        };
+      },
+    };
+    return { passes, encoder };
+  }
+
+  it("coalesces 34 dispatches into 1 beginComputePass with pipeline/bindGroup dedup and dynamic uniform offsets", () => {
+    const { passes, encoder } = createRecordingEncoder();
+
+    // Realistic 34-dispatch AVBD/XPBD step: 1 predict + 8 substeps * 4 color passes + 1 finalize
+    const specs: ComputeDispatchSpec<string, string, string>[] = [];
+    specs.push({
+      label: "predict",
+      pipeline: "pipe_predict",
+      bindGroups: ["bg_sim", "bg_params"],
+      workgroups: [16],
+    });
+    for (let substep = 0; substep < 8; substep++) {
+      for (let color = 0; color < 4; color++) {
+        specs.push({
+          label: `solve_${substep}_${color}`,
+          pipeline: "pipe_solve",
+          bindGroups: ["bg_sim", "bg_color_ubo"],
+          dynamicOffsets: [undefined, [color * 256]],
+          workgroups: [8],
+        });
+      }
+    }
+    specs.push({
+      label: "finalize",
+      pipeline: "pipe_finalize",
+      bindGroups: ["bg_sim", "bg_params"],
+      workgroups: [16],
+    });
+
+    expect(specs.length).toBe(34);
+    const outerDescriptor = { label: "avbd-step" };
+    dispatchCoalescedCompute(encoder, specs, outerDescriptor);
+
+    // Exactly ONE compute pass for all 34 dispatches
+    expect(passes.length).toBe(1);
+    expect(passes[0]?.descriptor).toBe(outerDescriptor);
+
+    const ops = passes[0]?.ops ?? [];
+    const dispatches = ops.filter((op) => op.startsWith("dispatch:"));
+    const pipelineCalls = ops.filter((op) => op.startsWith("pipeline:"));
+    const bg0Calls = ops.filter((op) => op.startsWith("bg:0:"));
+    const bg1DynamicCalls = ops.filter((op) => op.startsWith("bg:1:bg_color_ubo:["));
+    const bg1ParamsCalls = ops.filter((op) => op === "bg:1:bg_params");
+
+    // Zero skipped dispatches
+    expect(dispatches.length).toBe(34);
+    // Pipeline deduplicated: pipe_predict -> pipe_solve (once for all 32!) -> pipe_finalize
+    expect(pipelineCalls).toEqual(["pipeline:pipe_predict", "pipeline:pipe_solve", "pipeline:pipe_finalize"]);
+    // Group 0 ("bg_sim") bound ONCE across all 34 dispatches!
+    expect(bg0Calls).toEqual(["bg:0:bg_sim"]);
+    // Group 1 dynamic uniform offsets ALWAYS rebound on every one of the 32 color dispatches
+    expect(bg1DynamicCalls.length).toBe(32);
+    expect(bg1DynamicCalls[0]).toBe("bg:1:bg_color_ubo:[0]");
+    expect(bg1DynamicCalls[1]).toBe("bg:1:bg_color_ubo:[256]");
+    expect(bg1DynamicCalls[2]).toBe("bg:1:bg_color_ubo:[512]");
+    expect(bg1DynamicCalls[3]).toBe("bg:1:bg_color_ubo:[768]");
+    // Group 1 static bind group re-bound on finalize after dynamic offset invalidated slot 1
+    expect(bg1ParamsCalls.length).toBe(2);
+    expect(ops[ops.length - 1]).toBe("end");
+  });
+
+  it("rebinds identical bind group when switching from dynamicOffsets back to static binding", () => {
+    const { passes, encoder } = createRecordingEncoder();
+    const specs: ComputeDispatchSpec<string, string, string>[] = [
+      { pipeline: "p", bindGroups: ["bg0"], dynamicOffsets: [[256]], workgroups: [1] },
+      { pipeline: "p", bindGroups: ["bg0"], workgroups: [1] },
+      { pipeline: "p", bindGroups: ["bg0"], workgroups: [1] },
+    ];
+
+    dispatchCoalescedCompute(encoder, specs);
+
+    expect(passes.length).toBe(1);
+    expect(passes[0]?.ops).toEqual([
+      "pipeline:p",
+      "bg:0:bg0:[256]",
+      "dispatch:1,1,1",
+      "bg:0:bg0",
+      "dispatch:1,1,1",
+      "dispatch:1,1,1",
+      "end",
+    ]);
+  });
+
+  it("splits out timed specs cleanly when outer passDescriptor has no timestampWrites, keeps 1 pass when only outer passDescriptor is timed, and fails fast if both set timestampWrites", () => {
+    const { passes, encoder } = createRecordingEncoder();
+    const tsMid = "ts-mid";
+    const outerLabel = { label: "coalesced" };
+
+    const specs: ComputeDispatchSpec<string, string, string>[] = [
+      { label: "a", pipeline: "p1", bindGroups: ["bg0", null], workgroups: [4] },
+      { label: "b", pipeline: "p1", bindGroups: ["bg0"], workgroups: [4] },
+      { label: "c-timed", pipeline: "p1", bindGroups: ["bg0"], workgroups: [8], timestampWrites: tsMid },
+      { label: "d", pipeline: "p1", bindGroups: ["bg0"], workgroups: [2] },
+      { label: "e", pipeline: "p1", bindGroups: ["bg0"], workgroups: [2] },
+    ];
+
+    dispatchCoalescedCompute(encoder, specs, outerLabel);
+
+    // Pass 0: a + b coalesced; Pass 1: c-timed isolated with spec as descriptor; Pass 2: d + e coalesced
+    expect(passes.length).toBe(3);
+    expect(passes[0]?.descriptor).toBe(outerLabel);
+    expect(passes[0]?.ops).toEqual([
+      "pipeline:p1",
+      "bg:0:bg0",
+      "dispatch:4,1,1",
+      "dispatch:4,1,1",
+      "end",
+    ]);
+    expect(passes[1]?.descriptor).toBe(specs[2]);
+    expect(passes[1]?.ops).toEqual([
+      "pipeline:p1",
+      "bg:0:bg0",
+      "dispatch:8,1,1",
+      "end",
+    ]);
+    expect(passes[2]?.descriptor).toBe(outerLabel);
+    expect(passes[2]?.ops).toEqual([
+      "pipeline:p1",
+      "bg:0:bg0",
+      "dispatch:2,1,1",
+      "dispatch:2,1,1",
+      "end",
+    ]);
+
+    // When only outer passDescriptor carries timestampWrites, keep all dispatches in 1 pass
+    const untimedSpecs: ComputeDispatchSpec<string, string, string>[] = specs.map(
+      ({ timestampWrites: _ts, ...rest }) => rest,
+    );
+    const { passes: timedPasses, encoder: timedEncoder } = createRecordingEncoder();
+    const outerTimed = { label: "whole-sim", timestampWrites: "ts-outer" };
+    dispatchCoalescedCompute(timedEncoder, untimedSpecs, outerTimed);
+    expect(timedPasses.length).toBe(1);
+    expect(timedPasses[0]?.descriptor).toBe(outerTimed);
+    expect(timedPasses[0]?.ops.filter((op) => op.startsWith("dispatch:")).length).toBe(5);
+
+    // Combining outer passDescriptor.timestampWrites with per-spec timestampWrites fails fast
+    // before opening any pass so neither timestamp query is silently dropped or overwritten.
+    const { passes: conflictPasses, encoder: conflictEncoder } = createRecordingEncoder();
+    expect(() => dispatchCoalescedCompute(conflictEncoder, specs, outerTimed)).toThrow(
+      "dispatchCoalescedCompute: cannot combine passDescriptor.timestampWrites with per-spec timestampWrites (pass index 2)",
+    );
+    expect(conflictPasses.length).toBe(0);
+  });
+
+  it("clears stale bind-group slots on null entries and shorter bindGroups arrays instead of inheriting them", () => {
+    const { passes, encoder } = createRecordingEncoder();
+    const specs: ComputeDispatchSpec<string, string, string>[] = [
+      // Bind slots 0, 1, 2
+      { pipeline: "p1", bindGroups: ["bg0", "bg1", "bg2"], workgroups: [1] },
+      // Explicit null at slot 1 -> clears slot 1, keeps 0 and 2 deduped
+      { pipeline: "p1", bindGroups: ["bg0", null, "bg2"], workgroups: [1] },
+      // Repeated null at slot 1 -> does not emit redundant setBindGroup(1, null)
+      { pipeline: "p1", bindGroups: ["bg0", null, "bg2"], workgroups: [1] },
+      // Rebind slot 1 with original bg1 -> must rebind because slot 1 was cleared
+      { pipeline: "p1", bindGroups: ["bg0", "bg1", "bg2"], workgroups: [1] },
+      // Shorter bindGroups array (len 1) -> clears trailing slots 1 and 2
+      { pipeline: "p1", bindGroups: ["bg0"], workgroups: [1] },
+      // Repeated shorter array -> no redundant null unbinds
+      { pipeline: "p1", bindGroups: ["bg0"], workgroups: [1] },
+      // Dynamic offset binding at slot 1 followed by shorter array -> clears dynamic slot 1
+      { pipeline: "p1", bindGroups: ["bg0", "bgDyn"], dynamicOffsets: [undefined, [256]], workgroups: [1] },
+      { pipeline: "p1", bindGroups: ["bg0"], workgroups: [1] },
+      // Dynamic offset binding at slot 1 followed by explicit null -> clears dynamic slot 1
+      { pipeline: "p1", bindGroups: ["bg0", "bgDyn"], dynamicOffsets: [undefined, [512]], workgroups: [1] },
+      { pipeline: "p1", bindGroups: ["bg0", null], workgroups: [1] },
+      // Rebind slot 1 statically with bgDyn -> must bind since slot 1 was cleared
+      { pipeline: "p1", bindGroups: ["bg0", "bgDyn"], workgroups: [1] },
+    ];
+
+    dispatchCoalescedCompute(encoder, specs);
+
+    expect(passes.length).toBe(1);
+    expect(passes[0]?.ops).toEqual([
+      "pipeline:p1",
+      "bg:0:bg0",
+      "bg:1:bg1",
+      "bg:2:bg2",
+      "dispatch:1,1,1",
+      "bg:1:null",
+      "dispatch:1,1,1",
+      "dispatch:1,1,1",
+      "bg:1:bg1",
+      "dispatch:1,1,1",
+      "bg:1:null",
+      "bg:2:null",
+      "dispatch:1,1,1",
+      "dispatch:1,1,1",
+      "bg:1:bgDyn:[256]",
+      "dispatch:1,1,1",
+      "bg:1:null",
+      "dispatch:1,1,1",
+      "bg:1:bgDyn:[512]",
+      "dispatch:1,1,1",
+      "bg:1:null",
+      "dispatch:1,1,1",
+      "bg:1:bgDyn",
+      "dispatch:1,1,1",
+      "end",
+    ]);
+  });
+
+  it("opens zero passes for an empty spec array", () => {
+    const { passes, encoder } = createRecordingEncoder();
+    dispatchCoalescedCompute(encoder, []);
+    expect(passes.length).toBe(0);
   });
 });
 
@@ -2417,10 +2701,25 @@ describe("framework lifecycle hooks", () => {
         label: "main",
         pipeline: computePipeline,
         bindGroups: [computeBg0],
+        dynamicOffsets: [[0]],
         workgroups: [1],
         timestampWrites: graph.timer.passWrites(0),
       };
+      const untimedSpec: ComputeDispatchSpec = {
+        label: "main",
+        pipeline: computePipeline,
+        bindGroups: [computeBg0],
+        dynamicOffsets: [[0]],
+        workgroups: [1],
+      };
       dispatchChainedCompute(enc, [spec]);
+      dispatchCoalescedCompute(enc, [spec], {
+        label: "coalesced-main",
+      });
+      dispatchCoalescedCompute(enc, [untimedSpec], {
+        label: "coalesced-timed",
+        timestampWrites: graph.timer.passWrites(0),
+      });
       const host = createViewportHost(ctx, [{ id: "hero", element: panelEl }] as const);
       void _view;
       void _sceneBuf;

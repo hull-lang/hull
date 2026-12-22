@@ -303,10 +303,13 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
             try fc.fb.i32Const(0);
             folded_off = k *| col.elem_size;
         } else {
+            fc.skipComments();
+            const idx_start = fc.pos;
             try compileExprAs(fc, .i32_t);
+            const idx_end = fc.pos;
             if (fc.peek() != .r_bracket) return error.InvalidSyntax;
             fc.pos += 1;
-            try fc.emitBoundsCheck(col.len);
+            if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
             try fc.emitStrideScale(col.elem_size);
         }
     } else {
@@ -333,18 +336,47 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     return .{ .ty = ty, .is_handle = col.elem_type == .handle_t };
 }
 
-/// Emits `if (gid >= primary_table._len) { return; }` at the start of `@compute fn` Wasm bodies.
-/// `cur_func.guard_table_idx` comes from the resolver that the WGSL emitter and the prover also use.
+/// Returns true if local `name` is never the target of an assignment in the current function body.
+fn isLocalNeverAssigned(fc: *const FuncCompiler, name: []const u8) bool {
+    const start = fc.cur_func.body_start_tok + 1;
+    var i: usize = start;
+    while (i < fc.limit) : (i += 1) {
+        if (fc.tags[i] != .ident) continue;
+        if (!std.mem.eql(u8, fc.sliceAt(i), name)) continue;
+        if (i > start) {
+            var prev = i - 1;
+            while (prev > start and fc.tags[prev] == .comment) : (prev -= 1) {}
+            if (fc.tags[prev] == .dot) continue;
+        }
+        var nxt = i + 1;
+        while (nxt < fc.limit and fc.tags[nxt] == .comment) : (nxt += 1) {}
+        if (ir.tok_util.assignOpAt(fc.tags, fc.starts, nxt, fc.limit) != null) return false;
+    }
+    return true;
+}
+
+/// Emits `if (gid >= primary_table._len || gid >= primary_table.capacity) { return; }` at the
+/// start of 1D `@compute fn` Wasm bodies, and enables sound gid-only BCE when `gid` is immutable.
 pub fn emitComputeBoundsGuard(fc: *FuncCompiler) CompileError!void {
-    const tbl = &fc.layout.tables.items[fc.cur_func.guard_table_idx orelse return];
-    const gid_slot = for (fc.cur_func.params.items) |p| {
-        if (p.table_idx == null and compute_sig.isGidType(p.type_name)) break p.wasm_param_idx;
+    const gti = fc.cur_func.guard_table_idx orelse return;
+    const tbl = &fc.layout.tables.items[gti];
+    const gid_param = for (fc.cur_func.params.items) |p| {
+        if (p.table_idx == null and compute_sig.isGidType(p.type_name)) break p;
     } else return;
+    const gid_slot = gid_param.wasm_param_idx;
     try fc.fb.localGet(gid_slot);
     try fc.fb.i32Const(@intCast(tbl.base_offset));
     try fc.fb.i32Load(2, 0);
     try fc.fb.i32GeU();
+    try fc.fb.localGet(gid_slot);
+    try fc.fb.i32Const(@bitCast(tbl.capacity));
+    try fc.fb.i32GeU();
+    try ext.i32Or(&fc.fb);
     try fc.fb.ifBlock(.void);
     try fc.fb.ret();
     try fc.fb.end();
+    if (isLocalNeverAssigned(fc, gid_param.name)) {
+        fc.guarded_table_idx = gti;
+        fc.guarded_gid_slot = gid_slot;
+    }
 }

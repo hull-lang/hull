@@ -204,7 +204,8 @@ const Emitter = struct {
         while (i > 0) {
             i -= 1;
             if (!self.isLiveOp(i)) continue;
-            for ([_]u32{ self.nodes[i].a, self.nodes[i].b }) |arg| {
+            const n = self.nodes[i];
+            for ([_]u32{ n.a, n.b, if (isTernary(n)) n.c else none }) |arg| {
                 if (arg != none) self.uses[arg] += 1;
             }
         }
@@ -219,12 +220,17 @@ const Emitter = struct {
         return n.kind == .vec and @as(Simd, @enumFromInt(n.op)).isShift();
     }
 
+    fn isTernary(n: vec.Node) bool {
+        return n.kind == .vec and n.op == @intFromEnum(Simd.v128_bitselect);
+    }
+
     /// Computes each invariant operand once, before the loop.
     fn hoistInvariants(self: *Emitter) error{OutOfMemory}!void {
         for (self.nodes, 0..) |n, id| {
             if (!self.isLiveOp(id)) continue;
             if (n.a != none) try self.hoistSplat(n.a);
             if (n.b != none) try if (isShift(n)) self.hoistCount(n.b) else self.hoistSplat(n.b);
+            if (isTernary(n) and n.c != none) try self.hoistSplat(n.c);
         }
     }
 
@@ -270,7 +276,7 @@ const Emitter = struct {
         @memset(crosses_store, false);
         for (self.nodes, 0..) |n, id| {
             if (!self.isLiveOp(id)) continue;
-            for ([_]u32{ n.a, n.b }) |arg| {
+            for ([_]u32{ n.a, n.b, if (isTernary(n)) n.c else none }) |arg| {
                 if (arg != none and self.nodes[arg].epoch != n.epoch) crosses_store[arg] = true;
             }
         }
@@ -299,6 +305,7 @@ const Emitter = struct {
         if (op.isShift()) {
             if (self.counts[n.b] != none) try self.fb.localGet(self.counts[n.b]) else try self.emitScalar(n.b);
         } else if (n.b != none) try self.emitLanes(n.b);
+        if (op == .v128_bitselect) try self.emitLanes(n.c);
         try simd.emit(&self.fb, op);
     }
 

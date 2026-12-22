@@ -18,6 +18,7 @@ const bridge = @import("wasm_prog_bridge.zig");
 const dts_mod = @import("wasm_prog_dts.zig");
 const wgsl_structs_mod = @import("wgsl_structs.zig");
 const wgsl_compute_mod = @import("wgsl_compute_fn.zig");
+const compute_dispatch = @import("wasm_compute_dispatch.zig");
 
 const lexer = syntax.lexer;
 
@@ -394,6 +395,8 @@ pub fn compileProgramWasmWithDiag(
         const got = try mod.addFunction(t_u32_f32, try rng.emitRandBody(gpa, helper_ids.hash_u32.?));
         std.debug.assert(got == want);
     }
+
+    try compute_dispatch.emitComputeDispatchWrappers(gpa, &mod, &layout, funcs.items);
 
     const wasm_bytes = try mod.finish();
     errdefer gpa.free(wasm_bytes);
