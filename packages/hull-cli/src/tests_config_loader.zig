@@ -4,6 +4,8 @@ const std = @import("std");
 const sys = @import("hull_sys");
 const verify_mod = @import("hull_verify");
 const cl = @import("config_loader.zig");
+const ml = @import("module_loader.zig");
+const cmd_wgsl = @import("cmd_wgsl.zig");
 
 test "parseConfig resolves relative packages and typed sections" {
     const gpa = std.testing.allocator;
@@ -124,6 +126,9 @@ test "parseConfig supports [layers] and layers {} definitions with allow, deny_l
         "config { layers { layer core { dir: \"core\", allow: [\"core\" } } }", // unclosed [
         "config { layers { layer core { dir: \"core\" }\n layer core { dir: \"core2\" } } }", // duplicate
         "[unknown]\nlayer core { dir: \"core\" }",
+        "config { packages { \"self\": \"../ext\" } }", // reserved package name
+        "config { layers { layer self { dir: \"self\" } } }", // reserved layer name
+        "config { packages { \"core\": \"../ext\" } layers { layer core { dir: \"core\" } } }", // namespace collision
     };
     for (bad_layers) |bad| {
         var ei: cl.ConfigErrorInfo = .{};
@@ -131,4 +136,77 @@ test "parseConfig supports [layers] and layers {} definitions with allow, deny_l
         try std.testing.expectError(error.InvalidConfig, cl.parseConfigWithError(gpa, bad, "/ws", ".config.hull", &ei));
         try std.testing.expect(ei.message != null and ei.message.?.len > 0);
     }
+}
+
+test "scoped packages and fail-closed deny_libs (subpath, alias, nested package) in layers and WGSL" {
+    const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-layers-deny-hardened" };
+    sys.deleteTreeBestEffort(io, root);
+    defer sys.deleteTreeBestEffort(io, root);
+    try sys.ensureDir(io, root ++ "/ext-engine/core");
+    try sys.ensureDir(io, root ++ "/ext-engine/gpu");
+    try sys.ensureDir(io, root ++ "/game/sim");
+
+    try sys.writeFile(io, root ++ "/ext-engine/core/slab.hull", "hull CoreSlab { tick: u32 }\n");
+    try sys.writeFile(io, root ++ "/ext-engine/gpu/pass.hull", "hull GpuPass { n: u32 }\n");
+    try sys.writeFile(io, root ++ "/game/.config.hull",
+        \\config {
+        \\  packages {
+        \\    "a-alias": "../ext-engine"
+        \\    "@acme/engine": "../ext-engine"
+        \\    "nested-gpu": "../ext-engine/gpu"
+        \\  }
+        \\  layers {
+        \\    layer sim {
+        \\      dir: "sim",
+        \\      allow: ["@acme/engine", "a-alias", "nested-gpu", "self"],
+        \\      deny_libs: ["@acme/engine/gpu"]
+        \\    }
+        \\  }
+        \\}
+    );
+
+    // 1. Positive: scoped package allowed subpath works in .hull and WGSL @hull-structs.
+    try sys.writeFile(io, root ++ "/game/sim/ok.hull", "use \"@acme/engine/core/slab\"\nhull Ok { x: u32 }\n");
+    var ok_l = try ml.loadLinkedSource(io, gpa, root ++ "/game/sim/ok.hull", null);
+    defer ok_l.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), ok_l.module_count);
+
+    try sys.writeFile(io, root ++ "/game/sim/ok.wgsl", "// @hull-structs \"@acme/engine/core/slab.hull\"\n@compute @workgroup_size(1) fn main() {}\n");
+    var aw_ok: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_ok.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/game/sim/ok.wgsl" }, &aw_ok.writer, null));
+
+    // 2. Negative: package subpath deny blocks direct scoped subpath, alias subpath, AND nested package!
+    const denied_imports = [_][]const u8{
+        "use \"@acme/engine/gpu/pass\"\nhull D1 { x: u32 }\n",
+        "use \"a-alias/gpu/pass\"\nhull D2 { x: u32 }\n",
+        "use \"nested-gpu/pass\"\nhull D3 { x: u32 }\n",
+    };
+    for (denied_imports, 0..) |src, idx| {
+        const p = try std.fmt.allocPrint(gpa, "{s}/game/sim/deny_{d}.hull", .{ root, idx });
+        defer gpa.free(p);
+        try sys.writeFile(io, p, src);
+        var ei: ml.LoadErrorInfo = .{};
+        defer ei.deinit(gpa);
+        try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, p, &ei));
+        try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei.code.?);
+    }
+
+    // 3. Negative: denying whole package via second alias blocks imports through first alias too.
+    try sys.writeFile(io, root ++ "/game/.config.hull",
+        \\config {
+        \\  packages {
+        \\    "a-alias": "../ext-engine"
+        \\    "@acme/engine": "../ext-engine"
+        \\  }
+        \\  layers {
+        \\    layer sim { dir: "sim", allow: ["a-alias", "self"], deny_libs: ["@acme/engine"] }
+        \\  }
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/game/sim/deny_alias.hull", "use \"a-alias/core/slab\"\nhull D4 { x: u32 }\n");
+    var ei_al: ml.LoadErrorInfo = .{};
+    defer ei_al.deinit(gpa);
+    try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, root ++ "/game/sim/deny_alias.hull", &ei_al));
+    try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei_al.code.?);
 }

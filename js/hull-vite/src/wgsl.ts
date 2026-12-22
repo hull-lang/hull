@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { compileHullFile } from "./compiler";
+import { compileHullFile, resolveHullSpecPath } from "./compiler";
 
 export interface WgslEntryPointMeta {
   readonly name: string;
@@ -272,10 +272,11 @@ export function processWgslFile(opts: {
   const hullDeps: string[] = [];
 
   const combined = rawSrc.replace(HULL_STRUCTS_RE, (_full, _indent: string, relHull: string) => {
-    const absHull = resolve(wgslDir, relHull);
+    const { absPath: absHull, configPath } = resolveHullSpecPath(relHull, wgslDir, opts.root);
     if (!existsSync(absHull)) {
       throw new Error(`${absWgsl}: @hull-structs target not found: ${relHull} (${absHull})`);
     }
+    if (configPath !== null) hullDeps.push(configPath);
     const compiled = compileHullFile({
       hullBin: opts.hullBin,
       root: opts.root,

@@ -100,6 +100,34 @@ pub const SlabConfig = struct {
         self.* = .{};
     }
 
+    pub fn validateNamespaces(
+        self: *const SlabConfig,
+        gpa: std.mem.Allocator,
+        config_path: []const u8,
+        err_info: ?*ConfigErrorInfo,
+    ) error{ InvalidConfig, OutOfMemory }!void {
+        if (self.packages.contains("self")) {
+            if (err_info) |info| info.set(gpa, config_path, 1, 1, try gpa.dupe(u8, "package name `self` is reserved for layer subtree self-imports"));
+            return error.InvalidConfig;
+        }
+        for (self.layers.items) |*rule| {
+            if (std.mem.eql(u8, rule.name, "self")) {
+                if (err_info) |info| info.set(gpa, config_path, 1, 1, try gpa.dupe(u8, "layer name `self` is reserved for layer subtree self-imports"));
+                return error.InvalidConfig;
+            }
+            if (self.packages.contains(rule.name)) {
+                if (err_info) |info| info.set(
+                    gpa,
+                    config_path,
+                    1,
+                    1,
+                    try std.fmt.allocPrint(gpa, "package `{s}` collides with layer `{s}` (packages and layers share the `allow` namespace)", .{ rule.name, rule.name }),
+                );
+                return error.InvalidConfig;
+            }
+        }
+    }
+
     pub fn toVerifyOptions(self: *const SlabConfig) verify_mod.VerifyOptions {
         var opts: verify_mod.VerifyOptions = .{
             .gpu_only_motion = self.motion.gpu_only,

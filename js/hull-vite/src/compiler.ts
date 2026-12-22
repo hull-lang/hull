@@ -363,6 +363,111 @@ function loadNearestHullConfig(startDir: string, stopRoot?: string): NearestHull
   return { configPath, packages };
 }
 
+export function splitPackageSpec(spec: string): { readonly pkg: string; readonly sub: string | null } {
+  if (spec.startsWith("@")) {
+    const first = spec.indexOf("/");
+    if (first < 0 || first + 1 >= spec.length) return { pkg: spec, sub: null };
+    const second = spec.indexOf("/", first + 1);
+    if (second < 0) return { pkg: spec, sub: null };
+    return { pkg: spec.slice(0, second), sub: spec.slice(second + 1) };
+  }
+  const slash = spec.indexOf("/");
+  if (slash < 0) return { pkg: spec, sub: null };
+  return { pkg: spec.slice(0, slash), sub: spec.slice(slash + 1) };
+}
+
+export function resolveHullSpecPath(
+  spec: string,
+  baseDir: string,
+  stopRoot?: string,
+): { readonly absPath: string; readonly configPath: string | null } {
+  if (spec.startsWith(".") || spec.startsWith("/")) {
+    return { absPath: resolve(baseDir, spec), configPath: null };
+  }
+  const { configPath, packages } = loadNearestHullConfig(baseDir, stopRoot);
+  const { pkg, sub } = splitPackageSpec(spec);
+  const pkgRoot = packages.get(pkg);
+  if (pkgRoot !== undefined) {
+    const rel = sub && sub.length > 0 ? sub : "index.hull";
+    return { absPath: resolve(pkgRoot, rel), configPath };
+  }
+  return { absPath: resolve(baseDir, spec), configPath };
+}
+
+function matchExportTarget(exportsField: unknown, subKey: string): string | null {
+  if (typeof exportsField === "string") {
+    return subKey === "." ? exportsField : null;
+  }
+  if (typeof exportsField !== "object" || exportsField === null || Array.isArray(exportsField)) {
+    return null;
+  }
+  const entries = Object.entries(exportsField);
+  for (const [k, v] of entries) {
+    if (k === subKey) {
+      if (typeof v === "string") return v;
+      if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+        const rec: Record<string, unknown> = Object.fromEntries(Object.entries(v));
+        const picked = rec.default ?? rec.import ?? rec.types;
+        if (typeof picked === "string") return picked;
+      }
+    }
+  }
+  for (const [k, v] of entries) {
+    const star = k.indexOf("*");
+    if (star < 0) continue;
+    const prefix = k.slice(0, star);
+    const suffix = k.slice(star + 1);
+    if (!subKey.startsWith(prefix) || !subKey.endsWith(suffix)) continue;
+    const matched = subKey.slice(prefix.length, subKey.length - suffix.length);
+    const target =
+      typeof v === "string"
+        ? v
+        : typeof v === "object" && v !== null && !Array.isArray(v)
+          ? (() => {
+              const rec: Record<string, unknown> = Object.fromEntries(Object.entries(v));
+              const picked = rec.default ?? rec.import ?? rec.types;
+              return typeof picked === "string" ? picked : null;
+            })()
+          : null;
+    if (target !== null) return target.replaceAll("*", matched);
+  }
+  return null;
+}
+
+export function resolveBarePackageFile(spec: string, fromDir: string): string | null {
+  if (spec.startsWith(".") || spec.startsWith("/")) return null;
+  const { pkg, sub } = splitPackageSpec(spec);
+  if (!sub || sub.length === 0) return null;
+  const segs = pkg.split("/");
+  let cur = resolve(fromDir);
+  for (let depth = 0; depth <= 6; depth++) {
+    const pkgDir = join(cur, "node_modules", ...segs);
+    const pkgJsonPath = join(pkgDir, "package.json");
+    if (existsSync(pkgJsonPath)) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          const rec: Record<string, unknown> = Object.fromEntries(Object.entries(parsed));
+          const mapped = matchExportTarget(rec.exports, `./${sub}`);
+          if (mapped !== null) {
+            const candidate = resolve(pkgDir, mapped);
+            if (existsSync(candidate)) return candidate;
+          }
+        }
+      } catch {
+        // Fall through to direct subpath check
+      }
+      const direct = resolve(pkgDir, sub);
+      if (existsSync(direct)) return direct;
+      return null;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 export function collectUseDeps(entryFile: string, root?: string): readonly string[] {
   const absEntry = resolve(entryFile);
   const { configPath, packages } = loadNearestHullConfig(dirname(absEntry), root);
@@ -386,11 +491,10 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
         const withExt = spec.endsWith(".hull") ? spec : `${spec}.hull`;
         resolved = resolve(baseDir, withExt);
       } else {
-        const slash = spec.indexOf("/");
-        const pkgName = slash >= 0 ? spec.slice(0, slash) : spec;
+        const { pkg: pkgName, sub: rawSub } = splitPackageSpec(spec);
         const pkgRoot = packages.get(pkgName);
         if (pkgRoot) {
-          const sub = slash >= 0 ? spec.slice(slash + 1) : "index";
+          const sub = rawSub ?? "index";
           if (sub.length > 0) {
             const subWithExt = sub.endsWith(".hull") ? sub : `${sub}.hull`;
             resolved = resolve(pkgRoot, subWithExt);
@@ -522,25 +626,16 @@ export function compileHullFile(opts: {
   };
 }
 
-const GPU_TABLE_RE =
-  /^\/\/ Table `(\w+)`: capacity=(\d+), gpuOnly, totalBytes=(\d+)\nstruct \1Slab \{$/gm;
+const GPU_TABLE_BLOCK_RE =
+  /^\/\/ Table `(\w+)`: capacity=(\d+), gpuOnly, totalBytes=(\d+)\r?\nstruct \1Slab \{\r?\n([\s\S]*?)^\};?$/gm;
+const GPU_COLUMN_RE =
+  /^\s*(?:@align\(\d+\)\s+)?(?:@size\(\d+\)\s+)?(\w+):\s*[^\r\n]+?,\s*\/\/\s*relOffset:\s*(\d+),\s*absOffset:\s*\d+,\s*bytes:\s*(\d+)(?:,\s*elemSize:\s*(\d+),\s*len:\s*(\d+))?\s+—\s+/;
 
-/**
- * Layouts of the `gpu hull` tables whose structs are in `wgsl`. They have the same shape as
- * `HULL_LAYOUT.tables` entries, so `createTableBuffers` accepts `{ tables: GPU_TABLES }`.
- */
-export function gpuTablesOf(wgsl: string): Readonly<Record<string, HullGpuTableMeta>> {
-  return Object.fromEntries(
-    Array.from(wgsl.matchAll(GPU_TABLE_RE), ([, name, capacity, totalBytes]) => [
-      name,
-      {
-        capacity: Number(capacity),
-        totalBytes: Number(totalBytes),
-        gpuOnly: true,
-        byteLength: Number(totalBytes),
-      },
-    ]),
-  );
+export interface HullGpuColumnMeta {
+  readonly relOffset: number;
+  readonly bytes: number;
+  readonly elemSize: number;
+  readonly len: number;
 }
 
 export interface HullGpuTableMeta {
@@ -548,13 +643,55 @@ export interface HullGpuTableMeta {
   readonly totalBytes: number;
   readonly gpuOnly: true;
   readonly byteLength: number;
+  readonly columns: Readonly<Record<string, HullGpuColumnMeta>>;
+}
+
+function parseGpuTableColumns(body: string): Readonly<Record<string, HullGpuColumnMeta>> {
+  const entries: Array<readonly [string, HullGpuColumnMeta]> = [];
+  for (const line of body.split(/\r?\n/)) {
+    const m = GPU_COLUMN_RE.exec(line);
+    if (!m) continue;
+    const colName = m[1];
+    const relOffset = Number(m[2]);
+    const bytes = Number(m[3]);
+    if (!colName || colName === "_len" || colName === "_gen") continue;
+    const elemSize = m[4] !== undefined ? Number(m[4]) : bytes;
+    const len = m[5] !== undefined ? Number(m[5]) : 1;
+    entries.push([colName, { relOffset, bytes, elemSize, len }]);
+  }
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Layouts of the `gpu hull` tables whose structs are in `wgsl`. They have the same shape as
+ * `HULL_LAYOUT.tables` entries, so `createTableBuffers` accepts `{ tables: GPU_TABLES }`,
+ * and every column exposes exact `{ relOffset, bytes, elemSize, len }` offsets.
+ */
+export function gpuTablesOf(wgsl: string): Readonly<Record<string, HullGpuTableMeta>> {
+  return Object.fromEntries(
+    Array.from(wgsl.matchAll(GPU_TABLE_BLOCK_RE), ([, name, capacity, totalBytes, body]) => [
+      name,
+      {
+        capacity: Number(capacity),
+        totalBytes: Number(totalBytes),
+        gpuOnly: true,
+        byteLength: Number(totalBytes),
+        columns: parseGpuTableColumns(body ?? ""),
+      },
+    ]),
+  );
 }
 
 /** `GPU_TABLES` export for a WGSL module, or an empty string if it has no `gpu hull` tables. */
 export function gpuTablesJs(wgsl: string): string {
   const tables = Object.entries(gpuTablesOf(wgsl));
   if (tables.length === 0) return "";
-  const entries = tables.map(([name, meta]) => `${JSON.stringify(name)}:Object.freeze(${JSON.stringify(meta)})`);
+  const entries = tables.map(([name, meta]) => {
+    const colEntries = Object.entries(meta.columns)
+      .map(([col, cm]) => `[${JSON.stringify(col)}]:Object.freeze(${JSON.stringify(cm)})`)
+      .join(",");
+    return `[${JSON.stringify(name)}]:Object.freeze({capacity:${meta.capacity},totalBytes:${meta.totalBytes},gpuOnly:true,byteLength:${meta.byteLength},columns:Object.freeze({${colEntries}})})`;
+  });
   return `export const GPU_TABLES = Object.freeze({${entries.join(",")}});\n`;
 }
 
@@ -562,9 +699,13 @@ export function gpuTablesJs(wgsl: string): string {
 export function gpuTablesDts(wgsl: string): string {
   const tables = Object.entries(gpuTablesOf(wgsl));
   if (tables.length === 0) return "";
-  const lines = tables.map(
-    ([name, t]) =>
-      `  readonly ${name}: { readonly capacity: ${t.capacity}; readonly totalBytes: ${t.totalBytes}; readonly gpuOnly: true; readonly byteLength: ${t.byteLength} };`,
-  );
+  const lines = tables.map(([name, t]) => {
+    const colLines = Object.entries(t.columns).map(
+      ([col, cm]) =>
+        `readonly ${JSON.stringify(col)}: { readonly relOffset: ${cm.relOffset}; readonly bytes: ${cm.bytes}; readonly elemSize: ${cm.elemSize}; readonly len: ${cm.len} }`,
+    );
+    const colsType = colLines.length > 0 ? `{ ${colLines.join("; ")} }` : "Record<string, never>";
+    return `  readonly ${JSON.stringify(name)}: { readonly capacity: ${t.capacity}; readonly totalBytes: ${t.totalBytes}; readonly gpuOnly: true; readonly byteLength: ${t.byteLength}; readonly columns: ${colsType} };`;
+  });
   return `\nexport const GPU_TABLES: {\n${lines.join("\n")}\n};`;
 }

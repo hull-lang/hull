@@ -75,6 +75,7 @@ pub fn parseConfigWithError(
     try p.parseRoot(&cfg, config_dir, has_wrapper);
     p.skipWs();
     if (p.pos < p.src.len) return p.fail(p.pos, "unexpected trailing content in .config.hull", .{});
+    try cfg.validateNamespaces(gpa, config_path, err_info);
     return cfg;
 }
 

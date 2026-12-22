@@ -357,3 +357,83 @@ test "layers DAG, self-subtree isolation, deny_libs, data_only, and WGSL @hull-s
     try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/parts/sneak_unclass.hull", &ei_unclass_tgt));
     try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei_unclass_tgt.code.?);
 }
+
+test "layers allow configured external packages, reject unlisted packages, and check WGSL @hull-structs" {
+    const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-layers-ext-pkg" };
+    sys.deleteTreeBestEffort(io, root);
+    defer sys.deleteTreeBestEffort(io, root);
+    try sys.ensureDir(io, root ++ "/ext-engine/core");
+    try sys.ensureDir(io, root ++ "/ext-banned");
+    try sys.ensureDir(io, root ++ "/ext-unlisted");
+    try sys.ensureDir(io, root ++ "/game/content");
+    try sys.ensureDir(io, root ++ "/game/sim");
+
+    try sys.writeFile(io, root ++ "/ext-engine/core/physics.hull", "hull Phys { dt: f32 }\n");
+    try sys.writeFile(io, root ++ "/ext-engine/core/slab.hull", "use \"./physics\"\nhull EngineSlab { tick: u32 }\n");
+    try sys.writeFile(io, root ++ "/ext-banned/mod.hull", "hull Banned { x: u32 }\n");
+    try sys.writeFile(io, root ++ "/ext-unlisted/mod.hull", "hull Unlisted { x: u32 }\n");
+    try sys.writeFile(io, root ++ "/game/.config.hull",
+        \\config {
+        \\  packages {
+        \\    "hull-engine": "../ext-engine"
+        \\    "ext-banned": "../ext-banned"
+        \\    "ext-unlisted": "../ext-unlisted"
+        \\  }
+        \\  layers {
+        \\    layer content { dir: "content", allow: ["hull-engine", "self"], data_only: true }
+        \\    layer sim { dir: "sim", allow: ["hull-engine", "content", "self"], deny_libs: ["ext-banned"] }
+        \\  }
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/game/content/defs.hull",
+        \\use "hull-engine/core/slab"
+        \\hull UnitDefs[4] { hp: [4]f32 }
+        \\action populate_defs() effects pure {
+        \\  UnitDefs.hp[0] = 100.0
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/game/sim/world.hull",
+        \\use "hull-engine/core/slab"
+        \\use "../content/defs"
+        \\hull World { active: u32 }
+    );
+
+    // 1. Positive: sim & data_only content import allowed external package (which imports its own internal sibling).
+    var ok_linked = try ml.loadLinkedSource(io, gpa, root ++ "/game/sim/world.hull", null);
+    defer ok_linked.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), ok_linked.module_count);
+
+    // 2. Negative: unlisted external package rejected with E_LAYER_IMPORT naming the package.
+    try sys.writeFile(io, root ++ "/game/sim/bad_unlisted.hull", "use \"ext-unlisted/mod\"\nhull Bad { x: u32 }\n");
+    var ei1: ml.LoadErrorInfo = .{};
+    defer ei1.deinit(gpa);
+    try std.testing.expectError(error.LayerImportViolation, ml.loadLinkedSource(io, gpa, root ++ "/game/sim/bad_unlisted.hull", &ei1));
+    try std.testing.expectEqualStrings("E_LAYER_IMPORT", ei1.code.?);
+    try std.testing.expect(std.mem.indexOf(u8, ei1.message.?, "ext-unlisted") != null);
+
+    // 3. Negative: external package listed in deny_libs rejected with E_LAYER_DENY_LIB by package name.
+    try sys.writeFile(io, root ++ "/game/sim/bad_banned.hull", "use \"ext-banned/mod\"\nhull Bad2 { x: u32 }\n");
+    var ei2: ml.LoadErrorInfo = .{};
+    defer ei2.deinit(gpa);
+    try std.testing.expectError(error.LayerDenyLibViolation, ml.loadLinkedSource(io, gpa, root ++ "/game/sim/bad_banned.hull", &ei2));
+    try std.testing.expectEqualStrings("E_LAYER_DENY_LIB", ei2.code.?);
+
+    // 4. WGSL @hull-structs enforces external package allow/deny rules identically.
+    try sys.writeFile(io, root ++ "/game/sim/ok.wgsl", "// @hull-structs \"hull-engine/core/slab.hull\"\n@compute @workgroup_size(1) fn main() {}\n");
+    var aw_ok: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_ok.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/game/sim/ok.wgsl" }, &aw_ok.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_ok.written(), "\"ok\":true") != null);
+
+    try sys.writeFile(io, root ++ "/game/sim/bad.wgsl", "// @hull-structs \"ext-unlisted/mod.hull\"\n@compute @workgroup_size(1) fn main() {}\n");
+    var aw_bad: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_bad.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/game/sim/bad.wgsl" }, &aw_bad.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad.written(), "E_LAYER_IMPORT") != null);
+
+    try sys.writeFile(io, root ++ "/game/sim/bad_deny.wgsl", "// @hull-structs \"ext-banned/mod.hull\"\n@compute @workgroup_size(1) fn main() {}\n");
+    var aw_deny: std.Io.Writer.Allocating = .init(gpa);
+    defer aw_deny.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", root ++ "/game/sim/bad_deny.wgsl" }, &aw_deny.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_deny.written(), "E_LAYER_DENY_LIB") != null);
+}

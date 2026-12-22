@@ -178,7 +178,7 @@ pub fn runWgslCheck(
         };
         defer cfg.deinit(gpa);
         if (cfg.layers.items.len > 0) if (cfg.config_dir) |cdir| {
-            try layer_check.checkWgslStructsLayers(io, gpa, cfg.layers.items, cdir, path, src, &layer_diags);
+            try layer_check.checkWgslStructsLayers(io, gpa, cfg.layers.items, &cfg.packages, cdir, path, src, &layer_diags);
         };
 
         const tok = if (tracer) |tr| tr.begin("wgsl_check", "gpu") else undefined;

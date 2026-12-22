@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, extname, resolve } from "node:path";
-import type { Plugin, ResolvedConfig } from "vite";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+import type { EnvironmentOptions, Plugin, ResolvedConfig, UserConfig } from "vite";
 import { compileHullFile, gpuTablesJs, parseHullImportId, resolveHullBin } from "./compiler";
 import { generateHullTypes } from "./dts";
 import { buildWgslModuleJs, minifyWgsl, processWgslFile } from "./wgsl";
@@ -16,6 +16,8 @@ export interface HullPluginOptions {
   readonly minifyWgsl?: boolean;
   /** Emit ambient TypeScript declarations for all `.hull?(wasm|canvas|sim|structs|compute|render)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
   readonly dts?: string | false;
+  /** Auto-exclude `.hull`-bearing dependencies from Vite `optimizeDeps` and SSR externalization (default: true). */
+  readonly autoExcludeHullPackages?: boolean;
 }
 
 const VIRTUAL_PREFIX = "\0hull:";
@@ -123,9 +125,130 @@ export function loadHullRenderJs(opts: {
   return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function exportsMentionHull(val: unknown): boolean {
+  if (typeof val === "string") return /\.hull$/i.test(val);
+  if (Array.isArray(val)) return val.some(exportsMentionHull);
+  if (isRecord(val)) {
+    for (const [k, v] of Object.entries(val)) {
+      if (/\.hull$/i.test(k) || exportsMentionHull(v)) return true;
+    }
+  }
+  return false;
+}
+
+function dirHasHullFile(dir: string): boolean {
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (entry.endsWith(".hull")) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function findNearestPackageJson(startDir: string): string | null {
+  let cur = resolve(startDir);
+  for (let depth = 0; depth <= 6; depth++) {
+    const cand = join(cur, "package.json");
+    if (existsSync(cand)) return cand;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function findInstalledPackageDir(searchFrom: string, pkgName: string): string | null {
+  const segs = pkgName.split("/");
+  let cur = resolve(searchFrom);
+  for (let depth = 0; depth <= 6; depth++) {
+    const candidate = join(cur, "node_modules", ...segs);
+    if (existsSync(join(candidate, "package.json"))) return candidate;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function readDependencyNames(pkgJson: Record<string, unknown>, includeDev: boolean): readonly string[] {
+  const fields = includeDev
+    ? (["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] as const)
+    : (["dependencies", "optionalDependencies", "peerDependencies"] as const);
+  const out: string[] = [];
+  for (const field of fields) {
+    const map = pkgJson[field];
+    if (!isRecord(map)) continue;
+    for (const name of Object.keys(map)) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * Discovers direct and transitive `.hull`-bearing dependencies from the nearest `package.json`
+ * (via `.config.hull`, `.hull` extension in `package.json#exports`, `hull: true`, or `.hull`
+ * files in package root/`src/`) so Vite excludes them from dep pre-bundling (`optimizeDeps.exclude`)
+ * and bundles them through `@hull-lang/vite` in SSR/environments (`noExternal`).
+ */
+export function discoverHullPackages(root: string): readonly string[] {
+  const pkgJsonPath = findNearestPackageJson(root);
+  if (!pkgJsonPath) return [];
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+  } catch {
+    return [];
+  }
+  if (!isRecord(raw)) return [];
+  const startDir = dirname(pkgJsonPath);
+  const queue: Array<{ readonly name: string; readonly fromDir: string }> = readDependencyNames(raw, true).map(
+    (name) => ({ name, fromDir: startDir }),
+  );
+  const visited = new Set<string>();
+  const found = new Set<string>();
+
+  while (queue.length > 0) {
+    const item = queue.shift();
+    if (!item || visited.has(item.name)) continue;
+    visited.add(item.name);
+    if (item.name === "@hull-lang/vite" || item.name === "@hull-lang/sdk") continue;
+    const pkgDir = findInstalledPackageDir(item.fromDir, item.name) ?? findInstalledPackageDir(startDir, item.name);
+    if (!pkgDir) continue;
+
+    let depMeta: Record<string, unknown> | null = null;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+      if (isRecord(parsed)) depMeta = parsed;
+    } catch {
+      // Ignore unreadable dependency package.json
+    }
+
+    const isHullPkg =
+      existsSync(join(pkgDir, ".config.hull")) ||
+      (depMeta !== null && (depMeta.hull === true || exportsMentionHull(depMeta.exports))) ||
+      dirHasHullFile(pkgDir) ||
+      dirHasHullFile(join(pkgDir, "src"));
+    if (!isHullPkg) continue;
+
+    found.add(item.name);
+    if (depMeta !== null) {
+      for (const dep of readDependencyNames(depMeta, false)) {
+        if (!visited.has(dep)) queue.push({ name: dep, fromDir: pkgDir });
+      }
+    }
+  }
+  return Array.from(found).sort();
+}
+
 export function hull(options: HullPluginOptions = {}): Plugin {
   let config: ResolvedConfig | null = null;
   let hullBin = "";
+  let cachedHullPkgs: readonly string[] = [];
   const devWasmBlobs = new Map<string, Buffer>();
   const devWasmKeyByModule = new Map<string, string>();
   const depToVirtualIds = new Map<string, Set<string>>();
@@ -133,6 +256,42 @@ export function hull(options: HullPluginOptions = {}): Plugin {
   return {
     name: "@hull-lang/vite",
     enforce: "pre",
+
+    config(userConfig: UserConfig): UserConfig | null {
+      if (options.autoExcludeHullPackages === false) {
+        cachedHullPkgs = [];
+        return null;
+      }
+      const root = resolve(userConfig.root ?? process.cwd());
+      cachedHullPkgs = discoverHullPackages(root);
+      if (cachedHullPkgs.length === 0) return null;
+      const out: UserConfig = {
+        optimizeDeps: {
+          exclude: [...cachedHullPkgs],
+        },
+      };
+      if (userConfig.ssr?.noExternal !== true) {
+        out.ssr = {
+          noExternal: [...cachedHullPkgs],
+        };
+      }
+      return out;
+    },
+
+    configEnvironment(_name: string, envConfig: EnvironmentOptions): EnvironmentOptions | null {
+      if (options.autoExcludeHullPackages === false || cachedHullPkgs.length === 0) return null;
+      const out: EnvironmentOptions = {
+        optimizeDeps: {
+          exclude: [...cachedHullPkgs],
+        },
+      };
+      if (envConfig.resolve?.noExternal !== true) {
+        out.resolve = {
+          noExternal: [...cachedHullPkgs],
+        };
+      }
+      return out;
+    },
 
     configResolved(resolved) {
       config = resolved;
@@ -165,27 +324,41 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       });
     },
 
-    resolveId(source, importer) {
+    async resolveId(source, importer) {
       if (source.startsWith(VIRTUAL_PREFIX) || source.startsWith(WGSL_VIRTUAL_PREFIX)) {
         return source;
       }
       const parsed = parseHullImportId(source);
       if (parsed) {
         const root = config?.root ?? process.cwd();
-        const absPath =
-          parsed.filePath.startsWith("/") && !existsSync(parsed.filePath)
-            ? resolve(root, parsed.filePath.slice(1))
+        let absPath: string;
+        if (!parsed.filePath.startsWith(".") && !parsed.filePath.startsWith("/")) {
+          const delegated = await this.resolve(parsed.filePath, importer, { skipSelf: true });
+          absPath = delegated
+            ? delegated.id.split("?")[0] ?? delegated.id
             : resolve(importer ? dirname(importer) : root, parsed.filePath);
+        } else if (parsed.filePath.startsWith("/") && !existsSync(parsed.filePath)) {
+          absPath = resolve(root, parsed.filePath.slice(1));
+        } else {
+          absPath = resolve(importer ? dirname(importer) : root, parsed.filePath);
+        }
         return `${VIRTUAL_PREFIX}${absPath}?${parsed.target}`;
       }
       if (options.checkWgsl !== false) {
         const wgslParsed = parseWgslImportId(source);
         if (wgslParsed) {
           const root = config?.root ?? process.cwd();
-          const absPath =
-            wgslParsed.filePath.startsWith("/") && !existsSync(wgslParsed.filePath)
-              ? resolve(root, wgslParsed.filePath.slice(1))
+          let absPath: string;
+          if (!wgslParsed.filePath.startsWith(".") && !wgslParsed.filePath.startsWith("/")) {
+            const delegated = await this.resolve(wgslParsed.filePath, importer, { skipSelf: true });
+            absPath = delegated
+              ? delegated.id.split("?")[0] ?? delegated.id
               : resolve(importer ? dirname(importer) : root, wgslParsed.filePath);
+          } else if (wgslParsed.filePath.startsWith("/") && !existsSync(wgslParsed.filePath)) {
+            absPath = resolve(root, wgslParsed.filePath.slice(1));
+          } else {
+            absPath = resolve(importer ? dirname(importer) : root, wgslParsed.filePath);
+          }
           return `${WGSL_VIRTUAL_PREFIX}${absPath}${wgslParsed.isRaw ? "?raw" : ""}`;
         }
       }
