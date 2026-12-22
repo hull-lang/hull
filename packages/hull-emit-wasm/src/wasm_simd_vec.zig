@@ -72,6 +72,9 @@ pub const LoopBody = struct {
 /// Bytes that a memory access can touch over the whole loop.
 const Region = struct { off: u64, len: u64, by_iv: bool, written: bool };
 
+pub const Reduction = struct { slot: u32, term: u32 };
+pub const ShiftedBound = struct { base: u32, cap: u32 };
+
 pub const Lifter = struct {
     gpa: std.mem.Allocator,
     body: LoopBody,
@@ -80,12 +83,18 @@ pub const Lifter = struct {
     value_map: std.AutoHashMapUnmanaged(NodeKey, u32) = .empty,
     stack: std.ArrayList(u32) = .empty,
     regions: std.ArrayList(Region) = .empty,
+    reds: std.ArrayList(Reduction) = .empty,
+    red_nodes: std.ArrayList(u32) = .empty,
+    shifted_bounds: std.ArrayList(ShiftedBound) = .empty,
     /// Node that each local holds, or `none` before its first write.
     current: []u32,
+    /// Initial `.inv` node created when a local is first read from outside the loop.
+    outer_node: []u32,
     /// Locals that supplied a value from outside the iteration.
     read_outer: []bool,
     epoch: u32 = 0,
     last_cap: u32 = 0,
+    last_iv: u32 = none,
     /// Each access traps unless `iv < min_cap`.
     min_cap: u32 = max_cap,
 
@@ -93,9 +102,12 @@ pub const Lifter = struct {
         const current = try gpa.alloc(u32, body.local_types.len);
         errdefer gpa.free(current);
         @memset(current, none);
+        const outer_node = try gpa.alloc(u32, body.local_types.len);
+        errdefer gpa.free(outer_node);
+        @memset(outer_node, none);
         const read_outer = try gpa.alloc(bool, body.local_types.len);
         @memset(read_outer, false);
-        return .{ .gpa = gpa, .body = body, .current = current, .read_outer = read_outer };
+        return .{ .gpa = gpa, .body = body, .current = current, .outer_node = outer_node, .read_outer = read_outer };
     }
 
     pub fn deinit(self: *Lifter) void {
@@ -103,7 +115,11 @@ pub const Lifter = struct {
         self.value_map.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.regions.deinit(self.gpa);
+        self.reds.deinit(self.gpa);
+        self.red_nodes.deinit(self.gpa);
+        self.shifted_bounds.deinit(self.gpa);
         self.gpa.free(self.current);
+        self.gpa.free(self.outer_node);
         self.gpa.free(self.read_outer);
     }
 
@@ -134,9 +150,11 @@ pub const Lifter = struct {
                 else => try self.numeric(op),
             }
         }
-        if (self.epoch == 0 or self.stack.items.len != 0) return error.NotVectorizable;
+        if ((self.epoch == 0 and self.reds.items.len == 0) or self.stack.items.len != 0) return error.NotVectorizable;
         if (self.min_cap < 4) return error.NotVectorizable;
+        for (self.shifted_bounds.items) |sb| if (sb.cap < 4) return error.NotVectorizable;
         try self.checkAliases();
+        try self.checkReductions();
     }
 
     // --- Decoding and the abstract stack ---
@@ -205,30 +223,98 @@ pub const Lifter = struct {
         const ty = self.body.local_types[slot];
         if (ty != .i32 and ty != .f32) return error.NotVectorizable;
         self.read_outer[slot] = true;
-        return self.add(.{ .kind = .inv, .op = 0x20, .ty = ty, .imm = slot });
+        const id = try self.add(.{ .kind = .inv, .op = 0x20, .ty = ty, .imm = slot });
+        self.outer_node[slot] = id;
+        return id;
     }
 
-    /// Rejects reductions (read, then written) and last-value writes (live after the loop).
+    /// Accepts `f32` sum reductions (`acc += expr`); rejects other carried or live-out writes.
     fn writeLocal(self: *Lifter, slot: u32, val: u32) LiftError!void {
-        if (slot == self.body.iv_slot or self.read_outer[slot]) return error.NotVectorizable;
+        if (slot == self.body.iv_slot) return error.NotVectorizable;
+        if (self.read_outer[slot]) return self.recordReduction(slot, val);
         if (std.mem.indexOfScalar(u32, self.body.live_out, slot) != null) return error.NotVectorizable;
         self.current[slot] = val;
     }
 
+    fn recordReduction(self: *Lifter, slot: u32, val: u32) LiftError!void {
+        if (self.body.local_types[slot] != .f32) return error.NotVectorizable;
+        const prev = if (self.current[slot] != none) self.current[slot] else self.outer_node[slot];
+        const v = self.node(val);
+        const is_add = (v.kind == .vec and v.op == @intFromEnum(Simd.f32x4_add)) or (v.kind == .inv and v.op == 0x92);
+        if (!is_add) return error.NotVectorizable;
+        const term = if (v.a == prev and v.b != prev) v.b else if (v.b == prev and v.a != prev) v.a else return error.NotVectorizable;
+        if (!self.isLaneValue(term) or self.node(term).ty != .f32) return error.NotVectorizable;
+
+        for (self.reds.items) |*r| {
+            if (r.slot == slot) {
+                r.term = try self.add(.{ .kind = .vec, .op = @intFromEnum(Simd.f32x4_add), .ty = .f32, .a = r.term, .b = term });
+                try self.red_nodes.append(self.gpa, val);
+                self.current[slot] = val;
+                return;
+            }
+        }
+        if (self.reds.items.len >= 4) return error.NotVectorizable;
+        try self.reds.append(self.gpa, .{ .slot = slot, .term = term });
+        try self.red_nodes.append(self.gpa, prev);
+        try self.red_nodes.append(self.gpa, val);
+        self.current[slot] = val;
+    }
+
+    /// Rejects any reduction whose accumulator leaks into a store or reduction term,
+    /// or whose term reads a column written by any store in the same loop.
+    fn checkReductions(self: *const Lifter) LiftError!void {
+        if (self.reds.items.len == 0) return;
+        const n = self.nodes.items.len;
+        const reach = try self.gpa.alloc(u8, n);
+        defer self.gpa.free(reach);
+        @memset(reach, 0);
+        for (self.nodes.items, 0..) |nd, id| if (nd.kind == .store) {
+            reach[id] |= 1;
+        };
+        for (self.reds.items) |r| {
+            if (self.node(r.term).kind != .vec) return error.NotVectorizable;
+            reach[r.term] |= 2;
+        }
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            const mask = reach[i];
+            if (mask == 0) continue;
+            const nd = self.nodes.items[i];
+            if ((mask & 2) != 0 and self.epoch > 0 and nd.kind == .vec and nd.op == @intFromEnum(Simd.v128_load)) {
+                for (self.nodes.items) |s| if (s.kind == .store and s.imm == nd.imm) return error.NotVectorizable;
+            }
+            for ([_]u32{ nd.a, nd.b, if (nd.kind == .vec and nd.op == @intFromEnum(Simd.v128_bitselect)) nd.c else none }) |arg| {
+                if (arg != none) reach[arg] |= mask;
+            }
+        }
+        for (self.red_nodes.items) |rn| if (reach[rn] != 0) return error.NotVectorizable;
+    }
+
     // --- Memory ---
 
-    /// Accepts only `if (iv >= rows) unreachable`. Any other `if` is a real branch.
+    /// Accepts `if (iv >= rows) unreachable` and `if ((base + iv) >= rows) unreachable`.
     fn boundsCheck(self: *Lifter) LiftError!void {
         const trap = [_]u8{ 0x40, 0x00, 0x0B };
         if (!std.mem.startsWith(u8, self.body.code[self.at..], &trap)) return error.NotVectorizable;
         self.at += trap.len;
         const cond = self.node(try self.pop());
         if (cond.kind != .cond or cond.op != 0x4F) return error.NotVectorizable;
+        const idx = self.node(cond.a);
         const rows = self.node(cond.b);
-        if (self.node(cond.a).kind != .iv or rows.kind != .inv or rows.op != 0x41) return error.NotVectorizable;
+        if (idx.kind != .iv or rows.kind != .inv or rows.op != 0x41) return error.NotVectorizable;
         if (rows.imm > max_cap) return error.NotVectorizable;
         self.last_cap = rows.imm;
-        self.min_cap = @min(self.min_cap, rows.imm);
+        self.last_iv = cond.a;
+        if (idx.a == none) {
+            self.min_cap = @min(self.min_cap, rows.imm);
+        } else {
+            for (self.shifted_bounds.items) |*sb| if (sb.base == idx.a) {
+                sb.cap = @min(sb.cap, rows.imm);
+                return;
+            };
+            try self.shifted_bounds.append(self.gpa, .{ .base = idx.a, .cap = rows.imm });
+        }
     }
 
     fn memOffset(self: *Lifter) LiftError!u32 {
@@ -242,19 +328,14 @@ pub const Lifter = struct {
         const off = try self.memOffset();
         switch (addr.kind) {
             .addr => {
-                try self.touch(off, addr.imm, false);
+                try self.touch(off, addr.imm, false, addr.a == none);
                 var version: u32 = 0;
                 for (self.nodes.items) |n| version += @intFromBool(n.kind == .store and n.imm == off);
-                try self.push(try self.add(.{ .kind = .vec, .op = @intFromEnum(Simd.v128_load), .ty = ty, .c = version, .imm = off }));
+                try self.push(try self.add(.{ .kind = .vec, .op = @intFromEnum(Simd.v128_load), .ty = ty, .a = addr.a, .c = version, .imm = off }));
             },
             .inv => {
                 if (addr.op != 0x41) return error.NotVectorizable;
-                try self.regions.append(self.gpa, .{
-                    .off = @as(u64, addr.imm) + off,
-                    .len = 4,
-                    .by_iv = false,
-                    .written = false,
-                });
+                try self.regions.append(self.gpa, .{ .off = @as(u64, addr.imm) + off, .len = 4, .by_iv = false, .written = false });
                 try self.push(try self.add(.{ .kind = .inv, .op = op, .ty = ty, .a = addr_id, .imm = off }));
             },
             else => return error.NotVectorizable,
@@ -265,14 +346,14 @@ pub const Lifter = struct {
         const val = try self.pop();
         const addr = self.node(try self.pop());
         const off = try self.memOffset();
-        if (addr.kind != .addr or !self.isLaneValue(val)) return error.NotVectorizable;
-        try self.touch(off, addr.imm, true);
+        if (addr.kind != .addr or addr.a != none or !self.isLaneValue(val)) return error.NotVectorizable;
+        try self.touch(off, addr.imm, true, true);
         _ = try self.append(.{ .kind = .store, .a = val, .imm = off });
         self.epoch += 1;
     }
 
-    fn touch(self: *Lifter, off: u32, rows: u32, written: bool) LiftError!void {
-        try self.regions.append(self.gpa, .{ .off = off, .len = @as(u64, rows) * 4, .by_iv = true, .written = written });
+    fn touch(self: *Lifter, off: u32, rows: u32, written: bool, by_iv: bool) LiftError!void {
+        try self.regions.append(self.gpa, .{ .off = off, .len = @as(u64, rows) * 4, .by_iv = by_iv, .written = written });
     }
 
     /// Two accesses at the same `iv` offset meet only within one iteration. All other pairs
@@ -308,8 +389,16 @@ pub const Lifter = struct {
         if ((op >= 0x46 and op <= 0x4F) or (op >= 0x5B and op <= 0x60)) {
             return self.push(try self.add(.{ .kind = .cond, .op = op, .a = a, .b = b }));
         }
-        if (op == 0x74 and a_kind == .iv and self.isConst(b, 2) and self.last_cap != 0) {
-            return self.push(try self.add(.{ .kind = .addr, .imm = self.last_cap }));
+        if (op == 0x6A) {
+            if (a_kind == .iv and self.node(a).a == none and b_kind == .inv and self.node(b).ty == .i32) {
+                return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = b }));
+            }
+            if (b_kind == .iv and self.node(b).a == none and a_kind == .inv and self.node(a).ty == .i32) {
+                return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = a }));
+            }
+        }
+        if (op == 0x74 and a_kind == .iv and a == self.last_iv and self.isConst(b, 2) and self.last_cap != 0) {
+            return self.push(try self.add(.{ .kind = .addr, .a = self.node(a).a, .imm = self.last_cap }));
         }
         if (!self.isLaneValue(a) or (b != none and !self.isLaneValue(b))) return error.NotVectorizable;
         const lane_op = simd.fromScalar(op) orelse return error.NotVectorizable;
