@@ -145,13 +145,56 @@ function validateArchiveEntries(archivePath: string, archiveName: string): void 
   }
 }
 
-function downloadVerifiedHullBin(version: string, cachedBin: string): string {
+export function validateReleaseBaseUrl(
+  rawUrl: string,
+  allowLoopbackHttp: boolean = false,
+): string {
+  if (rawUrl.length === 0 || /\s/.test(rawUrl) || rawUrl.startsWith("-")) {
+    throw new Error(
+      `Invalid HULL_RELEASE_BASE_URL ${JSON.stringify(rawUrl)}: must be an https:// URL with no whitespace or leading "-".`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(
+      `Invalid HULL_RELEASE_BASE_URL ${JSON.stringify(rawUrl)}: must be a valid https:// URL.`,
+    );
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isAllowedLoopbackHttp =
+    allowLoopbackHttp &&
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]");
+  if (!isHttps && !isAllowedLoopbackHttp) {
+    throw new Error(
+      `Invalid HULL_RELEASE_BASE_URL ${JSON.stringify(rawUrl)}: only https:// URLs are permitted.`,
+    );
+  }
+  return rawUrl.replace(/\/+$/, "");
+}
+
+function isInstalledPackageDir(dirPath: string = __dirname): boolean {
+  const resolved = resolve(dirPath);
+  return resolved.includes("/node_modules/") || resolved.includes("\\node_modules\\");
+}
+
+function downloadVerifiedHullBin(
+  version: string,
+  cachedBin: string,
+  allowLoopbackHttp: boolean = false,
+): string {
   const target = resolveReleaseTarget(process.platform, process.arch);
   const archiveName = `hull-${target}.tar.gz`;
   const rawBaseUrl =
     process.env.HULL_RELEASE_BASE_URL ??
     `https://github.com/hull-lang/hull/releases/download/v${version}`;
-  const baseUrl = rawBaseUrl.replace(/\/+$/, "");
+  const baseUrl = validateReleaseBaseUrl(rawBaseUrl, allowLoopbackHttp);
+  const curlProtoArgs =
+    allowLoopbackHttp && baseUrl.startsWith("http://")
+      ? ["--proto", "=http"]
+      : ["--proto", "=https", "--tlsv1.2"];
 
   const binDir = dirname(cachedBin);
   mkdirSync(binDir, { recursive: true });
@@ -161,12 +204,20 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
     const archivePath = join(tmpDir, archiveName);
     const sumsPath = join(tmpDir, "SHA256SUMS.txt");
 
-    execFileSync("curl", ["-fsSL", "-o", archivePath, `${baseUrl}/${archiveName}`], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    execFileSync("curl", ["-fsSL", "-o", sumsPath, `${baseUrl}/SHA256SUMS.txt`], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    execFileSync(
+      "curl",
+      ["-fsSL", ...curlProtoArgs, "-o", archivePath, "--", `${baseUrl}/${archiveName}`],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    execFileSync(
+      "curl",
+      ["-fsSL", ...curlProtoArgs, "-o", sumsPath, "--", `${baseUrl}/SHA256SUMS.txt`],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
 
     const sumsText = readFileSync(sumsPath, "utf8");
     const expectedHex = parseExpectedSha256(sumsText, archiveName);
@@ -188,9 +239,13 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
 
     validateArchiveEntries(archivePath, archiveName);
 
-    execFileSync("tar", ["-xzf", archivePath, "-C", tmpDir], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    execFileSync(
+      "tar",
+      ["--no-same-owner", "--no-same-permissions", "-xzf", archivePath, "-C", tmpDir],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
 
     const extractedBin = join(tmpDir, "hull");
     let extractedStat;
@@ -255,7 +310,16 @@ export function parseHullImportId(id: string): ParsedHullId | null {
   return null;
 }
 
-export function resolveHullBin(root: string, explicit?: string): string {
+export interface ResolveHullBinOptions {
+  readonly moduleDir?: string;
+  readonly allowLoopbackHttp?: boolean;
+}
+
+export function resolveHullBin(
+  root: string,
+  explicit?: string,
+  options?: ResolveHullBinOptions,
+): string {
   if (explicit !== undefined) {
     const resolvedExplicit = resolve(explicit);
     if (explicit.length === 0 || !isExecutableFile(resolvedExplicit)) {
@@ -277,16 +341,19 @@ export function resolveHullBin(root: string, explicit?: string): string {
     return resolvedEnv;
   }
 
-  // Walk up up to 6 levels checking both monorepo (`zig-out/bin/hull`) and sibling (`hull/zig-out/bin/hull`)
-  let cur = resolve(root);
-  for (let depth = 0; depth <= 6; depth++) {
-    const monorepoCandidate = resolve(cur, "zig-out", "bin", "hull");
-    if (isExecutableFile(monorepoCandidate)) return monorepoCandidate;
-    const siblingCandidate = resolve(cur, "hull", "zig-out", "bin", "hull");
-    if (isExecutableFile(siblingCandidate)) return siblingCandidate;
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+  // Only walk CWD/ancestors for local Zig builds when running from a source checkout
+  // (never when installed inside node_modules, to prevent untrusted-repo binary hijacking).
+  if (!isInstalledPackageDir(options?.moduleDir ?? __dirname)) {
+    let cur = resolve(root);
+    for (let depth = 0; depth <= 6; depth++) {
+      const monorepoCandidate = resolve(cur, "zig-out", "bin", "hull");
+      if (isExecutableFile(monorepoCandidate)) return monorepoCandidate;
+      const siblingCandidate = resolve(cur, "hull", "zig-out", "bin", "hull");
+      if (isExecutableFile(siblingCandidate)) return siblingCandidate;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
   }
 
   // Fallback to `hull` on PATH
@@ -310,7 +377,7 @@ export function resolveHullBin(root: string, explicit?: string): string {
   if (isExecutableFile(cachedBin)) return cachedBin;
 
   if (process.env.HULL_NO_DOWNLOAD !== "1") {
-    return downloadVerifiedHullBin(version, cachedBin);
+    return downloadVerifiedHullBin(version, cachedBin, options?.allowLoopbackHttp ?? false);
   }
 
   throw new Error(

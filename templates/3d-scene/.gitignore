@@ -4,3 +4,8 @@ dist/
 .hull-cache/
 .hull-types/
 .hull-cf.local.json
+.env
+.env.*
+.npmrc
+*.pem
+*.key
