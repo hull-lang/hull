@@ -1,3 +1,11 @@
+# Secrets & local config
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+.hull-cf.local.json
+
 # OS & editors
 .DS_Store
 .vscode/

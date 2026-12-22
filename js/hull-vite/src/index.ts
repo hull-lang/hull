@@ -1,5 +1,5 @@
-export { collectUseDeps, compileHullFile, gpuTablesDts, gpuTablesJs, gpuTablesOf, parseHullImportId, resolveHullBin } from "./compiler";
-export type { CompiledHullResult, HullGpuColumnMeta, HullGpuTableMeta, HullQueryTarget, ParsedHullId } from "./compiler";
+export { collectUseDeps, compileHullFile, gpuTablesDts, gpuTablesJs, gpuTablesOf, parseHullImportId, resolveHullBin, validateReleaseBaseUrl } from "./compiler";
+export type { CompiledHullResult, HullGpuColumnMeta, HullGpuTableMeta, HullQueryTarget, ParsedHullId, ResolveHullBinOptions } from "./compiler";
 export { discoverHullImports, discoverWgslImports, generateHullTypes } from "./dts";
 export type { GenerateTypesOptions } from "./dts";
 export { discoverHullPackages, hull, loadHullComputeJs, loadHullRenderJs, rewriteHullWasmJs } from "./plugin";

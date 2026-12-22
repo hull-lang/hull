@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-import { resolveHullBin } from "../src/compiler.ts";
+import { resolveHullBin, validateReleaseBaseUrl } from "../src/compiler.ts";
 
 function currentReleaseTarget(): string {
   if (process.platform === "darwin" && process.arch === "arm64") return "aarch64-macos";
@@ -234,7 +234,7 @@ describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
     const projectDir = join(workRoot, "empty-project");
     mkdirSync(projectDir, { recursive: true });
 
-    const binPath = resolveHullBin(projectDir);
+    const binPath = resolveHullBin(projectDir, undefined, { allowLoopbackHttp: true });
     const expectedCacheBin = join(workRoot, "cache", "bin", "0.1.0-test", "hull");
     expect(binPath).toBe(expectedCacheBin);
     expect(existsSync(binPath)).toBe(true);
@@ -256,7 +256,9 @@ describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
     mkdirSync(projectDir, { recursive: true });
     fixture.setTamperedChecksum(true);
 
-    expect(() => resolveHullBin(projectDir)).toThrow("SHA-256 verification failed");
+    expect(() => resolveHullBin(projectDir, undefined, { allowLoopbackHttp: true })).toThrow(
+      "SHA-256 verification failed",
+    );
 
     const versionDir = join(workRoot, "cache", "bin", "0.1.0-test");
     expect(existsSync(join(versionDir, "hull"))).toBe(false);
@@ -284,7 +286,9 @@ describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
       process.env.HULL_RELEASE_BASE_URL = symFixture.baseUrl;
       process.env.HULL_VERSION = "0.1.0-sym";
 
-      expect(() => resolveHullBin(projectDir)).toThrow("not a regular file");
+      expect(() => resolveHullBin(projectDir, undefined, { allowLoopbackHttp: true })).toThrow(
+        "not a regular file",
+      );
       const versionDir = join(workRoot, "cache", "bin", "0.1.0-sym");
       expect(existsSync(join(versionDir, "hull"))).toBe(false);
     } finally {
@@ -298,14 +302,81 @@ describe("resolveHullBin SHA-256 verified auto-download fallback", () => {
 
     for (const badVer of ["../../evil", "0.1.0/../../x", "0.1.0-..", "latest", "v1.0"]) {
       process.env.HULL_VERSION = badVer;
-      expect(() => resolveHullBin(projectDir)).toThrow("Invalid HULL_VERSION");
+      expect(() => resolveHullBin(projectDir, undefined, { allowLoopbackHttp: true })).toThrow(
+        "Invalid HULL_VERSION",
+      );
     }
     expect(fixture.getRequests()).toBe(0);
 
     process.env.HULL_VERSION = "v0.1.0-test";
-    const resolved = resolveHullBin(projectDir);
+    const resolved = resolveHullBin(projectDir, undefined, { allowLoopbackHttp: true });
     expect(isAbsolute(resolved)).toBe(true);
     expect(resolved).toBe(join(workRoot, "cache", "bin", "0.1.0-test", "hull"));
+  });
+
+  test("rejects non-https and flag-injection HULL_RELEASE_BASE_URL values by default", () => {
+    const projectDir = join(workRoot, "bad-url-project");
+    mkdirSync(projectDir, { recursive: true });
+
+    const rejectedUrls = [
+      fixture.baseUrl, // http://127.0.0.1:<port> must be rejected without explicit test hook
+      "http://example.com/releases",
+      "file:///etc/passwd",
+      "-K /etc/passwd",
+      "--output=/tmp/pwn",
+      "https://example.com/path with spaces",
+      "https://example.com/release\n-o/tmp/pwn",
+      "",
+    ];
+
+    for (const badUrl of rejectedUrls) {
+      expect(() => validateReleaseBaseUrl(badUrl)).toThrow("Invalid HULL_RELEASE_BASE_URL");
+      process.env.HULL_RELEASE_BASE_URL = badUrl;
+      expect(() => resolveHullBin(projectDir)).toThrow("Invalid HULL_RELEASE_BASE_URL");
+    }
+    expect(fixture.getRequests()).toBe(0);
+
+    expect(validateReleaseBaseUrl("https://github.com/hull-lang/hull/releases/download/v0.6.0/")).toBe(
+      "https://github.com/hull-lang/hull/releases/download/v0.6.0",
+    );
+  });
+
+  test("skips CWD and ancestor zig-out/bin/hull hijack when running from node_modules", () => {
+    const untrustedRepo = join(workRoot, "untrusted-repo");
+    const nestedApp = join(untrustedRepo, "apps", "web");
+    const cwdFakeBin = join(nestedApp, "zig-out", "bin", "hull");
+    const ancestorFakeBin = join(untrustedRepo, "hull", "zig-out", "bin", "hull");
+    const installedPluginDir = join(nestedApp, "node_modules", "@hull-lang", "vite", "dist");
+
+    mkdirSync(join(nestedApp, "zig-out", "bin"), { recursive: true });
+    mkdirSync(join(untrustedRepo, "hull", "zig-out", "bin"), { recursive: true });
+    mkdirSync(installedPluginDir, { recursive: true });
+
+    writeFileSync(cwdFakeBin, "#!/bin/sh\necho hijacked-cwd\n", "utf8");
+    chmodSync(cwdFakeBin, 0o755);
+    writeFileSync(ancestorFakeBin, "#!/bin/sh\necho hijacked-ancestor\n", "utf8");
+    chmodSync(ancestorFakeBin, 0o755);
+
+    // When running from a source checkout (not node_modules), local Zig build is picked
+    expect(resolveHullBin(nestedApp, undefined, { moduleDir: join(workRoot, "src-checkout") })).toBe(
+      cwdFakeBin,
+    );
+
+    // When running from node_modules, CWD and ancestor zig-out/bin/hull MUST NOT be selected
+    process.env.HULL_NO_DOWNLOAD = "1";
+    expect(() =>
+      resolveHullBin(nestedApp, undefined, { moduleDir: installedPluginDir }),
+    ).toThrow("HULL_NO_DOWNLOAD=1");
+
+    // Explicit hullBin and HULL_BIN still work when installed in node_modules
+    expect(resolveHullBin(nestedApp, cwdFakeBin, { moduleDir: installedPluginDir })).toBe(
+      cwdFakeBin,
+    );
+    process.env.HULL_BIN = ancestorFakeBin;
+    expect(resolveHullBin(nestedApp, undefined, { moduleDir: installedPluginDir })).toBe(
+      ancestorFakeBin,
+    );
+    expect(fixture.getRequests()).toBe(0);
   });
 
   test("fails fast on invalid or non-executable explicit hullBin or HULL_BIN", () => {

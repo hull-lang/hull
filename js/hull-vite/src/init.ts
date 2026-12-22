@@ -92,6 +92,12 @@ function shouldSkipTemplateEntry(name: string): boolean {
     name === "node_modules" ||
     name === "dist" ||
     name === ".cloudflare" ||
+    name === ".DS_Store" ||
+    name === ".npmrc" ||
+    name === ".env" ||
+    name.startsWith(".env.") ||
+    name.endsWith(".pem") ||
+    name.endsWith(".key") ||
     name.startsWith(".hull")
   );
 }
