@@ -13,11 +13,16 @@ export interface GpuReadbackBufferLike {
   destroy(): void;
 }
 
+export interface GpuPassTimerQueueLike {
+  submit?(commandBuffers: Iterable<never>): void;
+}
+
 export interface GpuPassTimerDeviceLike<
   TQuerySet extends GpuQuerySetLike = GPUQuerySet,
   TBuffer extends GpuReadbackBufferLike = GPUBuffer,
 > {
   readonly features: ReadonlySet<string>;
+  readonly queue?: GpuPassTimerQueueLike;
   createQuerySet(descriptor: {
     readonly type: "timestamp";
     readonly count: number;
@@ -63,6 +68,11 @@ export interface GpuPassTimerHandle<
   readonly supported: boolean;
   passWrites(index: number): GpuPassTimestampWrites<TQuerySet> | undefined;
   resolve(encoder: GpuPassTimerEncoderLike<TQuerySet, TBuffer>): void;
+  /**
+   * Explicitly marks resolved command buffers as submitted. Automatically tracked
+   * when `device.queue.submit()` is invoked; useful for custom/mock devices without `queue.submit`.
+   */
+  markSubmitted(): void;
   poll(): void;
   /** Smoothed durations by pass. totalUs counts overlapping GPU time once. */
   getPassUs(): Readonly<Record<string, number>>;
@@ -71,8 +81,58 @@ export interface GpuPassTimerHandle<
 
 const EMPTY_PASS_US: Readonly<Record<string, number>> = Object.freeze({});
 const SLOT_IDLE = 0;
-const SLOT_SUBMITTED = 1;
+const SLOT_RESOLVED = 1;
 const SLOT_MAPPING = 2;
+const POLL_BEFORE_SUBMIT_ERROR =
+  "createGpuPassTimer.poll() called before device.queue.submit() — call poll() AFTER queue.submit()";
+
+interface QueueSubmitTracker {
+  submitSeq: number;
+  refCount: number;
+  restore(): void;
+}
+
+const queueTrackers = new WeakMap<object, QueueSubmitTracker>();
+
+function acquireQueueSubmitTracker(queue: GpuPassTimerQueueLike | undefined): QueueSubmitTracker | null {
+  if (!queue || typeof queue.submit !== "function") return null;
+  const existing = queueTrackers.get(queue);
+  if (existing) {
+    existing.refCount += 1;
+    return existing;
+  }
+  const origSubmit = queue.submit;
+  const hadOwnSubmit = Object.prototype.hasOwnProperty.call(queue, "submit");
+  const tracker: QueueSubmitTracker = {
+    submitSeq: 0,
+    refCount: 1,
+    restore() {
+      if (hadOwnSubmit) {
+        queue.submit = origSubmit;
+      } else {
+        Reflect.deleteProperty(queue, "submit");
+      }
+    },
+  };
+  queue.submit = function (this: GpuPassTimerQueueLike, commandBuffers: Iterable<never>): void {
+    origSubmit.call(this, commandBuffers);
+    tracker.submitSeq += 1;
+  };
+  queueTrackers.set(queue, tracker);
+  return tracker;
+}
+
+function releaseQueueSubmitTracker(
+  queue: GpuPassTimerQueueLike | undefined,
+  tracker: QueueSubmitTracker | null,
+): void {
+  if (!queue || !tracker) return;
+  tracker.refCount -= 1;
+  if (tracker.refCount <= 0) {
+    tracker.restore();
+    queueTrackers.delete(queue);
+  }
+}
 
 function getBufferUsageFlags(): {
   readonly MAP_READ: number;
@@ -114,13 +174,39 @@ export function createGpuPassTimer<
 ): GpuPassTimerHandle<TQuerySet, TBuffer> {
   const passCount = passLabels.length;
   if (passCount === 0 || !device.features.has("timestamp-query")) {
+    const tracker = acquireQueueSubmitTracker(device.queue);
+    let manualSubmitSeq = 0;
+    let lastResolveSeq: number | null = null;
+    let disposed = false;
+    const currentSubmitSeq = (): number => (tracker?.submitSeq ?? 0) + manualSubmitSeq;
+
     return {
       supported: false,
       passWrites: () => undefined,
-      resolve: () => {},
-      poll: () => {},
+      resolve: () => {
+        if (disposed) return;
+        lastResolveSeq = currentSubmitSeq();
+      },
+      markSubmitted: () => {
+        if (disposed) return;
+        manualSubmitSeq += 1;
+      },
+      poll: () => {
+        if (disposed) return;
+        if (lastResolveSeq !== null) {
+          if (currentSubmitSeq() <= lastResolveSeq) {
+            throw new Error(POLL_BEFORE_SUBMIT_ERROR);
+          }
+          lastResolveSeq = null;
+        }
+      },
       getPassUs: () => EMPTY_PASS_US,
-      dispose: () => {},
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        lastResolveSeq = null;
+        releaseQueueSubmitTracker(device.queue, tracker);
+      },
     };
   }
 
@@ -129,7 +215,11 @@ export function createGpuPassTimer<
   const queryCount = passCount * 2;
   const byteLength = queryCount * 8;
 
-  const { querySet, resolveBuffer, readBuffers } = allocateAll((own) => {
+  const { querySet, resolveBuffer, readBuffers, tracker } = allocateAll((own) => {
+    const queueTracker = acquireQueueSubmitTracker(device.queue);
+    if (queueTracker) {
+      own({ destroy: () => releaseQueueSubmitTracker(device.queue, queueTracker) });
+    }
     const createReadBuffer = (label: string): TBuffer =>
       own(
         device.createBuffer({
@@ -139,6 +229,7 @@ export function createGpuPassTimer<
         }),
       );
     return {
+      tracker: queueTracker,
       querySet: own(
         device.createQuerySet({
           type: "timestamp",
@@ -181,8 +272,12 @@ export function createGpuPassTimer<
     if (label !== undefined) snapshot[label] = 0;
   }
 
+  let manualSubmitSeq = 0;
+  let lastResolveSeq: number | null = null;
   let writeIdx = 0;
   let disposed = false;
+
+  const currentSubmitSeq = (): number => (tracker?.submitSeq ?? 0) + manualSubmitSeq;
 
   const passWrites = (index: number): GpuPassTimestampWrites<TQuerySet> | undefined => {
     if (disposed || index < 0 || index >= passCount) return undefined;
@@ -191,6 +286,7 @@ export function createGpuPassTimer<
 
   const resolve = (encoder: GpuPassTimerEncoderLike<TQuerySet, TBuffer>): void => {
     if (disposed) return;
+    lastResolveSeq = currentSubmitSeq();
     let slot = -1;
     if (slotState[writeIdx] === SLOT_IDLE) {
       slot = writeIdx;
@@ -202,12 +298,17 @@ export function createGpuPassTimer<
     const dst = slot === 0 ? readBuffers[0] : readBuffers[1];
     encoder.resolveQuerySet(querySet, 0, queryCount, resolveBuffer, 0);
     encoder.copyBufferToBuffer(resolveBuffer, 0, dst, 0, byteLength);
-    slotState[slot] = SLOT_SUBMITTED;
+    slotState[slot] = SLOT_RESOLVED;
     writeIdx = slot ^ 1;
   };
 
+  const markSubmitted = (): void => {
+    if (disposed) return;
+    manualSubmitSeq += 1;
+  };
+
   const pollSlot = (slot: 0 | 1): void => {
-    if (slotState[slot] !== SLOT_SUBMITTED) return;
+    if (slotState[slot] !== SLOT_RESOLVED) return;
     const buf = readBuffers[slot];
     slotState[slot] = SLOT_MAPPING;
     void buf.mapAsync(mapReadMode).then(
@@ -279,6 +380,12 @@ export function createGpuPassTimer<
 
   const poll = (): void => {
     if (disposed) return;
+    if (lastResolveSeq !== null) {
+      if (currentSubmitSeq() <= lastResolveSeq) {
+        throw new Error(POLL_BEFORE_SUBMIT_ERROR);
+      }
+      lastResolveSeq = null;
+    }
     pollSlot(0);
     pollSlot(1);
   };
@@ -288,6 +395,8 @@ export function createGpuPassTimer<
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    lastResolveSeq = null;
+    releaseQueueSubmitTracker(device.queue, tracker);
     querySet.destroy();
     resolveBuffer.destroy();
     readBuffers[0].destroy();
@@ -298,6 +407,7 @@ export function createGpuPassTimer<
     supported: true,
     passWrites,
     resolve,
+    markSubmitted,
     poll,
     getPassUs,
     dispose,

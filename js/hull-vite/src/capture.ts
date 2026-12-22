@@ -89,6 +89,7 @@ export interface HeadlessDeviceLike
     GPURenderPassEncoder
   > {
   readonly queue: HeadlessQueueLike;
+  readonly features?: ReadonlySet<string>;
   createCommandEncoder(descriptor?: GPUCommandEncoderDescriptor): HeadlessCommandEncoderLike;
   createShaderModule(descriptor: GPUShaderModuleDescriptor): GPUShaderModule;
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline;
@@ -198,8 +199,11 @@ export interface RecordReport {
   readonly gpuErrors: readonly string[];
 }
 
-interface DawnAdapterLike {
-  requestDevice(): Promise<HeadlessDeviceLike>;
+export interface DawnAdapterLike {
+  readonly features?: ReadonlySet<string>;
+  requestDevice(descriptor?: {
+    readonly requiredFeatures?: readonly string[];
+  }): Promise<HeadlessDeviceLike>;
 }
 
 interface DawnGpuProvider {
@@ -284,6 +288,13 @@ async function loadDawnGpu(root: string): Promise<DawnGpuProvider> {
   return gpu;
 }
 
+export async function requestDawnDevice(adapter: DawnAdapterLike): Promise<HeadlessDeviceLike> {
+  if (adapter.features?.has("timestamp-query")) {
+    return adapter.requestDevice({ requiredFeatures: ["timestamp-query"] });
+  }
+  return adapter.requestDevice();
+}
+
 async function acquireHeadlessDevice(root: string): Promise<{
   readonly device: HeadlessDeviceLike;
   readonly ownsDevice: boolean;
@@ -293,7 +304,7 @@ async function acquireHeadlessDevice(root: string): Promise<{
   if (!adapter) {
     throw new Error("Headless WebGPU adapter unavailable on this machine");
   }
-  const device = await adapter.requestDevice();
+  const device = await requestDawnDevice(adapter);
   return { device, ownsDevice: true };
 }
 
@@ -414,7 +425,7 @@ interface LoadedSceneFactory {
 }
 
 const VITE_HULL_IMPORT_RE =
-  /(?:from\s+|import\s*\(\s*)["'][^"']*(?:\.hull\?(?:wasm|gpu|sim|structs|compute)|\.wgsl(?:\?raw)?)["']/;
+  /(?:from\s+|import\s*\(\s*)["'][^"']*(?:\.hull\?(?:wasm|gpu|sim|structs|compute|render)|\.wgsl(?:\?raw)?)["']/;
 
 function needsViteModuleLoader(entryPath: string): boolean {
   const ext = extname(entryPath).toLowerCase();

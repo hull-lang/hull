@@ -2,7 +2,7 @@ export { collectUseDeps, compileHullFile, parseHullImportId, resolveHullBin } fr
 export type { CompiledHullResult, HullQueryTarget, ParsedHullId } from "./compiler";
 export { discoverHullImports, discoverWgslImports, generateHullTypes } from "./dts";
 export type { GenerateTypesOptions } from "./dts";
-export { hull, rewriteHullWasmJs } from "./plugin";
+export { hull, loadHullComputeJs, loadHullRenderJs, rewriteHullWasmJs } from "./plugin";
 export type { HullPluginOptions } from "./plugin";
 export {
   buildWgslModuleDtsBody,
@@ -22,22 +22,29 @@ export type {
   WgslStructMeta,
 } from "./wgsl";
 export {
+  BUFFER_INDIRECT,
+  INDIRECT_DRAW_STRIDE_BYTES,
   applyPanelViewport,
   compileShaders,
   createFixedStepLoop,
   createGpuContext,
   createGpuGraph,
   createGpuPassTimer,
+  createIndirectDrawBuffer,
   createMipPyramid,
   createMsaaTarget,
   createPingPongBuffers,
   createRenderBindGroup,
   createShaderBindGroup,
+  createStatefulHmrBridge,
   createTableBuffers,
   createViewportHost,
   createVolumePair,
   dispatchChainedCompute,
+  dispatchCoalescedCompute,
+  drawIndexedIndirectBatch,
   installGpuLeakGuard,
+  migrateHullSlab,
 } from "./runtime";
 export type {
   BindGroupDescriptorLike,
@@ -80,6 +87,7 @@ export type {
   GpuPassTimerDeviceLike,
   GpuPassTimerEncoderLike,
   GpuPassTimerHandle,
+  GpuPassTimerQueueLike,
   GpuPassTimestampWrites,
   GpuProviderLike,
   GpuQuerySetLike,
@@ -92,10 +100,25 @@ export type {
   GpuSrgbFormat,
   GpuSwapchainTextureLike,
   GpuUncapturedErrorEventLike,
+  HullCpuTableColumnLayoutLike,
+  HullCpuTableLayoutLike,
+  HullGpuTableLayoutLike,
   HullGpuLeakGuardGlobal,
+  HullHmrModuleLike,
+  HullHmrProgramLike,
   HullLayoutLike,
   HullMemoryProgramLike,
+  HullSlabColumnLayoutLike,
+  HullSlabLayoutLike,
+  HullSlabMigrationResult,
+  HullSlabTableLayoutLike,
   HullTableLayoutLike,
+  IndirectDrawArgs,
+  IndirectDrawBufferHandle,
+  IndirectDrawBufferOptions,
+  IndirectDrawDeviceLike,
+  IndirectDrawQueueLike,
+  IndirectRenderPassLike,
   MergedShaderGroupResources,
   MipLevelSize,
   MipPyramidHandle,
@@ -119,6 +142,9 @@ export type {
   ShaderGroupResources,
   ShaderModuleLike,
   ShaderResourceForKind,
+  StatefulHmrBridgeHandle,
+  StatefulHmrBridgeOptions,
+  StatefulHmrSwapResult,
   TableBufferDeviceLike,
   TableBufferLike,
   TableBufferQueueLike,
@@ -126,6 +152,7 @@ export type {
   TableBuffersOptions,
   TextureFactoryDeviceLike,
   TextureViewResourceLike,
+  UploadTableOptions,
   ViewportDocumentLike,
   ViewportElementLike,
   ViewportEventTargetLike,
@@ -152,10 +179,14 @@ export {
   evaluatePerfGates,
   formatPerfHelp,
   formatPerfTable,
+  pairedMedianComparison,
   parsePerfArgs,
   runPerfGate,
 } from "./perf";
 export type {
+  PairedComparisonVerdict,
+  PairedMedianComparisonResult,
+  PairedMedianOptions,
   PerfCliOptions,
   PerfFrameTimingStats,
   PerfGateEvaluation,
@@ -179,11 +210,13 @@ export {
   parseCaptureArgs,
   parseRecordArgs,
   recordHeadlessVideo,
+  requestDawnDevice,
 } from "./capture";
 export type {
   CaptureFrameTiming,
   CaptureOptions,
   CaptureReport,
+  DawnAdapterLike,
   HeadlessBindGroupDescriptorLike,
   HeadlessBindGroupEntryLike,
   HeadlessCommandEncoderLike,
@@ -202,3 +235,15 @@ export type {
   RecordOptions,
   RecordReport,
 } from "./capture";
+export {
+  formatSmokeHelp,
+  formatSmokeReport,
+  parseSmokeArgs,
+  runDevSmokeCheck,
+} from "./smoke";
+export type {
+  DevSmokeCheckOptions,
+  DevSmokeCheckReport,
+  DevSmokePathResult,
+  ParsedSmokeCli,
+} from "./smoke";

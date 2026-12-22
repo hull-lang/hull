@@ -7,6 +7,7 @@ import {
   evaluatePerfGates,
   formatPerfHelp,
   formatPerfTable,
+  pairedMedianComparison,
   parsePerfArgs,
   runPerfGate,
   type PerfGpuResourceCounters,
@@ -32,6 +33,7 @@ function _verifyRealWebGpuAssignability(device: GPUDevice, encoder: GPUCommandEn
   void rw;
   void cw;
   timer.resolve(encoder);
+  device.queue.submit([encoder.finish()]);
   timer.poll();
   timer.dispose();
 
@@ -79,6 +81,10 @@ describe("createGpuPassTimer", () => {
         throw new Error("should not be called");
       },
     });
+    expect(() => timer.poll()).toThrow(
+      "createGpuPassTimer.poll() called before device.queue.submit() — call poll() AFTER queue.submit()",
+    );
+    timer.markSubmitted();
     timer.poll();
     timer.dispose();
   });
@@ -200,6 +206,7 @@ describe("createGpuPassTimer", () => {
     timer.resolve(encoder);
     expect(copies.length).toBe(1);
     expect(copies[0]).toBe(read0);
+    timer.markSubmitted();
     timer.poll();
     expect(read0.mapped).toBe(true);
 
@@ -208,6 +215,7 @@ describe("createGpuPassTimer", () => {
     timer.resolve(encoder);
     expect(copies.length).toBe(2);
     expect(copies[1]).toBe(read1);
+    timer.markSubmitted();
     timer.poll();
     expect(read1.mapped).toBe(true);
 
@@ -742,6 +750,132 @@ describe("hull-vite perf CLI parser & fail-closed gate evaluator", () => {
     expect(table).toContain("3456x2234px");
     expect(table).toContain("min increase 0.5ms");
     expect(table).toContain("msaaStoreViolations=120");
+  });
+
+  test("computes and optionally gates Real-Time Factor (RTF) from simElapsedMs / appPerf telemetry", () => {
+    const thresholds = { budgetMs: 8.33, maxDrift: 1.15, maxGpuLeak: 0 };
+
+    // CLI parsing for --min-rtf
+    expect(parsePerfArgs(["--min-rtf=0.95"]).minRtf).toBe(0.95);
+    expect(parsePerfArgs(["--min-rtf", "1.0"]).minRtf).toBe(1.0);
+    expect(() => parsePerfArgs(["--min-rtf", "0"])).toThrow("Invalid value");
+    expect(() => parsePerfArgs(["--min-rtf", "-0.5"])).toThrow("Invalid value");
+    expect(formatPerfHelp()).toContain("--min-rtf");
+
+    // 100 frames * 8ms = 800ms wall time; 760ms sim time -> RTF = 0.95
+    const deltas800ms = Array.from({ length: 100 }, () => 8.0);
+
+    // Default (no minRtf): non-breaking when simElapsedMs is absent or RTF < 1
+    const noSim = evaluatePerfGates(makeSample({ deltasMs: deltas800ms }), thresholds);
+    expect(noSim.ok).toBe(true);
+    expect(noSim.rtf).toBeNull();
+
+    const fromAppPerf = evaluatePerfGates(
+      makeSample({ deltasMs: deltas800ms, appPerf: { simElapsedMs: 760 } }),
+      thresholds,
+    );
+    expect(fromAppPerf.ok).toBe(true);
+    expect(fromAppPerf.rtf).toBeCloseTo(0.95, 5);
+
+    const fromAppPerfSec = evaluatePerfGates(
+      makeSample({ deltasMs: deltas800ms, appPerf: { simElapsedSec: 0.8 } }),
+      { ...thresholds, minRtf: 0.99 },
+    );
+    expect(fromAppPerfSec.ok).toBe(true);
+    expect(fromAppPerfSec.rtf).toBeCloseTo(1.0, 5);
+
+    // Explicit simElapsedMs + wallElapsedMs gating
+    const rtfFail = evaluatePerfGates(
+      makeSample({ deltasMs: deltas800ms, simElapsedMs: 600, wallElapsedMs: 800 }),
+      { ...thresholds, minRtf: 0.95 },
+    );
+    expect(rtfFail.ok).toBe(false);
+    expect(rtfFail.rtf).toBeCloseTo(0.75, 5);
+    expect(rtfFail.failures.some((f) => f.includes("Real-time factor below threshold"))).toBe(true);
+
+    // Missing simElapsedMs with --min-rtf fails closed
+    const missingSim = evaluatePerfGates(
+      makeSample({ deltasMs: deltas800ms }),
+      { ...thresholds, minRtf: 0.95 },
+    );
+    expect(missingSim.ok).toBe(false);
+    expect(missingSim.failures.some((f) => f.includes("Real-time factor unavailable"))).toBe(true);
+
+    // Table formatting includes RTF line when present
+    const tableWithRtf = formatPerfTable({
+      ok: true,
+      target: "dist/public",
+      url: "http://127.0.0.1:12345/",
+      viewport: { width: 1728, height: 1117, dpr: 2, physicalWidth: 3456, physicalHeight: 2234 },
+      config: {
+        budgetMs: 8.33,
+        warmupSec: 1.5,
+        soakSec: 5,
+        maxDrift: 1.15,
+        minDriftDeltaMs: 0.5,
+        maxGpuLeak: 0,
+        minRtf: 0.95,
+      },
+      timing: fromAppPerf.timing,
+      gpu: fromAppPerf.gpu,
+      heap: { beforeBytes: null, afterBytes: null, deltaBytes: null },
+      rtf: fromAppPerf.rtf,
+      appPerf: { simElapsedMs: 760 },
+      consoleErrors: [],
+      pageErrors: [],
+      webgpuErrors: [],
+      failures: [],
+    });
+    expect(tableWithRtf).toContain("RTF      : 0.950x (min 0.950x)");
+  });
+
+  test("pairedMedianComparison detects faster, slower, and noisy/inconclusive counterbalanced A/B pairs", () => {
+    // 1. Counterbalanced pairs with massive shared thermal drift (6ms <-> 12ms):
+    //    candidate is consistently 0.5ms faster on every pair -> statistically faster!
+    const baseThermal = [6.0, 12.0, 6.2, 11.8, 6.4, 12.2, 6.1, 11.9, 6.3, 12.1];
+    const candFaster = baseThermal.map((v) => v - 0.5);
+    const fastRes = pairedMedianComparison(baseThermal, candFaster);
+    expect(fastRes.pairs).toBe(10);
+    expect(fastRes.deltaMedianMs).toBeCloseTo(-0.5, 5);
+    expect(fastRes.ciLowMs).toBeCloseTo(-0.5, 5);
+    expect(fastRes.ciHighMs).toBeCloseTo(-0.5, 5);
+    expect(fastRes.ratio).toBeLessThan(1);
+    expect(fastRes.significant).toBe("faster");
+
+    // 2. Significantly slower candidate
+    const candSlower = baseThermal.map((v, i) => v + 0.8 + (i % 3) * 0.1);
+    const slowRes = pairedMedianComparison(baseThermal, candSlower);
+    expect(slowRes.pairs).toBe(10);
+    expect(slowRes.deltaMedianMs).toBeGreaterThan(0.75);
+    expect(slowRes.ciLowMs).toBeGreaterThan(0);
+    expect(slowRes.ciHighMs).toBeGreaterThan(slowRes.ciLowMs);
+    expect(slowRes.ratio).toBeGreaterThan(1);
+    expect(slowRes.significant).toBe("slower");
+
+    // 3. Noisy / alternating pairs -> 95% CI straddles 0 -> inconclusive
+    const noisyBase = [8.0, 8.1, 7.9, 8.2, 8.0, 8.1, 7.8, 8.3, 8.0, 8.1, 7.9, 8.2];
+    const noisyCand = [7.4, 8.7, 7.5, 8.6, 7.6, 8.5, 7.4, 8.8, 7.7, 8.4, 7.5, 8.6];
+    const noisyRes = pairedMedianComparison(noisyBase, noisyCand);
+    expect(noisyRes.pairs).toBe(12);
+    expect(noisyRes.ciLowMs).toBeLessThan(0);
+    expect(noisyRes.ciHighMs).toBeGreaterThan(0);
+    expect(noisyRes.significant).toBe("inconclusive");
+
+    // 4. Too few pairs (n = 5 < 6 minimum for exact two-sided 95% sign-test CI) -> inconclusive
+    const tooSmall = pairedMedianComparison([10, 10, 10, 10, 10], [8, 8, 8, 8, 8]);
+    expect(tooSmall.pairs).toBe(5);
+    expect(tooSmall.deltaMedianMs).toBeCloseTo(-2, 5);
+    expect(tooSmall.significant).toBe("inconclusive");
+
+    // 5. Practical minEffectMs deadband suppresses sub-threshold improvements
+    const deadband = pairedMedianComparison(baseThermal, candFaster, { minEffectMs: 0.6 });
+    expect(deadband.significant).toBe("inconclusive");
+
+    // 6. Empty / non-finite handling & invalid options
+    expect(pairedMedianComparison([], []).significant).toBe("inconclusive");
+    expect(pairedMedianComparison([Number.NaN, 10], [5, Number.POSITIVE_INFINITY]).pairs).toBe(0);
+    expect(() => pairedMedianComparison([1], [1], { confidence: 1 })).toThrow(RangeError);
+    expect(() => pairedMedianComparison([1], [1], { minEffectMs: -0.1 })).toThrow(RangeError);
   });
 });
 

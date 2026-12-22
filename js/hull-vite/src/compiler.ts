@@ -213,7 +213,7 @@ function downloadVerifiedHullBin(version: string, cachedBin: string): string {
   }
 }
 
-export type HullQueryTarget = "wasm" | "gpu" | "sim" | "structs" | "compute";
+export type HullQueryTarget = "wasm" | "gpu" | "sim" | "structs" | "compute" | "render";
 
 export interface ParsedHullId {
   readonly filePath: string;
@@ -230,6 +230,7 @@ export interface CompiledHullResult {
   readonly wgslPath: string | null;
   readonly wgslStructsPath: string | null;
   readonly wgslComputePath: string | null;
+  readonly wgslRenderPath: string | null;
   readonly deps: readonly string[];
 }
 
@@ -245,6 +246,7 @@ export function parseHullImportId(id: string): ParsedHullId | null {
   if (params.has("sim")) return { filePath, target: "sim" };
   if (params.has("structs")) return { filePath, target: "structs" };
   if (params.has("compute")) return { filePath, target: "compute" };
+  if (params.has("render")) return { filePath, target: "render" };
   return null;
 }
 
@@ -315,12 +317,20 @@ const USE_RE = /^\s*use\s+"([^"]+)"/gm;
 const PACKAGES_BLOCK_RE = /\bpackages\s*\{([^}]*)\}/;
 const PACKAGE_ENTRY_RE = /"([^"]+)"\s*:\s*"([^"]+)"/g;
 
-function loadNearestHullPackages(startDir: string): ReadonlyMap<string, string> {
+interface NearestHullConfig {
+  readonly configPath: string | null;
+  readonly packages: ReadonlyMap<string, string>;
+}
+
+function loadNearestHullConfig(startDir: string, stopRoot?: string): NearestHullConfig {
   const packages = new Map<string, string>();
+  let configPath: string | null = null;
   let cur = resolve(startDir);
+  const absRoot = stopRoot !== undefined ? resolve(stopRoot) : null;
   while (true) {
     const cfgPath = join(cur, ".config.hull");
     if (existsSync(cfgPath)) {
+      configPath = cfgPath;
       try {
         const text = readFileSync(cfgPath, "utf8");
         const block = PACKAGES_BLOCK_RE.exec(text);
@@ -340,16 +350,17 @@ function loadNearestHullPackages(startDir: string): ReadonlyMap<string, string> 
       }
       break;
     }
+    if (absRoot !== null && cur === absRoot) break;
     const parent = dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
-  return packages;
+  return { configPath, packages };
 }
 
-export function collectUseDeps(entryFile: string): readonly string[] {
+export function collectUseDeps(entryFile: string, root?: string): readonly string[] {
   const absEntry = resolve(entryFile);
-  const packages = loadNearestHullPackages(dirname(absEntry));
+  const { configPath, packages } = loadNearestHullConfig(dirname(absEntry), root);
   const visited = new Set<string>();
   const stack: string[] = [absEntry];
 
@@ -390,7 +401,11 @@ export function collectUseDeps(entryFile: string): readonly string[] {
     }
   }
 
-  return Array.from(visited);
+  const deps = Array.from(visited);
+  if (configPath !== null && !visited.has(configPath)) {
+    deps.push(configPath);
+  }
+  return deps;
 }
 
 function hashDeps(deps: readonly string[], target: HullQueryTarget, hullBin: string): string {
@@ -417,10 +432,13 @@ export function compileHullFile(opts: {
   readonly cacheRoot?: string;
 }): CompiledHullResult {
   const absEntry = resolve(opts.entryFile);
-  const deps = collectUseDeps(absEntry);
+  const deps = collectUseDeps(absEntry, opts.root);
   const stem = basename(absEntry, extname(absEntry));
   const pathHash = createHash("sha256").update(absEntry).digest("hex").slice(0, 8);
-  const buildTarget = opts.target === "structs" || opts.target === "compute" ? "wasm" : opts.target;
+  const buildTarget =
+    opts.target === "structs" || opts.target === "compute" || opts.target === "render"
+      ? "wasm"
+      : opts.target;
   const contentHash = hashDeps(deps, buildTarget, opts.hullBin);
   const cacheBase = opts.cacheRoot ?? join(opts.root, ".hull-cache");
   const outDir = join(cacheBase, `${stem}-${pathHash}-${buildTarget}-${contentHash}`);
@@ -482,6 +500,7 @@ export function compileHullFile(opts: {
   const wasmCandidate = join(outDir, "program.wasm");
   const structsCandidate = join(outDir, "structs.wgsl");
   const computeCandidate = join(outDir, "compute.wgsl");
+  const renderCandidate = join(outDir, "render.wgsl");
 
   return {
     target: opts.target,
@@ -493,6 +512,7 @@ export function compileHullFile(opts: {
     wgslPath,
     wgslStructsPath: existsSync(structsCandidate) ? structsCandidate : null,
     wgslComputePath: existsSync(computeCandidate) ? computeCandidate : null,
+    wgslRenderPath: existsSync(renderCandidate) ? renderCandidate : null,
     deps,
   };
 }
