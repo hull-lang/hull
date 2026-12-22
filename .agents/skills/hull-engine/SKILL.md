@@ -20,10 +20,13 @@ Authoring guide for **[`@hull-lang/engine`](https://github.com/hull-lang/hull-en
 // .config.hull in your game repo
 config {
   strict: true
+  packages {
+    "@hull-lang/engine": "./node_modules/@hull-lang/engine"
+  }
   layers {
     layer my_game {
       dir: "src"
-      allow: ["self", "@hull-lang/engine/core", "@hull-lang/engine/parts"]
+      allow: ["self", "@hull-lang/engine"]
     }
   }
 }
@@ -54,7 +57,7 @@ config {
 - `prop_flags & u32(1)` marks **SOLID** colliders; `layer` bit `1` = dynamic, bit `2` = static; all pairs enforce symmetric `(layer_i & mask_j) != 0 and (layer_j & mask_i) != 0`.
 - `raycast_collider_hit(ox, oy, oz, dx, dy, dz, max_t, mask, ignore_collider)` — swept segment vs rotated OBB with true 3D `nx, ny, nz` top/bottom/side normals in `RayHit[0]`.
 - `overlap_sphere(cx, cy, cz, r, mask, ignore_collider)` — 3D sphere overlap; writes nearest collider into `RayHit[0]` with zeroed normals.
-- `resolve_solid_collisions() -> i32` — 3D sphere-vs-rotated-OBB & sphere-vs-sphere static obstacles (`kind=2`) plus Y-gated sphere/capsule dynamic-dynamic contacts (`kind=1`). Returns total detected contacts (detects `> 512` saturation).
+- `resolve_solid_collisions() -> i32` — 3D vertical capsule (`half_y`) vs rotated OBB & static sphere (`kind=2`) plus Y-gated sphere/capsule dynamic-dynamic contacts (`kind=1`). Returns total detected contacts (detects `> 512` saturation).
 - `clearance_at(x, y, z, r)` — vertical-gated horizontal clearance to SOLID static obstacles.
 - Circular boundaries are opt-in: `emit_circle_bounds_contacts(cx, cz, arena_radius)` (`kind=3`) and `clearance_to_circle(x, z, r, cx, cz, arena_radius)`.
 
@@ -78,8 +81,8 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 | Part | Entry Points | Presets & Key Contract |
 | :--- | :--- | :--- |
 | **Atmosphere** | `parts/atmosphere/sky.{ts,hull}` | `createSkyPass({ device, format, preset, overrides })` with `"clear_day" \| "overcast" \| "storm" \| "night" \| "space"`. `rainStrength = 0` disables all rain math. Re-exportable `@shared fn`: `tonemap_output`, `atmos_fog`, `atmos_horizon`, `atmos_reflection`. |
-| **Water** | `parts/water/{surface,buoyancy,ocean}.{hull,ts}` | `WaveParams[1]` (`init_wave_preset(0..3)` — zero amplitude floor), `BuoyancyParams[1]` (`init_buoyancy_defaults()`, `sample_buoyancy_4pt`, `step_floating_body` using `WaveParams[0]` directly for CPU/GPU parity), `createOceanPass` (`"calm" \| "swell" \| "storm"`, custom `waves` + `wakes`). Compose game water shaders over `@shared fn ocean_surface_shade`. |
-| **Particles** | `parts/particles/{pool,render}.{hull,ts}` | `createGpuParticlePool({ device, killY: null })` (`killY` disabled by default so negative `Y` caves/underwater survive; pass a number to enable kill plane) + `createParticleRenderPass` (`"alpha" \| "additive"`). |
+| **Water** | `parts/water/{surface,buoyancy,ocean}.{hull,ts}` | `WaveParams[1]` (`init_wave_preset(0..3)` — zero amplitude floor), `BuoyancyParams[1]` (`init_buoyancy_defaults()`, `sample_buoyancy_4pt`, `step_floating_body` using `WaveParams[0]` directly for CPU/GPU parity), `createOceanPass` (`"calm" \| "swell" \| "storm"`, `readWaveParamsFromSlab`, custom `waves` + `wakes`). Compose game water shaders over `@shared fn ocean_surface_shade`. |
+| **Particles** | `parts/particles/{pool,render}.{hull,ts}` | `createGpuParticlePool({ device, killY: null })` (`killY` disabled by default so negative `Y` caves/underwater survive; pass a number to enable kill plane) + `createParticleRenderPass` (defaults to `msaaCount: 4`, auto-sRGB, `"alpha" \| "additive"`). |
 | **Micro-NN** | `parts/nn/{mlp_infer,rl_slab,weights}` | `64 -> 64 -> 6` Wasm SIMD128 MLP (`18,200 B` weights): `createWasmMlpRunner(prog, weights).inferVector(obs, off, outVec)`, `encodeWeightsBinary`/`decodeWeightsBinary`, `quantizeWeightsInt8`, `AgentObs[32]`, `Episode[1]`. |
 | **Netcode** | `parts/net/{snapshot_ring,timing}.ts` | `SnapshotRing` (`saveFromMemory`, `restoreToMemory`, `pruneBefore`; rejects negative ticks) + `NetTimingController` (RFC 6298 RTT/jitter EWMA, `computeDesiredClientTick`, clock slew). |
 
