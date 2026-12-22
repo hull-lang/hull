@@ -21,7 +21,7 @@ Optional framework lifecycle hooks (`@hull-lang/sdk/solid` for Solid 2, `@hull-l
 
 | Entrypoint | Exports |
 | --- | --- |
-| `@hull-lang/sdk` | `createGpuContext`, `dispatchChainedCompute`, `createGpuPassTimer`, `installGpuLeakGuard`, `createFixedStepLoop`, `compileShaders`, `createTableBuffers`, `createMipPyramid`, `createMsaaTarget`, `createGpuGraph`, `createShaderBindGroup`, `createRenderBindGroup`, `createViewportHost`, `applyPanelViewport` |
+| `@hull-lang/sdk` | `createGpuContext`, `dispatchChainedCompute`, `dispatchCoalescedCompute`, `createIndirectDrawBuffer`, `drawIndexedIndirectBatch`, `createGpuPassTimer`, `installGpuLeakGuard`, `createFixedStepLoop`, `compileShaders`, `createTableBuffers`, `createPingPongBuffers`, `createVolumePair`, `createMipPyramid`, `createMsaaTarget`, `createGpuGraph`, `createShaderBindGroup`, `createRenderBindGroup`, `createViewportHost`, `applyPanelViewport`, `migrateHullSlab`, `createStatefulHmrBridge` |
 | `@hull-lang/sdk/solid` | `createHullStage` |
 | `@hull-lang/sdk/react` | `useHullStage` |
 

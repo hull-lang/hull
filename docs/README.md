@@ -6,7 +6,7 @@ Interactive guides, visual WebGPU demos, and copy-pasteable agent prompts live a
 
 | Resource | Purpose |
 | :--- | :--- |
-| [README.md](../README.md) | Ecosystem overview, CLI reference, 8 build targets, package DAG, and benchmarks |
+| [README.md](../README.md) | Ecosystem overview, CLI reference, 9 build targets, package DAG, and benchmarks |
 | [AGENTS.md](../AGENTS.md) | Compiler invariants, Zig 0.16 layer boundaries, PR/release rules, and contributor discipline |
 | [docs/RELEASING.md](RELEASING.md) | Deterministic PR, lockstep versioning, security, and automated release-notes runbook |
 | [docs/zig-0.16-guide.md](zig-0.16-guide.md) | Verified Zig 0.16 stdlib idioms (`std.Io`, unmanaged containers, `std.process.Init`) |
@@ -65,9 +65,44 @@ WGSL does not permit atomics in a `var<storage, read>` binding. Bind such a tabl
 
 - `HULL_LAYOUT.tables.<Name>` has `gpuOnly: true`, `byteLength`, and `columns` offsets from the start of the buffer. `HULL_LAYOUT.gpuBytes` is the total size.
 - `createTableBuffers` in `@hull-lang/sdk` allocates the buffer and writes `len = capacity`. The columns start at zero.
-- `.hull?compute` and `.wgsl` modules export `GPU_TABLES` with the same metadata when the source has GPU-only tables.
+- `.hull?compute`, `.hull?render`, and `.wgsl` modules export deeply frozen `GPU_TABLES` with `capacity`, `totalBytes`, `gpuOnly: true`, `byteLength`, and exact per-column `columns.<col>.{ relOffset, bytes, elemSize, len }` matching `HULL_LAYOUT` 1-for-1 (zero hardcoded offsets in host code).
 - Kernels that use a GPU-only table exist only in `compute.wgsl`, not in `program.wasm`.
 - CPU code that uses the table fails with `E_GPU_ONLY_TABLE`. Only `--target=wasm` and `--target=rust` accept `gpu hull`.
+
+## Render Shaders
+
+Hull supports a thin, typed `.hull -> WGSL` render shader subset (`--target=wasm` emits `render.wgsl`, imported in Vite via `.hull?render`):
+
+- `uniform hull Name[1] { ... }` emits std140-aligned `<Name>Uniform` structs bound as `var<uniform>`.
+- `@varying struct Name { ... }` declares vertex-to-fragment interpolants (`@builtin(position)` + `@location(k)`).
+- `@vertex fn` and `@fragment fn` read `uniform hull` and `hull` / `gpu hull` tables, call `@shared fn` math, and support `fwidth`, `dpdx`, `dpdy`, and `discard`.
+- Keep `.hull` render shaders focused on typed procedural/uniform/storage pipelines; complex texture/sampler/MRT shaders remain explicit `.wgsl` with `// @hull-structs`.
+
+## Architectural Layers (`.config.hull` `[layers]`)
+
+Declare compile-time dependency boundaries in `.config.hull` so `hull check`, `hull build`, and `hull check --wgsl` fail closed before code runs:
+
+```hull
+config {
+  packages { "hull-engine": "../../hull-engine" }
+  layers {
+    layer content { dir: "content", allow: ["hull-engine", "self"], data_only: true }
+    layer sim { dir: "sim", allow: ["hull-engine", "content", "self"], deny_libs: ["hull-3d"] }
+  }
+}
+```
+
+- `allow` accepts sibling layer names, `"self"` (same wildcard subtree only), and configured package names (unscoped `pkg` or scoped `@scope/pkg`). Package and layer names cannot collide or use `"self"`.
+- `deny_libs` rejects workspace prefixes and package prefixes/subpaths (including aliases and nested packages) with `E_LAYER_DENY_LIB`.
+- `data_only: true` restricts files to `use`, `hull`, `enum`, and pure literal `populate_defs*` actions (no `if`, `for`, `while`, `match`, host effects, or non-constructor calls).
+- Enforced across both `.hull` `use` imports and WGSL `// @hull-structs "..."` directives.
+
+## State Safety, Handles & Rollback Proofs
+
+- **Generational `Handle(T)` & `lru` eviction:** `hull Name[Cap, lru]` and `Handle(T)` columns enforce generational validity checks on slot lookup so stale handles never alias recycled rows.
+- **Exhaustive `match` & `W_BOOL_STATE_SOUP`:** Model entity phases as `enum` + exhaustive `match` (compiler rejects missing arms; `W_BOOL_STATE_SOUP` flags tables accumulating sprawling boolean flags).
+- **`@ephemeral` tables & authoritative hashing:** Mark scratch/render-only tables `@ephemeral hull ...` so compiler-generated `hull_slab_hash()` hashes only authoritative gameplay state and `hull_reset_authoritative()` zeroes authoritative tables cleanly. `HULL_LAYOUT` separates `layoutHash` (storage schema) from `buildHash` (code changes) for safe `migrateHullSlab` hot-reload.
+- **Headless determinism gates:** `hull run sim.hull --rollback-check=reset:step:120:16` proves save/restore bit-exactness across rollbacks, and `--reset-leak-check=reset:step` proves clean resets leave zero stale authoritative bytes.
 
 ## Deterministic Math
 
