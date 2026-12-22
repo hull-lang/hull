@@ -21,6 +21,10 @@ pub const Diagnostic = struct {
     byte_end: u32,
     line: u32,
     col: u32,
+
+    pub fn isWarning(self: Diagnostic) bool {
+        return std.mem.startsWith(u8, self.code, "W_");
+    }
 };
 
 pub const BceSite = struct {
@@ -69,7 +73,8 @@ pub const ProofReport = struct {
     }
 
     pub fn isAllSafe(self: *const ProofReport) bool {
-        return self.diagnostics.items.len == 0;
+        for (self.diagnostics.items) |d| if (!d.isWarning()) return false;
+        return true;
     }
 
     pub fn allocStr(self: *ProofReport, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
@@ -87,7 +92,7 @@ pub const ProofReport = struct {
     }
 
     pub fn emitDiag(self: *ProofReport, gpa: std.mem.Allocator, source: []const u8, proof: *ActionProof, span: Span, code: []const u8, msg: []const u8, ce: []const u8, tip: []const u8) !void {
-        proof.proven_safe = false;
+        if (!std.mem.startsWith(u8, code, "W_")) proof.proven_safe = false;
         const lc = syntax.lexer.lineCol(source, span.start);
         try self.diagnostics.append(gpa, .{
             .code = code,

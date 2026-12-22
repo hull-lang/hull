@@ -45,6 +45,8 @@ pub const ActionView = struct {
     var_types: [MAX_VARS]?iv.IntType = [_]?iv.IntType{null} ** MAX_VARS,
     param_inits: [MAX_VARS]iv.AbsVal = [_]iv.AbsVal{iv.AbsVal.BOTTOM} ** MAX_VARS,
     param_float_mask: report_mod.FloatMask = report_mod.ZERO_FLOAT_MASK,
+    is_compute: bool = false,
+    gid_var_mask: report_mod.FloatMask = report_mod.ZERO_FLOAT_MASK,
     table_params: [16]TableParam = undefined,
     table_param_len: usize = 0,
     ret_type: ?iv.IntType = null,
@@ -86,6 +88,14 @@ pub const ActionView = struct {
         // guard on both WGSL and Wasm32, soundly bounding `gid` to `[0, primary_cap - 1]`.
         // A 2D or 3D kernel has no guard, so its ids keep the full type range.
         if (decls.items(.is_compute)[decl_idx]) {
+            act.is_compute = true;
+            var gid_seen: u8 = 0;
+            for (0..act.var_count) |vi| {
+                if (act.var_types[vi] == null) continue;
+                act.gid_var_mask[vi >> 6] |= (@as(u64, 1) << @intCast(vi & 63));
+                gid_seen += 1;
+                if (gid_seen >= 3) break;
+            }
             if (slab_ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
                 const cap = ir_mod.tables.items[ti].capacity;
                 for (0..act.var_count) |vi| {
@@ -269,6 +279,10 @@ pub const ActionView = struct {
             if (std.mem.eql(u8, self.var_names[i], name)) return @intCast(i);
         }
         return null;
+    }
+
+    pub inline fn isGidVar(self: *const ActionView, vid: VarId) bool {
+        return (self.gid_var_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
     }
 
     pub fn internVar(self: *ActionView, name: []const u8, init_val: iv.AbsVal) ?VarId {

@@ -91,6 +91,9 @@ pub const FuncCompiler = struct {
     funcs: []const pir.ProgFunc,
     cur_func: *const pir.ProgFunc,
     math_helpers: MathHelperIndices,
+    /// Set by `emitComputeBoundsGuard` for 1D `@compute fn` kernels when `gid` is immutable.
+    guarded_table_idx: ?u32 = null,
+    guarded_gid_slot: ?u32 = null,
 
     fb: enc.FuncBuilder,
     extra_locals: std.ArrayList(enc.ValType) = .empty,
@@ -341,6 +344,19 @@ pub const FuncCompiler = struct {
         }
     }
 
+    /// True strictly inside a guarded 1D `@compute fn` when indexing that table by immutable `gid`.
+    pub fn isGuardedComputeGidIndex(self: *const FuncCompiler, tbl: *const pir.TableLayout, col_len: u32, start_tok: usize, end_tok: usize) bool {
+        const gti = self.guarded_table_idx orelse return false;
+        const gslot = self.guarded_gid_slot orelse return false;
+        if (tbl != &self.layout.tables.items[gti] or col_len < tbl.capacity) return false;
+        if (start_tok >= end_tok or end_tok > self.tokens.len) return false;
+        var last = end_tok - 1;
+        while (last > start_tok and self.tags[last] == .comment) : (last -= 1) {}
+        if (start_tok != last or self.tags[start_tok] != .ident) return false;
+        const loc = self.findLocal(self.sliceAt(start_tok)) orelse return false;
+        return loc.slot == gslot;
+    }
+
     /// Emits unsigned bounds guard (`idx >= col_len => unreachable`), leaving validated `idx` on stack.
     pub fn emitBoundsCheck(self: *FuncCompiler, col_len: u32) !void {
         const idx_slot = try self.scratchIdx();
@@ -422,10 +438,7 @@ pub fn laneByteOffset(field: []const u8, elem_type: ir.schema.ScalarType) ?u32 {
     };
     if (field.len != 1) return null;
     const lane: u32 = switch (field[0]) {
-        'x', 'r' => 0,
-        'y', 'g' => 1,
-        'z', 'b' => 2,
-        'w', 'a' => 3,
+        'x', 'r' => 0, 'y', 'g' => 1, 'z', 'b' => 2, 'w', 'a' => 3,
         else => return null,
     };
     return if (lane < max_lanes) lane * 4 else null;

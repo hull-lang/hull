@@ -141,6 +141,9 @@ pub fn emitProgramDts(
             param_idx += 1;
         }
         try appendFmt(gpa, &out, ") => {s};\n", .{slabTypeToTs(f.ret_type)});
+        if (pir.hasBatchDispatch(f, funcs)) {
+            try appendFmt(gpa, &out, "  readonly {s}_dispatch: (start: number, count: number) => void;\n", .{f.name});
+        }
     }
 
     try out.appendSlice(gpa,

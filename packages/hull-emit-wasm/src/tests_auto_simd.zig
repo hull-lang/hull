@@ -42,6 +42,10 @@ const vector_cases = [_]Case{
     .{ .body = "T.a[i] = smoothstep(0.0, 1.0, T.b[i])\n T.c[i] = T.d[i] % 1.5", .ops = &.{ .f32x4_div, .f32x4_trunc } },
     .{ .body = "T.a[i] = 0.0\n T.p[i] = n\n T.u[i] = T.v[i]", .ops = &.{ .f32x4_splat, .i32x4_splat } },
     .{ .body = "T.a[i] = Z.a[i] * dt\n Z.b[i] += T.a[i]", .ops = &.{ .f32x4_mul, .f32x4_add } },
+    .{ .body = "T.a[i] = select(T.c[i], T.b[i], T.b[i] < T.c[i])\n T.d[i] = select(0.0, T.b[i], T.b[i] > 0.0)", .ops = &.{ .f32x4_lt, .f32x4_gt, .v128_bitselect } },
+    .{ .body = "T.a[i] = select(T.b[i], T.c[i], T.b[i] <= T.c[i])\n T.b[i] = select(1.0, T.d[i], T.d[i] >= dt)\n T.c[i] = select(T.a[i], T.d[i], T.a[i] == T.d[i])\n T.d[i] = select(T.a[i], T.b[i], T.a[i] != T.b[i])", .ops = &.{ .f32x4_le, .f32x4_ge, .f32x4_eq, .f32x4_ne, .v128_bitselect } },
+    // Explicit NaN compare parity: `0.0 / 0.0` (NaN) must make ==/<=/</>/=> false and != true in both SIMD and scalar.
+    .{ .body = "let q = 0.0 / 0.0\n T.a[i] = select(1.0, 2.0, q == T.b[i]) + select(4.0, 8.0, q != T.b[i])\n T.b[i] = select(1.0, 2.0, q < T.c[i]) + select(4.0, 8.0, q <= T.c[i])\n T.c[i] = select(1.0, 2.0, q > T.d[i]) + select(4.0, 8.0, q >= T.d[i])", .ops = &.{ .f32x4_eq, .f32x4_ne, .f32x4_lt, .f32x4_le, .f32x4_gt, .f32x4_ge, .v128_bitselect } },
 };
 
 const scalar_cases = [_]Case{

@@ -210,7 +210,12 @@ pub fn store(self: *Lower, w: W, off: u32) VmError!void {
 
 pub fn simd(self: *Lower, s: ir.S, sig: ir.Sig, lane: u8) VmError!void {
     var inst: Inst = .{ .op = code.simd(s), .x = .{ .u64 = lane } };
-    if (sig.n == 2) inst.c = try self.slot(try self.pop(if (ir.isSimdShift(s)) .i32 else sig.in));
+    if (sig.n == 3) {
+        inst.x = .{ .h = .{ try self.slot(try self.pop(sig.in)), 0, 0, 0 } };
+        inst.c = try self.slot(try self.pop(sig.in));
+    } else if (sig.n == 2) {
+        inst.c = try self.slot(try self.pop(if (ir.isSimdShift(s)) .i32 else sig.in));
+    }
     const lhs = try self.pop(sig.in);
     inst.b = try self.slot(lhs);
     inst.a = @intCast(lhs.home);

@@ -136,6 +136,10 @@ pub const Diagnostic = struct {
     line: u32,
     col: u32,
     fix: ?Fix = null,
+
+    pub fn isWarning(self: Diagnostic) bool {
+        return std.mem.startsWith(u8, self.code, "W_");
+    }
 };
 
 pub const ParseResult = struct {

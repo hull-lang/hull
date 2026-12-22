@@ -13,9 +13,16 @@ pub const Simd = enum(u8) {
     v128_store = 0x0B,
     i32x4_splat = 0x11,
     f32x4_splat = 0x13,
+    f32x4_eq = 0x41,
+    f32x4_ne = 0x42,
+    f32x4_lt = 0x43,
+    f32x4_gt = 0x44,
+    f32x4_le = 0x45,
+    f32x4_ge = 0x46,
     v128_and = 0x4E,
     v128_or = 0x50,
     v128_xor = 0x51,
+    v128_bitselect = 0x52,
     f32x4_ceil = 0x67,
     f32x4_floor = 0x68,
     f32x4_trunc = 0x69,
@@ -53,6 +60,18 @@ pub fn emit(fb: *FuncBuilder, s: Simd) !void {
     fb.has_last_set = false;
     try fb.code.append(fb.gpa, 0xFD);
     try enc.writeUleb128(fb.gpa, &fb.code, @intFromEnum(s));
+}
+
+pub fn f32CmpFromScalar(op: u8) ?Simd {
+    return switch (op) {
+        0x5B => .f32x4_eq,
+        0x5C => .f32x4_ne,
+        0x5D => .f32x4_lt,
+        0x5E => .f32x4_gt,
+        0x5F => .f32x4_le,
+        0x60 => .f32x4_ge,
+        else => null,
+    };
 }
 
 /// The lane-wise equal of a scalar opcode, or null if a lane could trap or has no equal.

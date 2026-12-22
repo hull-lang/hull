@@ -65,7 +65,12 @@ inline fn binaryOp(comptime s: S, a: V16u8, b: V16u8) V16u8 {
         .i8x16_eq => lanes(V16u8, a == b),
         .i16x8_le_u => lanes(V8u16, @as(V8u16, @bitCast(a)) <= @as(V8u16, @bitCast(b))),
         .i32x4_eq => lanes(V4u32, ua == ub),
+        .f32x4_eq => lanes(V4u32, fa == fb),
+        .f32x4_ne => lanes(V4u32, fa != fb),
+        .f32x4_lt => lanes(V4u32, fa < fb),
+        .f32x4_gt => lanes(V4u32, fa > fb),
         .f32x4_le => lanes(V4u32, fa <= fb),
+        .f32x4_ge => lanes(V4u32, fa >= fb),
         .v128_and => a & b,
         .v128_or => a | b,
         .v128_xor => a ^ b,
@@ -105,7 +110,11 @@ pub fn simd(comptime s: S) eng.Handler {
     return struct {
         fn h(ip: eng.Ip, fp: eng.Fp, mem: [*]u8, len: usize, m: *eng.Machine, table: eng.Table) eng.Exit {
             const lhs = eng.get(In, fp, ip[0].b);
-            const out: Out = if (comptime ir.isSimdShift(s))
+            const out: Out = if (comptime s == .v128_bitselect) blk: {
+                const v2 = eng.get(V16u8, fp, ip[0].c);
+                const mask = eng.get(V16u8, fp, ip[0].x.h[0]);
+                break :blk (lhs & mask) | (v2 & ~mask);
+            } else if (comptime ir.isSimdShift(s))
                 shiftOp(s, lhs, eng.get(u32, fp, ip[0].c))
             else if (sig.n == 2)
                 binaryOp(s, lhs, eng.get(In, fp, ip[0].c))

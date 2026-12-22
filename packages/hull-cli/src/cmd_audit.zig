@@ -194,12 +194,15 @@ fn auditEntry(io: Io, gpa: std.mem.Allocator, path: []const u8, opts: AuditOpts,
     const escalation = lock_mod.verifyCeiling(&cap_audit, opts.seal_ceiling);
     if (tracer) |tr| try tr.end(gpa, cap_tok);
 
+    var err_count: usize = 0;
+    for (all_diags.items) |d| if (!d.isWarning()) { err_count += 1; };
+
     const res: AuditResult = .{
         .path = path,
         .linked = &linked,
         .module_count = module_count,
         .elapsed_us = sys.elapsedUs(io, t0),
-        .all_ok = fmt_res.ok and all_diags.items.len == 0 and (if (budget_rep) |br| br.ok() else false) and (if (layout_rep) |*lr| lr.ok() else false) and escalation == null,
+        .all_ok = fmt_res.ok and err_count == 0 and (if (budget_rep) |br| br.ok() else false) and (if (layout_rep) |*lr| lr.ok() else false) and escalation == null,
         .fix_mode = opts.apply_fix,
         .formatted_in_place = formatted_in_place,
         .fixes_applied = applied_patches.items,
@@ -291,7 +294,9 @@ fn writeAuditHuman(w: anytype, r: *const AuditResult) !void {
         const sign: []const u8 = if (r.fmt.byte_diff > 0) "+" else "";
         try w.print("fmt=FAIL(line={d},bytes={s}{d}) ", .{ r.fmt.diff_line orelse 1, sign, r.fmt.byte_diff });
     }
-    if (r.diags.len == 0) try w.writeAll("verify=PASS(0) ") else try w.print("verify=FAIL({d}) ", .{r.diags.len});
+    var err_count: usize = 0;
+    for (r.diags) |d| if (!d.isWarning()) { err_count += 1; };
+    if (err_count == 0) try w.writeAll("verify=PASS(0) ") else try w.print("verify=FAIL({d}) ", .{err_count});
     if (r.budget) |br| {
         const btag = if (br.ok()) "PASS" else "FAIL";
         if (br.limits.hull_bytes) |lim| {
@@ -308,13 +313,20 @@ fn writeAuditHuman(w: anytype, r: *const AuditResult) !void {
     try writeCapList(w, r.caps.caps, false);
     if (r.escalation == null) try w.writeAll("]\n") else try w.print("],seal={s})\n", .{r.seal_name});
 
-    if (r.all_ok) return;
+    if (r.all_ok) {
+        for (r.diags) |d| {
+            const loc = r.linked.mapLine(r.path, d.line);
+            try w.print("  warning[{s}] {s}:{d}:{d}: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message });
+        }
+        return;
+    }
     if (!r.fmt.ok) try w.print("  fmt[FAIL] {s}:{d}: unformatted (byte_offset={d}, byte_delta={d})\n", .{
         r.path, r.fmt.diff_line orelse 1, r.fmt.diff_byte orelse 0, r.fmt.byte_diff,
     });
     for (r.diags) |d| {
         const loc = r.linked.mapLine(r.path, d.line);
-        try w.print("  error[{s}] {s}:{d}:{d}: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message });
+        const sev: []const u8 = if (d.isWarning()) "warning" else "error";
+        try w.print("  {s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message });
     }
     if (r.budget) |br| if (!br.ok()) try cmd_budget.writeHuman(&br, r.path, w);
     if (r.layout) |lr| if (!lr.ok()) try headless.responsive_proof.writeHuman(lr, r.path, w);
@@ -334,8 +346,10 @@ fn writeAuditJson(w: anytype, r: *const AuditResult) !void {
     if (r.fmt.diff_line) |l| try w.print("{d}", .{l}) else try w.writeAll("null");
     try w.writeAll(",\"diff_byte\":");
     if (r.fmt.diff_byte) |b| try w.print("{d}", .{b}) else try w.writeAll("null");
+    var err_count: usize = 0;
+    for (r.diags) |d| if (!d.isWarning()) { err_count += 1; };
     try w.print(",\"byte_diff\":{d}}},\"verify\":{{\"ok\":{s},\"error_count\":{d},\"codes\":[", .{
-        r.fmt.byte_diff, if (r.diags.len == 0) "true" else "false", r.diags.len,
+        r.fmt.byte_diff, if (err_count == 0) "true" else "false", err_count,
     });
     for (r.diags, 0..) |d, i| { if (i > 0) try w.writeByte(','); try writeJsonStr(w, d.code); }
     try w.writeAll("],\"diagnostics\":[");

@@ -10,11 +10,13 @@ const prover = @import("hull_prover");
 
 pub fn hasProvableAction(unit: *const syntax.ParsedUnit) bool {
     const kinds = unit.parse.decls.items(.kind);
+    const is_computes = unit.parse.decls.items(.is_compute);
     const bstarts = unit.parse.decls.items(.body_start_tok);
     const ends = unit.parse.decls.items(.end_tok);
     const tags = unit.tokens.items(.tag);
-    for (kinds, bstarts, ends) |k, bs, en| {
+    for (kinds, is_computes, bstarts, ends) |k, is_comp, bs, en| {
         if (k != .action) continue;
+        if (is_comp) return true;
         const limit = @min(@as(usize, en), tags.len);
         var i: usize = bs;
         while (i < limit) : (i += 1) {

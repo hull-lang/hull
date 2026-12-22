@@ -22,6 +22,7 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .duplicate_binding => "E_WGSL_DUPLICATE_BINDING",
         .duplicate_struct => "E_WGSL_DUPLICATE_STRUCT",
         .derivative_uniformity => "E_WGSL_DERIVATIVE_UNIFORMITY",
+        .barrier_uniformity => "E_WGSL_BARRIER_UNIFORMITY",
         .uniform_array_stride => "E_WGSL_UNIFORM_ARRAY_STRIDE",
         .uniform_runtime_array => "E_WGSL_UNIFORM_RUNTIME_ARRAY",
         .storage_runtime_array_position => "E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION",
@@ -36,6 +37,7 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .frag_tap_budget => "W_WGSL_FRAG_TAP_BUDGET",
         .frag_loop_mat_mul => "W_WGSL_FRAG_LOOP_MAT_MUL",
         .frag_loop_sample => "W_WGSL_FRAG_LOOP_SAMPLE",
+        .compute_reg_pressure => "W_WGSL_COMPUTE_REG_PRESSURE",
     };
 }
 
@@ -239,6 +241,14 @@ pub fn runWgslCheck(
                 try json_out.writeJsonKv(stdout, "{\"name\":", fc.name);
                 try stdout.print(",\"unconditional_taps\":{d},\"total_taps\":{d},\"loop_samples\":{d}}}", .{
                     fc.unconditional_taps, fc.total_taps, fc.loop_samples,
+                });
+            }
+            try stdout.writeAll("],\"compute_costs\":[");
+            for (rep.compute_costs.items, 0..) |cc, cci| {
+                if (cci > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"name\":", cc.name);
+                try stdout.print(",\"peak_live_scalars\":{d},\"alu_ops\":{d},\"mem_ops\":{d}}}", .{
+                    cc.peak_live_scalars, cc.alu_ops, cc.mem_ops,
                 });
             }
             try stdout.writeAll("],\"diagnostics\":[");

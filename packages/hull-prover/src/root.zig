@@ -9,6 +9,7 @@ pub const report = @import("report.zig");
 pub const tok_scan = @import("tok_scan.zig");
 pub const ast_walk = @import("ast_walk.zig");
 pub const expr_eval = @import("expr_eval.zig");
+pub const race_check = @import("race_check.zig");
 pub const checker = @import("checker.zig");
 
 pub const Interval = interval.Interval;
@@ -41,4 +42,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("tests_soundness.zig");
     _ = @import("tests_typed_ops.zig");
+    _ = @import("tests_race.zig");
 }

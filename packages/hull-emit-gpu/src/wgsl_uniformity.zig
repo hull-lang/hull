@@ -14,38 +14,16 @@
 const std = @import("std");
 const layout = @import("wgsl_layout.zig");
 const bnd = @import("wgsl_bindings.zig");
+const pred = @import("wgsl_uniformity_pred.zig");
 
 const Token = layout.Token;
 const FuncSpan = bnd.FuncSpan;
 const findClose = layout.findClose;
-
-fn eql(t: Token, text: []const u8) bool {
-    return std.mem.eql(u8, t.text, text);
-}
-
-fn inList(list: []const []const u8, name: []const u8) bool {
-    for (list) |item| if (std.mem.eql(u8, item, name)) return true;
-    return false;
-}
-
-fn isDerivativeCall(name: []const u8) bool {
-    return inList(&.{
-        "dpdx",   "dpdxCoarse",   "dpdxFine",   "dpdy",          "dpdyCoarse",           "dpdyFine",
-        "fwidth", "fwidthCoarse", "fwidthFine", "textureSample", "textureSampleCompare", "textureSampleBias",
-    }, name);
-}
-
-/// Returns true for `(off, derivative_uniformity)` at `lparen`.
-pub fn isDiagOffDeriv(toks: []const Token, lparen: usize) bool {
-    const rp = findClose(toks, lparen, .l_paren, .r_paren) orelse return false;
-    var has_off = false;
-    var has_deriv = false;
-    for (toks[lparen + 1 .. rp]) |t| {
-        if (t.kind == .ident and eql(t, "off")) has_off = true;
-        if (t.kind == .ident and eql(t, "derivative_uniformity")) has_deriv = true;
-    }
-    return has_off and has_deriv;
-}
+const eql = pred.eql;
+const inList = pred.inList;
+const isDerivativeCall = pred.isDerivativeCall;
+const isBarrierCall = pred.isBarrierCall;
+pub const isDiagOffDeriv = pred.isDiagOffDeriv;
 
 const Func = struct {
     span: FuncSpan,
@@ -108,9 +86,15 @@ const Analyzer = struct {
     }
 
     fn isVaryingExpr(self: *Analyzer, start: usize, end: usize) bool {
-        for (start..end) |i| {
+        var i = start;
+        while (i < end) : (i += 1) {
             const t = self.toks[i];
             if (t.kind != .ident or self.isMember(i)) continue;
+            // `workgroupUniformLoad(&wg_var)` is a barrier whose result is uniform by WGSL spec (§16.7.2).
+            if (self.isCall(i) and eql(t, "workgroupUniformLoad")) {
+                i = findClose(self.toks, i + 1, .l_paren, .r_paren) orelse i;
+                continue;
+            }
             if (self.decl_of[i] != 0 and self.varying[self.decl_of[i]]) return true;
             if (!self.isCall(i)) continue;
             if (isDerivativeCall(t.text)) return true;
@@ -328,6 +312,17 @@ const Analyzer = struct {
             } else if (self.isCall(i)) {
                 self.visitCall(i, flow_varying);
                 const r = rep orelse continue;
+                if (isBarrierCall(t.text)) {
+                    if (!flow_varying) continue;
+                    const bwhere = if (returned_varying)
+                        "after a `return` that depends on a non-uniform value"
+                    else if (f.entered_varying)
+                        "in a function called from non-uniform control flow"
+                    else
+                        "in non-uniform control flow";
+                    try addDiag(gpa, r, .barrier_uniformity, .err, t.loc(), "'{s}' called {s} (violates barrier uniformity)", .{ t.text, bwhere });
+                    continue;
+                }
                 if (!isDerivativeCall(t.text) or top.diag_off) continue;
                 const where = if (top.in_control)
                     "in non-uniform control flow"
@@ -371,18 +366,8 @@ const Analyzer = struct {
     }
 };
 
-fn paramTokens(arena: std.mem.Allocator, toks: []const Token, span: FuncSpan) ![]const usize {
-    var names: std.ArrayList(usize) = .empty;
-    const open = span.fn_kw + 2;
-    const close = findClose(toks, open, .l_paren, .r_paren) orelse return names.items;
-    for (open + 1..close) |i| {
-        if (toks[i].kind == .colon and toks[i - 1].kind == .ident) try names.append(arena, i - 1);
-    }
-    return names.items;
-}
-
-/// Checks all fragment entry points and helper functions. Vertex and compute entry points cannot call
-/// derivative functions.
+/// Checks fragment entry points (derivative_uniformity), compute entry points (barrier uniformity),
+/// and helper functions called from either.
 pub fn check(gpa: std.mem.Allocator, toks: []const Token, spans: []const FuncSpan, global_off: bool, rep: anytype, addDiag: anytype) !void {
     var arena_impl = std.heap.ArenaAllocator.init(gpa);
     defer arena_impl.deinit();
@@ -390,8 +375,8 @@ pub fn check(gpa: std.mem.Allocator, toks: []const Token, spans: []const FuncSpa
 
     var funcs: std.ArrayList(Func) = .empty;
     for (spans) |span| {
-        if (span.is_entry and !span.is_fragment) continue;
-        try funcs.append(arena, .{ .span = span, .params = try paramTokens(arena, toks, span) });
+        if (span.is_entry and !span.is_fragment and !span.is_compute) continue;
+        try funcs.append(arena, .{ .span = span, .params = try pred.paramTokens(arena, toks, span) });
     }
 
     var analyzer: Analyzer = .{
@@ -406,9 +391,16 @@ pub fn check(gpa: std.mem.Allocator, toks: []const Token, spans: []const FuncSpa
     try analyzer.collectModuleVars();
     for (funcs.items) |*f| try analyzer.resolveNames(f);
     analyzer.collectVaryingResults();
-    for (funcs.items) |f| if (f.span.is_fragment) for (f.params) |tok| {
-        analyzer.varying[tok] = true;
-    };
+    for (funcs.items) |f| {
+        if (f.span.is_fragment) {
+            for (f.params) |tok| analyzer.varying[tok] = true;
+        } else if (f.span.is_compute) {
+            const open = f.span.fn_kw + 2;
+            for (f.params) |tok| if (!pred.isUniformComputeParam(toks, tok, open)) {
+                analyzer.varying[tok] = true;
+            };
+        }
+    }
     // Each pass only adds variables, so the loop ends.
     analyzer.changed = true;
     while (analyzer.changed) {

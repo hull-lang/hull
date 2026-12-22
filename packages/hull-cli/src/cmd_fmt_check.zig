@@ -237,11 +237,14 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
         defer if (proof_rep) |*pr| pr.deinit(gpa);
         if (tracer) |tr| try tr.end(gpa, prover_tok);
 
+        var err_count: usize = 0;
+        for (all_diags.items) |d| if (!d.isWarning()) { err_count += 1; };
+
         const cas_tok = if (tracer) |tr| tr.begin("cas", "io") else undefined;
         const cached = try session.get(unit.parse.file_body_hash);
         const cas_hit = cached != null;
         if (cached) |buf| gpa.free(buf);
-        if (!cas_hit and all_diags.items.len == 0) {
+        if (!cas_hit and err_count == 0) {
             var cert: [64]u8 = undefined;
             @memcpy(cert[0..32], &unit.parse.file_sig_hash);
             @memcpy(cert[32..64], &unit.parse.file_body_hash);
@@ -267,7 +270,7 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
 
         const elapsed_us = sys.elapsedUs(io, t0);
         const layout_ok = if (layout_rep) |*lr| lr.ok() else true;
-        const ok = all_diags.items.len == 0 and layout_ok;
+        const ok = err_count == 0 and layout_ok;
         if (!ok) any_err = true;
 
         const sig_hex = std.fmt.bytesToHex(unit.parse.file_sig_hash, .lower);
@@ -306,17 +309,17 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
             if (applied_patches.items.len > 0) {
                 try check_fix.writeHumanPatches(applied_patches.items, path, stdout);
             }
-            if (all_diags.items.len == 0) {
+            if (err_count == 0) {
                 try stdout.print(
                     "ok {s}: {d} decls, {d} tokens, slab={d}B, sig={s}, cas={s} ({d} us)\n",
                     .{ path, unit.parse.decls.len, unit.tokens.len, vrep.total_hull_bytes, sig_hex[0..12], if (cas_hit) "hit" else "miss", elapsed_us },
                 );
-            } else {
-                for (all_diags.items) |d| {
-                    const loc = linked.mapLine(path, d.line);
-                    try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
-                    if (d.counterexample.len > 0) try stdout.print("  counterexample: {s}\n", .{d.counterexample});
-                }
+            }
+            for (all_diags.items) |d| {
+                const loc = linked.mapLine(path, d.line);
+                const sev: []const u8 = if (d.isWarning()) "warning" else "error";
+                try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message, d.tip });
+                if (d.counterexample.len > 0) try stdout.print("  counterexample: {s}\n", .{d.counterexample});
             }
             if (budget_mode) if (budget_rep) |*br| try cmd_budget.writeHuman(br, path, stdout);
             if (layout_rep) |*lr| try headless.responsive_proof.writeHuman(lr, path, stdout);

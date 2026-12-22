@@ -164,6 +164,22 @@ pub const ProgFunc = struct {
     }
 };
 
+/// Returns true when a 1D exported `@compute fn k(i: u32, ...)` emits `<k>_dispatch(start, count)`
+/// without colliding with an existing function or action named `<k>_dispatch`.
+pub fn hasBatchDispatch(f: *const ProgFunc, funcs: []const ProgFunc) bool {
+    if (!f.is_compute or !f.is_exported or f.scalar_param_count != 1 or f.ret_type != .void_t) return false;
+    const suffix = "_dispatch";
+    for (funcs) |*other| {
+        if (other.name.len == f.name.len + suffix.len and
+            std.mem.startsWith(u8, other.name, f.name) and
+            std.mem.endsWith(u8, other.name, suffix))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn buildSlabLayout(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -235,7 +251,7 @@ pub fn isBuiltinName(name: []const u8) bool {
     const builtins = [_][]const u8{
         "f32",   "f64",  "i32",  "u32",   "i64",  "u64",   "bool", "some",
         "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2", "pow",
-        "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep",
+        "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep", "select",
         "insert", "atomic_add", "hash_u32", "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
     };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;

@@ -178,3 +178,79 @@ test "hull check and hull build both reject invalid @compute kernels and write n
         }
     }
 }
+
+test "hull check --wgsl --json reports compute_costs + W_WGSL_COMPUTE_REG_PRESSURE, and hull check reports advisory W_PROVER_COMPUTE_RACE" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = ".hull/test-compute-cli-050";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const heavy_wgsl = dir ++ "/heavy.wgsl";
+    try sys.writeFile(io, heavy_wgsl,
+        \\@group(0) @binding(0) var<storage, read_write> data: array<vec4<f32>>;
+        \\@compute @workgroup_size(64)
+        \\fn cs_heavy(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  let m0: mat4x4<f32> = mat4x4<f32>(data[i], data[i + 1u], data[i + 2u], data[i + 3u]);
+        \\  let m1: mat4x4<f32> = m0 * 2.0;
+        \\  let m2: mat4x4<f32> = m1 + m0;
+        \\  let m3: mat4x4<f32> = m2 * 0.5;
+        \\  let m4: mat4x4<f32> = m3 + m2 + m1 + m0;
+        \\  data[i] = m4[0] + m3[0] + m2[0] + m1[0] + m0[0];
+        \\}
+    );
+    var aw_json: Io.Writer.Allocating = .init(gpa);
+    defer aw_json.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", heavy_wgsl }, &aw_json.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"compute_costs\":[{\"name\":\"cs_heavy\",\"peak_live_scalars\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"code\":\"W_WGSL_COMPUTE_REG_PRESSURE\",\"severity\":\"warning\"") != null);
+
+    // P0-2: advisory warning exits 0 (non-blocking) and prints `warning[W_PROVER_COMPUTE_RACE]`.
+    const racy_hull = dir ++ "/racy.hull";
+    try sys.writeFile(io, racy_hull,
+        \\hull Bodies[64] { x: [64]f32 }
+        \\@compute(64)
+        \\fn bad(i: u32, b: mut Bodies) {
+        \\  b.x[0] = 1.0
+        \\}
+        \\
+    );
+    var aw_race: Io.Writer.Allocating = .init(gpa);
+    defer aw_race.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{racy_hull}, &aw_race.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_race.written(), "warning[W_PROVER_COMPUTE_RACE]") != null);
+
+    // P1-9: scalar-only `@compute fn` without brackets/arithmetic still runs prover and warns.
+    const scalar_hull = dir ++ "/scalar.hull";
+    try sys.writeFile(io, scalar_hull,
+        \\hull Stats[1] { total: f32 }
+        \\@compute(64)
+        \\fn bad_scalar(i: u32, s: mut Stats) {
+        \\  s.total = 1.0
+        \\}
+        \\
+    );
+    var aw_scalar: Io.Writer.Allocating = .init(gpa);
+    defer aw_scalar.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{scalar_hull}, &aw_scalar.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_scalar.written(), "warning[W_PROVER_COMPUTE_RACE]") != null);
+
+    // P1-8: single-lane guard `if i == 0` suppresses the advisory warning cleanly.
+    const lane0_hull = dir ++ "/lane0.hull";
+    try sys.writeFile(io, lane0_hull,
+        \\hull Stats[1] { total: f32 }
+        \\@compute(64)
+        \\fn ok_lane0(i: u32, s: mut Stats) {
+        \\  if i == 0 {
+        \\    s.total = 1.0
+        \\  }
+        \\}
+        \\
+    );
+    var aw_lane0: Io.Writer.Allocating = .init(gpa);
+    defer aw_lane0.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{lane0_hull}, &aw_lane0.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_lane0.written(), "W_PROVER_COMPUTE_RACE") == null);
+}

@@ -180,3 +180,144 @@ test "tree-shaking: .hull without @compute emits compute_wgsl == null" {
     defer prog.deinit(gpa);
     try std.testing.expectEqual(@as(?[]u8, null), prog.compute_wgsl);
 }
+
+test "@compute fn emits <k>_dispatch(start, count) Wasm batch export with exact parity and sound gid-only BCE" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Params[1] { dt: f32 }
+        \\hull Bodies[64] { x: [64]f32, vx: [64]f32 }
+        \\@compute(64)
+        \\fn step(i: u32, b: mut Bodies, p: Params) {
+        \\  b.x[i] += b.vx[i] * p.dt
+        \\}
+        \\
+    ;
+    const src_aliased =
+        \\hull Params[1] { dt: f32 }
+        \\hull Bodies[64] { x: [64]f32, vx: [64]f32 }
+        \\@compute(64)
+        \\fn step(i: u32, b: mut Bodies, p: Params) {
+        \\  let j = i
+        \\  b.x[j] += b.vx[j] * p.dt
+        \\}
+        \\
+    ;
+    var prog_bce = try compileSrc(gpa, src);
+    defer prog_bce.deinit(gpa);
+    var prog_checked = try compileSrc(gpa, src_aliased);
+    defer prog_checked.deinit(gpa);
+
+    // Direct immutable `gid` indexing on the guarded table elides redundant runtime bounds checks.
+    try std.testing.expect(prog_bce.wasm_bytes.len < prog_checked.wasm_bytes.len);
+    try std.testing.expect(std.mem.indexOf(u8, prog_bce.dts, "readonly step: (i: number) => void;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog_bce.dts, "readonly step_dispatch: (start: number, count: number) => void;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog_bce.bridge_js, "step_dispatch: _ex.step_dispatch,") != null);
+
+    try runNodeTest(gpa, prog_bce.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const p1 = createProgram();
+        \\const p2 = createProgram();
+        \\for (const p of [p1, p2]) {
+        \\  p.tables.Params.len = 1;
+        \\  p.tables.Params.dt[0] = Math.fround(0.016);
+        \\  p.tables.Bodies.len = 64;
+        \\  for (let i = 0; i < 64; i++) {
+        \\    p.tables.Bodies.x[i] = Math.fround(i * 0.5);
+        \\    p.tables.Bodies.vx[i] = Math.fround(i - 32);
+        \\  }
+        \\}
+        \\// Zero-count dispatch is a no-op
+        \\p2.actions.step_dispatch(0, 0);
+        \\assert.equal(p2.tables.Bodies.x[0], p1.tables.Bodies.x[0]);
+        \\// Single-invocation loop vs Wasm-side batch dispatch (including partial ranges & tail OOB)
+        \\for (let i = 0; i < 64; i++) p1.actions.step(i);
+        \\p2.actions.step_dispatch(0, 20);
+        \\p2.actions.step_dispatch(20, 100); // tail past len=64 returns cleanly
+        \\for (let i = 0; i < 64; i++) {
+        \\  assert.equal(p2.tables.Bodies.x[i], p1.tables.Bodies.x[i], `x[${i}] dispatch parity mismatch`);
+        \\}
+        \\// Even if host sets len > cap, compute bounds guard clamps at cap=64 safely
+        \\p2.tables.Bodies.len = 999;
+        \\p2.actions.step_dispatch(64, 32);
+        \\// u32 wraparound & huge count (-1 = 0xFFFFFFFF) must not wrap to row 0 or spin 4B times
+        \\const row0Before = p2.tables.Bodies.x[0];
+        \\p2.actions.step_dispatch(0xFFFFFFFE, 4);
+        \\assert.equal(p2.tables.Bodies.x[0], row0Before, "start+count wrap corrupted row 0!");
+        \\p2.tables.Bodies.len = 64;
+        \\p2.actions.step_dispatch(0, -1);
+        \\assert.notEqual(p2.tables.Bodies.x[0], row0Before);
+    );
+}
+
+test "P0-1 negative runtime trap tests: requires, u8 param, u32 wrap, shadowed/copied gid, and secondary table still trap" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Small[64] { y: [64]f32 }
+        \\hull Big[128] { x: [128]f32 }
+        \\pub action set_req(i: u32) requires i < 64 effects pure {
+        \\  Small.y[i] = 1.0
+        \\}
+        \\pub action set_u8(i: u8) effects pure {
+        \\  Small.y[i] = 2.0
+        \\}
+        \\pub action set_wrap(i: u32, k: u32) effects pure {
+        \\  if i + k < 64 {
+        \\    Small.y[i] = 3.0
+        \\  }
+        \\}
+        \\@compute(64)
+        \\fn shadow_gid(i: u32, s: mut Small) {
+        \\  let mut j: u32 = i
+        \\  j += 5000
+        \\  s.y[j] = 1.0
+        \\}
+        \\@compute(64)
+        \\fn cross_tbl(i: u32, b: mut Big, s: mut Small) {
+        \\  b.x[i] = 1.0
+        \\  s.y[i] = 2.0
+        \\}
+        \\
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const prog = createProgram();
+        \\prog.tables.Small.len = 64;
+        \\prog.tables.Big.len = 128;
+        \\assert.throws(() => prog.actions.set_req(5000), WebAssembly.RuntimeError, "requires must not elide Wasm bounds check");
+        \\assert.throws(() => prog.actions.set_u8(5000), WebAssembly.RuntimeError, "u8 param must not elide Wasm bounds check");
+        \\assert.throws(() => prog.actions.set_wrap(100, 0xFFFFFFCE), WebAssembly.RuntimeError, "wrapped i+k must still trap");
+        \\assert.throws(() => prog.actions.shadow_gid(0), WebAssembly.RuntimeError, "mutated copy of gid must still trap");
+        \\prog.actions.cross_tbl(10);
+        \\assert.equal(prog.tables.Small.y[10], 2.0);
+        \\assert.throws(() => prog.actions.cross_tbl(80), WebAssembly.RuntimeError, "secondary smaller table must still trap");
+    );
+}
+
+test "P1-10: user function named <k>_dispatch prevents duplicate Wasm export and keeps module valid" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Bodies[16] { x: [16]f32 }
+        \\@compute(16)
+        \\fn step(i: u32, b: mut Bodies) {
+        \\  b.x[i] += 1.0
+        \\}
+        \\pub fn step_dispatch(a: u32, b: u32) -> u32 {
+        \\  return a + b + 7
+        \\}
+        \\
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const prog = createProgram();
+        \\assert.equal(prog.actions.step_dispatch(10, 20), 37);
+        \\prog.tables.Bodies.len = 16;
+        \\prog.actions.step(0);
+        \\assert.equal(prog.tables.Bodies.x[0], 1.0);
+    );
+}

@@ -158,3 +158,103 @@ test "wgsl_perf: textureSample inside fragment loop triggers frag_loop_sample; t
     try std.testing.expectEqual(@as(u32, 1), rep.frag_costs.items[0].loop_samples);
     try std.testing.expectEqual(@as(u32, 1), rep.frag_costs.items[1].loop_samples);
 }
+
+test "wgsl_compute_perf: low-pressure @compute passes with compute_costs; >64 live scalars warns non-blockingly" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+        \\@compute @workgroup_size(64)
+        \\fn cs_light(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  let v = buf[i];
+        \\  buf[i] = v * 2.0 + vec4<f32>(1.0);
+        \\}
+        \\fn helper_mats(a: mat4x4<f32>) -> mat4x4<f32> {
+        \\  let b: mat4x4<f32> = a * a;
+        \\  let c: mat4x4<f32> = b + a;
+        \\  return c;
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn cs_heavy(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  let m0: mat4x4<f32> = mat4x4<f32>(buf[i], buf[i + 1u], buf[i + 2u], buf[i + 3u]);
+        \\  let m1: mat4x4<f32> = m0 * 2.0;
+        \\  let m2: mat4x4<f32> = m1 + m0;
+        \\  let m3: mat4x4<f32> = helper_mats(m2);
+        \\  let m4: mat4x4<f32> = m3 + m2 + m1 + m0;
+        \\  buf[i] = m4[0] + m3[0] + m2[0] + m1[0] + m0[0];
+        \\}
+    ;
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 2), rep.compute_costs.items.len);
+    const light = rep.compute_costs.items[0];
+    try std.testing.expectEqualStrings("cs_light", light.name);
+    try std.testing.expect(light.peak_live_scalars <= 16);
+    try std.testing.expect(light.alu_ops >= 2);
+    try std.testing.expect(light.mem_ops >= 2);
+
+    const heavy = rep.compute_costs.items[1];
+    try std.testing.expectEqualStrings("cs_heavy", heavy.name);
+    try std.testing.expect(heavy.peak_live_scalars > 64);
+    try std.testing.expect(rep.hasCode(.compute_reg_pressure));
+    var warn_count: usize = 0;
+    for (rep.diagnostics.items) |d| {
+        if (d.code == .compute_reg_pressure) {
+            try std.testing.expectEqual(wchk.Severity.warning, d.severity);
+            warn_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), warn_count);
+}
+
+test "P1-5: helper call deduplicates live caller struct params AND parenthesized/call initializers infer exact widths" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\struct Elem {
+        \\  a0: vec4<f32>, a1: vec4<f32>, a2: vec4<f32>, a3: vec4<f32>,
+        \\  b0: vec4<f32>, b1: vec4<f32>, b2: vec4<f32>, b3: vec4<f32>,
+        \\}
+        \\@group(0) @binding(0) var<storage, read_write> elems: array<Elem>;
+        \\@group(0) @binding(1) var<storage, read_write> out_v: array<vec4<f32>>;
+        \\fn get_corner(e: Elem, c: u32) -> vec3<f32> {
+        \\  let p = (e.a0.xyz + e.b0.xyz) * 0.5;
+        \\  return p + vec3<f32>(f32(c));
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn update_vel(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  let e = elems[i];
+        \\  let p = get_corner(e, i);
+        \\  let q = (e.a1 + e.b1) * 0.5;
+        \\  let r = vec4<f32>(p, q.w);
+        \\  out_v[i] = r + q;
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn check_widths(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let i = gid.x;
+        \\  let a = out_v[i];
+        \\  let b = out_v[i + 1u];
+        \\  let sum = (a + b) * 0.5;
+        \\  let v = vec4<f32>(1.0, 2.0, 3.0, 4.0);
+        \\  out_v[i] = sum + v + a + b;
+        \\}
+    ;
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 2), rep.compute_costs.items.len);
+    const upd = rep.compute_costs.items[0];
+    try std.testing.expectEqualStrings("update_vel", upd.name);
+    // `e` (32 scalars) must NOT be double-counted inside `get_corner(e, i)` -> stays well under 64!
+    try std.testing.expect(upd.peak_live_scalars <= 64);
+    try std.testing.expect(!rep.hasCode(.compute_reg_pressure));
+
+    const widths = rep.compute_costs.items[1];
+    try std.testing.expectEqualStrings("check_widths", widths.name);
+    // i(1) + a(4) + b(4) + sum(4) + v(4) = 17 scalars (not 1+4+4+1+1 = 11!)
+    try std.testing.expect(widths.peak_live_scalars >= 17);
+}

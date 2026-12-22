@@ -12,9 +12,19 @@ const Simd = simd.Simd;
 pub const LiftError = error{ NotVectorizable, OutOfMemory };
 
 pub const none: u32 = std.math.maxInt(u32);
-/// Value numbering is quadratic, so larger bodies stay scalar.
-const max_nodes = 512;
+/// Hash-indexed value numbering supports large multi-column simulation bodies.
+const max_nodes = 2048;
 const max_cap: u32 = 1 << 29;
+
+const NodeKey = struct {
+    kind: Kind,
+    op: u8,
+    ty: enc.ValType,
+    a: u32,
+    b: u32,
+    c: u32,
+    imm: u32,
+};
 
 pub const Kind = enum {
     /// Same scalar in each iteration. `op` is a scalar opcode.
@@ -44,9 +54,8 @@ pub const Node = struct {
     /// Number of stores before this node.
     epoch: u32 = 0,
 
-    fn sameValue(x: Node, y: Node) bool {
-        return x.kind == y.kind and x.op == y.op and x.ty == y.ty and
-            x.a == y.a and x.b == y.b and x.c == y.c and x.imm == y.imm;
+    fn key(self: Node) NodeKey {
+        return .{ .kind = self.kind, .op = self.op, .ty = self.ty, .a = self.a, .b = self.b, .c = self.c, .imm = self.imm };
     }
 };
 
@@ -68,6 +77,7 @@ pub const Lifter = struct {
     body: LoopBody,
     at: usize = 0,
     nodes: std.ArrayList(Node) = .empty,
+    value_map: std.AutoHashMapUnmanaged(NodeKey, u32) = .empty,
     stack: std.ArrayList(u32) = .empty,
     regions: std.ArrayList(Region) = .empty,
     /// Node that each local holds, or `none` before its first write.
@@ -90,6 +100,7 @@ pub const Lifter = struct {
 
     pub fn deinit(self: *Lifter) void {
         self.nodes.deinit(self.gpa);
+        self.value_map.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.regions.deinit(self.gpa);
         self.gpa.free(self.current);
@@ -166,10 +177,11 @@ pub const Lifter = struct {
 
     /// Returns the node that already holds this value, or appends it.
     fn add(self: *Lifter, new: Node) LiftError!u32 {
-        for (self.nodes.items, 0..) |have, id| {
-            if (have.kind != .store and have.sameValue(new)) return @intCast(id);
-        }
-        return self.append(new);
+        const k = new.key();
+        if (self.value_map.get(k)) |id| return id;
+        const id = try self.append(new);
+        try self.value_map.put(self.gpa, k, id);
+        return id;
     }
 
     fn append(self: *Lifter, new: Node) LiftError!u32 {
@@ -293,7 +305,7 @@ pub const Lifter = struct {
             return self.push(try self.add(.{ .kind = .inv, .op = op, .ty = sig.out, .a = a, .b = b }));
         }
         // Comparisons feed only `select` and `boundsCheck`, which test their operands.
-        if (op >= 0x46 and op <= 0x4F) {
+        if ((op >= 0x46 and op <= 0x4F) or (op >= 0x5B and op <= 0x60)) {
             return self.push(try self.add(.{ .kind = .cond, .op = op, .a = a, .b = b }));
         }
         if (op == 0x74 and a_kind == .iv and self.isConst(b, 2) and self.last_cap != 0) {
@@ -310,7 +322,7 @@ pub const Lifter = struct {
         try self.push(try self.add(.{ .kind = .vec, .op = @intFromEnum(op), .ty = ty, .a = a, .b = b }));
     }
 
-    /// Recognizes the integer `min`, `max`, and `abs` sequences.
+    /// Recognizes integer `min`/`max`/`abs` and branchless `f32` `select` (`f32x4.<cmp>` + `v128.bitselect`).
     fn select(self: *Lifter) LiftError!void {
         const cond_id = try self.pop();
         const b = try self.pop();
@@ -320,6 +332,12 @@ pub const Lifter = struct {
             return self.push(try self.add(.{ .kind = .inv, .op = 0x1B, .ty = self.node(a).ty, .a = a, .b = b, .c = cond_id }));
         }
         if (cond.kind != .cond or !self.isLaneValue(a) or !self.isLaneValue(b)) return error.NotVectorizable;
+        if (simd.f32CmpFromScalar(cond.op)) |cmp_op| {
+            if (!self.isLaneValue(cond.a) or !self.isLaneValue(cond.b)) return error.NotVectorizable;
+            if (self.node(a).ty != self.node(b).ty) return error.NotVectorizable;
+            const mask = try self.add(.{ .kind = .vec, .op = @intFromEnum(cmp_op), .ty = .i32, .a = cond.a, .b = cond.b });
+            return self.push(try self.add(.{ .kind = .vec, .op = @intFromEnum(Simd.v128_bitselect), .ty = self.node(a).ty, .a = a, .b = b, .c = mask }));
+        }
         if (cond.a != a) return error.NotVectorizable;
         if (cond.b == b) {
             const op: Simd = switch (cond.op) {

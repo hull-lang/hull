@@ -270,7 +270,7 @@ pub const JS_CP_INIT =
 ;
 
 pub const JS_CP_DISPATCH =
-    \\if(hCP)for(const s of cpSt){const pl=pls._cpPipelines?.["cp"+s.p.i];if(!pl||!s.bg)continue;const cnt=s.p.ec?s.p.cnt:mx(s.bs[0]?.n||s.p.cnt||1,1);const cp=en.beginComputePass();cp.setPipeline(pl);cp.setBindGroup(0,s.bg);cp.dispatchWorkgroups(M.ceil(cnt/s.p.wg));cp.end();cpDsp++;}
+    \\if(hCP&&cpSt.length){let cp=0,lp=0;for(const s of cpSt){const pl=pls._cpPipelines?.["cp"+s.p.i];if(!pl||!s.bg)continue;if(!cp)cp=en.beginComputePass();const cnt=s.p.ec?s.p.cnt:mx(s.bs[0]?.n||s.p.cnt||1,1);if(pl!==lp){cp.setPipeline(pl);lp=pl;}cp.setBindGroup(0,s.bg);cp.dispatchWorkgroups(M.ceil(cnt/s.p.wg));cpDsp++;}if(cp)cp.end();}
     \\
 ;
 

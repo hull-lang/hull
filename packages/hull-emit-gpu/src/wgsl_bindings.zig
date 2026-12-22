@@ -52,6 +52,7 @@ pub const FuncSpan = struct {
     name: []const u8,
     is_entry: bool,
     is_fragment: bool = false,
+    is_compute: bool = false,
     fn_kw: usize = 0,
     body_l: usize,
     body_r: usize,

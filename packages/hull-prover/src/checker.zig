@@ -12,6 +12,7 @@ const aw = @import("ast_walk.zig");
 const ts = aw.ts;
 const ee = @import("expr_eval.zig");
 const typed = @import("typed_ops.zig");
+const race = @import("race_check.zig");
 pub const report_mod = @import("report.zig");
 
 const lexer = syntax.lexer;
@@ -66,6 +67,7 @@ pub fn proveAction(gpa: std.mem.Allocator, source: []const u8, unit: *const synt
     }
     if (env.reachable) try ctx.execBlock(&env, act.body, true);
     if (env.reachable and act.ensures_len > 0) try ctx.verifyEnsures(&env, act.span);
+    if (act.is_compute) try race.checkComputeRaces(gpa, source, unit, act, &proof, report);
     return proof;
 }
 
