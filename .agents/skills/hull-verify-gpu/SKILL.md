@@ -116,9 +116,13 @@ Runs headless Chrome with `--disable-gpu-vsync --disable-frame-rate-limit --run-
 | `gpu.msaaStoreViolations` | `=== 0` | MSAA `resolveTarget` pass using `storeOp: "store"` |
 | `consoleErrors` / `pageErrors` / `webgpuErrors` | `=== 0` | Runtime JS exceptions, WebGPU validation errors |
 
-### Per-Pass GPU Breakdown (`gpuPassUs`)
+### Per-Pass GPU Breakdown (`gpuPassUs`) & Leak Guard API
 
-When `p95Ms > 8.33 ms`, instrument passes with `createGpuPassTimer(device, passLabels)` (or `graph.timer` from `createGpuGraph`) in `@hull-lang/sdk` and expose `timer.getPassUs()` on the app's perf hook. Optimize the single largest `µs` pass first — never guess.
+- `installGpuLeakGuard(device)` (`@hull-lang/sdk`) returns `{ getStats(), resetFrameBaseline(), getDeltaSinceBaseline(), dispose() }`:
+  - `getStats()` — cumulative totals plus current `liveTextures`, `liveBuffers`, `bindGroupsCreated`, and `msaaStoreViolations`.
+  - `resetFrameBaseline()` + `getDeltaSinceBaseline()` — per-soak / per-frame delta (`liveTexturesDelta`, `liveBuffersDelta`, `bindGroupsCreated`, `msaaStoreViolations`).
+  - `dispose()` — idempotent; restores `device` methods when the last guard detaches.
+- When `p95Ms > 8.33 ms`, instrument passes with `createGpuPassTimer(device, passLabels)` (or `graph.timer` from `createGpuGraph`) in `@hull-lang/sdk` and expose `timer.getPassUs()` on the app's perf hook. Optimize the single largest `µs` pass first — never guess.
 
 ---
 

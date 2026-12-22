@@ -13,6 +13,7 @@ const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const lit_mod = @import("wasm_literal.zig");
 const expr = @import("wasm_compile_expr.zig");
+const simd_emit = @import("wasm_simd_emit.zig");
 
 const lexer = syntax.lexer;
 const tok_util = ir.tok_util;
@@ -164,6 +165,7 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
     try expr.compileExprAs(fc, .i32_t);
     const lim_slot = try fc.allocLocal(.i32);
     try fc.fb.localSet(lim_slot);
+    const head = fc.fb.code.items.len;
 
     try fc.fb.block(.void);
     fc.ctrl_depth += 1;
@@ -179,7 +181,10 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
     try fc.fb.block(.void);
     fc.ctrl_depth += 1;
     try fc.loops.append(fc.gpa, .{ .break_depth = break_depth, .continue_depth = fc.ctrl_depth });
+    const body_start = fc.fb.code.items.len;
+    const first_tok = fc.pos;
     _ = try compileBlock(fc);
+    const body_end = fc.fb.code.items.len;
     _ = fc.loops.pop();
     try fc.fb.end();
     fc.ctrl_depth -= 1;
@@ -192,6 +197,16 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
     try fc.fb.end();
     try fc.fb.end();
     fc.ctrl_depth -= 2;
+    try simd_emit.vectorize(fc, .{
+        .iv_slot = i_slot,
+        .limit_slot = lim_slot,
+        .inclusive = inclusive,
+        .head = head,
+        .body_start = body_start,
+        .body_end = body_end,
+        .first_tok = first_tok,
+        .last_tok = fc.pos,
+    });
     fc.popScope();
 }
 

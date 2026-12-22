@@ -231,7 +231,21 @@ Measured locally in Node `v26.15.1` and `hull run` over **250,000 entities** (`2
 | `simd_radius_mask_f32` | **`0.1717 ms`** | `0.597 ms` | `0.661 ms` | **`3.48×` / `3.85×`** | — |
 | `simd_filter_u16_le` | **`0.1169 ms`** | `0.138 ms` | `0.426 ms` | **`1.18×` (`2.19×` p95) / `3.64×`** | — |
 
-> *Note:* Table 5 measures Hull's built-in `prog.simd` SIMD128 kernels; user-written `for` loops in `.hull` currently compile to scalar Wasm32 (auto-vectorization is planned next). [V8 Wasm SIMD128](https://v8.dev/features/simd) typically reports `1.7×–4.5×` over scalar Wasm.
+> *Note:* Table 5 measures Hull's built-in `prog.simd` SIMD128 kernels; Table 5b measures a user-written loop. [V8 Wasm SIMD128](https://v8.dev/features/simd) typically reports `1.7×–4.5×` over scalar Wasm.
+
+### 5b. Auto-Vectorized User Loops (250,000 Particles)
+
+`--target=wasm` compiles eligible `for` loops to SIMD128 with a scalar tail. The loop below is plain `.hull`: `p.px[i] += p.vx[i] * dt` and `p.py[i] += p.vy[i] * dt`. Node `v26.15.1`, 3,000 rounds; `hull run`, 500 iterations; same column bits in each row except plain JS, which adds in `f64`:
+
+| Implementation | Node V8 (p50) | `hull run` VM (p50) |
+| :--- | ---: | ---: |
+| **Hull user loop (auto-SIMD)** | **`0.0427 ms`** | **`0.49 ms`** |
+| Rust + LLVM `simd128` | `0.0428 ms` | — |
+| `prog.simd` kernel | `0.0578 ms` | `0.59 ms` |
+| Hull user loop (scalar, before) | `0.132 ms` | `2.96 ms` |
+| JS TypedArray | `0.224 ms` | — |
+
+A loop vectorizes if its body is straight-line `f32`/`i32`/`u32` column math at `[i]`. Branches, user calls, `atomic_add`, reductions, other indices on a written column, integer division, 8/16/64-bit columns, and `i` used as a value keep the loop scalar, with the same results and traps.
 
 ### 6. Offline Compiler, WGSL Static Checker, Cross-Target `@compute` Parity & `--target=sim`
 

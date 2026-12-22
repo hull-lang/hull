@@ -142,8 +142,14 @@ pub const S = enum(u8) {
     i8x16_eq = 0x23, i16x8_le_u = 0x34, i32x4_eq = 0x37, f32x4_le = 0x45,
     v128_not = 0x4D, v128_and = 0x4E, v128_or = 0x50, v128_xor = 0x51, v128_any_true = 0x53,
     i8x16_bitmask = 0x64, i16x8_bitmask = 0x84, i32x4_bitmask = 0xA4,
-    f32x4_add = 0xE4, f32x4_sub = 0xE5, f32x4_mul = 0xE6,
+    f32x4_ceil = 0x67, f32x4_floor = 0x68, f32x4_trunc = 0x69, f32x4_nearest = 0x6A,
+    i32x4_abs = 0xA0, i32x4_neg = 0xA1, i32x4_shl = 0xAB, i32x4_shr_s = 0xAC, i32x4_shr_u = 0xAD,
+    i32x4_add = 0xAE, i32x4_sub = 0xB1, i32x4_mul = 0xB5,
+    i32x4_min_s = 0xB6, i32x4_min_u = 0xB7, i32x4_max_s = 0xB8, i32x4_max_u = 0xB9,
+    f32x4_abs = 0xE0, f32x4_neg = 0xE1, f32x4_sqrt = 0xE3,
+    f32x4_add = 0xE4, f32x4_sub = 0xE5, f32x4_mul = 0xE6, f32x4_div = 0xE7,
     f32x4_min = 0xE8, f32x4_max = 0xE9, f32x4_pmin = 0xEA, f32x4_pmax = 0xEB,
+    f32x4_convert_i32x4_s = 0xFA, f32x4_convert_i32x4_u = 0xFB,
 };
 
 /// Operand modes of a binary op: register/register, register/immediate, immediate/register.
@@ -302,10 +308,17 @@ pub fn simdSig(s: S) Sig {
         .i8x16_splat, .i16x8_splat, .i32x4_splat => .{ .in = .i32, .n = 1, .out = .v128 },
         .f32x4_splat => .{ .in = .f32, .n = 1, .out = .v128 },
         .f32x4_extract_lane => .{ .in = .v128, .n = 1, .out = .f32 },
-        .v128_not => .{ .in = .v128, .n = 1, .out = .v128 },
+        .v128_not, .i32x4_abs, .i32x4_neg, .f32x4_abs, .f32x4_neg, .f32x4_sqrt => .{ .in = .v128, .n = 1, .out = .v128 },
+        .f32x4_ceil, .f32x4_floor, .f32x4_trunc, .f32x4_nearest => .{ .in = .v128, .n = 1, .out = .v128 },
+        .f32x4_convert_i32x4_s, .f32x4_convert_i32x4_u => .{ .in = .v128, .n = 1, .out = .v128 },
         .v128_any_true, .i8x16_bitmask, .i16x8_bitmask, .i32x4_bitmask => .{ .in = .v128, .n = 1, .out = .i32 },
         else => .{ .in = .v128, .n = 2, .out = .v128 },
     };
+}
+
+/// Shifts take a scalar `i32` count as their second operand.
+pub fn isSimdShift(s: S) bool {
+    return s == .i32x4_shl or s == .i32x4_shr_s or s == .i32x4_shr_u;
 }
 
 pub const FuncType = struct {

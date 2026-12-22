@@ -3,7 +3,7 @@ import { basename, dirname, extname, resolve } from "node:path";
 import type { Plugin, ResolvedConfig } from "vite";
 import { compileHullFile, gpuTablesJs, parseHullImportId, resolveHullBin } from "./compiler";
 import { generateHullTypes } from "./dts";
-import { buildWgslModuleJs, processWgslFile } from "./wgsl";
+import { buildWgslModuleJs, minifyWgsl, processWgslFile } from "./wgsl";
 
 export interface HullPluginOptions {
   /** Explicit path to `hull` binary (otherwise auto-discovered from HULL_BIN, workspace, or PATH). */
@@ -12,6 +12,8 @@ export interface HullPluginOptions {
   readonly check?: boolean;
   /** Validate imported `.wgsl` shaders with Hull's 5 ms offline WGSL checker (default: true). */
   readonly checkWgsl?: boolean;
+  /** Minify emitted WGSL strings during `vite build` (default: true; always off in `vite dev`). */
+  readonly minifyWgsl?: boolean;
   /** Emit ambient TypeScript declarations for all `.hull?(wasm|gpu|sim|structs|compute)` and `.wgsl` imports (default: ".hull-types/hull-modules.d.ts"). */
   readonly dts?: string | false;
 }
@@ -71,6 +73,7 @@ export function loadHullComputeJs(opts: {
   readonly entryFile: string;
   readonly check: boolean;
   readonly wgslComputePath: string | null;
+  readonly minify?: boolean;
   readonly warn?: (msg: string) => void;
 }): string {
   if (!opts.wgslComputePath) {
@@ -85,7 +88,7 @@ export function loadHullComputeJs(opts: {
     checkHull: opts.check,
     ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
   });
-  return buildWgslModuleJs(processed) + gpuTablesJs(processed.code);
+  return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
 }
 
 export function hull(options: HullPluginOptions = {}): Plugin {
@@ -151,7 +154,8 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       return null;
     },
 
-    load(id) {
+    load(id, loadOpts) {
+      const shouldMinifyWgsl = config?.command === "build" && options.minifyWgsl !== false;
       if (id.startsWith(WGSL_VIRTUAL_PREFIX)) {
         const rawId = id.slice(WGSL_VIRTUAL_PREFIX.length);
         const wgslParsed = parseWgslImportId(rawId);
@@ -175,8 +179,8 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           set.add(id);
         }
         return wgslParsed.isRaw
-          ? `export default ${JSON.stringify(processed.code)};\n`
-          : buildWgslModuleJs(processed) + gpuTablesJs(processed.code);
+          ? `export default ${JSON.stringify(shouldMinifyWgsl ? minifyWgsl(processed.code) : processed.code)};\n`
+          : buildWgslModuleJs(processed, { minify: shouldMinifyWgsl }) + gpuTablesJs(processed.code);
       }
 
       if (!id.startsWith(VIRTUAL_PREFIX)) return null;
@@ -204,9 +208,10 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       }
 
       if (parsed.target === "structs") {
-        const structsSrc = compiled.wgslStructsPath
+        const rawStructs = compiled.wgslStructsPath
           ? readFileSync(compiled.wgslStructsPath, "utf8")
           : "";
+        const structsSrc = shouldMinifyWgsl ? minifyWgsl(rawStructs) : rawStructs;
         return `export default ${JSON.stringify(structsSrc)};\n`;
       }
 
@@ -217,6 +222,7 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           entryFile: parsed.filePath,
           check: options.check ?? false,
           wgslComputePath: compiled.wgslComputePath,
+          minify: shouldMinifyWgsl,
           warn: (msg) => (config ? config.logger.warn(msg) : console.warn(msg)),
         });
       }
@@ -224,8 +230,9 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       const jsSrc = readFileSync(compiled.jsPath, "utf8");
 
       if (parsed.target === "wasm") {
-        const isTest = config?.mode === "test" || Boolean(process.env.VITEST);
-        if (isTest) {
+        const isInMemory =
+          loadOpts?.ssr === true || config?.mode === "test" || Boolean(process.env.VITEST);
+        if (isInMemory) {
           const rewritten = jsSrc.replace(
             "export async function createProgramStreaming(",
             "async function _hullCreateProgramStreaming(",
@@ -266,7 +273,8 @@ export async function createProgramStreaming() {
       }
 
       if (parsed.target === "gpu") {
-        const wgslSrc = compiled.wgslPath ? readFileSync(compiled.wgslPath, "utf8") : "";
+        const rawWgsl = compiled.wgslPath ? readFileSync(compiled.wgslPath, "utf8") : "";
+        const wgslSrc = shouldMinifyWgsl ? minifyWgsl(rawWgsl) : rawWgsl;
         const rewritten = jsSrc.replace(
           "export async function mountHullGpu(",
           "async function _hullMountHullGpu(",

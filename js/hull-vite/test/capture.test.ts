@@ -10,6 +10,7 @@ import {
   formatCaptureReport,
   formatRecordHelp,
   formatRecordReport,
+  minifyWgsl,
   parseCaptureArgs,
   parseRecordArgs,
   recordHeadlessVideo,
@@ -646,4 +647,138 @@ process.stdin.on("end", () => writeFileSync(process.argv[process.argv.length - 1
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("minifies WGSL safely (nested comments + delimiters) while preserving valid WGSL", () => {
+    const src = `
+// Header comment explaining the shader
+/* Outer /* nested WGSL comment */ still comment */
+struct Params {
+  time: f32, // elapsed seconds
+  aspect: f32,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let x = pos.x - -1.0;
+  let mask = 1u << 2u;
+  return vec4<f32>(x * 0.0 + f32(mask) * 0.1, params.time, params.aspect, 1.0);
+}
+`;
+    const min = minifyWgsl(src);
+    expect(min.length).toBeLessThan(src.length * 0.72);
+    expect(min).not.toContain("//");
+    expect(min).not.toContain("/*");
+    expect(min).toContain("vec4<f32>");
+    expect(min).toContain("->");
+    expect(min).toContain("- -1.0");
+    expect(min).toContain("<<");
+
+    const dir = mkdtempSync(join(tmpdir(), "hull-wgsl-min-"));
+    try {
+      const p = join(dir, "min.wgsl");
+      writeFileSync(p, min, "utf8");
+      const out = Bun.spawnSync([LOCAL_HULL_BIN, "check", "--wgsl", "--json", p]);
+      expect(out.exitCode).toBe(0);
+      const parsed = JSON.parse(out.stdout.toString()) as { ok: boolean };
+      expect(parsed.ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves .hull?wasm, .hull?compute, and .wgsl directly inside a TypeScript capture stage via Vite", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hull-capture-vite-"));
+    try {
+      writeFileSync(
+        join(dir, "sim.hull"),
+        `@budget(hull_kb: 16, tables: 2)
+
+hull Params[1] {
+  dt: f32
+}
+
+gpu hull Dots[64] {
+  px: [64]f32
+}
+
+pub action init_params() effects pure {
+  Params.len = 1
+  Params.dt = 0.016
+}
+
+pub @compute(64) fn step_dots(gid: u32, d: mut Dots, p: Params) {
+  d.px[gid] = d.px[gid] + p.dt
+}
+`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "render.wgsl"),
+        `// @hull-structs "./sim.hull"
+@group(0) @binding(0) var<storage, read> dots: DotsSlab;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(dots.px[0] + pos.x * 0.0, 0.2, 0.4, 1.0);
+}
+`,
+        "utf8",
+      );
+      const stageTs = join(dir, "stage.ts");
+      writeFileSync(
+        stageTs,
+        `import computeWgsl, { ENTRY_BINDINGS as CS_BINDINGS, GPU_TABLES } from "./sim.hull?compute";
+import { createProgramStreaming, HULL_LAYOUT } from "./sim.hull?wasm";
+import renderWgsl, { ENTRY_BINDINGS as RS_BINDINGS } from "./render.wgsl";
+
+export async function createScene(ctx: { device: { createShaderModule(d: { code: string }): unknown } }) {
+  const prog = await createProgramStreaming();
+  prog.actions.init_params();
+  if (!computeWgsl.includes("step_dots") || !CS_BINDINGS.step_dots) {
+    throw new Error("missing ?compute reflection");
+  }
+  if (!renderWgsl.includes("DotsSlab") || !RS_BINDINGS.fs_main) {
+    throw new Error("missing .wgsl @hull-structs expansion");
+  }
+  if (!HULL_LAYOUT.tables.Dots.gpuOnly || !GPU_TABLES.Dots) {
+    throw new Error("missing gpu hull metadata");
+  }
+  ctx.device.createShaderModule({ code: computeWgsl });
+  ctx.device.createShaderModule({ code: renderWgsl });
+  return {
+    step() {},
+    render() {},
+    dispose() {
+      prog.dispose();
+    },
+  };
+}
+`,
+        "utf8",
+      );
+
+      const { device, state } = createFakeHeadlessDevice(32, 32);
+      const outPng = join(dir, "vite-shot.png");
+      const report = await captureHeadlessFrames({
+        entry: stageTs,
+        root: dir,
+        width: 32,
+        height: 32,
+        frames: 1,
+        out: outPng,
+        hullBin: LOCAL_HULL_BIN,
+        device,
+      });
+
+      expect(report.ok).toBe(true);
+      expect(existsSync(outPng)).toBe(true);
+      expect(report.gpuResources.liveTextures).toBe(0);
+      expect(report.gpuResources.liveBuffers).toBe(0);
+      expect(state.texturesCreated).toBe(state.texturesDestroyed);
+      expect(state.buffersCreated).toBe(state.buffersDestroyed);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

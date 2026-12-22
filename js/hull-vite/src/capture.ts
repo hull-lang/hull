@@ -1,7 +1,7 @@
 // Headless WebGPU (Dawn/Metal/Vulkan) frame capture, temporal VQA strips, and MP4 recording.
 
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ import {
   type GpuUncapturedErrorEventLike,
 } from "@hull-lang/sdk";
 import { resolveHullBin } from "./compiler";
+import { hull } from "./plugin";
 import { alignBytesPerRow, encodeRgbaPng, unpackAlignedRgbaRows } from "./png";
 import { processWgslFile } from "./wgsl";
 
@@ -407,9 +408,71 @@ ${processed.code}`;
   };
 }
 
-async function loadSceneFactory(entryPath: string, root: string, hullBin?: string): Promise<HeadlessSceneFactory> {
+interface LoadedSceneFactory {
+  readonly factory: HeadlessSceneFactory;
+  readonly disposeLoader?: () => Promise<void>;
+}
+
+const VITE_HULL_IMPORT_RE =
+  /(?:from\s+|import\s*\(\s*)["'][^"']*(?:\.hull\?(?:wasm|gpu|sim|structs|compute)|\.wgsl(?:\?raw)?)["']/;
+
+function needsViteModuleLoader(entryPath: string): boolean {
+  const ext = extname(entryPath).toLowerCase();
+  if (ext === ".ts" || ext === ".tsx" || ext === ".mts" || ext === ".jsx") {
+    return true;
+  }
+  try {
+    const src = readFileSync(entryPath, "utf8");
+    return VITE_HULL_IMPORT_RE.test(src);
+  } catch {
+    return false;
+  }
+}
+
+async function loadSceneFactory(
+  entryPath: string,
+  root: string,
+  hullBin?: string,
+): Promise<LoadedSceneFactory> {
   if (extname(entryPath).toLowerCase() === ".wgsl") {
-    return createStandaloneWgslFactory(entryPath, root, hullBin);
+    return { factory: createStandaloneWgslFactory(entryPath, root, hullBin) };
+  }
+  if (needsViteModuleLoader(entryPath)) {
+    const { createServer } = await import("vite");
+    const server = await createServer({
+      root,
+      configFile: false,
+      plugins: [
+        hull({
+          ...(hullBin !== undefined ? { hullBin } : {}),
+          dts: false,
+          minifyWgsl: false,
+        }),
+      ],
+      server: { middlewareMode: true, ws: false },
+      appType: "custom",
+      logLevel: "error",
+    });
+    let mod: unknown;
+    try {
+      mod = await server.ssrLoadModule(entryPath);
+    } catch (err) {
+      await server.close();
+      throw err;
+    }
+    if (!isRecord(mod)) {
+      await server.close();
+      throw new Error(`Headless stage module ${entryPath} must export createScene, mountHeadless, or default`);
+    }
+    const fn = mod.createScene ?? mod.mountHeadless ?? mod.default;
+    if (!isHeadlessSceneFactory(fn)) {
+      await server.close();
+      throw new Error(`Headless stage module ${entryPath} must export a function (createScene, mountHeadless, or default)`);
+    }
+    return {
+      factory: fn,
+      disposeLoader: () => server.close(),
+    };
   }
   const mod: unknown = await import(pathToFileURL(entryPath).href);
   if (!isRecord(mod)) {
@@ -419,7 +482,7 @@ async function loadSceneFactory(entryPath: string, root: string, hullBin?: strin
   if (!isHeadlessSceneFactory(fn)) {
     throw new Error(`Headless stage module ${entryPath} must export a function (createScene, mountHeadless, or default)`);
   }
-  return fn;
+  return { factory: fn };
 }
 
 async function readbackFrameRgba(
@@ -521,6 +584,7 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
   let colorTex: HeadlessTextureLike | null = null;
   let readbackBuf: HeadlessReadbackBufferLike | null = null;
   let scene: HeadlessSceneInstance | null = null;
+  let disposeLoader: (() => Promise<void>) | undefined;
   const framePaths: string[] = [];
   const timingsMs: number[] = [];
 
@@ -536,7 +600,14 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
       usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
     });
 
-    const factory = opts.sceneFactory ?? (await loadSceneFactory(entryPath, root, opts.hullBin));
+    let factory: HeadlessSceneFactory;
+    if (opts.sceneFactory) {
+      factory = opts.sceneFactory;
+    } else {
+      const loaded = await loadSceneFactory(entryPath, root, opts.hullBin);
+      factory = loaded.factory;
+      disposeLoader = loaded.disposeLoader;
+    }
     scene = await factory({ device, width, height, format: "rgba8unorm", fps });
 
     let simFrame = 0;
@@ -574,6 +645,7 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
     } finally {
       readbackBuf?.destroy();
       colorTex?.destroy();
+      if (disposeLoader) await disposeLoader();
     }
   }
 
@@ -731,6 +803,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
   let colorTex: HeadlessTextureLike | null = null;
   let readbackBufs: [HeadlessReadbackBufferLike | null, HeadlessReadbackBufferLike | null] = [null, null];
   let scene: HeadlessSceneInstance | null = null;
+  let disposeLoader: (() => Promise<void>) | undefined;
   const timingsMs: number[] = [];
   const rowBytes = width * 4;
   const rowScratch = bytesPerRow === rowBytes ? null : new Uint8Array(rowBytes * height);
@@ -772,7 +845,14 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
       usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
     });
 
-    const factory = opts.sceneFactory ?? (await loadSceneFactory(entryPath, root, opts.hullBin));
+    let factory: HeadlessSceneFactory;
+    if (opts.sceneFactory) {
+      factory = opts.sceneFactory;
+    } else {
+      const loaded = await loadSceneFactory(entryPath, root, opts.hullBin);
+      factory = loaded.factory;
+      disposeLoader = loaded.disposeLoader;
+    }
     scene = await factory({ device, width, height, format: "rgba8unorm", fps });
 
     let simFrame = 0;
@@ -835,6 +915,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
       readbackBufs[0]?.destroy();
       readbackBufs[1]?.destroy();
       colorTex?.destroy();
+      if (disposeLoader) await disposeLoader();
     }
   }
 

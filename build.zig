@@ -78,6 +78,14 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mod_wasm_vm = b.createModule(.{
+        .root_source_file = b.path("packages/hull-wasm-vm/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        // Instruction handlers tail-call each other and need no frame of their own.
+        .omit_frame_pointer = true,
+    });
+
     const mod_emit_wasm = b.createModule(.{
         .root_source_file = b.path("packages/hull-emit-wasm/src/root.zig"),
         .target = target,
@@ -85,6 +93,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "hull_syntax", .module = mod_syntax },
             .{ .name = "hull_ir", .module = mod_ir },
+            // Tests only: they execute the emitted modules.
+            .{ .name = "hull_wasm_vm", .module = mod_wasm_vm },
         },
     });
 
@@ -185,14 +195,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("packages/hull-vqa/src/root.zig"),
         .target = target,
         .optimize = optimize,
-    });
-
-    const mod_wasm_vm = b.createModule(.{
-        .root_source_file = b.path("packages/hull-wasm-vm/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        // Instruction handlers tail-call each other and need no frame of their own.
-        .omit_frame_pointer = true,
     });
 
     // --- Layer 2: Editor / Server / CLI Shells ---

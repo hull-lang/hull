@@ -403,7 +403,82 @@ function groupEntryPointBindings(
   return byEntry;
 }
 
-export function buildWgslModuleJs(processed: ProcessedWgsl): string {
+function isSafeTrimDelimiter(ch: string): boolean {
+  return (
+    ch === "{" ||
+    ch === "}" ||
+    ch === "(" ||
+    ch === ")" ||
+    ch === "[" ||
+    ch === "]" ||
+    ch === ";" ||
+    ch === "," ||
+    ch === ":"
+  );
+}
+
+/**
+ * Minifies validated WGSL source for production bundles: strips `//` and nested
+ * W3C WGSL §2.1 `/* ... *\/` comments, collapses whitespace, and trims spaces
+ * around unambiguous structural delimiters without fusing adjacent operators or
+ * generic template tokens (`<`, `>`, `-`, `+`, `*`, `/`).
+ */
+export function minifyWgsl(source: string): string {
+  // Pass 1: strip `//` and nested `/* ... */` comments, replacing each with a single space.
+  let noComments = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const ch = source[i] ?? "";
+    const next = i + 1 < n ? (source[i + 1] ?? "") : "";
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && source[i] !== "\n") i += 1;
+      noComments += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        const a = source[i] ?? "";
+        const b = i + 1 < n ? (source[i + 1] ?? "") : "";
+        if (a === "/" && b === "*") {
+          depth += 1;
+          i += 2;
+        } else if (a === "*" && b === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      noComments += " ";
+      continue;
+    }
+    noComments += ch;
+    i += 1;
+  }
+
+  // Pass 2: collapse all whitespace runs to single spaces, then trim around safe delimiters.
+  const collapsed = noComments.replace(/\s+/g, " ").trim();
+  let out = "";
+  for (let j = 0; j < collapsed.length; j += 1) {
+    const ch = collapsed[j] ?? "";
+    if (ch === " ") {
+      const prev = out.length > 0 ? (out[out.length - 1] ?? "") : "";
+      const next = j + 1 < collapsed.length ? (collapsed[j + 1] ?? "") : "";
+      if (isSafeTrimDelimiter(prev) || isSafeTrimDelimiter(next)) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function buildWgslModuleJs(processed: ProcessedWgsl, opts?: { readonly minify?: boolean }): string {
+  const code = opts?.minify ? minifyWgsl(processed.code) : processed.code;
   const epObj: Record<string, string> = {};
   for (const ep of processed.entryPoints) epObj[ep.name] = ep.name;
 
@@ -435,7 +510,7 @@ export function buildWgslModuleJs(processed: ProcessedWgsl): string {
     fragLine = `export const FRAG_COSTS = Object.freeze({${fragEntries.join(",")}});\n`;
   }
 
-  return `const code = ${JSON.stringify(processed.code)};
+  return `const code = ${JSON.stringify(code)};
 export default code;
 export const ENTRY_POINTS = Object.freeze(${JSON.stringify(epObj)});
 export const BINDINGS = Object.freeze(${JSON.stringify(bndObj)});

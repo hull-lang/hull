@@ -108,6 +108,7 @@ pub const FuncCompiler = struct {
     scratch_f64_a: ?u32 = null,
     scratch_addr: ?u32 = null,
     scratch_idx: ?u32 = null,
+    simd_locals: std.ArrayList(u32) = .empty,
 
     pos: usize,
     limit: usize,
@@ -159,6 +160,7 @@ pub const FuncCompiler = struct {
         self.extra_locals.deinit(self.gpa);
         self.bindings.deinit(self.gpa);
         self.loops.deinit(self.gpa);
+        self.simd_locals.deinit(self.gpa);
     }
 
     pub fn skipComments(self: *FuncCompiler) void {

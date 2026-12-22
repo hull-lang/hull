@@ -12,6 +12,7 @@ pub const FuncType = ir.FuncType;
 pub const ExportKind = ir.ExportKind;
 pub const Export = ir.Export;
 pub const VmError = ir.VmError;
+pub const SimdOp = ir.S;
 pub const page_size = ir.page_size;
 
 pub const Module = struct {
@@ -32,6 +33,17 @@ pub const Module = struct {
     pub fn exportFuncType(self: *const Module, name: []const u8) VmError!FuncType {
         const idx = try self.inner.findExportFunc(name);
         return self.inner.types[self.inner.funcs[idx].type_idx];
+    }
+
+    /// Number of decoded `v128` instructions in an exported function; only `op` if it is set.
+    pub fn countSimd(self: *const Module, name: []const u8, op: ?SimdOp) VmError!usize {
+        var count: usize = 0;
+        for (self.inner.funcs[try self.inner.findExportFunc(name)].insts) |inst| {
+            const is_op = inst.op >= ir.code.simd_base and inst.op < ir.code.br_base;
+            const is_mem = inst.op >= ir.code.mem(.v128_load, .reg) and inst.op <= ir.code.mem(.v128_store, .chk);
+            count += @intFromBool(if (op) |want| inst.op == ir.code.simd(want) else is_op or is_mem);
+        }
+        return count;
     }
 
     pub fn memoryMinPages(self: *const Module) u32 {
@@ -105,6 +117,7 @@ pub const Instance = struct {
 };
 
 test {
+    _ = @import("tests_simd.zig");
     _ = @import("tests_wasm_vm.zig");
     _ = @import("tests_lowering.zig");
     _ = @import("tests_robustness.zig");

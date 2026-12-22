@@ -1,0 +1,312 @@
+//! Emits the 4-lane main loop that runs before a scalar `for` loop, and splices it in.
+//! The scalar loop then starts at the first row that the main loop did not process, so it is
+//! the exact tail and also raises each trap at the same row as before.
+//! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
+
+const std = @import("std");
+const enc = @import("wasm_enc.zig");
+const simd = @import("wasm_simd_enc.zig");
+const vec = @import("wasm_simd_vec.zig");
+const ctx_mod = @import("wasm_compile_ctx.zig");
+
+const FuncBuilder = enc.FuncBuilder;
+const FuncCompiler = ctx_mod.FuncCompiler;
+const Simd = simd.Simd;
+const none = vec.none;
+
+/// Alignment is worth up to 3 extra scalar rows from about this capacity (measured in V8 on arm64).
+const min_peel_rows: u32 = 256;
+
+pub const ScalarLoop = struct {
+    iv_slot: u32,
+    limit_slot: u32,
+    inclusive: bool,
+    /// Code offset between the limit `local.set` and the scalar loop.
+    head: usize,
+    /// Code span of one scalar iteration.
+    body_start: usize,
+    body_end: usize,
+    /// Token span of the loop body.
+    first_tok: usize,
+    last_tok: usize,
+};
+
+/// Adds a vector main loop in front of `loop`, or leaves the code unchanged.
+pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
+    for (loop.first_tok..loop.last_tok) |t| {
+        if (fc.tags[t] == .ident and std.mem.eql(u8, fc.sliceAt(t), "atomic_add")) return;
+    }
+    var types: std.ArrayList(enc.ValType) = .empty;
+    defer types.deinit(fc.gpa);
+    for (fc.cur_func.params.items) |p| {
+        if (p.table_idx == null) try types.append(fc.gpa, p.scalar_type.toWasm() orelse return);
+    }
+    try types.appendSlice(fc.gpa, fc.extra_locals.items);
+
+    var live_out: std.ArrayList(u32) = .empty;
+    defer live_out.deinit(fc.gpa);
+    for (fc.bindings.items) |b| try live_out.append(fc.gpa, b.slot);
+
+    var lifter = try vec.Lifter.init(fc.gpa, .{
+        .code = fc.fb.code.items[loop.body_start..loop.body_end],
+        .iv_slot = loop.iv_slot,
+        .local_types = types.items,
+        .live_out = live_out.items,
+    });
+    defer lifter.deinit();
+    lifter.lift() catch |err| switch (err) {
+        error.NotVectorizable => return,
+        error.OutOfMemory => |e| return e,
+    };
+
+    const n = lifter.nodes.items.len;
+    const slots = try fc.gpa.alloc(u32, 3 * n);
+    defer fc.gpa.free(slots);
+    @memset(slots, none);
+    var em: Emitter = .{
+        .fc = fc,
+        .fb = FuncBuilder.init(fc.gpa),
+        .nodes = lifter.nodes.items,
+        .uses = slots[0..n],
+        .lanes = slots[n .. 2 * n],
+        .counts = slots[2 * n ..],
+    };
+    defer em.fb.deinit();
+    try em.emitMainLoop(loop, lifter.min_cap);
+    try fc.fb.code.insertSlice(fc.gpa, loop.head, em.fb.code.items);
+    fc.fb.has_last_set = false;
+}
+
+const Emitter = struct {
+    fc: *FuncCompiler,
+    fb: FuncBuilder,
+    nodes: []const vec.Node,
+    /// Reads of each node by live nodes.
+    uses: []u32,
+    /// `v128` local that holds the lanes of a node, else `none`.
+    lanes: []u32,
+    /// `i32` local that holds a hoisted shift count, else `none`.
+    counts: []u32,
+    ptr: u32 = none,
+    v128_used: usize = 0,
+
+    fn emitMainLoop(self: *Emitter, loop: ScalarLoop, min_cap: u32) error{OutOfMemory}!void {
+        const fb = &self.fb;
+        const iv = loop.iv_slot;
+        const end = try self.fc.allocLocal(.i32);
+        self.ptr = try self.fc.allocLocal(.i32);
+        self.countUses();
+
+        // end = min(limit, rows), as an exclusive bound that cannot overflow
+        const last: i32 = @intCast(if (loop.inclusive) min_cap - 1 else min_cap);
+        try fb.localGet(loop.limit_slot);
+        try fb.i32Const(last);
+        try fb.localGet(loop.limit_slot);
+        try fb.i32Const(last);
+        try fb.i32LtS();
+        try fb.select();
+        if (loop.inclusive) {
+            try fb.i32Const(1);
+            try fb.i32Add();
+        }
+        try fb.localSet(end);
+
+        // if (iv <u rows and iv <s end): a negative or late start stays scalar
+        try fb.localGet(iv);
+        try fb.i32Const(@intCast(min_cap));
+        try fb.i32LtU();
+        try fb.localGet(iv);
+        try fb.localGet(end);
+        try fb.i32LtS();
+        try fb.i32And();
+        try fb.ifBlock(.void);
+
+        if (min_cap >= min_peel_rows) try self.peelToAlignment(loop, end);
+
+        // ptr = iv * 4; iv += (end - iv) & -4; end = iv * 4
+        try fb.localGet(iv);
+        try fb.i32Const(2);
+        try fb.i32Shl();
+        try fb.localSet(self.ptr);
+        try fb.localGet(iv);
+        try fb.localGet(end);
+        try fb.localGet(iv);
+        try fb.i32Sub();
+        try fb.i32Const(-4);
+        try fb.i32And();
+        try fb.i32Add();
+        try fb.localSet(iv);
+        try fb.localGet(iv);
+        try fb.i32Const(2);
+        try fb.i32Shl();
+        try fb.localSet(end);
+
+        try fb.localGet(self.ptr);
+        try fb.localGet(end);
+        try fb.i32LtU();
+        try fb.ifBlock(.void);
+        try self.hoistInvariants();
+        try fb.loop(.void);
+        try self.emitIteration();
+        try fb.localGet(self.ptr);
+        try fb.i32Const(16);
+        try fb.i32Add();
+        try fb.localSet(self.ptr);
+        try fb.localGet(self.ptr);
+        try fb.localGet(end);
+        try fb.i32LtU();
+        try fb.brIf(0);
+        try fb.end();
+        try fb.end();
+        try fb.end();
+    }
+
+    /// Runs up to 3 scalar rows, so that most column addresses are multiples of 16. Column
+    /// offsets are constants, so the row phase is known here and an aligned layout costs nothing.
+    fn peelToAlignment(self: *Emitter, loop: ScalarLoop, end: u32) error{OutOfMemory}!void {
+        var votes: [4]u32 = @splat(0);
+        for (self.nodes, 0..) |n, id| {
+            const is_access = n.kind == .store or n.op == @intFromEnum(Simd.v128_load);
+            if (is_access and self.isLiveOp(id)) votes[(0 -% (n.imm >> 2)) & 3] += 1;
+        }
+        const phase = std.mem.indexOfMax(u32, &votes);
+        if (phase == 0) return;
+
+        const fb = &self.fb;
+        try fb.block(.void);
+        try fb.loop(.void);
+        try fb.localGet(loop.iv_slot);
+        try fb.i32Const(3);
+        try fb.i32And();
+        try fb.i32Const(@intCast(phase));
+        try fb.i32Eq();
+        try fb.brIf(1);
+        try fb.localGet(loop.iv_slot);
+        try fb.localGet(end);
+        try fb.i32GeS();
+        try fb.brIf(1);
+        // The body has no branch out of itself, so its bytes are valid at any depth.
+        try fb.code.appendSlice(fb.gpa, self.fc.fb.code.items[loop.body_start..loop.body_end]);
+        fb.has_last_set = false;
+        try fb.localGet(loop.iv_slot);
+        try fb.i32Const(1);
+        try fb.i32Add();
+        try fb.localSet(loop.iv_slot);
+        try fb.br(0);
+        try fb.end();
+        try fb.end();
+    }
+
+    /// Operands come before their users, so one reverse pass finds all live nodes.
+    fn countUses(self: *Emitter) void {
+        @memset(self.uses, 0);
+        var i = self.nodes.len;
+        while (i > 0) {
+            i -= 1;
+            if (!self.isLiveOp(i)) continue;
+            for ([_]u32{ self.nodes[i].a, self.nodes[i].b }) |arg| {
+                if (arg != none) self.uses[arg] += 1;
+            }
+        }
+    }
+
+    fn isLiveOp(self: *const Emitter, id: usize) bool {
+        const kind = self.nodes[id].kind;
+        return kind == .store or (kind == .vec and self.uses[id] > 0);
+    }
+
+    fn isShift(n: vec.Node) bool {
+        return n.kind == .vec and @as(Simd, @enumFromInt(n.op)).isShift();
+    }
+
+    /// Computes each invariant operand once, before the loop.
+    fn hoistInvariants(self: *Emitter) error{OutOfMemory}!void {
+        for (self.nodes, 0..) |n, id| {
+            if (!self.isLiveOp(id)) continue;
+            if (n.a != none) try self.hoistSplat(n.a);
+            if (n.b != none) try if (isShift(n)) self.hoistCount(n.b) else self.hoistSplat(n.b);
+        }
+    }
+
+    fn hoistSplat(self: *Emitter, id: u32) error{OutOfMemory}!void {
+        const n = self.nodes[id];
+        if (n.kind != .inv or self.lanes[id] != none) return;
+        self.lanes[id] = try self.takeV128();
+        try self.emitScalar(id);
+        try simd.emit(&self.fb, if (n.ty == .f32) .f32x4_splat else .i32x4_splat);
+        try self.fb.localSet(self.lanes[id]);
+    }
+
+    /// A constant count stays in the loop, because engines encode it into the shift.
+    fn hoistCount(self: *Emitter, id: u32) error{OutOfMemory}!void {
+        if (self.nodes[id].op == 0x41 or self.counts[id] != none) return;
+        self.counts[id] = try self.fc.allocLocal(.i32);
+        try self.emitScalar(id);
+        try self.fb.localSet(self.counts[id]);
+    }
+
+    /// Emits an invariant expression with its original scalar opcodes.
+    fn emitScalar(self: *Emitter, id: u32) error{OutOfMemory}!void {
+        const n = self.nodes[id];
+        for ([_]u32{ n.a, n.b, n.c }) |arg| if (arg != none) try self.emitScalar(arg);
+        switch (n.op) {
+            0x20 => try self.fb.localGet(n.imm),
+            0x28 => try self.fb.i32Load(2, n.imm),
+            0x2A => try self.fb.f32Load(2, n.imm),
+            0x41 => try self.fb.i32Const(@bitCast(n.imm)),
+            0x43 => try self.fb.f32Const(@bitCast(n.imm)),
+            else => {
+                self.fb.has_last_set = false;
+                try self.fb.code.append(self.fb.gpa, n.op);
+            },
+        }
+    }
+
+    /// Emits nodes in program order. A node gets a local if it has more than one reader or
+    /// if a store separates it from its reader; otherwise its reader emits it in place.
+    fn emitIteration(self: *Emitter) error{OutOfMemory}!void {
+        const crosses_store = try self.fc.gpa.alloc(bool, self.nodes.len);
+        defer self.fc.gpa.free(crosses_store);
+        @memset(crosses_store, false);
+        for (self.nodes, 0..) |n, id| {
+            if (!self.isLiveOp(id)) continue;
+            for ([_]u32{ n.a, n.b }) |arg| {
+                if (arg != none and self.nodes[arg].epoch != n.epoch) crosses_store[arg] = true;
+            }
+        }
+        for (self.nodes, 0..) |n, id| {
+            if (n.kind == .store) {
+                try self.fb.localGet(self.ptr);
+                try self.emitLanes(n.a);
+                try self.fb.v128Store(2, n.imm);
+            } else if (self.isLiveOp(id) and (self.uses[id] > 1 or crosses_store[id])) {
+                try self.emitLanes(@intCast(id));
+                self.lanes[id] = try self.takeV128();
+                try self.fb.localSet(self.lanes[id]);
+            }
+        }
+    }
+
+    fn emitLanes(self: *Emitter, id: u32) error{OutOfMemory}!void {
+        if (self.lanes[id] != none) return self.fb.localGet(self.lanes[id]);
+        const n = self.nodes[id];
+        const op: Simd = @enumFromInt(n.op);
+        if (op == .v128_load) {
+            try self.fb.localGet(self.ptr);
+            return self.fb.v128Load(2, n.imm);
+        }
+        try self.emitLanes(n.a);
+        if (op.isShift()) {
+            if (self.counts[n.b] != none) try self.fb.localGet(self.counts[n.b]) else try self.emitScalar(n.b);
+        } else if (n.b != none) try self.emitLanes(n.b);
+        try simd.emit(&self.fb, op);
+    }
+
+    /// Loops of one function reuse the same `v128` locals, because none is live between loops.
+    fn takeV128(self: *Emitter) error{OutOfMemory}!u32 {
+        const pool = &self.fc.simd_locals;
+        if (self.v128_used == pool.items.len) try pool.append(self.fc.gpa, try self.fc.allocLocal(.v128));
+        self.v128_used += 1;
+        return pool.items[self.v128_used - 1];
+    }
+};

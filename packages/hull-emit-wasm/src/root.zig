@@ -416,6 +416,7 @@ test "live Node SIMD128 extreme edge cases: all-zero, all-nonzero, subnormal/neg
 }
 
 test {
+    _ = @import("tests_auto_simd.zig");
     _ = @import("tests_physics.zig");
     _ = @import("tests_table_kernels.zig");
     _ = @import("tests_wasm_stress.zig");

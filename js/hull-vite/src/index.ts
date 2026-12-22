@@ -7,6 +7,7 @@ export type { HullPluginOptions } from "./plugin";
 export {
   buildWgslModuleDtsBody,
   buildWgslModuleJs,
+  minifyWgsl,
   parseWgslCheckJson,
   processWgslFile,
 } from "./wgsl";

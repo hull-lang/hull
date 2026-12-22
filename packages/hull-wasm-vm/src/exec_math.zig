@@ -44,12 +44,23 @@ inline fn pick(use_a: @Vector(4, bool), use_b: @Vector(4, bool), eq: @Vector(4, 
     return @select(f32, use_a, a, @select(f32, use_b, b, @select(f32, eq, tie, a + b)));
 }
 
+/// Round ties to even: adding 2^23 rounds off the fraction. Larger magnitudes are integers,
+/// and `v + 0` quiets a signaling NaN.
+pub inline fn vectorNearest(v: V4f32) V4f32 {
+    const sign: V4u32 = @as(V4u32, @bitCast(v)) & @as(V4u32, @splat(0x8000_0000));
+    const two23: V4f32 = @splat(8388608.0);
+    const mag = @abs(v);
+    const rounded: V4u32 = @bitCast((mag + two23) - two23);
+    return @select(f32, mag < two23, @as(V4f32, @bitCast(rounded | sign)), v + @as(V4f32, @splat(0)));
+}
+
 pub inline fn floatCopysign(comptime T: type, a: T, b: T) T {
     return std.math.copysign(a, b);
 }
 
 pub inline fn floatNearest(comptime T: type, x: T) T {
-    if (!std.math.isFinite(x) or x == 0.0) return x;
+    if (x == 0.0) return x;
+    if (!std.math.isFinite(x)) return x + x; // keeps infinities and quiets a signaling NaN
     const fl = @floor(x);
     const diff = x - fl;
     if (diff < 0.5) {
