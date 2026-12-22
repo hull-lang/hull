@@ -98,9 +98,20 @@ const tables =
     \\
 ;
 
+const FloatRanges = struct {
+    f32: [][2]usize,
+    f64: [][2]usize,
+
+    fn deinit(self: *FloatRanges) void {
+        gpa.free(self.f32);
+        gpa.free(self.f64);
+    }
+};
+
 const Program = struct {
     bundle: root.ProgramWasmBundle,
     mod: vm.Module,
+    floats: FloatRanges,
 
     fn init(src: []const u8) !Program {
         var unit = try syntax.parseUnit(gpa, src);
@@ -114,10 +125,33 @@ const Program = struct {
             return err;
         };
         errdefer bundle.deinit(gpa);
-        return .{ .bundle = bundle, .mod = try vm.Module.parse(gpa, bundle.wasm_bytes) };
+        var layout = try root.wasm_prog_ir.buildSlabLayout(gpa, src, &unit, &ir, &.{});
+        defer layout.deinit(gpa);
+        var f32_ranges: std.ArrayList([2]usize) = .empty;
+        errdefer f32_ranges.deinit(gpa);
+        var f64_ranges: std.ArrayList([2]usize) = .empty;
+        errdefer f64_ranges.deinit(gpa);
+        for (layout.tables.items) |*t| {
+            if (t.is_gpu_only) continue;
+            for (t.columns.items) |*c| {
+                const range = [2]usize{ c.abs_offset / 4, (c.abs_offset + c.byte_size) / 4 };
+                if (c.elem_type == .f32_t) try f32_ranges.append(gpa, range) else if (c.elem_type == .f64_t) try f64_ranges.append(gpa, range);
+            }
+        }
+        var mod = try vm.Module.parse(gpa, bundle.wasm_bytes);
+        errdefer mod.deinit(gpa);
+        return .{
+            .bundle = bundle,
+            .mod = mod,
+            .floats = .{
+                .f32 = try f32_ranges.toOwnedSlice(gpa),
+                .f64 = try f64_ranges.toOwnedSlice(gpa),
+            },
+        };
     }
 
     fn deinit(self: *Program) void {
+        self.floats.deinit();
         self.mod.deinit(gpa);
         self.bundle.deinit(gpa);
     }
@@ -183,6 +217,8 @@ const node_harness =
     \\  words.set(image);
     \\  let h = 0x811C9DC5;
     \\  try { ex[name](lo, hi, dt, n); } catch (e) { assert.ok(e instanceof WebAssembly.RuntimeError); h = 1; }
+    \\  for (const [s, e] of F32_RANGES) for (let i = s; i < e; i++) if ((words[i] & 0x7FC00000) === 0x7FC00000) words[i] = 0x7FC00000;
+    \\  for (const [s, e] of F64_RANGES) for (let i = s; i + 1 < e; i += 2) if ((words[i + 1] & 0x7FF80000) === 0x7FF80000) { words[i] = 0; words[i + 1] = 0x7FF80000; }
     \\  for (let w = 0; w < image.length; w++) h = Math.imul(h ^ words[w], 0x01000193);
     \\  return h >>> 0;
     \\};
@@ -195,7 +231,9 @@ const node_harness =
 ;
 
 /// Runs one export on the seeded image and hashes the trap state and the memory words.
-fn runVm(inst: *vm.Instance, image: []const u8, comptime prefix: []const u8, id: usize, lo: i32, hi: i32, n: i32) !u32 {
+/// Quiet NaNs in float columns are canonicalized per Wasm 2.0 §4.3.3 (sign/payload bits are
+/// engine- and ISA-defined for FP arithmetic ops); all finite, ±0, ±Inf, sNaN, and integer bits stay exact.
+fn runVm(inst: *vm.Instance, image: []const u8, floats: FloatRanges, comptime prefix: []const u8, id: usize, lo: i32, hi: i32, n: i32) !u32 {
     const mem = inst.memorySlice()[0..image.len];
     @memcpy(mem, image);
     var buf: [16]u8 = undefined;
@@ -205,7 +243,22 @@ fn runVm(inst: *vm.Instance, image: []const u8, comptime prefix: []const u8, id:
         error.UnreachableExecuted, error.IntegerDivideByZero, error.IntegerOverflow, error.InvalidConversionToInteger => h = 1,
         else => return err,
     };
-    for (std.mem.bytesAsSlice(u32, mem)) |w| h = (h ^ w) *% 0x0100_0193;
+    const ws = std.mem.bytesAsSlice(u32, mem);
+    for (floats.f32) |r| {
+        for (ws[r[0]..r[1]]) |*w| if ((w.* & 0x7FC0_0000) == 0x7FC0_0000) {
+            w.* = 0x7FC0_0000;
+        };
+    }
+    for (floats.f64) |r| {
+        var wi = r[0];
+        while (wi + 1 < r[1]) : (wi += 2) {
+            if ((ws[wi + 1] & 0x7FF8_0000) == 0x7FF8_0000) {
+                ws[wi] = 0;
+                ws[wi + 1] = 0x7FF8_0000;
+            }
+        }
+    }
+    for (ws) |w| h = (h ^ w) *% 0x0100_0193;
     return h;
 }
 
@@ -241,7 +294,11 @@ fn expectParity(cases: []const Case, comptime cap: u32) !void {
 
     var runs: std.ArrayList(u8) = .empty;
     defer runs.deinit(gpa);
-    try runs.print(gpa, "const TOTAL = {d};\nconst RUNS = [", .{total});
+    try runs.print(gpa, "const TOTAL = {d};\nconst F32_RANGES = [", .{total});
+    for (prog.floats.f32) |r| try runs.print(gpa, "[{d},{d}],", .{ r[0], r[1] });
+    try runs.appendSlice(gpa, "];\nconst F64_RANGES = [");
+    for (prog.floats.f64) |r| try runs.print(gpa, "[{d},{d}],", .{ r[0], r[1] });
+    try runs.appendSlice(gpa, "];\nconst RUNS = [");
     const top: i32 = @intCast(cap);
     const counts = [_]i32{ 0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65 };
     // Empty and reversed ranges, and ranges that trap at row -2, `cap`, or after a full table
@@ -253,10 +310,10 @@ fn expectParity(cases: []const Case, comptime cap: u32) !void {
                 break :blk .{ lo, lo + counts[r / 4] };
             } else odd[r - counts.len * 4];
             const n = @as(i32, @intCast(r % 5)) - 1;
-            const want = try runVm(&inst, image, "w", id, lo, hi, n);
+            const want = try runVm(&inst, image, prog.floats, "w", id, lo, hi, n);
             errdefer std.debug.print("case {d} range {d}..{d}: {s}\n", .{ id, lo, hi, case.body });
-            try std.testing.expectEqual(want, try runVm(&inst, image, "f", id, lo, hi, n));
-            try std.testing.expectEqual(want, try runVm(&inst, image, "g", id, lo, hi - 1, n));
+            try std.testing.expectEqual(want, try runVm(&inst, image, prog.floats, "f", id, lo, hi, n));
+            try std.testing.expectEqual(want, try runVm(&inst, image, prog.floats, "g", id, lo, hi - 1, n));
             try runs.print(gpa, "[{d},{d},{d},0.75,{d},{d}],", .{ id, lo, hi, n, want });
         }
         var buf: [16]u8 = undefined;
@@ -302,8 +359,8 @@ test "the scalar twin detects a wrong SIMD opcode" {
     defer mod.deinit(gpa);
     var inst = try vm.Instance.init(gpa, &mod);
     defer inst.deinit();
-    const want = try runVm(&inst, image, "w", 0, 0, 65, 1);
-    try std.testing.expect(want != try runVm(&inst, image, "f", 0, 0, 65, 1));
+    const want = try runVm(&inst, image, prog.floats, "w", 0, 0, 65, 1);
+    try std.testing.expect(want != try runVm(&inst, image, prog.floats, "f", 0, 0, 65, 1));
 }
 
 test "the lifter rejects a local that carries a value between iterations" {
