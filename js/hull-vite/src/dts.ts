@@ -4,6 +4,7 @@ import {
   compileHullFile,
   gpuTablesDts,
   parseHullImportId,
+  resolveBarePackageFile,
   resolveHullBin,
   type HullQueryTarget,
 } from "./compiler";
@@ -47,8 +48,12 @@ function walkSourceFiles(dir: string, out: string[], seen: Set<string>): void {
 }
 
 function toAmbientPattern(specifier: string): string {
-  // TypeScript ambient `declare module` does not match relative `./` or `../` prefixes;
-  // stripping leading relative segments and prefixing `*` gives concise pattern matches.
+  // Bare package specifiers (`@scope/pkg/foo.hull?wasm`) match exact TS module names;
+  // relative `./` or `../` imports use `*` wildcard patterns because TS ambient modules
+  // cannot start with `./` or `../`.
+  if (!specifier.startsWith(".") && !specifier.startsWith("/")) {
+    return specifier;
+  }
   const stripped = specifier.replace(/^(?:\.\.?\/)+/, "");
   return `*${stripped}`;
 }
@@ -110,7 +115,10 @@ function discoverAllImports(
         if (!specifier) continue;
         const parsed = parseHullImportId(specifier);
         if (!parsed) continue;
-        const absEntry = resolve(fileDir, parsed.filePath);
+        const absEntry =
+          parsed.filePath.startsWith(".") || parsed.filePath.startsWith("/")
+            ? resolve(fileDir, parsed.filePath)
+            : (resolveBarePackageFile(parsed.filePath, fileDir) ?? resolve(fileDir, parsed.filePath));
         if (!existsSync(absEntry)) continue;
         const rawPattern = toAmbientPattern(specifier);
         const key = `${absEntry}\0${parsed.target}`;
@@ -129,7 +137,10 @@ function discoverAllImports(
       while ((m = WGSL_SPEC_RE.exec(text)) !== null) {
         const specifier = m[1];
         if (!specifier) continue;
-        const absEntry = resolve(fileDir, specifier);
+        const absEntry =
+          specifier.startsWith(".") || specifier.startsWith("/")
+            ? resolve(fileDir, specifier)
+            : (resolveBarePackageFile(specifier, fileDir) ?? resolve(fileDir, specifier));
         if (!existsSync(absEntry)) continue;
         const rawPattern = toAmbientPattern(specifier);
         let targets = wgslTargetsByRawPattern.get(rawPattern);

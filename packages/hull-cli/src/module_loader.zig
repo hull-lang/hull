@@ -261,7 +261,7 @@ const Loader = struct {
             };
             defer if (dep.owned) self.gpa.free(dep.path);
             if (self.config.layers.items.len > 0) {
-                try layer_check.checkImport(self.io, self.gpa, self.config.layers.items, self.ws_root_canon, key, dep.path, display_path, imp.spec, imp.line, imp.col, self.err_info);
+                try layer_check.checkImport(self.io, self.gpa, self.config.layers.items, &self.pkg_roots, self.ws_root_canon, key, dep.path, display_path, imp.spec, imp.line, imp.col, self.err_info);
             }
             const dep_disp = try self.displayPathFor(dep.path);
             defer self.gpa.free(dep_disp);
@@ -338,10 +338,10 @@ const Loader = struct {
 
         const is_rel = std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../");
         if (!is_rel) {
-            const slash = std.mem.indexOfScalar(u8, spec, '/');
-            const pkg_name = if (slash) |idx| spec[0..idx] else spec;
+            const sp = mt.splitPackageSpec(spec);
+            const pkg_name = sp.pkg;
             if (self.pkg_roots.get(pkg_name)) |pkg_root| {
-                const sub = if (slash) |idx| spec[idx + 1 ..] else "index";
+                const sub = sp.sub orelse "index";
                 if (sub.len == 0) return error.ModuleNotFound;
                 var sub_buf: [512]u8 = undefined;
                 const sub_ext = try mt.appendExtBuf(&sub_buf, self.gpa, sub);

@@ -157,3 +157,18 @@ pub fn specColumn(line: []const u8, spec: []const u8) u32 {
     if (std.mem.indexOf(u8, line, spec)) |idx| return @intCast(idx + 1);
     return 1;
 }
+
+pub const PackageSpec = struct { pkg: []const u8, sub: ?[]const u8 };
+
+/// Splits a bare package specifier into package name and optional subpath,
+/// supporting both unscoped (`engine/core/slab`) and scoped (`@acme/engine/core/slab`) names.
+pub fn splitPackageSpec(spec: []const u8) PackageSpec {
+    if (spec.len > 0 and spec[0] == '@') {
+        const first = std.mem.indexOfScalar(u8, spec, '/') orelse return .{ .pkg = spec, .sub = null };
+        if (first + 1 >= spec.len) return .{ .pkg = spec, .sub = null };
+        const second = std.mem.indexOfScalarPos(u8, spec, first + 1, '/') orelse return .{ .pkg = spec, .sub = null };
+        return .{ .pkg = spec[0..second], .sub = spec[second + 1 ..] };
+    }
+    const slash = std.mem.indexOfScalar(u8, spec, '/') orelse return .{ .pkg = spec, .sub = null };
+    return .{ .pkg = spec[0..slash], .sub = spec[slash + 1 ..] };
+}

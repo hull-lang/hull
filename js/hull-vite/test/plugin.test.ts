@@ -3,11 +3,24 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
-import { createServer as createViteServer } from "vite";
-import { compileHullFile, parseHullImportId, resolveHullBin } from "../src/compiler.ts";
+import { createServer as createViteServer, resolveConfig } from "vite";
+import {
+  compileHullFile,
+  gpuTablesDts,
+  gpuTablesJs,
+  gpuTablesOf,
+  parseHullImportId,
+  resolveHullBin,
+} from "../src/compiler.ts";
 import { generateHullTypes } from "../src/dts.ts";
 import { scaffoldHullViteSite } from "../src/init.ts";
-import { hull, loadHullComputeJs, loadHullRenderJs, rewriteHullWasmJs } from "../src/plugin.ts";
+import {
+  discoverHullPackages,
+  hull,
+  loadHullComputeJs,
+  loadHullRenderJs,
+  rewriteHullWasmJs,
+} from "../src/plugin.ts";
 import {
   createRenderBindGroup,
   createShaderBindGroup,
@@ -874,14 +887,33 @@ export function allocate(device: GPUDevice): readonly GPUBuffer[] {
     const computeFile = join(tmp, "compute.mjs");
     writeFileSync(computeFile, loadHullComputeJs({ ...opts, wgslComputePath: compute.wgslComputePath }), "utf8");
     const computeMod: {
-      GPU_TABLES: Record<string, { capacity: number; totalBytes: number; gpuOnly: true; byteLength: number }>;
+      GPU_TABLES: Record<
+        string,
+        {
+          capacity: number;
+          totalBytes: number;
+          gpuOnly: true;
+          byteLength: number;
+          columns: Record<string, { relOffset: number; bytes: number; elemSize: number; len: number }>;
+        }
+      >;
       STRUCT_SIZES: Record<string, number>;
     } = await import(computeFile);
 
     const wasmFile = join(tmp, "program.mjs");
     writeFileSync(wasmFile, readFileSync(compileHullFile({ ...opts, target: "wasm" }).jsPath));
     const wasmMod: {
-      HULL_LAYOUT: { totalBytes: number; gpuBytes: number; tables: { Volume: { gpuOnly: true; byteLength: number } } };
+      HULL_LAYOUT: {
+        totalBytes: number;
+        gpuBytes: number;
+        tables: {
+          Volume: {
+            gpuOnly: true;
+            byteLength: number;
+            columns: Record<string, { relOffset: number; bytes: number; elemSize: number; len: number }>;
+          };
+        };
+      };
       createProgram(): { tables: Record<string, object>; dispose(): void };
     } = await import(wasmFile);
 
@@ -891,8 +923,31 @@ export function allocate(device: GPUDevice): readonly GPUBuffer[] {
     expect(wasmMod.HULL_LAYOUT.gpuBytes).toBe(byteLength);
     expect(wasmMod.HULL_LAYOUT.totalBytes).toBeLessThan(256);
     expect(computeMod.STRUCT_SIZES.VolumeSlab).toBe(byteLength);
+    const volCols = wasmMod.HULL_LAYOUT.tables.Volume.columns;
+    const densityCol = volCols.density;
+    const hitsCol = volCols.hits;
+    if (!densityCol || !hitsCol) throw new Error("expected density and hits columns");
     expect(computeMod.GPU_TABLES).toEqual({
-      Volume: { capacity: 4096, totalBytes: byteLength, gpuOnly: true, byteLength },
+      Volume: {
+        capacity: 4096,
+        totalBytes: byteLength,
+        gpuOnly: true,
+        byteLength,
+        columns: {
+          density: {
+            relOffset: densityCol.relOffset,
+            bytes: densityCol.bytes,
+            elemSize: densityCol.elemSize,
+            len: densityCol.len,
+          },
+          hits: {
+            relOffset: hitsCol.relOffset,
+            bytes: hitsCol.bytes,
+            elemSize: hitsCol.elemSize,
+            len: hitsCol.len,
+          },
+        },
+      },
     });
     const prog = wasmMod.createProgram();
     expect(Object.keys(prog.tables)).toEqual(["Params"]);
@@ -1124,6 +1179,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
       totalBytes: 144,
       gpuOnly: true,
       byteLength: 144,
+      columns: {},
     });
 
     // End-to-end Vite plugin + dts.ts `.hull?render` using compiled cache dir seeded with render.wgsl
@@ -1293,6 +1349,221 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         check: true,
       }),
     ).toThrow();
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("GPU_TABLES emits exact per-column relOffset/bytes/elemSize/len matching HULL_LAYOUT 1-for-1", async () => {
+    const tmp = "/tmp/hull-vite-test-gpu-table-columns";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    const shaderPath = join(tmp, "src", "pool.hull");
+    writeFileSync(
+      shaderPath,
+      `gpu hull Particles[64] {
+  pos: [64]Vec4
+  vel: [64]Vec3
+  life: [64]f32
+  active_count: u32
+}
+
+@compute(workgroup: 64)
+fn step(i: u32, p: mut Particles) {
+  if i < 64 {
+    p.life[i] = p.life[i] - 0.016
+  }
+}
+`,
+      "utf8",
+    );
+
+    const compiled = compileHullFile({
+      hullBin: HULL_BIN,
+      root: tmp,
+      entryFile: shaderPath,
+      target: "compute",
+      check: true,
+    });
+    expect(compiled.wgslComputePath).not.toBeNull();
+    if (compiled.wgslComputePath === null) throw new Error("expected compute.wgsl");
+    const wgsl = readFileSync(compiled.wgslComputePath, "utf8");
+    const tables = gpuTablesOf(wgsl);
+    const pTable = tables.Particles;
+    expect(pTable).toBeDefined();
+    if (!pTable) throw new Error("expected Particles in GPU_TABLES");
+    expect(pTable.capacity).toBe(64);
+    expect(pTable.gpuOnly).toBe(true);
+    expect(pTable.columns.pos?.elemSize).toBe(16);
+    expect(pTable.columns.pos?.len).toBe(64);
+    expect(pTable.columns.vel?.elemSize).toBe(16);
+    expect(pTable.columns.vel?.len).toBe(64);
+    expect(pTable.columns.life?.elemSize).toBe(4);
+    expect(pTable.columns.life?.len).toBe(64);
+    expect(pTable.columns.active_count?.len).toBe(1);
+    expect(pTable.columns.active_count?.bytes).toBe(4);
+    expect(pTable.columns._len).toBeUndefined();
+    expect(pTable.columns._gen).toBeUndefined();
+
+    // Verify 1-for-1 parity with HULL_LAYOUT emitted in program.js
+    const progMod: {
+      readonly HULL_LAYOUT: {
+        readonly tables: Record<string, { readonly columns: Record<string, { readonly relOffset: number; readonly bytes: number }> }>;
+      };
+    } = await import(compiled.jsPath);
+    const layoutCols = progMod.HULL_LAYOUT.tables.Particles?.columns;
+    expect(layoutCols).toBeDefined();
+    if (!layoutCols) throw new Error("expected HULL_LAYOUT.tables.Particles.columns");
+    for (const colName of ["pos", "vel", "life", "active_count"] as const) {
+      expect(pTable.columns[colName]?.relOffset).toBe(layoutCols[colName]?.relOffset);
+      expect(pTable.columns[colName]?.bytes).toBe(layoutCols[colName]?.bytes);
+    }
+
+    const jsOut = gpuTablesJs(wgsl);
+    expect(jsOut).toContain("columns:Object.freeze(");
+    expect(jsOut).toContain('["Particles"]:Object.freeze(');
+    expect(jsOut).toContain('["pos"]:Object.freeze(');
+    const dtsOut = gpuTablesDts(wgsl);
+    expect(dtsOut).toContain(`readonly "pos": { readonly relOffset: ${pTable.columns.pos?.relOffset};`);
+    expect(dtsOut).toContain(`readonly "active_count": { readonly relOffset: ${pTable.columns.active_count?.relOffset};`);
+
+    // Computed property keys preserve even __proto__ without prototype mutation.
+    const protoWgsl =
+      "// Table `Safe`: capacity=4, gpuOnly, totalBytes=16\nstruct SafeSlab {\n  __proto__: u32, // relOffset: 8, absOffset: 8, bytes: 4 — u32 (4B, align 4)\n};\n";
+    expect(gpuTablesJs(protoWgsl)).toContain('["__proto__"]:Object.freeze(');
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("discoverHullPackages, hull().config/configEnvironment, bare package .hull imports, and package @hull-structs", async () => {
+    const tmp = "/tmp/hull-vite-test-auto-optimize-deps";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    mkdirSync(join(tmp, "ext-engine", "core"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "engine"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "trans-hull"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "shaders"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "src-pkg", "src"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "false-pos"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "plain-lib"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@hull-lang", "vite", "templates"), { recursive: true });
+
+    writeFileSync(
+      join(tmp, "package.json"),
+      JSON.stringify({
+        name: "consumer-app",
+        dependencies: {
+          "@test/engine": "1.0.0",
+          "@test/shaders": "1.0.0",
+          "@test/src-pkg": "1.0.0",
+          "false-pos": "1.0.0",
+          "plain-lib": "1.0.0",
+        },
+        devDependencies: {
+          "@hull-lang/vite": "0.5.0",
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "engine", "package.json"),
+      JSON.stringify({ name: "@test/engine", dependencies: { "@test/trans-hull": "1.0.0" } }),
+      "utf8",
+    );
+    writeFileSync(join(tmp, "node_modules", "@test", "engine", ".config.hull"), "config {}\n", "utf8");
+    writeFileSync(join(tmp, "node_modules", "@test", "trans-hull", "package.json"), '{"name":"@test/trans-hull"}', "utf8");
+    writeFileSync(join(tmp, "node_modules", "@test", "trans-hull", ".config.hull"), "config {}\n", "utf8");
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "shaders", "package.json"),
+      JSON.stringify({ name: "@test/shaders", exports: { "./*.hull": "./*.hull" } }),
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "shaders", "foo.hull"),
+      "hull Foo[4] { x: [4]f32 }\npub action bump(f: mut Foo) effects pure { f.x[0] += 1.0 }\n",
+      "utf8",
+    );
+    writeFileSync(join(tmp, "node_modules", "@test", "src-pkg", "package.json"), '{"name":"@test/src-pkg"}', "utf8");
+    writeFileSync(join(tmp, "node_modules", "@test", "src-pkg", "src", "sim.hull"), "hull S { x: i32 }\n", "utf8");
+    // False positive guard: `.hull.js` and `.hull-types/*.d.ts` must NOT trigger `.hull` package discovery.
+    writeFileSync(
+      join(tmp, "node_modules", "false-pos", "package.json"),
+      JSON.stringify({
+        name: "false-pos",
+        exports: { "./sim": "./dist/sim.hull.js", "./types": "./.hull-types/index.d.ts" },
+      }),
+      "utf8",
+    );
+    writeFileSync(join(tmp, "node_modules", "plain-lib", "package.json"), '{"name":"plain-lib"}', "utf8");
+    writeFileSync(join(tmp, "node_modules", "@hull-lang", "vite", "package.json"), '{"name":"@hull-lang/vite"}', "utf8");
+    writeFileSync(join(tmp, "node_modules", "@hull-lang", "vite", "templates", "sim.hull"), "hull T { x: i32 }\n", "utf8");
+
+    const expectedPkgs = ["@test/engine", "@test/shaders", "@test/src-pkg", "@test/trans-hull"];
+    expect(discoverHullPackages(tmp)).toEqual(expectedPkgs);
+    // Walking upward from root="src" finds parent package.json.
+    expect(discoverHullPackages(join(tmp, "src"))).toEqual(expectedPkgs);
+
+    const resolvedServe = await resolveConfig(
+      {
+        root: tmp,
+        configFile: false,
+        environments: { worker: {} },
+        plugins: [hull({ hullBin: HULL_BIN, dts: false })],
+      },
+      "serve",
+    );
+    expect(resolvedServe.optimizeDeps.exclude).toEqual(expect.arrayContaining(expectedPkgs));
+    expect(resolvedServe.ssr.noExternal).toEqual(expect.arrayContaining(expectedPkgs));
+    expect(resolvedServe.environments.worker?.optimizeDeps.exclude).toEqual(expect.arrayContaining(expectedPkgs));
+    expect(resolvedServe.environments.worker?.resolve.noExternal).toEqual(expect.arrayContaining(expectedPkgs));
+
+    const resolvedOptOut = await resolveConfig(
+      {
+        root: tmp,
+        configFile: false,
+        plugins: [hull({ hullBin: HULL_BIN, dts: false, autoExcludeHullPackages: false })],
+      },
+      "serve",
+    );
+    expect(resolvedOptOut.optimizeDeps.exclude).not.toContain("@test/engine");
+
+    const resolvedTrue = await resolveConfig(
+      {
+        root: tmp,
+        configFile: false,
+        ssr: { noExternal: true },
+        plugins: [hull({ hullBin: HULL_BIN, dts: false })],
+      },
+      "build",
+    );
+    expect(resolvedTrue.ssr.noExternal).toBe(true);
+    expect(resolvedTrue.optimizeDeps.exclude).toEqual(expect.arrayContaining(expectedPkgs));
+
+    // Bare package `.hull?wasm` import resolves in both generateHullTypes and Vite dev server.
+    writeFileSync(
+      join(tmp, "src", "use-bare.ts"),
+      'import { createProgramStreaming } from "@test/shaders/foo.hull?wasm";\nexport { createProgramStreaming };\n',
+      "utf8",
+    );
+    const bareTypes = generateHullTypes({ root: tmp, hullBin: HULL_BIN });
+    expect(bareTypes.count).toBe(1);
+    expect(readFileSync(bareTypes.outFile, "utf8")).toContain('declare module "@test/shaders/foo.hull?wasm"');
+
+    // Package-prefixed `// @hull-structs` resolves identically in Vite processWgslFile via .config.hull packages.
+    writeFileSync(
+      join(tmp, ".config.hull"),
+      'config {\n  packages { "@acme/engine": "./ext-engine" }\n}\n',
+      "utf8",
+    );
+    writeFileSync(join(tmp, "ext-engine", "core", "slab.hull"), "hull ExtSlab[8] { val: [8]f32 }\n", "utf8");
+    const pkgWgsl = join(tmp, "src", "pkg.wgsl");
+    writeFileSync(
+      pkgWgsl,
+      '// @hull-structs "@acme/engine/core/slab.hull"\n@group(0) @binding(0) var<storage, read> ext: ExtSlabSlab;\n@compute @workgroup_size(1) fn cs_main() { let _v = ext.val[0]; }\n',
+      "utf8",
+    );
+    const procPkg = processWgslFile({ hullBin: HULL_BIN, root: tmp, wgslFile: pkgWgsl, checkHull: true });
+    expect(procPkg.structs.some((s) => s.name === "ExtSlabSlab")).toBe(true);
+    expect(procPkg.hullDeps).toContain(join(tmp, ".config.hull"));
 
     rmSync(tmp, { recursive: true, force: true });
   });
