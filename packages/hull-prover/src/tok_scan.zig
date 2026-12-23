@@ -176,7 +176,11 @@ pub fn findLineEnd(source: []const u8, tokens: *const TokenList, start: usize, l
             if (tags[i] == .r_brace) return i;
             if (prev) |p| if (lexer.hasNewlineBetween(source, tokens, p, i)) return i;
         }
-        if (tags[i] == .l_paren or tags[i] == .l_bracket) depth += 1 else if (tags[i] == .r_paren or tags[i] == .r_bracket) depth -|= 1;
+        if (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace) {
+            depth += 1;
+        } else if (tags[i] == .r_paren or tags[i] == .r_bracket or tags[i] == .r_brace) {
+            depth -|= 1;
+        }
         prev = i;
     }
     return limit;
@@ -187,8 +191,8 @@ pub fn findTopLevelTag(tags: []const Tag, range: TokRange, target: Tag) ?usize {
     var i = range.start;
     while (i < range.end) : (i += 1) {
         switch (tags[i]) {
-            .l_paren, .l_bracket => depth += 1,
-            .r_paren, .r_bracket => depth -|= 1,
+            .l_paren, .l_bracket, .l_brace => depth += 1,
+            .r_paren, .r_bracket, .r_brace => depth -|= 1,
             else => if (depth == 0 and tags[i] == target) return i,
         }
     }
@@ -202,11 +206,11 @@ pub fn findTopLevelCmp(tokens: *const TokenList, range: TokRange) ?CmpSplit {
     var depth: usize = 0;
     var i = range.start;
     while (i < range.end) : (i += 1) {
-        if (tags[i] == .l_paren or tags[i] == .l_bracket) {
+        if (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace) {
             depth += 1;
             continue;
         }
-        if (tags[i] == .r_paren or tags[i] == .r_bracket) {
+        if (tags[i] == .r_paren or tags[i] == .r_bracket or tags[i] == .r_brace) {
             depth -|= 1;
             continue;
         }
@@ -240,9 +244,9 @@ pub fn findTopLevelAddSub(tokens: *const TokenList, range: TokRange) ?AddSubSpli
     while (i < range.end) : (i += 1) {
         const t = tags[i];
         if (t == .comment) continue;
-        if (t == .l_paren or t == .l_bracket) {
+        if (t == .l_paren or t == .l_bracket or t == .l_brace) {
             depth += 1;
-        } else if (t == .r_paren or t == .r_bracket) {
+        } else if (t == .r_paren or t == .r_bracket or t == .r_brace) {
             depth -|= 1;
         } else if (depth == 0) {
             // Respect operator precedence: if any lower-precedence binary operator appears
@@ -263,21 +267,45 @@ pub fn findTopLevelAddSub(tokens: *const TokenList, range: TokRange) ?AddSubSpli
     return found;
 }
 
+pub fn intLiteralSuffixType(text: []const u8) ?iv.IntType {
+    if (text.len < 2) return null;
+    if (std.mem.indexOfAny(u8, text, ".eE") != null and !(text.len > 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X'))) return null;
+    return switch (text[text.len - 1]) {
+        'u' => .u32,
+        'i' => .i32,
+        else => null,
+    };
+}
+
 pub fn parseIntLiteral(text: []const u8, negate: bool) ?i128 {
     if (text.len == 0) return null;
+    const is_hex = text.len > 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X');
+    const is_bin = text.len > 2 and text[0] == '0' and (text[1] == 'b' or text[1] == 'B');
+    const body = if (text.len > 1 and (text[text.len - 1] == 'u' or text[text.len - 1] == 'i'))
+        text[0 .. text.len - 1]
+    else
+        text;
     var acc: u128 = 0;
     var digits: usize = 0;
     const max_mag: u128 = @as(u128, std.math.maxInt(u64));
-    if (text.len > 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X')) {
-        for (text[2..]) |c| {
+    if (is_hex) {
+        for (body[2..]) |c| {
             if (c == '_') continue;
             const d: u128 = if (c >= '0' and c <= '9') c - '0' else if (c >= 'a' and c <= 'f') c - 'a' + 10 else if (c >= 'A' and c <= 'F') c - 'A' + 10 else return null;
             acc = acc * 16 + d;
             if (acc > max_mag) return null;
             digits += 1;
         }
+    } else if (is_bin) {
+        for (body[2..]) |c| {
+            if (c == '_') continue;
+            if (c != '0' and c != '1') return null;
+            acc = acc * 2 + (c - '0');
+            if (acc > max_mag) return null;
+            digits += 1;
+        }
     } else {
-        for (text) |c| {
+        for (body) |c| {
             if (c == '_') continue;
             if (c < '0' or c > '9') return null;
             acc = acc * 10 + (c - '0');

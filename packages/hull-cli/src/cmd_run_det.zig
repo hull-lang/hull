@@ -10,6 +10,10 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const vm = @import("hull_wasm_vm");
 const json_out = @import("json_out.zig");
+const run_layout = @import("cmd_run_layout.zig");
+
+pub const DiffLoc = run_layout.DiffLoc;
+pub const MemLayout = run_layout.MemLayout;
 
 pub const RESET_LEAK_TICKS: u32 = 10;
 
@@ -40,6 +44,7 @@ pub const RollbackReport = struct {
     ticks: u32,
     depth: u32,
     diff: MemDiff,
+    diff_loc: ?DiffLoc = null,
     expected_fnv1a: u64,
     actual_fnv1a: u64,
     expected_sha256: [64]u8,
@@ -51,6 +56,7 @@ pub const ResetLeakReport = struct {
     ok: bool,
     ticks: u32 = RESET_LEAK_TICKS,
     diff: MemDiff,
+    diff_loc: ?DiffLoc = null,
     fresh_fnv1a: u64,
     after_fnv1a: u64,
     fresh_sha256: [64]u8,
@@ -165,6 +171,7 @@ pub fn runRollbackCheck(
     mod: *const vm.Module,
     inst: *vm.Instance,
     spec: RollbackSpec,
+    layout: ?*const MemLayout,
     path: []const u8,
     json_mode: bool,
     stdout: anytype,
@@ -213,12 +220,17 @@ pub fn runRollbackCheck(
     const act_fnv = try inst.fnv1aHash(0, run2.len);
     const act_sha = try inst.sha256Hex(0, run2.len);
     const diff = compareMemory(run1, run2);
+    const diff_loc: ?DiffLoc = if (diff.first_diff_offset) |off|
+        (if (layout) |lay| lay.resolveOffset(off) else null)
+    else
+        null;
 
     return .{
         .ok = diff.diff_bytes == 0 and run1.len == run2.len,
         .ticks = spec.ticks,
         .depth = spec.depth,
         .diff = diff,
+        .diff_loc = diff_loc,
         .expected_fnv1a = exp_fnv,
         .actual_fnv1a = act_fnv,
         .expected_sha256 = exp_sha,
@@ -233,6 +245,7 @@ pub fn runResetLeakCheck(
     mod: *const vm.Module,
     inst: *vm.Instance,
     spec: ResetLeakSpec,
+    layout: ?*const MemLayout,
     path: []const u8,
     json_mode: bool,
     stdout: anytype,
@@ -267,11 +280,16 @@ pub fn runResetLeakCheck(
     const after_fnv = try inst.fnv1aHash(0, after.len);
     const after_sha = try inst.sha256Hex(0, after.len);
     const diff = compareMemory(fresh, after);
+    const diff_loc: ?DiffLoc = if (diff.first_diff_offset) |off|
+        (if (layout) |lay| lay.resolveOffset(off) else null)
+    else
+        null;
 
     return .{
         .ok = diff.diff_bytes == 0 and fresh.len == after.len,
         .ticks = RESET_LEAK_TICKS,
         .diff = diff,
+        .diff_loc = diff_loc,
         .fresh_fnv1a = fresh_fnv,
         .after_fnv1a = after_fnv,
         .fresh_sha256 = fresh_sha,
@@ -286,6 +304,7 @@ pub fn writeJsonFields(w: anytype, rb: ?RollbackReport, rl: ?ResetLeakReport) !v
             if (r.ok) "true" else "false", r.ticks, r.depth, r.diff.diff_bytes,
         });
         if (r.diff.first_diff_offset) |off| try w.print("{d}", .{off}) else try w.writeAll("null");
+        try run_layout.writeJsonLoc(w, r.diff_loc);
         try w.print(",\"expected_fnv1a\":\"{x:0>16}\",\"actual_fnv1a\":\"{x:0>16}\",\"expected_sha256\":\"{s}\",\"actual_sha256\":\"{s}\",\"elapsed_us\":{d}}}", .{
             r.expected_fnv1a, r.actual_fnv1a, &r.expected_sha256, &r.actual_sha256, r.elapsed_us,
         });
@@ -295,6 +314,7 @@ pub fn writeJsonFields(w: anytype, rb: ?RollbackReport, rl: ?ResetLeakReport) !v
             if (r.ok) "true" else "false", r.ticks, r.diff.diff_bytes,
         });
         if (r.diff.first_diff_offset) |off| try w.print("{d}", .{off}) else try w.writeAll("null");
+        try run_layout.writeJsonLoc(w, r.diff_loc);
         try w.print(",\"fresh_fnv1a\":\"{x:0>16}\",\"after_fnv1a\":\"{x:0>16}\",\"fresh_sha256\":\"{s}\",\"after_sha256\":\"{s}\",\"elapsed_us\":{d}}}", .{
             r.fresh_fnv1a, r.after_fnv1a, &r.fresh_sha256, &r.after_sha256, r.elapsed_us,
         });
@@ -306,18 +326,22 @@ pub fn writeHuman(w: anytype, path: []const u8, rb: ?RollbackReport, rl: ?ResetL
         if (r.ok) {
             try w.print("  rollback-check PASS (ticks={d}, depth={d}, sha256={s}, {d} us)\n", .{ r.ticks, r.depth, &r.actual_sha256, r.elapsed_us });
         } else {
-            try w.print("error[E_RUN_ROLLBACK_MISMATCH] {s}:1:1: rollback replay diverged after {d} ticks ({d} bytes differ, first at offset {d})\n", .{
+            try w.print("error[E_RUN_ROLLBACK_MISMATCH] {s}:1:1: rollback replay diverged after {d} ticks ({d} bytes differ, first at offset {d}", .{
                 path, r.depth, r.diff.diff_bytes, r.diff.first_diff_offset orelse 0,
             });
+            if (r.diff_loc) |loc| try run_layout.writeHumanLoc(w, loc);
+            try w.writeAll(")\n");
         }
     }
     if (rl) |r| {
         if (r.ok) {
             try w.print("  reset-leak-check PASS (ticks={d}, sha256={s}, {d} us)\n", .{ r.ticks, &r.after_sha256, r.elapsed_us });
         } else {
-            try w.print("error[E_RUN_RESET_LEAK] {s}:1:1: reset leaked state after {d} ticks ({d} bytes differ, first at offset {d})\n", .{
+            try w.print("error[E_RUN_RESET_LEAK] {s}:1:1: reset leaked state after {d} ticks ({d} bytes differ, first at offset {d}", .{
                 path, r.ticks, r.diff.diff_bytes, r.diff.first_diff_offset orelse 0,
             });
+            if (r.diff_loc) |loc| try run_layout.writeHumanLoc(w, loc);
+            try w.writeAll(")\n");
         }
     }
 }

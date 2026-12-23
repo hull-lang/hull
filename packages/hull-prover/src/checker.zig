@@ -13,6 +13,8 @@ const ts = aw.ts;
 const ee = @import("expr_eval.zig");
 const typed = @import("typed_ops.zig");
 const race = @import("race_check.zig");
+const cdiag = @import("checker_diag.zig");
+const cloops = @import("checker_loops.zig");
 pub const report_mod = @import("report.zig");
 
 const lexer = syntax.lexer;
@@ -26,8 +28,8 @@ pub const ProofOptions = report_mod.ProofOptions;
 pub const ProofReport = report_mod.ProofReport;
 pub const Env = report_mod.Env;
 
-pub const MAX_WIDEN_STEPS: u32 = 64;
-pub const MAX_NARROW_STEPS: u32 = 8;
+pub const MAX_WIDEN_STEPS = cloops.MAX_WIDEN_STEPS;
+pub const MAX_NARROW_STEPS = cloops.MAX_NARROW_STEPS;
 
 pub fn verifySource(gpa: std.mem.Allocator, source: []const u8) !ProofReport { return verifySourceWithOptions(gpa, source, .{}); }
 
@@ -81,60 +83,57 @@ const Ctx = struct {
     proof: *ActionProof,
     break_env: ?*Env = null,
     continue_env: ?*Env = null,
+    scope_stack: [report_mod.MAX_VARS * 2]report_mod.ScopeEntry = undefined,
+    scope_len: usize = 0,
+    scope_depth: u16 = 0,
+    cur_scope_mark: usize = 0,
+    loop_scope_mark: usize = 0,
+    scope_overflowed: bool = false,
+
+    fn saveShadowedVar(self: *Ctx, env: *const Env, vid: aw.VarId) void {
+        if (self.scope_depth == 0) return;
+        for (self.scope_stack[self.cur_scope_mark..self.scope_len]) |e| if (e.vid == vid) return;
+        if (self.scope_len < self.scope_stack.len) {
+            self.scope_stack[self.scope_len] = report_mod.ScopeEntry.capture(env, vid);
+            self.scope_len += 1;
+        } else {
+            self.scope_overflowed = true;
+        }
+    }
+
+    fn restoreScopesSince(self: *const Ctx, mark: usize, env: *Env) void {
+        if (!env.reachable) return;
+        if (self.scope_overflowed) {
+            for (0..env.len) |vi| {
+                const vid: aw.VarId = @intCast(vi);
+                env.vars[vi] = iv.AbsVal.TOP;
+                env.setDeclFloat(vid, false);
+                env.setDeclInt(vid, false);
+                env.setType(vid, false, null);
+            }
+            return;
+        }
+        var i = self.scope_len;
+        while (i > mark) {
+            i -= 1;
+            self.scope_stack[i].restore(env);
+        }
+    }
 
     pub fn evalDivRem(self: *Ctx, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, emit_checks: bool) !iv.AbsVal {
-        const dr = if (is_rem) a.iv.rem(b.iv) else a.iv.div(b.iv);
-        if (emit_checks) {
-            if (dr.div_by_zero) {
-                if (!(self.options.skip_literal_div_zero and rhs_is_lit_zero)) {
-                    const msg = try self.report.allocStr(self.gpa, "potential {s} by zero in action `{s}`", .{ if (is_rem) "modulo" else "division", self.proof.name });
-                    const ce = try self.report.allocStr(self.gpa, "divisor [{d}, {d}] contains 0", .{ b.iv.lo, b.iv.hi });
-                    try self.report.emitDiag(self.gpa, self.source, self.proof, span, "E_PROVER_DIV_ZERO", msg, ce, "Guard the divisor with `if d != 0`, `clamp(d, 1, ...)`, or `requires d >= 1`.");
-                }
-            } else if (!a.isBottom() and !b.isBottom()) {
-                self.proof.div_checks_eliminated += 1;
-            }
-        }
-        return iv.AbsVal.fromInterval(dr.value);
+        return cdiag.evalDivRem(self, a, b, rhs_is_lit_zero, span, is_rem, emit_checks);
     }
 
     pub fn checkBounds(self: *Ctx, table_name: []const u8, col_name: []const u8, cap: i64, idx: iv.Interval, span: Span) !void {
-        const expected = iv.Interval.range(0, iv.Interval.satSub1(cap));
-        const in_bounds = cap > 0 and idx.isSubsetOf(expected);
-        const owned_tbl = try self.report.dupeStr(self.gpa, table_name);
-        const owned_col = try self.report.dupeStr(self.gpa, col_name);
-        try self.report.bce_sites.append(self.gpa, .{ .action_name = self.proof.name, .table_name = owned_tbl, .col_name = owned_col, .capacity = cap, .span = span, .index_interval = idx, .in_bounds = in_bounds });
-        if (in_bounds) {
-            self.proof.bounds_checks_eliminated += 1;
-        } else {
-            const msg = try self.report.allocStr(self.gpa, "array index on `{s}.{s}` may be out of bounds (capacity {d})", .{ owned_tbl, owned_col, cap });
-            const ce = try self.report.allocStr(self.gpa, "index [{d}, {d}] exceeds [0, {d}]", .{ idx.lo, idx.hi, expected.hi });
-            try self.report.emitDiag(self.gpa, self.source, self.proof, span, "E_PROVER_OOB", msg, ce, "Clamp index, mask with `& (CAP - 1)` for power-of-two capacity, or guard with `if idx >= 0 and idx < CAP`.");
-        }
+        return cdiag.checkBounds(self, table_name, col_name, cap, idx, span);
     }
 
     pub fn checkOverflow(self: *Ctx, target: iv.IntType, label: []const u8, actual: iv.Interval, span: Span) !void {
-        const expected = target.range();
-        if (actual.isSubsetOf(expected)) {
-            self.proof.overflow_checks_eliminated += 1;
-        } else {
-            const msg = try self.report.allocStr(self.gpa, "integer store to `{s}` ({s}) may overflow", .{ label, target.name() });
-            const ce = try self.report.allocStr(self.gpa, "{s} overflow [{d}, {d}] exceeds [{d}, {d}]", .{ target.name(), actual.lo, actual.hi, expected.lo, expected.hi });
-            try self.report.emitDiag(self.gpa, self.source, self.proof, span, "E_PROVER_OVERFLOW", msg, ce, "Clamp the value within the column type bounds before storing or widen the column type.");
-        }
+        return cdiag.checkOverflow(self, target, label, actual, span);
     }
 
     fn verifyEnsures(self: *Ctx, env: *const Env, span: Span) !void {
-        for (self.act.ensures[0..self.act.ensures_len]) |ens| {
-            if (!ee.mayHold(self, env, ens, false)) {
-                self.proof.invariants_proven += 1;
-            } else {
-                const msg = try self.report.allocStr(self.gpa, "postcondition `ensures` not proven in action `{s}`", .{self.proof.name});
-                const rv = env.vars[self.act.result_var].iv;
-                const ce = try self.report.allocStr(self.gpa, "return interval [{d}, {d}] violates `ensures` clause", .{ rv.lo, rv.hi });
-                try self.report.emitDiag(self.gpa, self.source, self.proof, span, "E_PROVER_INVARIANT", msg, ce, "Clamp or guard the returned value so the `ensures` predicate holds on all paths.");
-            }
-        }
+        return cdiag.verifyEnsures(self, env, span);
     }
 
     fn execBlock(self: *Ctx, env: *Env, block: aw.TokRange, emit_checks: bool) anyerror!void {
@@ -149,6 +148,20 @@ const Ctx = struct {
         }
     }
 
+    pub fn execScopedBlock(self: *Ctx, env: *Env, block: aw.TokRange, emit_checks: bool) anyerror!void {
+        const mark = self.scope_len;
+        const prev_mark = self.cur_scope_mark;
+        self.cur_scope_mark = mark;
+        self.scope_depth += 1;
+        defer {
+            self.scope_depth -= 1;
+            self.cur_scope_mark = prev_mark;
+            self.scope_len = mark;
+        }
+        try self.execBlock(env, block, emit_checks);
+        self.restoreScopesSince(mark, env);
+    }
+
     fn execStmt(self: *Ctx, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
         const tags = self.tokens.items(.tag);
         pos.* = ts.skipComments(tags, pos.*, limit);
@@ -156,10 +169,16 @@ const Ctx = struct {
         switch (tags[pos.*]) {
             .kw_let, .kw_mut => try self.execLet(env, pos, limit, emit_checks),
             .kw_if => try self.execIf(env, pos, limit, emit_checks),
-            .kw_for => try self.execFor(env, pos, limit, emit_checks),
+            .kw_for => try cloops.execFor(self, env, pos, limit, emit_checks),
             .kw_return => try self.execReturn(env, pos, limit, emit_checks),
             .kw_assert => try self.execAssert(env, pos, limit, emit_checks),
             .ident => try self.execIdent(env, pos, limit, emit_checks),
+            .l_brace => {
+                const rb = tu.findMatchingBrace(tags, pos.*, limit) orelse limit;
+                const inner: aw.TokRange = .{ .start = pos.* + 1, .end = rb };
+                pos.* = ts.skipComments(tags, if (rb < limit) rb + 1 else limit, limit);
+                try self.execScopedBlock(env, inner, emit_checks);
+            },
             else => pos.* = ts.skipComments(tags, pos.* + 1, limit),
         }
     }
@@ -173,10 +192,13 @@ const Ctx = struct {
         const vname = lexer.sliceOf(self.source, self.tokens, pos.*);
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         var target_ty: ?iv.IntType = null;
+        var target_is_float = false;
         if (pos.* < limit and tags[pos.*] == .colon) {
             pos.* = ts.skipComments(tags, pos.* + 1, limit);
             if (pos.* < limit and tu.isWordTag(tags[pos.*])) {
-                target_ty = iv.IntType.fromSlice(lexer.sliceOf(self.source, self.tokens, pos.*));
+                const tslice = lexer.sliceOf(self.source, self.tokens, pos.*);
+                target_ty = iv.IntType.fromSlice(tslice);
+                target_is_float = aw.isFloatTypeName(tslice);
                 pos.* = ts.skipComments(tags, pos.* + 1, limit);
             }
         }
@@ -189,8 +211,11 @@ const Ctx = struct {
             v = v.meet(iv.AbsVal.fromInterval(ty.range()));
         }
         if (self.act.findVar(vname)) |vid| {
+            self.saveShadowedVar(env, vid);
             env.vars[vid] = v;
-            if (target_ty == null) env.setType(vid, rhs.is_float, rhs.int_ty);
+            env.setDeclFloat(vid, target_is_float);
+            env.setDeclInt(vid, target_ty != null);
+            if (target_is_float) env.setType(vid, true, null) else if (target_ty == null) env.setType(vid, rhs.is_float, rhs.int_ty) else env.setType(vid, false, target_ty);
         }
         if (v.isBottom()) env.reachable = false;
     }
@@ -208,7 +233,7 @@ const Ctx = struct {
         else_env.copyFrom(env);
         ee.refineCond(self, env, cond_r, true);
         ee.refineCond(self, &else_env, cond_r, false);
-        if (env.reachable) try self.execBlock(env, then_r, emit_checks);
+        if (env.reachable) try self.execScopedBlock(env, then_r, emit_checks);
         if (pos.* < limit and tags[pos.*] == .kw_else) {
             pos.* = ts.skipComments(tags, pos.* + 1, limit);
             if (pos.* < limit and tags[pos.*] == .kw_if) {
@@ -217,101 +242,10 @@ const Ctx = struct {
                 const erb = tu.findMatchingBrace(tags, pos.*, limit) orelse limit;
                 const else_r: aw.TokRange = .{ .start = pos.* + 1, .end = erb };
                 pos.* = ts.skipComments(tags, if (erb < limit) erb + 1 else limit, limit);
-                if (else_env.reachable) try self.execBlock(&else_env, else_r, emit_checks);
+                if (else_env.reachable) try self.execScopedBlock(&else_env, else_r, emit_checks);
             }
         }
         env.joinWith(&else_env);
-    }
-
-    fn runLoopBody(self: *Ctx, body_env: *Env, body_r: aw.TokRange, out_break: *Env, out_cont: *Env, emit_checks: bool) anyerror!void {
-        out_break.resetUnreachable(body_env.len);
-        out_cont.resetUnreachable(body_env.len);
-        self.break_env = out_break;
-        self.continue_env = out_cont;
-        try self.execBlock(body_env, body_r, emit_checks);
-    }
-
-    fn execFor(self: *Ctx, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
-        const tags, const starts = .{ self.tokens.items(.tag), self.tokens.items(.start) };
-        pos.* = ts.skipComments(tags, pos.* + 1, limit);
-        if (pos.* >= limit or tags[pos.*] != .ident) return;
-        const iter_name = lexer.sliceOf(self.source, self.tokens, pos.*);
-        pos.* = ts.skipComments(tags, pos.* + 1, limit);
-        if (pos.* >= limit or tags[pos.*] != .kw_in) return;
-        pos.* = ts.skipComments(tags, pos.* + 1, limit);
-        const lb = ts.findBraceAtDepth0(tags, pos.*, limit) orelse { pos.* = limit; return; };
-        const rb = tu.findMatchingBrace(tags, lb, limit) orelse { pos.* = limit; return; };
-        const range_r = ts.trimRange(tags, .{ .start = pos.*, .end = lb });
-        const body_r: aw.TokRange = .{ .start = lb + 1, .end = rb };
-        pos.* = ts.skipComments(tags, rb + 1, limit);
-        const dd = ts.findTopLevelTag(tags, range_r, .dot_dot) orelse return;
-        const inclusive = dd + 1 < range_r.end and tags[dd + 1] == .eq and starts[dd + 1] == starts[dd] + 2;
-        const s_val = (try ee.evalExprRange(self, env, .{ .start = range_r.start, .end = dd }, emit_checks)).val;
-        const e_val = (try ee.evalExprRange(self, env, .{ .start = if (inclusive) dd + 2 else dd + 1, .end = range_r.end }, emit_checks)).val;
-        if (s_val.isBottom() or e_val.isBottom()) { env.reachable = false; return; }
-        const iter_iv = iv.Interval.range(s_val.iv.lo, if (inclusive) e_val.iv.hi else iv.Interval.satSub1(e_val.iv.hi));
-        if (iter_iv.isBottom()) return;
-        const iter_abs = iv.AbsVal.fromInterval(iter_iv);
-        const iter_vid = self.act.findVar(iter_name) orelse return;
-        const may_skip = if (inclusive) s_val.iv.hi > e_val.iv.lo else s_val.iv.hi >= e_val.iv.lo;
-        var inv: Env = undefined;
-        inv.copyFrom(env);
-        var body_env: Env = undefined;
-        var ib: Env, var ic: Env = .{ undefined, undefined };
-        const prev_break, const prev_cont = .{ self.break_env, self.continue_env };
-        defer { self.break_env = prev_break; self.continue_env = prev_cont; }
-
-        for ([2]bool{ true, false }) |is_widen| {
-            const cap: u32 = if (is_widen) MAX_WIDEN_STEPS else MAX_NARROW_STEPS;
-            var steps: u32 = 0;
-            while (steps < cap) : (steps += 1) {
-                body_env.copyFrom(&inv);
-                body_env.vars[iter_vid] = iter_abs;
-                try self.runLoopBody(&body_env, body_r, &ib, &ic, false);
-                body_env.joinWith(&ic);
-                body_env.joinWith(env);
-                if (!(if (is_widen) inv.widenWith(&body_env) else inv.narrowWith(&body_env))) break;
-            }
-            if (emit_checks) if (is_widen) { self.proof.widen_iterations += steps; } else { self.proof.narrow_iterations += steps; };
-        }
-        body_env.copyFrom(&inv);
-        body_env.vars[iter_vid] = iter_abs;
-        try self.runLoopBody(&body_env, body_r, &ib, &ic, emit_checks);
-        env.reachable = env.reachable and may_skip;
-        env.joinWith(&body_env);
-        env.joinWith(&ic);
-        env.joinWith(&ib);
-    }
-
-    fn execWhile(self: *Ctx, env: *Env, cond_r: aw.TokRange, body_r: aw.TokRange, emit_checks: bool) anyerror!void {
-        var inv: Env = undefined;
-        inv.copyFrom(env);
-        var body_env: Env = undefined;
-        var ib: Env, var ic: Env = .{ undefined, undefined };
-        const prev_break, const prev_cont = .{ self.break_env, self.continue_env };
-        defer { self.break_env = prev_break; self.continue_env = prev_cont; }
-        for ([2]bool{ true, false }) |is_widen| {
-            const cap: u32 = if (is_widen) MAX_WIDEN_STEPS else MAX_NARROW_STEPS;
-            var steps: u32 = 0;
-            while (steps < cap) : (steps += 1) {
-                body_env.copyFrom(&inv);
-                ee.refineCond(self, &body_env, cond_r, true);
-                if (!body_env.reachable) break;
-                try self.runLoopBody(&body_env, body_r, &ib, &ic, false);
-                body_env.joinWith(&ic);
-                body_env.joinWith(env);
-                if (!(if (is_widen) inv.widenWith(&body_env) else inv.narrowWith(&body_env))) break;
-            }
-            if (emit_checks) if (is_widen) { self.proof.widen_iterations += steps; } else { self.proof.narrow_iterations += steps; };
-        }
-        if (emit_checks) try ee.checkCondExprs(self, &inv, cond_r);
-        body_env.copyFrom(&inv);
-        ee.refineCond(self, &body_env, cond_r, true);
-        ib.resetUnreachable(env.len);
-        if (body_env.reachable) try self.runLoopBody(&body_env, body_r, &ib, &ic, emit_checks);
-        env.copyFrom(&inv);
-        ee.refineCond(self, env, cond_r, false);
-        env.joinWith(&ib);
     }
 
     fn execReturn(self: *Ctx, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
@@ -365,14 +299,20 @@ const Ctx = struct {
         const n1_is_assign = ts.matchAssignOp(self.source, self.tokens, n1, limit) != null;
 
         if (!n1_is_assign and (n1 >= limit or (tags[n1] != .dot and tags[n1] != .l_paren))) {
-            if (std.mem.eql(u8, name, "break")) { if (self.break_env) |be| be.joinWith(env); env.reachable = false; pos.* = n1; return; }
-            if (std.mem.eql(u8, name, "continue")) { if (self.continue_env) |ce| ce.joinWith(env); env.reachable = false; pos.* = n1; return; }
+            if (std.mem.eql(u8, name, "break")) {
+                if (self.break_env) |be| { var tmp: Env = undefined; tmp.copyFrom(env); self.restoreScopesSince(self.loop_scope_mark, &tmp); be.joinWith(&tmp); }
+                env.reachable = false; pos.* = n1; return;
+            }
+            if (std.mem.eql(u8, name, "continue")) {
+                if (self.continue_env) |ce| { var tmp: Env = undefined; tmp.copyFrom(env); self.restoreScopesSince(self.loop_scope_mark, &tmp); ce.joinWith(&tmp); }
+                env.reachable = false; pos.* = n1; return;
+            }
         }
         if (std.mem.eql(u8, name, "while") and n1 < limit and !n1_is_assign and tags[n1] != .dot) {
             if (ts.findBraceAtDepth0(tags, n1, limit)) |lb| {
                 const rb = tu.findMatchingBrace(tags, lb, limit) orelse { pos.* = limit; return; };
                 pos.* = ts.skipComments(tags, rb + 1, limit);
-                try self.execWhile(env, ts.trimRange(tags, .{ .start = n1, .end = lb }), .{ .start = lb + 1, .end = rb }, emit_checks);
+                try cloops.execWhile(self, env, ts.trimRange(tags, .{ .start = n1, .end = lb }), .{ .start = lb + 1, .end = rb }, emit_checks);
                 return;
             }
         }
@@ -426,14 +366,14 @@ const Ctx = struct {
             pos.* = ts.skipComments(tags, am.next_tok, limit);
             const rhs_ev = try ee.evalExprCursor(self, env, pos, limit, emit_checks);
             if (self.act.findVar(name)) |vid| {
-                const flt = if (am.kind == .eq) (rhs_ev.is_float and self.act.var_types[vid] == null) else (env.isFloat(vid) or rhs_ev.is_float);
+                const flt = if (am.kind == .eq) ((rhs_ev.is_float or env.isDeclFloat(vid)) and !env.isDeclInt(vid)) else (env.isFloat(vid) or rhs_ev.is_float);
                 var v = try typed.applyAssign(self, am.kind, .{ .val = env.vars[vid], .span = rhs_ev.span, .is_float = env.isFloat(vid), .int_ty = env.int_tys[vid] }, rhs_ev, emit_checks);
-                if (self.act.var_types[vid]) |ty| {
+                if (env.isDeclInt(vid)) if (env.int_tys[vid]) |ty| {
                     if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, name, v.iv, rhs_ev.span);
                     v = v.meet(iv.AbsVal.fromInterval(ty.range()));
-                }
+                };
                 env.vars[vid] = v;
-                env.setType(vid, flt, self.act.var_types[vid] orelse if (am.kind == .eq) rhs_ev.int_ty else env.int_tys[vid]);
+                env.setType(vid, flt, if (env.isDeclInt(vid)) env.int_tys[vid] else if (am.kind == .eq) rhs_ev.int_ty else env.int_tys[vid]);
                 if (v.isBottom()) env.reachable = false;
             }
             return;

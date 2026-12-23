@@ -299,3 +299,102 @@ test "explicit integer casts and float modulo: zero false positives, wrapping ca
     defer r_wrap.deinit(gpa);
     try std.testing.expect(r_wrap.hasCode("E_PROVER_DIV_ZERO"));
 }
+
+test "shader float & vector divisions skip E_PROVER_DIV_ZERO across builtins, swizzles, varyings, and select" {
+    const gpa = std.testing.allocator;
+    const shader_src =
+        \\uniform hull FrameU[1] {
+        \\  a: Vec4
+        \\  b: Vec3
+        \\  t: f32
+        \\}
+        \\@varying struct VsOut {
+        \\  @builtin(position) clip: Vec4
+        \\  @location(0) wp: Vec3
+        \\  @location(1) normal: Vec3
+        \\  @location(2) color: Vec4
+        \\}
+        \\@fragment fn fs_echorun(fin: VsOut, @builtin(front_facing) is_front: bool, u: FrameU) -> Vec4 {
+        \\  let dir = normalize(u.a.xy)
+        \\  let inv = Vec2(1.0) / dir
+        \\  let sw = dir.x / dir.y
+        \\  let par = (u.a + Vec4(1.0)).xy / normalize(u.b).xy
+        \\  let v_div = fin.wp.x / fin.normal.y
+        \\  let n = normalize(if is_front { fin.normal } else { -fin.normal })
+        \\  let b_div = fwidth(fin.wp.x) / (abs(dpdx(fin.wp.y)) + abs(dpdy(fin.wp.z)))
+        \\  let m_div = length(cross(n, u.b)) / max(dot(n, u.b), 0.0)
+        \\  let s_div = mix(sin(u.t), cos(u.t), fract(u.t)) / clamp(sqrt(u.t), 0.0, 1.0)
+        \\  let f_div = floor(u.t) / ceil(u.t)
+        \\  let sel = select(u.a.x, u.a.y, is_front)
+        \\  let sel_div = Vec3(1.0) / Vec3(sel)
+        \\  let rem_f = rem(u.t, sel)
+        \\  let mut acc: f32 = u.t
+        \\  acc /= sel
+        \\  acc %= sel
+        \\  let cast_div = (1 as f32) / f32(2)
+        \\  return Vec4(inv.x + sw + par.x + v_div + b_div + m_div + s_div + f_div + sel_div.x + rem_f + acc + cast_div, 0.0, 0.0, 1.0)
+        \\}
+    ;
+    var rep = try root.verifySource(gpa, shader_src);
+    defer rep.deinit(gpa);
+    errdefer for (rep.diagnostics.items) |d| std.debug.print("shader diag {s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
+    try std.testing.expect(rep.isAllSafe());
+    try std.testing.expect(!rep.hasCode("E_PROVER_DIV_ZERO"));
+}
+
+test "negative: integer divisions & modulos still fail closed with E_PROVER_DIV_ZERO" {
+    const gpa = std.testing.allocator;
+    const bad_cases = [_][]const u8{
+        "action d_i8(a: i8, b: i8) -> i8 effects pure { return a / b }",
+        "action d_u8(a: u8, b: u8) -> u8 effects pure { return a / b }",
+        "action d_u16(a: u16, b: u16) -> u16 effects pure { return a / b }",
+        "action d_u32(a: u32, b: u32) -> u32 effects pure { return u32(a) / u32(b) }",
+        "action d_i64(a: i64, b: i64) -> i64 effects pure { return a / b }",
+        "action d_u64(a: u64, b: u64) -> u64 effects pure { return a % b }",
+        "action d_lit_u(b: u32) -> u32 effects pure { return 10u / b }",
+        "action d_abs(b: i32) -> i32 effects pure { return 100 / abs(b) }",
+        "action d_clamp(b: i32) -> i32 effects pure { return 100 / clamp(b, -1, 1) }",
+        "action d_sel(a: i32, b: i32, flag: bool) -> i32 effects pure { return 100 / select(a, b, flag) }",
+        "action d_rem(a: i32, b: i32) -> i32 effects pure { return rem(a, b) }",
+        "@varying struct V { @location(0) id: u32 }\n@fragment fn fs_int(v: V) -> Vec4 { let q = 10u / v.id\n return Vec4(f32(q)) }",
+        // User functions named like WGSL float builtins (`step`, `length`, `rem`) must NOT shadow integer return types
+        "action step(n: i32) -> i32 effects pure { return n }\naction bad_step(a: i32, n: i32) -> i32 effects pure { return a / step(n) }",
+        "action length(n: i32) -> i32 effects pure { return n }\naction bad_len(a: i32, n: i32) -> i32 effects pure { return a / length(n) }",
+        "action step(n: i32) effects pure { return n }\naction bad_untyped(a: i32, n: i32) -> i32 effects pure { return a / step(n) }",
+        "action rem(a: i32, b: i32) -> i32 effects pure { return a }\naction bad_user_rem(a: i32) -> i32 effects pure { return 10 / (rem(a, 2) + 2) }",
+        // Scoped `let d` in nested or sibling blocks must NOT leak float type or narrowed interval to outer `d`
+        "action scoped_float_shadow(a: i32, n: i32, f: bool) -> i32 effects pure {\n  if f { let d: f32 = 1.0 }\n  let mut d = 1\n  d = n\n  return a / d\n}",
+        "action nested_float_shadow(a: i32, n: i32, f: bool) -> i32 effects pure {\n  let d = n\n  if f { let d: f32 = 1.0 }\n  return a / d\n}",
+        "action nested_int_shadow(a: i32, n: i32, f: bool) -> i32 effects pure {\n  let d = n\n  if f { let d = 5 } else { let d = 5 }\n  return a / d\n}",
+        "action param_float_shadow(a: i32, d: i32, f: bool) -> i32 effects pure {\n  if f { let d: f32 = 1.0 }\n  return a / d\n}",
+        // Break before a later `let d` shadow must preserve the break value (`d = 0`), not overwrite it
+        "action break_before_shadow(a: i32, f: bool) -> i32 effects pure {\n  let mut d = 1\n  for k in 0..4 {\n    if f {\n      d = 0\n      break\n    }\n    let d = 7\n  }\n  return a / d\n}",
+        // `for d` iterator, bare `{ let d = 5 }`, and `if f { let d = 5; break }` must all restore outer `d`
+        "action for_iter_shadow(a: i32, n: i32) -> i32 effects pure {\n  let d = n\n  for d in 1..5 {\n    let _x = d\n  }\n  return a / d\n}",
+        "action bare_block_shadow(a: i32, n: i32) -> i32 effects pure {\n  let d = n\n  {\n    let d = 5\n  }\n  return a / d\n}",
+        "action if_shadow_then_break(a: i32, n: i32, f: bool) -> i32 effects pure {\n  let d = n\n  for k in 0..4 {\n    if f {\n      let d = 5\n      break\n    }\n  }\n  return a / d\n}",
+    };
+    for (bad_cases, 0..) |src, idx| {
+        var rep = try root.verifySource(gpa, src);
+        defer rep.deinit(gpa);
+        errdefer std.debug.print("int div case [{d}] missed E_PROVER_DIV_ZERO: {s}\n", .{ idx, src });
+        try std.testing.expect(rep.hasCode("E_PROVER_DIV_ZERO"));
+    }
+}
+
+test "negative: checker scope_stack overflow fails closed with E_PROVER_DIV_ZERO" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "action scope_overflow(a: i32) -> i32 effects pure {\n  let v0 = 2\n");
+    // Depth 6 (under E_MAX_NESTING = 10) x 90 shadowed vars = 540 entries > MAX_VARS * 2 (512)
+    for (0..6) |_| {
+        try buf.appendSlice(gpa, "  {\n");
+        for (0..90) |k| try buf.print(gpa, "    let v{d} = 1\n", .{k});
+    }
+    for (0..6) |_| try buf.appendSlice(gpa, "  }\n");
+    try buf.appendSlice(gpa, "  return a / v0\n}\n");
+    var rep = try root.verifySource(gpa, buf.items);
+    defer rep.deinit(gpa);
+    try std.testing.expect(rep.hasCode("E_PROVER_DIV_ZERO"));
+}
