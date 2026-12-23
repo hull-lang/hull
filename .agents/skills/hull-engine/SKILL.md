@@ -32,22 +32,26 @@ config {
     CullVisible: 4096
     VfxParticles: 8192
     SurfaceMaterials: 64
+    BoneMats: 256
+  }
+  lint {
+    max_file_lines: 500
   }
   layers {
-    layer my_game {
-      dir: "src"
-      allow: ["self", "@hull-lang/engine"]
-    }
+    layer content { dir: "src/content", allow: ["@hull-lang/engine", "self"], data_only: true }
+    layer sim { dir: "src/sim", allow: ["@hull-lang/engine", "content", "self"] }
+    layer render { dir: "src/render", allow: ["@hull-lang/engine", "content", "sim", "self"] }
   }
 }
 ```
 
-- **Workspace table sizing (`capacities`):** Scale engine tables up for dense scenes or shrink them down for tight Wasm/GPU budgets in your game's `.config.hull` without forking `@hull-lang/engine` (`Transforms`, `Colliders`, `Contacts`, `Input`, `CullItems`, `CullVisible`, `VfxParticles`, `SurfaceMaterials`; `Contacts` is a `ring` table and must remain a power of 2 or fail closed with `E_CONFIG_CAPACITY`). `@hull-lang/vite` forwards workspace capacities to package-owned `@hull-lang/engine` shaders (`?compute`/`?render`/`?wasm`) automatically via `--capacities-from`.
+- **5-layer game starter (`templates/game/`):** Start new games with the shipped 5-layer layout (`src/content/` `data_only: true`, `src/sim/schema.hull` `< 200` lines + `step.hull`, `src/assets/`, `src/render/*.hull` zero `.wgsl`, `src/host/`) and default-on `lint { max_file_lines: 500 }` (`0` disables).
+- **Workspace table sizing (`capacities`):** Scale engine tables up for dense scenes or shrink them down for tight Wasm/GPU budgets in your game's `.config.hull` without forking `@hull-lang/engine` (`Transforms`, `Colliders`, `Contacts`, `Input`, `CullItems`, `CullVisible`, `VfxParticles`, `SurfaceMaterials`, `BoneMats`; `Contacts` is a `ring` table and must remain a power of 2 or fail closed with `E_CONFIG_CAPACITY`). `@hull-lang/vite` forwards workspace capacities to package-owned `@hull-lang/engine` shaders (`?compute`/`?render`/`?wasm`) automatically via `--capacities-from`.
 - **Never leak game logic into `core/` or `parts/`.** Keep genre rules, game HUD overlays, entity tables, and custom shaders inside your game layer.
-- **Zero hand-written `.wgsl`:** Author shaders in `.hull` (`@compute`, `@vertex`, `@fragment`, `@shared fn`), import via `.hull?compute` / `.hull?render`, and bind using compiler-emitted `ENTRY_BINDINGS`, `STRUCT_SIZES`, and `GPU_TABLES` column offsets.
+- **Zero hand-written `.wgsl`:** Author shaders in `.hull` (`@compute`, `@vertex`, `@fragment`, `@shared fn`, `@gpu_fn`), import via `.hull?compute` / `.hull?render`, and bind using compiler-emitted `ENTRY_BINDINGS`, `STRUCT_SIZES`, and `GPU_TABLES` column offsets.
 - **Imports work directly from `@hull-lang/engine`:**
-  - `.hull` sources: `use "@hull-lang/engine/core/slab.hull"`, `use "@hull-lang/engine/core/physics.hull"`, `use "@hull-lang/engine/core/surface.hull"`, `use "@hull-lang/engine/parts/water/buoyancy.hull"`, `use "@hull-lang/engine/parts/nn/rl_slab.hull"`.
-  - `.ts` hosts: `@hull-lang/engine/core/render/camera`, `@hull-lang/engine/core/render/cull`, `@hull-lang/engine/parts/atmosphere/sky`, `@hull-lang/engine/parts/water/ocean`, `@hull-lang/engine/parts/particles/pool`, `@hull-lang/engine/parts/particles/render`, `@hull-lang/engine/parts/nn/weights`, `@hull-lang/engine/parts/net/snapshot_ring`.
+  - `.hull` sources: `use "@hull-lang/engine/core/slab.hull"`, `use "@hull-lang/engine/core/physics.hull"`, `use "@hull-lang/engine/core/surface.hull"`, `use "@hull-lang/engine/core/mesh/skin.hull"`, `use "@hull-lang/engine/core/scene/uniforms.hull"`, `use "@hull-lang/engine/parts/water/buoyancy.hull"`, `use "@hull-lang/engine/parts/nn/rl_slab.hull"`.
+  - `.ts` hosts: `@hull-lang/engine/core/render/{camera,cull,targets,debug,graph,projection}`, `@hull-lang/engine/core/mesh/{glb,codec,textures,anim,bone_upload}`, `@hull-lang/engine/core/assets/{catalog,turntable,cook,sheet,png}`, `@hull-lang/engine/core/level/{json_loader,ldtk,glb_level,hydrate}`, `@hull-lang/engine/core/scene/{palette,environment,manager,readability}`, `@hull-lang/engine/parts/atmosphere/sky`, `@hull-lang/engine/parts/water/ocean`, `@hull-lang/engine/parts/particles/{pool,render}`, `@hull-lang/engine/parts/nn/weights`, `@hull-lang/engine/parts/net/snapshot_ring`.
 
 ---
 
@@ -82,12 +86,19 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 - Use `cameraRigFromSlab(prog.tables.Camera, aspect)` -> `computeCameraViewProj(view, proj, viewProj, rig, basis)` -> `mat4InvertInto(invViewProj, viewProj)` -> `screenToWorldRayInto(origin, dir, ndcX, ndcY, invViewProj)`.
 - `mat4LookAt` accepts arbitrary `up` vectors with collinear nadir/zenith fallback.
 
-### GPU Frustum Culling, Targets, Debug & Meshes (`core/render/`, `core/mesh/`)
-- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`) for up to `CullItems.cap` / `CullVisible.cap` items (default `2048`, overridable via `.config.hull` `capacities`) / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
-- **`createCoreRenderTargets`** (`core/render/targets.ts`): Transactional `depth24plus` + optional 4× MSAA color targets (`{ sampleableDepth: true }` when sampling depth).
-- **`createDebugLinePass`** (`core/render/debug.ts`): Renders `DebugDraws` segments via `debug.hull?render`.
-- **`createCorePassTimer` / `installCoreGpuLeakGuard`** (`core/render/graph.ts`) and **`projectAabb` / `exportGbufferFrame`** (`core/render/projection.ts`).
-- **`parseGlb`** (`core/mesh/glb.ts`) + **`buildMegaBuf` / `validateMegaBuf`** (`core/mesh/codec.ts`) for validated vertex-pulling geometry.
+### GPU Frustum Culling, Targets, Debug, glTF 2.0 `.glb`, Assets, Levels & Scene (`core/`)
+- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`, zero `W_PROVER_COMPUTE_RACE` under Hull 0.8.0) for up to `CullItems.cap` / `CullVisible.cap` items (default `2048`) / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
+- **`createCoreRenderTargets`** (`core/render/targets.ts`), **`createDebugLinePass`** (`core/render/debug.ts`), **`createCorePassTimer` / `installCoreGpuLeakGuard`** (`core/render/graph.ts`), and **`projectAabb` / `exportGbufferFrame`** (`core/render/projection.ts`).
+- **glTF 2.0 `.glb` + `@gpu_fn` GPU Skinning (`core/mesh/`):**
+  - Prefer `.glb` authored by headless 3D toolchains (`sculta`, `hullyeah`, `bonedry`, `caulker`) or standard glTF 2.0 producers over hand-typed TS vertex soup.
+  - `parseGlbScene` (`core/mesh/glb.ts`): walks node hierarchies, reads multi-primitive PBR materials, `COLOR_0`, `TANGENT`, `TEXCOORD_1`, `KHR_mesh_quantization`, embedded Albedo/Normal/Packed ORM (`R=AO, G=Roughness, B=Metallic`) PNGs (`decodeGlbImageToRgba`, `uploadGlbTexture` in `core/mesh/textures.ts`), `UCX_*`/`col_*` collision hulls, `*_LOD*` submeshes, deterministic named node `partId` (`normals.w`), scene markers, and `JOINTS_0`/`WEIGHTS_0`/`skins`/`animations`.
+  - `buildMegaBuf` / `validateMegaBuf` (`core/mesh/codec.ts`): 16-byte-aligned `hull-megabuf-v1` with optional `tangents`, `joints`, and `weights` sections.
+  - `core/mesh/skin.hull` + `core/mesh/anim.ts` + `core/mesh/bone_upload.ts`: `gpu hull BoneMats[256]` + `@gpu_fn` `skin_pos` / `skin_normal` / `skin_dir` + zero-alloc `evaluateClipPose` (`STEP`/`LINEAR`/`CUBICSPLINE`), `crossFadePoses`, `computeSkinMatricesInto`, and `createBoneMatrixUpload`.
+- **`AssetCatalog`, Turntable QA & Cooker (`core/assets/`):**
+  - `defineAsset` / `createAssetCatalog` (`catalog.ts`), `renderAssetSheet` (`turntable.ts` — 4-view auto-framed static turntable over pure `.hull?render` studio shader OR custom `.hull?render` multi-pose sheets + pure-TS PNG contact sheets with `0/0/0` leaks), and fail-closed `cookAssets` / `emitAssetsJs` / `emitAssetsDts` (`cook.ts`). Always inspect asset silhouettes/poses on the turntable before placing them into a level.
+- **Data-Driven Levels & Lean Scene Primitives (`core/level/`, `core/scene/`):**
+  - `parseLevelJson`, `parseLdtkLevel`, `extractLevelFromGlbNodes` (`col_solid_*`/`UCX_*`/`spawn_*`/`hazard_*`/`trigger_*`/`light_*`), and atomic `hydrateLevelToSlab` (`core/level/`).
+  - Canonical 256B std140 `SceneUniforms` (`core/scene/uniforms.hull`, `writeSceneUniforms`), opt-in `SCENE_PALETTES` + `createSceneLightingRig` (unconstrained overrides, zero rigid art-direction clamps), transactional `SceneManager`, and advisory `measureFrameReadability` (`core/scene/`).
 
 ---
 
