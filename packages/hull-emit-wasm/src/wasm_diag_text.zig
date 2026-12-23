@@ -48,6 +48,7 @@ pub fn errorMessage(err: CompileError) []const u8 {
         error.UnsupportedEmitDispatch => "`emit` and `dispatch` are not supported in `--target=wasm`",
         error.NonExhaustiveMatch => "match expression is not exhaustive",
         error.HandleCapacityExceeded => "table capacity exceeds 16-bit Handle(T) maximum (65534 slots)",
+        error.UnknownKeepExport => "requested `--keep` export does not exist in this module",
         error.CompileFailed => "Wasm compilation failed",
         error.OutOfMemory => "out of memory",
     };
@@ -73,6 +74,7 @@ pub fn errorHint(err: CompileError) []const u8 {
         error.UnsupportedEmitDispatch => "Use a typed event ring table (`hull Events[N, ring]`) with `insert(Events)` instead of `emit`/`dispatch`.",
         error.NonExhaustiveMatch => "Handle every variant of the enum or add a trailing `_ => ...` wildcard arm.",
         error.HandleCapacityExceeded => "Reduce the table capacity to at most 65534 slots when using generational Handle(T) operations.",
+        error.UnknownKeepExport => "Pass only exported `pub` action/fn names, `<compute_fn>_dispatch`, `hull_slab_hash`, or `hull_reset_authoritative` to `--keep=`.",
         error.CompileFailed => "Run `hull check` on this file to get more diagnostics.",
         error.OutOfMemory => "Free memory and run the build again.",
     };

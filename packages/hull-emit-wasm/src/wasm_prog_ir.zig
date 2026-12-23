@@ -167,6 +167,7 @@ pub const ProgFunc = struct {
     guard_table_idx: ?u32 = null,
     has_vec_sig: bool = false,
     is_exported: bool = true,
+    export_dispatch: bool = false,
     ret_is_handle: bool = false,
     ret_handle_target: ?[]const u8 = null,
     ret_enum_name: ?[]const u8 = null,
@@ -283,6 +284,30 @@ pub fn policyName(p: syntax.ast.OverflowPolicy) []const u8 {
         .ring => "ring",
         .lru => "lru",
         .drop_newest => "drop_newest",
+    };
+}
+
+pub const TypedArrayInfo = struct {
+    ctor: []const u8,
+    lanes: u32,
+};
+
+pub fn colTypedArray(col: *const ColLayout) TypedArrayInfo {
+    return switch (col.elem_type) {
+        .f32_t => .{ .ctor = "Float32Array", .lanes = 1 },
+        .vec2_t => .{ .ctor = "Float32Array", .lanes = 2 },
+        .vec3_t, .vec4_t, .quat_t => .{ .ctor = "Float32Array", .lanes = 4 },
+        .aabb_t => .{ .ctor = "Float32Array", .lanes = 8 },
+        .mat4_t => .{ .ctor = "Float32Array", .lanes = 16 },
+        .f64_t => .{ .ctor = "Float64Array", .lanes = 1 },
+        .i32_t => .{ .ctor = "Int32Array", .lanes = 1 },
+        .u32_t, .handle_t => .{ .ctor = "Uint32Array", .lanes = 1 },
+        .i16_t => .{ .ctor = "Int16Array", .lanes = 1 },
+        .u16_t => .{ .ctor = "Uint16Array", .lanes = 1 },
+        .i8_t => .{ .ctor = "Int8Array", .lanes = 1 },
+        .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => .{ .ctor = "Uint8Array", .lanes = 1 },
+        .u64_t => .{ .ctor = "BigUint64Array", .lanes = 1 },
+        .i64_t => .{ .ctor = "BigInt64Array", .lanes = 1 },
     };
 }
 

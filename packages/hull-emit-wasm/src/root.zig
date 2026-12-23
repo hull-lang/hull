@@ -21,8 +21,10 @@ pub const wgsl_shared_fn = @import("wgsl_shared_fn.zig");
 pub const wgsl_compute_fn = @import("wgsl_compute_fn.zig");
 pub const wgsl_render_fn = @import("wgsl_render_fn.zig");
 pub const wasm_prog_hash = @import("wasm_prog_hash.zig");
+pub const wasm_prog_prune = @import("wasm_prog_prune.zig");
 
 pub const CompileDiag = wasm_prog_emit.CompileDiag;
+pub const CompileOptions = wasm_prog_emit.CompileOptions;
 pub const ProgramWasmBundle = wasm_prog_emit.ProgramWasmBundle;
 
 /// Emits strict, zero-`any` TypeScript definitions (`program.d.ts`) from `SlabLayout` and `ProgFunc`.
@@ -77,14 +79,11 @@ pub fn compileProgramWasm(
 }
 
 /// Same as `compileProgramWasm`, populating `diag_out` on compilation failure.
-pub fn compileProgramWasmWithDiag(
-    gpa: std.mem.Allocator,
-    source: []const u8,
-    unit: *const syntax.ParsedUnit,
-    ir_mod: *const ir.IrModule,
-    diag_out: ?*CompileDiag,
-) !ProgramWasmBundle {
+pub fn compileProgramWasmWithDiag(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.ParsedUnit, ir_mod: *const ir.IrModule, diag_out: ?*CompileDiag) !ProgramWasmBundle {
     return wasm_prog_emit.compileProgramWasmWithDiag(gpa, source, unit, ir_mod, diag_out);
+}
+pub fn compileProgramWasmWithOptions(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.ParsedUnit, ir_mod: *const ir.IrModule, opts: CompileOptions, diag_out: ?*CompileDiag) !ProgramWasmBundle {
+    return wasm_prog_emit.compileProgramWasmWithOptions(gpa, source, unit, ir_mod, opts, diag_out);
 }
 
 /// Emits the complete spec-valid WebAssembly 2.0 + SIMD128 SoA compute module.
@@ -435,5 +434,6 @@ test {
     _ = @import("tests_wgsl_unroll.zig");
     _ = @import("wasm_diag_text.zig");
     _ = @import("wgsl_value.zig");
+    _ = @import("tests_prog_shake.zig");
 }
 

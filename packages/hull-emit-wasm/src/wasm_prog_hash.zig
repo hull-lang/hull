@@ -68,10 +68,27 @@ pub fn emitStateHelpers(
     funcs: []const pir.ProgFunc,
 ) !void {
     if (!hasStateHelpers(layout)) return;
-    if (!hasUserFunc(funcs, "hull_slab_hash")) {
+    try emitStateHelpersFiltered(
+        gpa,
+        mod,
+        layout,
+        !hasUserFunc(funcs, "hull_slab_hash"),
+        !hasUserFunc(funcs, "hull_reset_authoritative"),
+    );
+}
+
+/// Emits only the requested subset of compiler-generated state helpers.
+pub fn emitStateHelpersFiltered(
+    gpa: std.mem.Allocator,
+    mod: *enc.ModuleBuilder,
+    layout: *const pir.SlabLayout,
+    emit_slab_hash: bool,
+    emit_reset_authoritative: bool,
+) !void {
+    if (emit_slab_hash) {
         try emitSlabHash(gpa, mod, layout);
     }
-    if (!hasUserFunc(funcs, "hull_reset_authoritative")) {
+    if (emit_reset_authoritative) {
         try emitResetAuthoritative(gpa, mod, layout);
     }
 }

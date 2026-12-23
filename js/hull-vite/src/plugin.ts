@@ -1,8 +1,25 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { EnvironmentOptions, Plugin, ResolvedConfig, UserConfig } from "vite";
-import { compileHullFile, gpuTablesJs, parseHullImportId, resolveHullBin } from "./compiler";
+import {
+  compileHullFile,
+  gpuTablesJs,
+  parseHullImportId,
+  resolveHullBin,
+  supportsBuildWasmPrune,
+} from "./compiler";
+import type { CompileWasmOptions } from "./compiler";
 import { generateHullTypes } from "./dts";
+import {
+  analyzeModuleAst,
+  createBundleUsageState,
+  HULL_PUBLIC_ENTRY_EXPORTS,
+  isKeepList,
+  normalizeTreeShakeConfig,
+  parseProgramBridgeMeta,
+  replaceQuotedLiteral,
+} from "./wasm_prune";
+import type { BundleUsageState, HullTreeShakeWasmConfig } from "./wasm_prune";
 import { buildWgslModuleJs, minifyWgsl, processWgslFile } from "./wgsl";
 
 export interface HullPluginOptions {
@@ -18,6 +35,8 @@ export interface HullPluginOptions {
   readonly dts?: string | false;
   /** Auto-exclude `.hull`-bearing dependencies from Vite `optimizeDeps` and SSR externalization (default: true). */
   readonly autoExcludeHullPackages?: boolean;
+  /** Automatically tree-shake `.hull?wasm` exports and unused embedded SIMD kernels during `vite build` (default: true; always off in `vite dev`). */
+  readonly shakeWasm?: HullTreeShakeWasmConfig;
 }
 
 const VIRTUAL_PREFIX = "\0hull:";
@@ -245,6 +264,95 @@ export function discoverHullPackages(root: string): readonly string[] {
   return Array.from(found).sort();
 }
 
+interface TrackedBuildWasm {
+  readonly entryFile: string;
+  readonly stem: string;
+  readonly refId: string;
+  readonly buildHash: string | null;
+  readonly simdB64: string;
+  readonly knownExports: readonly string[];
+  readonly explicitKeepApplied: boolean;
+}
+
+interface PendingWasmRewrite {
+  readonly oldRefId: string | null;
+  readonly newRefId: string | null;
+  readonly oldBuildHash: string | null;
+  readonly newBuildHash: string | null;
+  readonly stripSimdB64: string;
+}
+
+interface BuildPruneState {
+  readonly trackedBuildWasm: Map<string, TrackedBuildWasm>;
+  readonly usage: BundleUsageState;
+  readonly matchedKeepNames: Set<string>;
+  readonly matchedKeepKeys: Set<string>;
+  readonly rewrites: PendingWasmRewrite[];
+  readonly supersededAssets: Set<string>;
+  warnedUnsupportedBin: boolean;
+}
+
+function createBuildPruneState(): BuildPruneState {
+  return {
+    trackedBuildWasm: new Map(),
+    usage: createBundleUsageState(),
+    matchedKeepNames: new Set(),
+    matchedKeepKeys: new Set(),
+    rewrites: [],
+    supersededAssets: new Set(),
+    warnedUnsupportedBin: false,
+  };
+}
+
+interface WorkerMatchedKeep {
+  readonly names: Set<string>;
+  readonly keys: Set<string>;
+}
+
+const workerKeepByRoot = new Map<string, WorkerMatchedKeep>();
+
+function getWorkerMatchedKeep(root: string): WorkerMatchedKeep {
+  let rec = workerKeepByRoot.get(root);
+  if (!rec) {
+    rec = { names: new Set(), keys: new Set() };
+    workerKeepByRoot.set(root, rec);
+  }
+  return rec;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Replaces an asset path/basename only on whole path-segment boundaries (preceded by `/`,
+ * `\`, or a quote, and followed by a quote, `?`, `#`, or `)`) so `sim.wasm` never rewrites
+ * `other-sim.wasm` under custom `assetFileNames`.
+ */
+function replaceAssetSegment(code: string, oldRef: string, newRef: string): string {
+  if (oldRef.length === 0 || oldRef === newRef) return code;
+  const re = new RegExp(`(["'\`/\\\\])${escapeRegExp(oldRef)}(?=["'\`?#)])`, "g");
+  return code.replace(re, `$1${newRef}`);
+}
+
+function matchPerModuleKeepKey(
+  entryFile: string,
+  keepMap: Readonly<Record<string, readonly string[]>>,
+): { readonly key: string; readonly names: readonly string[] } | null {
+  const normEntry = entryFile.replaceAll("\\", "/");
+  for (const [key, names] of Object.entries(keepMap)) {
+    const normKey = key.replaceAll("\\", "/");
+    if (
+      normEntry === normKey ||
+      normEntry.endsWith(`/${normKey}`) ||
+      (normKey.startsWith("/") && normEntry.endsWith(normKey))
+    ) {
+      return { key, names };
+    }
+  }
+  return null;
+}
+
 export function hull(options: HullPluginOptions = {}): Plugin {
   let config: ResolvedConfig | null = null;
   let hullBin = "";
@@ -252,10 +360,51 @@ export function hull(options: HullPluginOptions = {}): Plugin {
   const devWasmBlobs = new Map<string, Buffer>();
   const devWasmKeyByModule = new Map<string, string>();
   const depToVirtualIds = new Map<string, Set<string>>();
+  const shakeCfg = normalizeTreeShakeConfig(options.shakeWasm);
+  const envStates = new WeakMap<object, BuildPruneState>();
+  const defaultEnvKey = {};
+
+  const getBuildState = (ctx: unknown): BuildPruneState => {
+    const envObj =
+      typeof ctx === "object" &&
+      ctx !== null &&
+      "environment" in ctx &&
+      typeof ctx.environment === "object" &&
+      ctx.environment !== null
+        ? ctx.environment
+        : defaultEnvKey;
+    let st = envStates.get(envObj);
+    if (!st) {
+      st = createBuildPruneState();
+      envStates.set(envObj, st);
+    }
+    return st;
+  };
+
+  const resetBuildState = (ctx: unknown): BuildPruneState => {
+    const envObj =
+      typeof ctx === "object" &&
+      ctx !== null &&
+      "environment" in ctx &&
+      typeof ctx.environment === "object" &&
+      ctx.environment !== null
+        ? ctx.environment
+        : defaultEnvKey;
+    const st = createBuildPruneState();
+    envStates.set(envObj, st);
+    return st;
+  };
 
   return {
     name: "@hull-lang/vite",
     enforce: "pre",
+
+    buildStart() {
+      resetBuildState(this);
+      if (config && !config.isWorker) {
+        workerKeepByRoot.delete(config.root);
+      }
+    },
 
     config(userConfig: UserConfig): UserConfig | null {
       if (options.autoExcludeHullPackages === false) {
@@ -400,12 +549,72 @@ export function hull(options: HullPluginOptions = {}): Plugin {
       if (!parsed) return null;
 
       const root = config?.root ?? process.cwd();
+      const activeBin = hullBin || resolveHullBin(root, options.hullBin);
+      const state = getBuildState(this);
+      const isInMemoryWasm =
+        parsed.target === "wasm" &&
+        (loadOpts?.ssr === true || config?.mode === "test" || Boolean(process.env.VITEST));
+      const isBuildWasm =
+        parsed.target === "wasm" && config?.command === "build" && !isInMemoryWasm;
+      const canPruneBuild =
+        isBuildWasm && shakeCfg.enabled && !config?.build.lib && supportsBuildWasmPrune(activeBin);
+      if (isBuildWasm && shakeCfg.enabled && !config?.build.lib && !canPruneBuild) {
+        if (shakeCfg.hasExplicitFlags) {
+          throw new Error(
+            `[hull-vite] Explicit \`shakeWasm\` options require a \`hull\` binary with \`--keep=\`/\`--no-simd\`/\`--strip-columns\` support (found ${activeBin}). Upgrade \`hull\` or set HULL_BIN.`,
+          );
+        }
+        if (!state.warnedUnsupportedBin) {
+          state.warnedUnsupportedBin = true;
+          const warnMsg = `[hull-vite] Installed \`hull\` binary (${activeBin}) does not support \`--keep=\`/\`--no-simd\`; skipping build-time Wasm tree-shaking.`;
+          if (config) config.logger.warn(warnMsg);
+          else console.warn(warnMsg);
+        }
+      }
+
+      let explicitKeepForModule: readonly string[] | undefined;
+      if (canPruneBuild && shakeCfg.keep !== undefined) {
+        if (isKeepList(shakeCfg.keep)) {
+          const probe = compileHullFile({
+            hullBin: activeBin,
+            root,
+            entryFile: parsed.filePath,
+            target: "wasm",
+            check: options.check ?? false,
+          });
+          const probeMeta = parseProgramBridgeMeta(readFileSync(probe.jsPath, "utf8"));
+          const knownSet = new Set(probeMeta.knownExports);
+          const matched = shakeCfg.keep.filter((name) => knownSet.has(name));
+          for (const m of matched) state.matchedKeepNames.add(m);
+          if (matched.length > 0) explicitKeepForModule = matched;
+        } else {
+          const hit = matchPerModuleKeepKey(parsed.filePath, shakeCfg.keep);
+          if (hit) {
+            state.matchedKeepKeys.add(hit.key);
+            explicitKeepForModule = hit.names;
+          }
+        }
+      }
+
+      const loadWasmOptions: CompileWasmOptions | undefined = canPruneBuild
+        ? {
+            ...(explicitKeepForModule !== undefined ? { keepExports: explicitKeepForModule } : {}),
+            ...(shakeCfg.stripSimd === true ? { noSimd: true } : {}),
+            ...(shakeCfg.stripColumns ? { stripColumns: true } : {}),
+          }
+        : undefined;
+      const hasLoadWasmOpts =
+        loadWasmOptions !== undefined &&
+        (loadWasmOptions.keepExports !== undefined ||
+          loadWasmOptions.noSimd === true ||
+          loadWasmOptions.stripColumns === true);
       const compiled = compileHullFile({
-        hullBin: hullBin || resolveHullBin(root, options.hullBin),
+        hullBin: activeBin,
         root,
         entryFile: parsed.filePath,
         target: parsed.target,
         check: options.check ?? false,
+        ...(hasLoadWasmOpts ? { wasmOptions: loadWasmOptions } : {}),
       });
 
       for (const dep of compiled.deps) {
@@ -480,6 +689,18 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
               source: wasmBytes,
             });
             wasmUrlExpr = `import.meta.ROLLUP_FILE_URL_${refId}`;
+            if (canPruneBuild) {
+              const meta = parseProgramBridgeMeta(jsSrc);
+              state.trackedBuildWasm.set(id, {
+                entryFile: parsed.filePath,
+                stem,
+                refId,
+                buildHash: meta.buildHash,
+                simdB64: meta.simdB64,
+                knownExports: meta.knownExports,
+                explicitKeepApplied: shakeCfg.keep !== undefined,
+              });
+            }
           } else {
             const key = `${compiled.cacheKey}/${stem}.wasm`;
             // Every edit makes a new key. Keep only the module's current bytes.
@@ -511,6 +732,167 @@ export function mountHullGpu(c, o = {}) {
       }
 
       return jsSrc;
+    },
+
+    moduleParsed(info) {
+      if (config?.command !== "build" || !shakeCfg.enabled || config.build.lib) return;
+      if (info.id.startsWith(VIRTUAL_PREFIX) || info.id.startsWith(WGSL_VIRTUAL_PREFIX)) return;
+      const state = getBuildState(this);
+      if (info.isEntry && Array.isArray(info.exports)) {
+        for (const exp of info.exports) {
+          if (HULL_PUBLIC_ENTRY_EXPORTS.has(exp)) {
+            state.usage.hasDynamicActions = true;
+            state.usage.usesSimd = true;
+          }
+        }
+      }
+      if (!info.code) return;
+      try {
+        const ast = this.parse(info.code);
+        analyzeModuleAst(ast, state.usage, { isEntry: info.isEntry });
+      } catch {
+        state.usage.hasDynamicActions = true;
+        state.usage.usesSimd = true;
+      }
+    },
+
+    buildEnd() {
+      if (config?.command !== "build" || !shakeCfg.enabled || config.build.lib) return;
+      const state = getBuildState(this);
+      if (state.trackedBuildWasm.size === 0) return;
+
+      // Record matched keep names/keys from worker builds for parent validation;
+      // only the main (non-worker) build validates unmatched keep entries across all builds.
+      if (shakeCfg.keep !== undefined) {
+        if (config.isWorker) {
+          const workerRec = getWorkerMatchedKeep(config.root);
+          for (const n of state.matchedKeepNames) workerRec.names.add(n);
+          for (const k of state.matchedKeepKeys) workerRec.keys.add(k);
+        } else {
+          const workerRec = workerKeepByRoot.get(config.root);
+          if (isKeepList(shakeCfg.keep)) {
+            for (const name of shakeCfg.keep) {
+              if (!state.matchedKeepNames.has(name) && !workerRec?.names.has(name)) {
+                throw new Error(
+                  `[hull-vite] \`shakeWasm.keep\` export "${name}" was not found in any .hull?wasm module in this build.`,
+                );
+              }
+            }
+          } else {
+            for (const key of Object.keys(shakeCfg.keep)) {
+              if (!state.matchedKeepKeys.has(key) && !workerRec?.keys.has(key)) {
+                throw new Error(
+                  `[hull-vite] \`shakeWasm.keep\` key "${key}" did not match any .hull?wasm module in this build.`,
+                );
+              }
+            }
+          }
+          workerKeepByRoot.delete(config.root);
+        }
+      }
+
+      const root = config.root;
+      const bin = hullBin || resolveHullBin(root, options.hullBin);
+      const shouldStripSimd =
+        shakeCfg.stripSimd === true || (shakeCfg.stripSimd !== false && !state.usage.usesSimd);
+
+      for (const entry of state.trackedBuildWasm.values()) {
+        let newRefId: string | null = null;
+        let newBuildHash: string | null = null;
+        if (
+          !entry.explicitKeepApplied &&
+          !state.usage.hasDynamicActions &&
+          entry.knownExports.length > 0
+        ) {
+          const kept = entry.knownExports.filter((name) => state.usage.referencedNames.has(name));
+          if (kept.length > 0 && kept.length < entry.knownExports.length) {
+            const shaken = compileHullFile({
+              hullBin: bin,
+              root,
+              entryFile: entry.entryFile,
+              target: "wasm",
+              check: options.check ?? false,
+              wasmOptions: {
+                keepExports: kept,
+                ...(shouldStripSimd ? { noSimd: true } : {}),
+                ...(shakeCfg.stripColumns ? { stripColumns: true } : {}),
+              },
+            });
+            if (shaken.wasmPath) {
+              newRefId = this.emitFile({
+                type: "asset",
+                name: `${entry.stem}.wasm`,
+                source: readFileSync(shaken.wasmPath),
+              });
+            }
+            if (entry.buildHash) {
+              const newMeta = parseProgramBridgeMeta(readFileSync(shaken.jsPath, "utf8"));
+              if (newMeta.buildHash && newMeta.buildHash !== entry.buildHash) {
+                newBuildHash = newMeta.buildHash;
+              }
+            }
+          }
+        }
+
+        const stripSimdB64 = shouldStripSimd && entry.simdB64.length > 0 ? entry.simdB64 : "";
+        if (newRefId !== null || newBuildHash !== null || stripSimdB64.length > 0) {
+          state.rewrites.push({
+            oldRefId: newRefId !== null ? entry.refId : null,
+            newRefId,
+            oldBuildHash: newBuildHash !== null ? entry.buildHash : null,
+            newBuildHash,
+            stripSimdB64,
+          });
+        }
+      }
+    },
+
+    renderChunk(code) {
+      if (config?.command !== "build" || !shakeCfg.enabled || config.build.lib) return null;
+      const state = getBuildState(this);
+      if (state.rewrites.length === 0) return null;
+
+      let next = code;
+      for (const rw of state.rewrites) {
+        if (rw.oldRefId !== null && rw.newRefId !== null) {
+          const oldFile = this.getFileName(rw.oldRefId);
+          const newFile = this.getFileName(rw.newRefId);
+          if (oldFile !== newFile) {
+            state.supersededAssets.add(oldFile);
+            next = replaceAssetSegment(next, oldFile, newFile);
+            const oldBase = basename(oldFile);
+            const newBase = basename(newFile);
+            if (oldBase !== newBase) next = replaceAssetSegment(next, oldBase, newBase);
+          }
+        }
+        if (rw.oldBuildHash !== null && rw.newBuildHash !== null) {
+          next = replaceQuotedLiteral(next, rw.oldBuildHash, rw.newBuildHash);
+        }
+        if (rw.stripSimdB64.length > 0) {
+          next = replaceQuotedLiteral(next, rw.stripSimdB64, "");
+        }
+      }
+      return next === code ? null : { code: next, map: null };
+    },
+
+    generateBundle(_outputOptions, bundle) {
+      if (config?.command !== "build" || !shakeCfg.enabled || config.build.lib) return;
+      const state = getBuildState(this);
+      if (state.supersededAssets.size === 0) return;
+
+      for (const oldFile of state.supersededAssets) {
+        const oldBase = basename(oldFile);
+        let stillReferenced = false;
+        for (const item of Object.values(bundle)) {
+          if (item.type === "chunk" && (item.code.includes(oldFile) || item.code.includes(oldBase))) {
+            stillReferenced = true;
+            break;
+          }
+        }
+        if (!stillReferenced) {
+          delete bundle[oldFile];
+        }
+      }
     },
 
     handleHotUpdate(ctx) {

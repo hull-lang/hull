@@ -135,7 +135,7 @@ pub fn printUsage(w: anytype) !void {
         \\  hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
         \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
-        \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|arm64|x64|sim|rust] [--debug] [--trace=f.json]
+        \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|arm64|x64|sim|rust] [--keep=<fn1,fn2,...>] [--no-simd] [--strip-columns] [--debug] [--trace=f.json]
         \\  hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--json]
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
@@ -161,6 +161,7 @@ test {
     _ = @import("cmd_audit.zig");
     _ = @import("tests_audit_fix.zig");
     _ = @import("cmd_build.zig");
+    _ = @import("tests_build_cli.zig");
     _ = @import("cmd_test_dev.zig");
     _ = @import("tests_agent_dx.zig");
     _ = @import("cmd_vqa.zig");
