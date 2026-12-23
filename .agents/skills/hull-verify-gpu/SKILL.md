@@ -11,6 +11,7 @@ Install portable skills into any agent environment:
 
 ```sh
 npx skills add hull-lang/skills
+hull guide verify   # Offline, version-exact verification & determinism reference from the installed CLI
 ```
 
 ---
@@ -23,7 +24,7 @@ Run before launching any browser or build deploy:
 # 1. Hull syntax, memory budgets, architectural [layers], dimensional units, prover & layout checks (when using .hull)
 hull fmt --check src/*.hull
 hull check --budget src/<entry>.hull
-hull run src/<entry>.hull --rollback-check=reset:step:120:16 --reset-leak-check=reset:step
+hull run src/<entry>.hull --rollback-check="reset:step(0.016):120:16" --reset-leak-check="reset:step(0.016)"
 
 # 2. Offline <5 ms WGSL validator + static fragment-cost analyzer
 hull check --wgsl --json src/shaders
