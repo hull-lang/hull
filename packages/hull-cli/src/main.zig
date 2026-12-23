@@ -18,7 +18,36 @@ const cmd_lock = @import("cmd_lock.zig");
 const cmd_vqa = @import("cmd_vqa.zig");
 const cmd_run = @import("cmd_run.zig");
 const cmd_shake = @import("cmd_shake.zig");
+const cmd_guide = @import("cmd_guide.zig");
 const config_loader = @import("config_loader.zig");
+
+/// Canonical enum of live CLI verbs. Both `main` dispatch and `CLI_VERBS` derive from
+/// this enum, and `tests_guide_cli.zig` enforces exact set equality with `printUsage` and
+/// `docs/guide/cli.md` so CLI docs never drift from the binary.
+pub const CliVerb = enum {
+    fmt,
+    check,
+    audit,
+    @"test",
+    render,
+    build,
+    run,
+    shake,
+    lock,
+    dev,
+    verify,
+    vqa,
+    lsp,
+    trace,
+    guide,
+};
+
+pub const CLI_VERBS: [std.meta.fields(CliVerb).len][]const u8 = blk: {
+    const fields = std.meta.fields(CliVerb);
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |f, i| names[i] = f.name;
+    break :blk names;
+};
 
 const LspConfigCtx = struct { io: Io };
 
@@ -66,35 +95,27 @@ pub fn main(init: std.process.Init) !void {
     const rest = args[2..];
 
     var exit_code: u8 = 0;
-    if (std.mem.eql(u8, cmd, "fmt")) {
-        exit_code = try cmd_fmt_check.runFmt(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "check")) {
-        exit_code = try cmd_fmt_check.runCheck(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "audit")) {
-        exit_code = try cmd_audit.runAudit(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "test")) {
-        exit_code = try cmd_test_dev.runTest(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "build")) {
-        exit_code = try cmd_build.runBuild(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "run")) {
-        exit_code = try cmd_run.runWasm(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "shake")) {
-        exit_code = try cmd_shake.runShake(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "dev")) {
-        exit_code = try cmd_test_dev.runDev(io, gpa, rest, stdout);
-    } else if (std.mem.eql(u8, cmd, "render")) {
-        exit_code = try cmd_test_dev.runRender(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "verify")) {
-        exit_code = try cmd_fmt_check.runVerify(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "lock")) {
-        exit_code = try cmd_lock.runLock(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "vqa")) {
-        exit_code = try cmd_vqa.runVqa(io, gpa, rest, stdout, tr_ptr);
-    } else if (std.mem.eql(u8, cmd, "lsp")) {
-        var lsp_ctx: LspConfigCtx = .{ .io = io };
-        try lsp.runWithOptions(io, gpa, &loadLspVerifyOptions, @ptrCast(&lsp_ctx));
-    } else if (std.mem.eql(u8, cmd, "trace")) {
-        exit_code = try cmd_fmt_check.runTrace(io, gpa, rest, stdout);
+    if (std.meta.stringToEnum(CliVerb, cmd)) |verb| {
+        switch (verb) {
+            .fmt => exit_code = try cmd_fmt_check.runFmt(io, gpa, rest, stdout, tr_ptr),
+            .check => exit_code = try cmd_fmt_check.runCheck(io, gpa, rest, stdout, tr_ptr),
+            .audit => exit_code = try cmd_audit.runAudit(io, gpa, rest, stdout, tr_ptr),
+            .@"test" => exit_code = try cmd_test_dev.runTest(io, gpa, rest, stdout, tr_ptr),
+            .render => exit_code = try cmd_test_dev.runRender(io, gpa, rest, stdout, tr_ptr),
+            .build => exit_code = try cmd_build.runBuild(io, gpa, rest, stdout, tr_ptr),
+            .run => exit_code = try cmd_run.runWasm(io, gpa, rest, stdout, tr_ptr),
+            .shake => exit_code = try cmd_shake.runShake(io, gpa, rest, stdout, tr_ptr),
+            .lock => exit_code = try cmd_lock.runLock(io, gpa, rest, stdout, tr_ptr),
+            .dev => exit_code = try cmd_test_dev.runDev(io, gpa, rest, stdout),
+            .verify => exit_code = try cmd_fmt_check.runVerify(io, gpa, rest, stdout, tr_ptr),
+            .vqa => exit_code = try cmd_vqa.runVqa(io, gpa, rest, stdout, tr_ptr),
+            .lsp => {
+                var lsp_ctx: LspConfigCtx = .{ .io = io };
+                try lsp.runWithOptions(io, gpa, &loadLspVerifyOptions, @ptrCast(&lsp_ctx));
+            },
+            .trace => exit_code = try cmd_fmt_check.runTrace(io, gpa, rest, stdout),
+            .guide => exit_code = try cmd_guide.runGuide(gpa, rest, stdout),
+        }
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
         try stdout.writeAll("hull 0.7.0\n");
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
@@ -147,6 +168,9 @@ pub fn printUsage(w: anytype) !void {
         \\  hull vqa [--json] [--expect-motion] [--keyframes] [--min-ssim=<f>] [--max-frozen-ssim=<f>] [--max-flicker=<f>] [--max-aliasing=<f>] [--max-seam-step=<r>] [--max-tiling=<c>] [--min-region-variance=<x,y,w,h:v>] [--sheet-max-width=<px>] [--raw=<w>x<h>] [--soa=<rects.json>] [--contact-sheet=<out.png>] [--heatmap=<out.png>] <frame0.png> [frame1.png ...]
         \\  hull lsp
         \\  hull trace diff <baseline.json> <current.json>
+        \\  hull guide [overview|list|<topic>] [--json]
+        \\
+        \\Run `hull guide` for a compact cold-start reference, or `hull guide list` for offline topic cards.
         \\
     );
 }
@@ -177,5 +201,6 @@ test {
     _ = @import("tests_rust_cli.zig");
     _ = @import("tests_run_cli.zig");
     _ = @import("tests_shake_cli.zig");
+    _ = @import("tests_guide_cli.zig");
     _ = @import("tests_rng_parity.zig");
 }

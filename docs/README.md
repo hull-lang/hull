@@ -7,6 +7,7 @@ Interactive guides, visual WebGPU demos, and copy-pasteable agent prompts live a
 | Resource | Purpose |
 | :--- | :--- |
 | [README.md](../README.md) | Ecosystem overview, CLI reference, 9 build targets, package DAG, and benchmarks |
+| [docs/guide/](guide/) | Offline, version-locked, compile-checked topic cards embedded directly into `hull guide [overview\|list\|<topic>] [--json]` |
 | [AGENTS.md](../AGENTS.md) | Compiler invariants, Zig 0.16 layer boundaries, PR/release rules, and contributor discipline |
 | [docs/RELEASING.md](RELEASING.md) | Deterministic PR, lockstep versioning, security, and automated release-notes runbook |
 | [docs/zig-0.16-guide.md](zig-0.16-guide.md) | Verified Zig 0.16 stdlib idioms (`std.Io`, unmanaged containers, `std.process.Init`) |
