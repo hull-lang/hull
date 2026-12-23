@@ -20,6 +20,9 @@ pub const CompileError = ctx_mod.CompileError;
 
 pub const ShaderStage = enum { shared, compute, vertex, fragment, gpu_fn_compute, gpu_fn_vertex, gpu_fn_fragment };
 
+/// How bare `return;` lowers inside tuned compute kernels (coarsened / vec4 loops).
+pub const ReturnMode = enum { normal, continue_loop };
+
 pub const VaryingField = struct {
     name: []const u8,
     ty: Ty,
@@ -98,6 +101,8 @@ pub const Lowerer = struct {
     has_loop_exit: bool = false,
     /// Replaces constant-range `for` loops with copies of the body (see `wgsl_unroll.zig`).
     unroll_loops: bool = false,
+    /// Lowering target for bare `return;` in tuned compute kernels.
+    return_mode: ReturnMode = .normal,
     /// Helper text that the calls lowered so far add after inlining (sum of `FnSig.inlined_bytes`).
     inlined_bytes: u64 = 0,
     loop_bound_count: u32 = 0,

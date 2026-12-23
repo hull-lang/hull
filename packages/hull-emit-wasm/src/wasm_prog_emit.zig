@@ -400,7 +400,7 @@ pub fn compileProgramWasmWithOptions(
     const wgsl_structs = try wgsl_structs_mod.emitWgslStructsWithShared(gpa, &layout, source, unit, diag_out);
     errdefer gpa.free(wgsl_structs);
 
-    const compute_wgsl = try wgsl_compute_mod.emitComputeWgsl(gpa, &layout, source, unit, diag_out);
+    const compute_wgsl = try wgsl_compute_mod.emitComputeWgsl(gpa, &layout, source, unit, .{ .tune_enabled = opts.tune_enabled }, diag_out);
     errdefer if (compute_wgsl) |cw| gpa.free(cw);
 
     const render_wgsl = try wgsl_render_mod.emitRenderWgsl(gpa, &layout, source, unit, diag_out);

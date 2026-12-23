@@ -195,6 +195,7 @@ test {
     _ = @import("tests_perf.zig");
     _ = @import("tests_public_api.zig");
     _ = @import("tests_wgsl_check.zig");
+    _ = @import("tests_wgsl_tune_meta.zig");
     _ = @import("tests_wgsl_uniformity.zig");
     _ = @import("wgsl_perf_tests.zig");
     _ = @import("tests_host_lifecycle.zig");
