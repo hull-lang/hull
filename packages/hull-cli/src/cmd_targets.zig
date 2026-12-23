@@ -314,7 +314,7 @@ pub fn runExtraTarget(
             var ir = try ir_mod.lower(gpa, src, unit);
             defer ir.deinit(gpa);
             var diag: emit_wasm.CompileDiag = .{};
-            var rbundle = emit_rust.emitRustBundle(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
+            var rbundle = emit_rust.emitRustBundle(gpa, src, unit, &ir, .{ .tune_enabled = wasm_flags.tune_enabled }, &diag) catch |err| switch (err) {
                 error.UnsupportedSyntax => {
                     try stdout.print(
                         "error[E_RUST_UNSUPPORTED_SYNTAX] {s}: unsupported syntax in `@shared fn` for `--target=rust`\n",
@@ -324,7 +324,8 @@ pub fn runExtraTarget(
                 },
                 else => {
                     if (diag.message.len == 0) return err;
-                    try printCompileDiag(stdout, "E_RUST_UNSUPPORTED_SYNTAX", path, linked, diag);
+                    const code = if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else "E_RUST_UNSUPPORTED_SYNTAX";
+                    try printCompileDiag(stdout, code, path, linked, diag);
                     return 1;
                 },
             };

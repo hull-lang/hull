@@ -466,6 +466,7 @@ describe("WGSL perf warnings & FRAG_COSTS reflection", () => {
           { entry_point: "fs_ocean", name: "scene", group: 0, binding: 0, kind: "uniform" },
         ],
         struct_list: [{ name: "Scene", size: 64, align: 16 }],
+        tune_spaces: [],
         frag_costs: [
           { name: "fs_ocean", texture_samples: 18, loop_samples: 4, loop_mat_muls: 2 },
         ],

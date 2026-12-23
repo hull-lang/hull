@@ -24,6 +24,7 @@ export type {
   WgslEntryPointMeta,
   WgslFragCostMeta,
   WgslStructMeta,
+  WgslTuneSpaceMeta,
 } from "./wgsl";
 export {
   BUFFER_INDIRECT,

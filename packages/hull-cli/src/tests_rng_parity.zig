@@ -88,7 +88,7 @@ test "hash_u32, rand_f32, and wrapping_* are bit-exact across reference, VM, V8,
     defer module.deinit(gpa);
     var prog = try emit_wasm.compileProgramWasm(gpa, SRC, &unit, &module);
     defer prog.deinit(gpa);
-    var rust = try emit_rust.emitRustBundle(gpa, SRC, &unit, &module, null);
+    var rust = try emit_rust.emitRustBundle(gpa, SRC, &unit, &module, .{}, null);
     defer rust.deinit(gpa);
 
     var report = try emit_gpu.wgsl_check.check(gpa, prog.wgsl_structs);

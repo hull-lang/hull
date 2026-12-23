@@ -136,7 +136,7 @@ test "multi-table SoA layout + @shared fn: live rustc compile/run matches Node V
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, .{}, null);
     defer bundle.deinit(gpa);
 
     try std.testing.expectEqual(@as(u32, 2), bundle.table_count);
@@ -356,7 +356,7 @@ test "emitRustBundle emits wgsl_check-valid compute_wgsl for @compute fn and nul
     var ir = try ir_mod.lower(gpa, src, &unit);
     defer ir.deinit(gpa);
 
-    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, null);
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, .{}, null);
     defer bundle.deinit(gpa);
 
     const cw = bundle.compute_wgsl orelse return error.MissingComputeWgsl;
@@ -373,7 +373,7 @@ test "emitRustBundle emits wgsl_check-valid compute_wgsl for @compute fn and nul
     defer unit2.deinit(gpa);
     var ir2 = try ir_mod.lower(gpa, plain, &unit2);
     defer ir2.deinit(gpa);
-    var b2 = try root.emitRustBundle(gpa, plain, &unit2, &ir2, null);
+    var b2 = try root.emitRustBundle(gpa, plain, &unit2, &ir2, .{}, null);
     defer b2.deinit(gpa);
     try std.testing.expectEqual(@as(?[]u8, null), b2.compute_wgsl);
 }

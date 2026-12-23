@@ -19,13 +19,19 @@ const Expr = val.Expr;
 const Lowerer = low_mod.Lowerer;
 const Ty = val.Ty;
 
-/// Lowers a complete function body. The function parameters are already in scope.
+/// Lowers a complete function body at indent level 1. The function parameters are already in scope.
 pub fn emitBody(low: *Lowerer) CompileError!void {
-    const falls_through = try emitStmts(low, 1);
+    _ = try emitBodyAt(low, 1);
+}
+
+/// Lowers a complete function body at explicit indent `depth`, returning whether control falls through.
+pub fn emitBodyAt(low: *Lowerer, depth: usize) CompileError!bool {
+    const falls_through = try emitStmts(low, depth);
     if (low.peek() != .eof) return low.fail(low.pos, error.InvalidSyntax, "unexpected `}` in function body");
     if (falls_through and low.ret_ty != .void_t) {
         return low.failWith(low.limit, error.InvalidSyntax, "function can end without returning a value", "Add a final `return`.");
     }
+    return falls_through;
 }
 
 fn emitStmts(low: *Lowerer, depth: usize) CompileError!bool {
@@ -252,7 +258,10 @@ fn emitReturn(low: *Lowerer, depth: usize) CompileError!void {
     }
     if (!has_value) {
         try low.writeIndent(depth);
-        return low.write("return;\n", .{});
+        return switch (low.return_mode) {
+            .normal => low.write("return;\n", .{}),
+            .continue_loop => low.write("continue;\n", .{}),
+        };
     }
     const e = try expr_mod.parseExprAs(low, low.ret_ty);
     if (low.ret_ty == .struct_t and e.struct_idx != low.ret_struct) {

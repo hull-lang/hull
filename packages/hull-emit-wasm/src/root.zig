@@ -19,6 +19,7 @@ pub const wasm_prog_dts = @import("wasm_prog_dts.zig");
 pub const wgsl_structs = @import("wgsl_structs.zig");
 pub const wgsl_shared_fn = @import("wgsl_shared_fn.zig");
 pub const wgsl_compute_fn = @import("wgsl_compute_fn.zig");
+pub const wgsl_tune = @import("wgsl_tune.zig");
 pub const wgsl_render_fn = @import("wgsl_render_fn.zig");
 pub const wasm_prog_hash = @import("wasm_prog_hash.zig");
 pub const wasm_prog_prune = @import("wasm_prog_prune.zig");
@@ -55,8 +56,8 @@ pub fn emitWgslStructsWithShared(
 }
 
 /// Emits self-contained WGSL compute shaders (`compute.wgsl`) for `@compute fn` declarations.
-pub fn emitComputeWgsl(gpa: std.mem.Allocator, layout: *const wasm_prog_ir.SlabLayout, source: []const u8, unit: *const syntax.ParsedUnit, diag_out: ?*CompileDiag) !?[]u8 {
-    return wgsl_compute_fn.emitComputeWgsl(gpa, layout, source, unit, diag_out);
+pub fn emitComputeWgsl(gpa: std.mem.Allocator, layout: *const wasm_prog_ir.SlabLayout, source: []const u8, unit: *const syntax.ParsedUnit, opts: wgsl_compute_fn.EmitComputeOptions, diag_out: ?*CompileDiag) !?[]u8 {
+    return wgsl_compute_fn.emitComputeWgsl(gpa, layout, source, unit, opts, diag_out);
 }
 
 /// Emits self-contained WGSL 3D render shaders (`render.wgsl`) for `@vertex`/`@fragment fn` declarations.
@@ -439,5 +440,6 @@ test {
     _ = @import("wgsl_value.zig");
     _ = @import("tests_prog_shake.zig");
     _ = @import("tests_cpu_tune.zig");
+    _ = @import("tests_gpu_tune.zig");
 }
 

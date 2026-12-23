@@ -28,6 +28,10 @@ pub const RustBundle = struct {
     }
 };
 
+pub const RustEmitOptions = struct {
+    tune_enabled: bool = true,
+};
+
 /// Emits zero-drift `hull_layout.rs` (matching `HULL_LAYOUT` & `structs.wgsl` byte-for-byte)
 /// alongside `structs.wgsl` (tables + `@shared fn`s) from one canonical `SlabLayout`.
 /// A WGSL lowering failure fills `diag_out`.
@@ -36,6 +40,7 @@ pub fn emitRustBundle(
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     ir_mod: *const ir.IrModule,
+    opts: RustEmitOptions,
     diag_out: ?*emit_wasm.CompileDiag,
 ) !RustBundle {
     var funcs = try emit_wasm.wasm_prog_ir.collectFunctions(gpa, source, unit, ir_mod);
@@ -51,7 +56,7 @@ pub fn emitRustBundle(
     const structs_wgsl = try emit_wasm.emitWgslStructsWithShared(gpa, &layout, source, unit, diag_out);
     errdefer gpa.free(structs_wgsl);
 
-    const compute_wgsl = try emit_wasm.emitComputeWgsl(gpa, &layout, source, unit, diag_out);
+    const compute_wgsl = try emit_wasm.emitComputeWgsl(gpa, &layout, source, unit, .{ .tune_enabled = opts.tune_enabled }, diag_out);
     errdefer if (compute_wgsl) |cw| gpa.free(cw);
 
     var rs_out: std.ArrayList(u8) = .empty;

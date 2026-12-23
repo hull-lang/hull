@@ -16,6 +16,7 @@ const shared_fn = @import("wgsl_shared_fn.zig");
 const gpu_fn = @import("wgsl_gpu_fn.zig");
 const low_mod = @import("wgsl_lower.zig");
 const stmt_mod = @import("wgsl_stmt.zig");
+const wgsl_tune = @import("wgsl_tune.zig");
 const val = @import("wgsl_value.zig");
 
 const compute_sig = ir.compute_sig;
@@ -36,12 +37,17 @@ const Binding = struct {
     is_written: bool,
 };
 
-/// Emits `compute.wgsl`, or returns null when `unit` declares no `@compute fn`.
+pub const EmitComputeOptions = struct {
+    tune_enabled: bool = true,
+};
+
+/// Emits `compute.wgsl` with explicit options (`tune_enabled`), or null when no `@compute fn` exists.
 pub fn emitComputeWgsl(
     gpa: std.mem.Allocator,
     layout: *const pir.SlabLayout,
     source: []const u8,
     unit: *const syntax.ParsedUnit,
+    opts: EmitComputeOptions,
     diag_out: ?*CompileDiag,
 ) CompileError!?[]u8 {
     const is_compute = unit.parse.decls.items(.is_compute);
@@ -113,7 +119,24 @@ pub fn emitComputeWgsl(
 
     try gpu_fn.emitGpuFns(gpa, arena, &out, source, unit, &.{}, &reachable, false, diag_out);
 
+    const tunes = unit.parse.decls.items(.tune);
     for (kernels.items) |k| {
+        if (opts.tune_enabled and tunes[k.decl_idx].has_tune) {
+            try wgsl_tune.emitTunedKernel(
+                gpa,
+                arena,
+                &out,
+                source,
+                unit,
+                layout,
+                reachable.all_sigs,
+                k.decl_idx,
+                k.gids,
+                k.aliases,
+                diag_out,
+            );
+            continue;
+        }
         var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, k.decl_idx, reachable.all_sigs);
         low.stage = .compute;
         low.tables = k.aliases;

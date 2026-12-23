@@ -617,7 +617,7 @@ export function assertWebGpuTypes(desc: GPURenderPassDepthStencilAttachment): GP
       ),
     ).toThrow("upgrade hull");
     const emptyOk = parseWgslCheckJson(
-      { ok: true, entry_point_list: [], binding_list: [], entry_point_bindings: [], struct_list: [] },
+      { ok: true, entry_point_list: [], binding_list: [], entry_point_bindings: [], struct_list: [], tune_spaces: [] },
       "/tmp/empty.wgsl",
     );
     expect(emptyOk.entryPointBindings).toEqual([]);

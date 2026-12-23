@@ -109,7 +109,10 @@ export function loadHullComputeJs(opts: {
     checkHull: opts.check,
     ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
   });
-  return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
+  return (
+    buildWgslModuleJs(processed, { minify: opts.minify === true, alwaysEmitTuneSpaces: true }) +
+    gpuTablesJs(processed.code)
+  );
 }
 
 export function loadHullRenderJs(opts: {
@@ -538,8 +541,9 @@ export function hull(options: HullPluginOptions = {}): Plugin {
           }
           set.add(id);
         }
+        const canMinifyRaw = shouldMinifyWgsl && (processed.tuneSpaces?.length ?? 0) === 0;
         return wgslParsed.isRaw
-          ? `export default ${JSON.stringify(shouldMinifyWgsl ? minifyWgsl(processed.code) : processed.code)};\n`
+          ? `export default ${JSON.stringify(canMinifyRaw ? minifyWgsl(processed.code) : processed.code)};\n`
           : buildWgslModuleJs(processed, { minify: shouldMinifyWgsl }) + gpuTablesJs(processed.code);
       }
 

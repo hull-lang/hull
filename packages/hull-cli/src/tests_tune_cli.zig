@@ -10,6 +10,7 @@ const cmd_build = @import("cmd_build.zig");
 const cmd_run = @import("cmd_run.zig");
 const cmd_run_tune = @import("cmd_run_tune.zig");
 const cmd_fmt_check = @import("cmd_fmt_check.zig");
+const cmd_wgsl = @import("cmd_wgsl.zig");
 
 test ".config.hull capacities override runs BEFORE @tune space resolution in hull build --target=wasm" {
     const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-tune-cap-override" };
@@ -305,4 +306,84 @@ test "hull run --tune marks unreached @tune functions exercised=false, follows t
     try std.testing.expect(fns4[0].object.get("bit_exact_verified").?.bool);
     try std.testing.expect(!fns4[1].object.get("exercised").?.bool);
     try std.testing.expect(!fns4[1].object.get("bit_exact_verified").?.bool);
+}
+
+test "GPU @tune build + hull check --wgsl --json emits validated tune_spaces and respects .config.hull" {
+    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-gpu-tune-cli" };
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const src =
+        \\hull Params[1] { dt: f32 }
+        \\hull Bodies[128] {
+        \\  alive: [128]u32
+        \\  x: [128]f32
+        \\  vx: [128]f32
+        \\}
+        \\@tune(workgroup: [32, 64, 128], items: [1, 2, 4], vec: [1, 4])
+        \\@compute(64)
+        \\fn step(i: u32, b: mut Bodies, p: Params) {
+        \\  if b.alive[i] == 0 { return }
+        \\  b.x[i] += b.vx[i] * p.dt
+        \\}
+        \\
+    ;
+    const fpath = dir ++ "/sim.hull";
+    try sys.writeFile(io, fpath, src);
+
+    var aw_bld: Io.Writer.Allocating = .init(gpa);
+    defer aw_bld.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ dir ++ "/dist" }, &aw_bld.writer, null));
+
+    // Check emitted compute.wgsl through `hull check --wgsl --json`: 0 errors, 0 warnings, exact tune_spaces
+    var aw_chk: Io.Writer.Allocating = .init(gpa);
+    defer aw_chk.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", dir ++ "/dist/compute.wgsl" }, &aw_chk.writer, null));
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw_chk.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("ok").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("diagnostics").?.array.items.len);
+    const spaces = parsed.value.object.get("tune_spaces").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), spaces.len);
+    const sp = spaces[0].object;
+    try std.testing.expectEqualStrings("step", sp.get("entryPoint").?.string);
+    try std.testing.expectEqualStrings("step_vec4", sp.get("vec4EntryPoint").?.string);
+    try std.testing.expectEqual(@as(i64, 64), sp.get("defaultWorkgroup").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), sp.get("defaultItems").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), sp.get("defaultVec").?.integer);
+    try std.testing.expect(sp.get("bitExact").?.bool);
+
+    // `.config.hull` `tune { enabled: false }` disables GPU tune on BOTH `--target=wasm` AND `--target=rust`
+    try sys.writeFile(io, dir ++ "/.config.hull", "config {\n  tune { enabled: false }\n}\n");
+    var aw_off: Io.Writer.Allocating = .init(gpa);
+    defer aw_off.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ dir ++ "/dist_off" }, &aw_off.writer, null));
+    var aw_off_chk: Io.Writer.Allocating = .init(gpa);
+    defer aw_off_chk.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", dir ++ "/dist_off/compute.wgsl" }, &aw_off_chk.writer, null));
+    var parsed_off = try std.json.parseFromSlice(std.json.Value, gpa, aw_off_chk.written(), .{});
+    defer parsed_off.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_off.value.object.get("tune_spaces").?.array.items.len);
+
+    var aw_rust_off: Io.Writer.Allocating = .init(gpa);
+    defer aw_rust_off.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=rust", "--out=" ++ dir ++ "/dist_rust_off" }, &aw_rust_off.writer, null));
+    const rust_cw = try sys.readFileAlloc(io, gpa, dir ++ "/dist_rust_off/compute.wgsl");
+    defer gpa.free(rust_cw);
+    try std.testing.expect(std.mem.indexOf(u8, rust_cw, "@hull-tune-meta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rust_cw, "step_vec4") == null);
+
+    // Negative oracle: `.config.hull` capacities { Bodies: 2 } + explicit vec:[4] fails closed with E_TUNE_INELIGIBLE on BOTH wasm and rust targets
+    try sys.writeFile(io, dir ++ "/.config.hull", "config {\n  capacities { Bodies: 2 }\n  tune { enabled: true }\n}\n");
+    var aw_bad: Io.Writer.Allocating = .init(gpa);
+    defer aw_bad.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ dir ++ "/dist_bad" }, &aw_bad.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad.written(), "E_TUNE_INELIGIBLE") != null);
+
+    var aw_rust_bad: Io.Writer.Allocating = .init(gpa);
+    defer aw_rust_bad.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=rust", "--out=" ++ dir ++ "/dist_rust_bad" }, &aw_rust_bad.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_rust_bad.written(), "E_TUNE_INELIGIBLE") != null);
 }

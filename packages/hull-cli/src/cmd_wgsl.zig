@@ -41,7 +41,38 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .frag_loop_mat_mul => "W_WGSL_FRAG_LOOP_MAT_MUL",
         .frag_loop_sample => "W_WGSL_FRAG_LOOP_SAMPLE",
         .compute_reg_pressure => "W_WGSL_COMPUTE_REG_PRESSURE",
+        .invalid_tune_meta => "E_WGSL_INVALID_TUNE_META",
     };
+}
+
+fn writeTuneSpacesJson(stdout: anytype, spaces: []const wgsl_check.TuneSpaceMeta) !void {
+    try stdout.writeAll("],\"tune_spaces\":[");
+    for (spaces, 0..) |*ts, tsi| {
+        if (tsi > 0) try stdout.writeByte(',');
+        try json_out.writeJsonKv(stdout, "{\"entryPoint\":", ts.entry_point);
+        if (ts.vec4_entry_point) |v4| try json_out.writeJsonKv(stdout, ",\"vec4EntryPoint\":", v4);
+        try stdout.writeAll(",\"workgroups\":[");
+        for (ts.wgSlice(), 0..) |w, wi| {
+            if (wi > 0) try stdout.writeByte(',');
+            try stdout.print("{d}", .{w});
+        }
+        try stdout.writeAll("],\"items\":[");
+        for (ts.itemSlice(), 0..) |it, ii| {
+            if (ii > 0) try stdout.writeByte(',');
+            try stdout.print("{d}", .{it});
+        }
+        try stdout.writeAll("],\"vecs\":[");
+        for (ts.vecSlice(), 0..) |v, vi| {
+            if (vi > 0) try stdout.writeByte(',');
+            try stdout.print("{d}", .{v});
+        }
+        try stdout.print("],\"defaultWorkgroup\":{d},\"defaultItems\":{d},\"defaultVec\":{d}", .{
+            ts.default_workgroup, ts.default_items, ts.default_vec,
+        });
+        try json_out.writeJsonKv(stdout, ",\"wgMarker\":", ts.wg_marker);
+        try json_out.writeJsonKv(stdout, ",\"itemsMarker\":", ts.items_marker);
+        try stdout.print(",\"bitExact\":{s}}}", .{if (ts.bit_exact) "true" else "false"});
+    }
 }
 
 fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out: *std.ArrayList([]u8)) !void {
@@ -268,6 +299,7 @@ pub fn runWgslCheck(
                     cc.peak_live_scalars, cc.alu_ops, cc.mem_ops,
                 });
             }
+            try writeTuneSpacesJson(stdout, rep.tune_spaces.items);
             try stdout.writeAll("],\"diagnostics\":[");
             var diag_emitted: usize = 0;
             for (rep.diagnostics.items) |d| {
