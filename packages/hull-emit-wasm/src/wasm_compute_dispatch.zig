@@ -15,7 +15,7 @@ pub fn emitComputeDispatchWrappers(
 ) !void {
     var dispatch_type: ?u32 = null;
     for (funcs) |*f| {
-        if (!pir.hasBatchDispatch(f, funcs)) continue;
+        if (!f.export_dispatch) continue;
         const t_idx = dispatch_type orelse blk: {
             const idx = try mod.addType(.{ .params = &.{ .i32, .i32 }, .results = &.{} });
             dispatch_type = idx;

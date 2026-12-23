@@ -41,7 +41,7 @@ import {
 } from "@hull-lang/vite/runtime";
 ```
 
-- **`.hull?wasm`** — compiles `--target=wasm --format=esm`, strips the duplicate main program inline base64 Wasm while emitting a content-hashed `.wasm` asset (`wasmUrl`), defaults `createProgramStreaming()` to `wasmUrl`, and preserves `SIMD_WASM_BYTES` and `prog.simd` (`HullSimdKernels`) intact.
+- **`.hull?wasm`** — compiles `--target=wasm --format=esm`, strips the duplicate main program inline base64 Wasm while emitting a content-hashed `.wasm` asset (`wasmUrl`), and defaults `createProgramStreaming()` to `wasmUrl`. In `vite build`, automatic Wasm tree-shaking (`shakeWasm`, default `true`; always off in `vite dev`) prunes unreachable exports via `hull build --target=wasm --keep=...`, re-emits the shaken `.wasm` under its own content-hashed filename, and strips the embedded `SIMD_WASM_BYTES` payload when neither `prog.simd` nor `SIMD_WASM_BYTES` is referenced — failing open whenever dynamic access, escape, `wasmUrl`/`WASM_BYTES`/`WASM_MODULE` imports, or public library exports are present. Configure explicitly with `shakeWasm: false` or `shakeWasm: { keep, stripSimd, stripColumns }` (note: `stripColumns: true` omits `HULL_LAYOUT.tables[T].columns`, which causes `@hull-lang/sdk`'s `activeRows` partial uploads to fall back to full-table uploads).
 - **`.hull?canvas`** — compiles `--target=canvas --format=esm`, exports `wgsl`, and defaults `createHullHost()` / `mountHullGpu()` to the compiled shader.
 - **`.hull?sim`** — compiles `--target=sim` binary delta / rollback codecs.
 - **`.hull?structs`** — exports canonical WGSL storage struct declarations matching `HULL_LAYOUT` plus compiled `@shared fn` pure math functions.

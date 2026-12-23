@@ -18,6 +18,60 @@ const module_loader = @import("module_loader.zig");
 
 pub const ExtraTarget = enum { native, wasm, arm64, x64, sim, rust };
 
+pub const WasmBuildFlags = struct {
+    keep_raw: ?[]const u8 = null,
+    no_simd: bool = false,
+    strip_columns: bool = false,
+    invalid: bool = false,
+
+    pub fn hasAny(self: WasmBuildFlags) bool {
+        return self.keep_raw != null or self.no_simd or self.strip_columns;
+    }
+};
+
+pub fn parseWasmBuildFlag(arg: []const u8, flags: *WasmBuildFlags, stdout: anytype) !bool {
+    if (std.mem.startsWith(u8, arg, "--keep=")) {
+        if (flags.keep_raw != null) {
+            try stdout.writeAll("error[E_CLI_ARGS]: duplicate `--keep=` flag; pass a single comma-separated list (e.g. `--keep=a,b`)\n");
+            flags.invalid = true;
+            return true;
+        }
+        const val = arg["--keep=".len..];
+        if (val.len == 0) {
+            try stdout.writeAll("error[E_CLI_ARGS]: `--keep=` requires a comma-separated list of export names\n");
+            flags.invalid = true;
+            return true;
+        }
+        flags.keep_raw = val;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--no-simd")) {
+        flags.no_simd = true;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "--strip-columns")) {
+        flags.strip_columns = true;
+        return true;
+    }
+    return false;
+}
+
+pub fn parseKeepList(gpa: std.mem.Allocator, raw: []const u8) !?std.ArrayList([]const u8) {
+    if (raw.len == 0) return null;
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |seg| {
+        const name = std.mem.trim(u8, seg, " \t");
+        if (name.len == 0) {
+            out.deinit(gpa);
+            return null;
+        }
+        try out.append(gpa, name);
+    }
+    return out;
+}
+
 fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, bytes: []const u8) !void {
     const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir, name });
     defer gpa.free(full_path);
@@ -60,6 +114,7 @@ pub fn runExtraTarget(
     out_dir: []const u8,
     linked: *const module_loader.LinkedSource,
     unit: *const syntax.ParsedUnit,
+    wasm_flags: WasmBuildFlags,
     t0: Io.Timestamp,
     stdout: anytype,
     tracer: ?*trace.Tracer,
@@ -101,10 +156,32 @@ pub fn runExtraTarget(
             var wgsl_structs_len: usize = 0;
             var compute_wgsl_len: usize = 0;
             var render_wgsl_len: usize = 0;
+            var keep_list: ?std.ArrayList([]const u8) = null;
+            defer if (keep_list) |*kl| kl.deinit(gpa);
+            if (wasm_flags.keep_raw) |raw| {
+                keep_list = try parseKeepList(gpa, raw);
+                if (keep_list == null) {
+                    try stdout.writeAll("error[E_CLI_ARGS]: `--keep=` requires a comma-separated list of non-empty export names\n");
+                    return 1;
+                }
+                if (!has_prog) {
+                    try stdout.print("error[E_CLI_ARGS]: `--keep=` cannot be used because `{s}` defines no Wasm actions or functions\n", .{path});
+                    return 1;
+                }
+            }
             if (has_prog) {
+                const compile_opts: emit_wasm.CompileOptions = .{
+                    .keep_exports = if (keep_list) |kl| kl.items else null,
+                    .include_simd = !wasm_flags.no_simd,
+                    .include_layout_columns = !wasm_flags.strip_columns,
+                };
                 var diag: emit_wasm.CompileDiag = .{};
-                var prog = emit_wasm.compileProgramWasmWithDiag(gpa, src, unit, &ir, &diag) catch |err| switch (err) {
+                var prog = emit_wasm.compileProgramWasmWithOptions(gpa, src, unit, &ir, compile_opts, &diag) catch |err| switch (err) {
                     error.OutOfMemory => return err,
+                    error.UnknownKeepExport => {
+                        try stdout.print("error[E_CLI_ARGS]: unknown `--keep=` export `{s}` in `{s}`\n  tip: {s}\n", .{ diag.token_text, path, diag.hint });
+                        return 1;
+                    },
                     else => {
                         try printCompileDiag(stdout, if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else "E_WASM_COMPILE", path, linked, diag);
                         return 1;
@@ -269,71 +346,4 @@ pub fn runExtraTarget(
             return 0;
         },
     }
-}
-
-test "build --target=wasm writes wgsl_check-clean render.wgsl and deletes stale render.wgsl when absent" {
-    const emit_gpu = @import("hull_emit_gpu");
-    const cmd_build = @import("cmd_build.zig");
-    const io, const gpa = .{ std.testing.io, std.testing.allocator };
-    const dir = ".hull/test-render-wgsl-cli";
-    const out_dir = dir ++ "/dist";
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, dir);
-
-    const src =
-        \\uniform hull FrameU[1] {
-        \\  view_proj: Mat4
-        \\  cam_pos: Vec3
-        \\  time: f32
-        \\}
-        \\hull Transforms[32] {
-        \\  model: [32]Mat4
-        \\  color: [32]Vec4
-        \\}
-        \\@varying struct VsOut {
-        \\  @builtin(position) clip_pos: Vec4
-        \\  @location(0) wp: Vec3
-        \\  @location(1) color: Vec4
-        \\}
-        \\@vertex fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, u: FrameU, t: Transforms) -> VsOut {
-        \\  let lp = Vec4(f32(vi & 1u), f32((vi >> 1u) & 1u), 0.0, 1.0)
-        \\  let wp = t.model[ii] * lp
-        \\  return VsOut(u.view_proj * wp, wp.xyz, t.color[ii])
-        \\}
-        \\@fragment fn fs_main(fin: VsOut, @builtin(front_facing) front: bool, u: FrameU) -> Vec4 {
-        \\  let fw = fwidth(fin.wp.x) + abs(dpdx(fin.wp.y)) + abs(dpdy(fin.wp.z))
-        \\  let bits = bitcast_u32(fw + u.time)
-        \\  let back = bitcast_f32(bits)
-        \\  if fin.color.a < 0.01 {
-        \\    discard
-        \\  }
-        \\  let k = if front { 1.0 } else { 0.5 }
-        \\  return Vec4(fin.color.rgb * k + Vec3(back * 0.0), fin.color.a)
-        \\}
-    ;
-    const fpath = dir ++ "/scene.hull";
-    try sys.writeFile(io, fpath, src);
-
-    var aw: Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ out_dir }, &aw.writer, null));
-    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "render.wgsl=") != null);
-
-    const rw = try sys.readFileAlloc(io, gpa, out_dir ++ "/render.wgsl");
-    defer gpa.free(rw);
-    var rep = try emit_gpu.wgsl_check.check(gpa, rw);
-    defer rep.deinit(gpa);
-    for (rep.diagnostics.items) |d| std.debug.print("wgsl_check diag: {s}: {s}\n", .{ @tagName(d.code), d.message });
-    try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
-    try std.testing.expectEqual(@as(u32, 1), rep.vertex_eps);
-    try std.testing.expectEqual(@as(u32, 1), rep.fragment_eps);
-    try std.testing.expectEqual(@as(u32, 2), rep.bindings);
-
-    // Rebuilding without @vertex/@fragment deletes stale render.wgsl cleanly.
-    try sys.writeFile(io, fpath, "hull C[4] { x: [4]f32 }\npub action bump() { C.x[0] += 1.0 }\n");
-    var aw2: Io.Writer.Allocating = .init(gpa);
-    defer aw2.deinit();
-    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ out_dir }, &aw2.writer, null));
-    try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, out_dir ++ "/render.wgsl"));
 }

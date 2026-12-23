@@ -1,9 +1,11 @@
-export { collectUseDeps, compileHullFile, gpuTablesDts, gpuTablesJs, gpuTablesOf, parseHullImportId, resolveHullBin, validateReleaseBaseUrl } from "./compiler";
-export type { CompiledHullResult, HullGpuColumnMeta, HullGpuTableMeta, HullQueryTarget, ParsedHullId, ResolveHullBinOptions } from "./compiler";
+export { collectUseDeps, compileHullFile, gpuTablesDts, gpuTablesJs, gpuTablesOf, parseHullImportId, resolveHullBin, supportsBuildWasmPrune, validateReleaseBaseUrl } from "./compiler";
+export type { CompiledHullResult, CompileWasmOptions, HullGpuColumnMeta, HullGpuTableMeta, HullQueryTarget, ParsedHullId, ResolveHullBinOptions } from "./compiler";
 export { discoverHullImports, discoverWgslImports, generateHullTypes } from "./dts";
 export type { GenerateTypesOptions } from "./dts";
 export { discoverHullPackages, hull, loadHullComputeJs, loadHullRenderJs, rewriteHullWasmJs } from "./plugin";
 export type { HullPluginOptions } from "./plugin";
+export { analyzeModuleAst, createBundleUsageState, parseProgramBridgeMeta } from "./wasm_prune";
+export type { BundleUsageState, HullKeepExportsSpec, HullTreeShakeWasmConfig, HullTreeShakeWasmOptions, ProgramBridgeMeta } from "./wasm_prune";
 export {
   buildWgslModuleDtsBody,
   buildWgslModuleJs,

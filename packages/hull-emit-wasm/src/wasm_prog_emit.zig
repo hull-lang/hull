@@ -21,10 +21,12 @@ const wgsl_compute_mod = @import("wgsl_compute_fn.zig");
 const wgsl_render_mod = @import("wgsl_render_fn.zig");
 const compute_dispatch = @import("wasm_compute_dispatch.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
+const prune = @import("wasm_prog_prune.zig");
 
 const lexer = syntax.lexer;
 
 pub const CompileDiag = ctx_mod.CompileDiag;
+pub const CompileOptions = prune.CompileOptions;
 
 pub const ProgramWasmBundle = struct {
     wasm_bytes: []u8,
@@ -80,82 +82,6 @@ fn validateFunctionNames(
             return e;
         }
     }
-}
-
-/// Applies `pub`-only exports (when at least one function is marked `pub`) and prunes
-/// unreachable private functions via call-graph BFS. Reassigns contiguous `wasm_func_idx`.
-fn pruneDeadFunctions(
-    gpa: std.mem.Allocator,
-    source: []const u8,
-    unit: *const syntax.ParsedUnit,
-    funcs: *std.ArrayList(pir.ProgFunc),
-) !void {
-    var has_pub = false;
-    for (funcs.items) |*f| {
-        if (f.is_pub) {
-            has_pub = true;
-            break;
-        }
-    }
-
-    const n = funcs.items.len;
-    if (n == 0) return;
-    if (!has_pub) {
-        for (funcs.items, 0..) |*f, idx| {
-            f.is_exported = true;
-            f.wasm_func_idx = @intCast(idx);
-        }
-        return;
-    }
-
-    const reachable = try gpa.alloc(bool, n);
-    defer gpa.free(reachable);
-    @memset(reachable, false);
-
-    var queue: std.ArrayList(usize) = .empty;
-    defer queue.deinit(gpa);
-
-    for (funcs.items, 0..) |*f, idx| {
-        const export_fn = f.is_pub or f.is_compute;
-        f.is_exported = export_fn;
-        if (export_fn) {
-            reachable[idx] = true;
-            try queue.append(gpa, idx);
-        }
-    }
-
-    const tokens = &unit.tokens;
-    const tags = tokens.items(.tag);
-    var head: usize = 0;
-    while (head < queue.items.len) : (head += 1) {
-        const f = &funcs.items[queue.items[head]];
-        var ti: usize = f.body_start_tok + 1;
-        const limit: usize = f.end_tok -| 1;
-        while (ti < limit) : (ti += 1) {
-            if (tags[ti] != .ident) continue;
-            const nxt = pir.skipComments(tags, ti + 1, limit);
-            if (nxt >= limit or tags[nxt] != .l_paren) continue;
-            const callee_name = lexer.sliceOf(source, tokens, ti);
-            for (funcs.items, 0..) |*cand, ci| {
-                if (!reachable[ci] and std.mem.eql(u8, cand.name, callee_name)) {
-                    reachable[ci] = true;
-                    try queue.append(gpa, ci);
-                }
-            }
-        }
-    }
-
-    var write_i: usize = 0;
-    for (funcs.items, 0..) |*f, idx| {
-        if (reachable[idx]) {
-            f.wasm_func_idx = @intCast(write_i);
-            funcs.items[write_i] = f.*;
-            write_i += 1;
-        } else {
-            f.deinit(gpa);
-        }
-    }
-    funcs.shrinkRetainingCapacity(write_i);
 }
 
 /// Removes kernels that use a `gpu hull` table: they run on the GPU only and have no Wasm body.
@@ -247,6 +173,19 @@ pub fn compileProgramWasmWithDiag(
     ir_mod: *const ir.IrModule,
     diag_out: ?*CompileDiag,
 ) !ProgramWasmBundle {
+    return compileProgramWasmWithOptions(gpa, source, unit, ir_mod, .{}, diag_out);
+}
+
+/// Compiles `.hull` `action`/`fn` declarations + SoA tables with explicit export pruning and
+/// JS bridge size options (`keep_exports`, `include_simd`, `include_layout_columns`).
+pub fn compileProgramWasmWithOptions(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    ir_mod: *const ir.IrModule,
+    opts: CompileOptions,
+    diag_out: ?*CompileDiag,
+) !ProgramWasmBundle {
     var funcs = try pir.collectFunctions(gpa, source, unit, ir_mod);
     defer {
         for (funcs.items) |*f| f.deinit(gpa);
@@ -269,12 +208,14 @@ pub fn compileProgramWasmWithDiag(
         }
         funcs.shrinkRetainingCapacity(wi);
     }
-    try pruneDeadFunctions(gpa, source, unit, &funcs);
+    try prune.pruneDeadFunctions(gpa, source, unit, &funcs);
 
     var layout = try pir.buildSlabLayout(gpa, source, unit, ir_mod, funcs.items);
     defer layout.deinit(gpa);
 
     try dropGpuOnlyKernels(gpa, source, unit, ir_mod, &funcs, diag_out);
+
+    const state_helpers = try prune.resolveExports(gpa, source, unit, &layout, &funcs, opts.keep_exports, diag_out);
 
     const math_usage = scanMathUsage(source, unit, funcs.items);
     var helper_ids: ctx_mod.MathHelperIndices = .{};
@@ -401,15 +342,25 @@ pub fn compileProgramWasmWithDiag(
     }
 
     try compute_dispatch.emitComputeDispatchWrappers(gpa, &mod, &layout, funcs.items);
-    try hash_mod.emitStateHelpers(gpa, &mod, &layout, funcs.items);
+    try hash_mod.emitStateHelpersFiltered(gpa, &mod, &layout, state_helpers.emit_slab_hash, state_helpers.emit_reset_authoritative);
 
     const wasm_bytes = try mod.finish();
     errdefer gpa.free(wasm_bytes);
 
-    const bridge_js = try bridge.emitProgramBridgeJs(gpa, wasm_bytes, &layout, funcs.items);
+    const bridge_js = try bridge.emitProgramBridgeJsWithOptions(gpa, wasm_bytes, &layout, funcs.items, .{
+        .include_simd = opts.include_simd,
+        .include_layout_columns = opts.include_layout_columns,
+        .use_explicit_dispatch = true,
+        .state_helpers = state_helpers,
+    });
     errdefer gpa.free(bridge_js);
 
-    const dts = try dts_mod.emitProgramDts(gpa, &layout, funcs.items);
+    const dts = try dts_mod.emitProgramDtsWithOptions(gpa, &layout, funcs.items, .{
+        .include_simd = opts.include_simd,
+        .include_layout_columns = opts.include_layout_columns,
+        .use_explicit_dispatch = true,
+        .state_helpers = state_helpers,
+    });
     errdefer gpa.free(dts);
 
     const wgsl_structs = try wgsl_structs_mod.emitWgslStructsWithShared(gpa, &layout, source, unit, diag_out);
