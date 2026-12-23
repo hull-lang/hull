@@ -23,6 +23,16 @@ config {
   packages {
     "@hull-lang/engine": "./node_modules/@hull-lang/engine"
   }
+  capacities {
+    Transforms: 4096
+    Colliders: 4096
+    Contacts: 1024
+    Input: 16
+    CullItems: 4096
+    CullVisible: 4096
+    VfxParticles: 8192
+    SurfaceMaterials: 64
+  }
   layers {
     layer my_game {
       dir: "src"
@@ -32,10 +42,11 @@ config {
 }
 ```
 
+- **Workspace table sizing (`capacities`):** Scale engine tables up for dense scenes or shrink them down for tight Wasm/GPU budgets in your game's `.config.hull` without forking `@hull-lang/engine` (`Transforms`, `Colliders`, `Contacts`, `Input`, `CullItems`, `CullVisible`, `VfxParticles`, `SurfaceMaterials`; `Contacts` is a `ring` table and must remain a power of 2 or fail closed with `E_CONFIG_CAPACITY`). `@hull-lang/vite` forwards workspace capacities to package-owned `@hull-lang/engine` shaders (`?compute`/`?render`/`?wasm`) automatically via `--capacities-from`.
 - **Never leak game logic into `core/` or `parts/`.** Keep genre rules, game HUD overlays, entity tables, and custom shaders inside your game layer.
 - **Zero hand-written `.wgsl`:** Author shaders in `.hull` (`@compute`, `@vertex`, `@fragment`, `@shared fn`), import via `.hull?compute` / `.hull?render`, and bind using compiler-emitted `ENTRY_BINDINGS`, `STRUCT_SIZES`, and `GPU_TABLES` column offsets.
 - **Imports work directly from `@hull-lang/engine`:**
-  - `.hull` sources: `use "@hull-lang/engine/core/slab.hull"`, `use "@hull-lang/engine/core/physics.hull"`, `use "@hull-lang/engine/parts/water/buoyancy.hull"`, `use "@hull-lang/engine/parts/nn/rl_slab.hull"`.
+  - `.hull` sources: `use "@hull-lang/engine/core/slab.hull"`, `use "@hull-lang/engine/core/physics.hull"`, `use "@hull-lang/engine/core/surface.hull"`, `use "@hull-lang/engine/parts/water/buoyancy.hull"`, `use "@hull-lang/engine/parts/nn/rl_slab.hull"`.
   - `.ts` hosts: `@hull-lang/engine/core/render/camera`, `@hull-lang/engine/core/render/cull`, `@hull-lang/engine/parts/atmosphere/sky`, `@hull-lang/engine/parts/water/ocean`, `@hull-lang/engine/parts/particles/pool`, `@hull-lang/engine/parts/particles/render`, `@hull-lang/engine/parts/nn/weights`, `@hull-lang/engine/parts/net/snapshot_ring`.
 
 ---
@@ -57,9 +68,13 @@ config {
 - `prop_flags & u32(1)` marks **SOLID** colliders; `layer` bit `1` = dynamic, bit `2` = static; all pairs enforce symmetric `(layer_i & mask_j) != 0 and (layer_j & mask_i) != 0`.
 - `raycast_collider_hit(ox, oy, oz, dx, dy, dz, max_t, mask, ignore_collider)` — swept segment vs rotated OBB with true 3D `nx, ny, nz` top/bottom/side normals in `RayHit[0]`.
 - `overlap_sphere(cx, cy, cz, r, mask, ignore_collider)` — 3D sphere overlap; writes nearest collider into `RayHit[0]` with zeroed normals.
-- `resolve_solid_collisions() -> i32` — 3D vertical capsule (`half_y`) vs rotated OBB & static sphere (`kind=2`) plus Y-gated sphere/capsule dynamic-dynamic contacts (`kind=1`). Returns total detected contacts (detects `> 512` saturation).
+- `resolve_solid_collisions() -> i32` — 3D vertical capsule (`half_y`) vs rotated OBB & static sphere (`kind=2`) plus Y-gated sphere/capsule dynamic-dynamic contacts (`kind=1`). Returns total detected contacts (detects `> Contacts.cap` saturation; default `512`).
 - `clearance_at(x, y, z, r)` — vertical-gated horizontal clearance to SOLID static obstacles.
 - Circular boundaries are opt-in: `emit_circle_bounds_contacts(cx, cz, arena_radius)` (`kind=3`) and `clearance_to_circle(x, z, r, cx, cz, arena_radius)`.
+
+### Surface Materials (`core/surface.hull`)
+- `SurfaceMaterials[256]` (scalable/shrinkable via `.config.hull` `capacities`) stores domain-neutral physics and PBR material properties (`friction`, `wall_grip`, `restitution`, `drag`, `yield_ticks`, `color_u32`, `roughness`, `metallic`) plus a game-defined `flags` bitmask so gameplay semantics stay in the game layer.
+- Helpers are bounds-checked against `SurfaceMaterials.cap` rather than hardcoded slot limits.
 
 ### 5-Mode Universal Camera (`core/render/camera.ts`)
 Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` modes:
@@ -68,7 +83,7 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 - `mat4LookAt` accepts arbitrary `up` vectors with collinear nadir/zenith fallback.
 
 ### GPU Frustum Culling, Targets, Debug & Meshes (`core/render/`, `core/mesh/`)
-- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`) for up to `2048` items / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
+- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`) for up to `CullItems.cap` / `CullVisible.cap` items (default `2048`, overridable via `.config.hull` `capacities`) / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
 - **`createCoreRenderTargets`** (`core/render/targets.ts`): Transactional `depth24plus` + optional 4× MSAA color targets (`{ sampleableDepth: true }` when sampling depth).
 - **`createDebugLinePass`** (`core/render/debug.ts`): Renders `DebugDraws` segments via `debug.hull?render`.
 - **`createCorePassTimer` / `installCoreGpuLeakGuard`** (`core/render/graph.ts`) and **`projectAabb` / `exportGbufferFrame`** (`core/render/projection.ts`).
