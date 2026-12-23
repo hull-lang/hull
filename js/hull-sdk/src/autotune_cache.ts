@@ -61,8 +61,21 @@ export function hashTuneContent(input: string): string {
 }
 
 function sanitizeToken(raw: string, fallback = "unknown"): string {
-  const cleaned = raw.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
-  return cleaned.length > 0 ? cleaned : fallback;
+  const lower = raw.toLowerCase();
+  let out = "";
+  let dash = false;
+  for (let i = 0; i < lower.length && out.length < 32; i++) {
+    const c = lower.charCodeAt(i);
+    const keep = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 46 || c === 95;
+    if (keep) {
+      if (dash && out.length < 31) out += "-";
+      dash = false;
+      out += lower[i] ?? "";
+    } else if (out.length > 0) {
+      dash = true;
+    }
+  }
+  return out.length > 0 ? out : fallback;
 }
 
 /** Builds a collision-free canonical autotune cache key. */
