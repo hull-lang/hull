@@ -107,12 +107,14 @@ pub fn solveLayouts(
         }
 
         const is_uniform = decls.items(.is_uniform)[di];
+        const layout_kind = decls.items(.layout_kind)[di];
         var slab: layout.SlabLayout = .{
             .name = name,
             .decl_idx = @intCast(di),
             .capacity = cap,
             .policy = policy,
             .is_gpu_only = decls.items(.is_gpu_only)[di],
+            .layout_kind = layout_kind,
             .header = header,
         };
         errdefer slab.deinit(gpa);
@@ -216,7 +218,7 @@ pub fn solveLayouts(
         // via `t.col[i]` in an action/fn/view/test body, expand indexed scalar columns to
         // `cap * elem_size` with 16-byte aligned SoA offsets (matching `wasm_prog_ir.buildSlabLayout`).
         var need_expand = false;
-        if (cap > 1) {
+        if (cap > 1 and layout_kind != .aosoa4) {
             for (slab.fields.items) |*f| {
                 if (f.kind == .scalar and layout_types.isSlabFieldIndexed(source, unit, name, f.name)) {
                     need_expand = true;
@@ -246,24 +248,46 @@ pub fn solveLayouts(
         // Sort fields deterministically: non-arenas first by alignment DESC (then name ASC), arenas at tail.
         std.mem.sort(layout.FieldLayout, slab.fields.items, {}, fieldOrderLessThan);
 
-        var qual_cols: u32 = 0;
-        if (!is_uniform and !slab.is_gpu_only) {
-            for (slab.fields.items) |*f| {
-                if (f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) qual_cols += 1;
+        if (layout_kind == .aosoa4) {
+            const data_off = checkedAlign(&slab_overflow, cursor, 16);
+            const stride: u64 = @as(u64, slab.fields.items.len) * 16;
+            max_align = 16;
+            for (slab.fields.items, 0..) |*f, fi| {
+                f.dirty_bit = @intCast(fi);
+                f.alignment = 16;
+                f.elem_count = cap;
+                f.byte_size = std.math.mul(u64, cap64, 4) catch blk: {
+                    slab_overflow = true;
+                    break :blk std.math.maxInt(u64);
+                };
+                f.offset = checkedAdd(&slab_overflow, data_off, @as(u64, fi) * 16);
             }
-        }
-        const stagger = qual_cols >= ir_schema.STAGGER_MIN_COLS;
-        var placed_qual: u32 = 0;
-        for (slab.fields.items, 0..) |*f, fi| {
-            f.dirty_bit = @intCast(fi);
-            if (f.alignment > max_align) max_align = f.alignment;
-            if (stagger and f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) {
-                if (placed_qual > 0) cursor = checkedAdd(&slab_overflow, cursor, ir_schema.COLUMN_STAGGER_BYTES);
-                placed_qual += 1;
+            const blocks: u64 = cap64 / 4;
+            const data_bytes = std.math.mul(u64, blocks, stride) catch blk: {
+                slab_overflow = true;
+                break :blk std.math.maxInt(u64);
+            };
+            cursor = checkedAdd(&slab_overflow, data_off, data_bytes);
+        } else {
+            var qual_cols: u32 = 0;
+            if (!is_uniform and !slab.is_gpu_only) {
+                for (slab.fields.items) |*f| {
+                    if (f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) qual_cols += 1;
+                }
             }
-            cursor = checkedAlign(&slab_overflow, cursor, f.alignment);
-            f.offset = cursor;
-            cursor = checkedAdd(&slab_overflow, cursor, f.byte_size);
+            const stagger = qual_cols >= ir_schema.STAGGER_MIN_COLS;
+            var placed_qual: u32 = 0;
+            for (slab.fields.items, 0..) |*f, fi| {
+                f.dirty_bit = @intCast(fi);
+                if (f.alignment > max_align) max_align = f.alignment;
+                if (stagger and f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) {
+                    if (placed_qual > 0) cursor = checkedAdd(&slab_overflow, cursor, ir_schema.COLUMN_STAGGER_BYTES);
+                    placed_qual += 1;
+                }
+                cursor = checkedAlign(&slab_overflow, cursor, f.alignment);
+                f.offset = cursor;
+                cursor = checkedAdd(&slab_overflow, cursor, f.byte_size);
+            }
         }
 
         const field_count: u32 = @intCast(slab.fields.items.len);

@@ -270,3 +270,19 @@ test "findNearestConfig resolves relative nested entry paths upward to ancestor 
     const h2 = (try watcher.computeCompositeHash(io, gpa, dir ++ "/sub/app.hull", &.{})).?;
     try std.testing.expect(!std.mem.eql(u8, &h1, &h2));
 }
+
+test "compileSource rejects @layout(aosoa4) with E_LAYOUT_INVALID (web dev target)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const src =
+        \\@layout(aosoa4)
+        \\hull Hot[16] {
+        \\  x: [16]f32
+        \\}
+    ;
+    var res = try watcher.compileSource(io, gpa, src, 1);
+    defer res.deinit(gpa);
+    try std.testing.expect(!res.ok);
+    try std.testing.expect(res.diagnostics.items.len > 0);
+    try std.testing.expectEqualStrings("E_LAYOUT_INVALID", res.diagnostics.items[0].code);
+}

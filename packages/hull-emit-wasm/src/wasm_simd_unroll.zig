@@ -53,14 +53,15 @@ pub fn peelToAlignment(em: *Emitter, loop: emit_mod.ScalarLoop, end: u32) error{
     try fb.end();
 }
 
-/// Safe upper bound on `memarg.offset` so `n.imm + 48` never overflows `u32`.
-const max_safe_imm: u32 = std.math.maxInt(u32) - 64;
-
+/// Safe upper bound on `memarg.offset` so `n.imm + 3 * step_bytes` and `4 * step_bytes` never overflow `u32`.
 pub fn allMemImmsSafe(em: *const Emitter) bool {
+    const max_step: u64 = @as(u64, em.step_bytes) * 4;
+    if (max_step >= std.math.maxInt(u32)) return false;
+    const limit: u32 = std.math.maxInt(u32) - @as(u32, @intCast(max_step));
     for (em.nodes, 0..) |n, id| {
         if (!em.isLiveOp(id)) continue;
         const is_mem = n.kind == .store or (n.kind == .vec and n.op == @intFromEnum(Simd.v128_load));
-        if (is_mem and n.imm > max_safe_imm) return false;
+        if (is_mem and n.imm > limit) return false;
     }
     return true;
 }
@@ -93,22 +94,21 @@ pub fn emitRed4Loop(
     accs: [4]u32,
 ) error{OutOfMemory}!void {
     const fb = &em.fb;
-    const end64 = try em.fc.allocLocal(.i32);
+    const step = em.step_bytes;
+    const big_step = step * 4;
+    const lim = try em.fc.allocLocal(.i32);
 
-    // end64 = ptr + ((end - ptr) & -64)
-    try fb.localGet(em.ptr);
     try fb.localGet(end);
     try fb.localGet(em.ptr);
     try fb.i32Sub();
-    try fb.i32Const(-64);
-    try fb.i32And();
-    try fb.i32Add();
-    try fb.localSet(end64);
-
-    try fb.localGet(em.ptr);
-    try fb.localGet(end64);
-    try fb.i32LtU();
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32GeU();
     try fb.ifBlock(.void);
+
+    try fb.localGet(end);
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32Sub();
+    try fb.localSet(lim);
 
     // accs[0] (`red_vecs[0]`) is already initialized to 0 before this block.
     for (accs[1..]) |a| {
@@ -118,15 +118,14 @@ pub fn emitRed4Loop(
 
     try fb.loop(.void);
     inline for (0..4) |k| {
-        try em.emitSubIter(crosses_store, @as(u32, k) * 16, accs[k]);
+        try em.emitSubIter(crosses_store, @as(u32, k) * step, accs[k]);
     }
     try fb.localGet(em.ptr);
-    try fb.i32Const(64);
+    try fb.i32Const(@bitCast(big_step));
     try fb.i32Add();
-    try fb.localSet(em.ptr);
-    try fb.localGet(em.ptr);
-    try fb.localGet(end64);
-    try fb.i32LtU();
+    try fb.localTee(em.ptr);
+    try fb.localGet(lim);
+    try fb.i32LeU();
     try fb.brIf(0);
     try fb.end();
 
@@ -143,8 +142,8 @@ pub fn emitRed4Loop(
     try fb.end();
 }
 
-/// Emits a 2× unrolled 8-lane (`32 B/iter`) main loop for low-pressure non-reduction store loops.
-/// Sub-iteration 0 (`+0`) finishes completely before sub-iteration 1 (`+16`) starts, reusing the
+/// Emits a 2× unrolled 8-lane main loop for low-pressure non-reduction store loops.
+/// Sub-iteration 0 (`+0`) finishes completely before sub-iteration 1 (`+step`) starts, reusing the
 /// same temp `v128` locals with zero cross-iteration aliasing (proven by `Lifter.checkAliases`).
 pub fn emitStore2Loop(
     em: *Emitter,
@@ -152,40 +151,38 @@ pub fn emitStore2Loop(
     crosses_store: []const bool,
 ) error{OutOfMemory}!void {
     const fb = &em.fb;
-    const end32 = try em.fc.allocLocal(.i32);
+    const step = em.step_bytes;
+    const big_step = step * 2;
+    const lim = try em.fc.allocLocal(.i32);
 
-    // end32 = ptr + ((end - ptr) & -32)
-    try fb.localGet(em.ptr);
     try fb.localGet(end);
     try fb.localGet(em.ptr);
     try fb.i32Sub();
-    try fb.i32Const(-32);
-    try fb.i32And();
-    try fb.i32Add();
-    try fb.localSet(end32);
-
-    try fb.localGet(em.ptr);
-    try fb.localGet(end32);
-    try fb.i32LtU();
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32GeU();
     try fb.ifBlock(.void);
+
+    try fb.localGet(end);
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32Sub();
+    try fb.localSet(lim);
 
     try fb.loop(.void);
     try em.emitSubIter(crosses_store, 0, null);
-    try em.emitSubIter(crosses_store, 16, null);
+    try em.emitSubIter(crosses_store, step, null);
     try fb.localGet(em.ptr);
-    try fb.i32Const(32);
+    try fb.i32Const(@bitCast(big_step));
     try fb.i32Add();
-    try fb.localSet(em.ptr);
-    try fb.localGet(em.ptr);
-    try fb.localGet(end32);
-    try fb.i32LtU();
+    try fb.localTee(em.ptr);
+    try fb.localGet(lim);
+    try fb.i32LeU();
     try fb.brIf(0);
     try fb.end();
 
     try fb.end();
 }
 
-/// Emits a 4× unrolled 16-lane (`64 B/iter`) main loop for CPU `@tune` store loops.
+/// Emits a 4× unrolled 16-lane main loop for CPU `@tune` store loops.
 /// Each sub-iteration completes before the next starts, reusing temp `v128` locals with zero aliasing.
 pub fn emitStore4Loop(
     em: *Emitter,
@@ -193,33 +190,32 @@ pub fn emitStore4Loop(
     crosses_store: []const bool,
 ) error{OutOfMemory}!void {
     const fb = &em.fb;
-    const end64 = try em.fc.allocLocal(.i32);
+    const step = em.step_bytes;
+    const big_step = step * 4;
+    const lim = try em.fc.allocLocal(.i32);
 
-    try fb.localGet(em.ptr);
     try fb.localGet(end);
     try fb.localGet(em.ptr);
     try fb.i32Sub();
-    try fb.i32Const(-64);
-    try fb.i32And();
-    try fb.i32Add();
-    try fb.localSet(end64);
-
-    try fb.localGet(em.ptr);
-    try fb.localGet(end64);
-    try fb.i32LtU();
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32GeU();
     try fb.ifBlock(.void);
+
+    try fb.localGet(end);
+    try fb.i32Const(@bitCast(big_step));
+    try fb.i32Sub();
+    try fb.localSet(lim);
 
     try fb.loop(.void);
     inline for (0..4) |k| {
-        try em.emitSubIter(crosses_store, @as(u32, k) * 16, null);
+        try em.emitSubIter(crosses_store, @as(u32, k) * step, null);
     }
     try fb.localGet(em.ptr);
-    try fb.i32Const(64);
+    try fb.i32Const(@bitCast(big_step));
     try fb.i32Add();
-    try fb.localSet(em.ptr);
-    try fb.localGet(em.ptr);
-    try fb.localGet(end64);
-    try fb.i32LtU();
+    try fb.localTee(em.ptr);
+    try fb.localGet(lim);
+    try fb.i32LeU();
     try fb.brIf(0);
     try fb.end();
 

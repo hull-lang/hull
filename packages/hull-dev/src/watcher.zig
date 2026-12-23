@@ -183,9 +183,10 @@ pub fn compileSourceWithOptions(
     defer vrep.deinit(gpa);
 
     const gpu_diag = ir_mod.gpu_only.targetDiag(source, &unit);
+    const aosoa_diag = ir_mod.gpu_only.aosoaTargetDiag(source, &unit);
     var verify_errs: usize = 0;
     for (vrep.diagnostics.items) |d| if (!d.isWarning()) { verify_errs += 1; };
-    if (unit.parse.diagnostics.items.len > 0 or verify_errs > 0 or gpu_diag != null) {
+    if (unit.parse.diagnostics.items.len > 0 or verify_errs > 0 or gpu_diag != null or aosoa_diag != null) {
         var diags: std.ArrayList(OwnedDiag) = .empty;
         errdefer {
             for (diags.items) |*d| d.deinit(gpa);
@@ -194,6 +195,7 @@ pub fn compileSourceWithOptions(
         try copyDiags(gpa, &diags, unit.parse.diagnostics.items, false);
         try copyDiags(gpa, &diags, vrep.diagnostics.items, true);
         if (gpu_diag) |d| try copyDiags(gpa, &diags, &.{d}, false);
+        if (aosoa_diag) |d| try copyDiags(gpa, &diags, &.{d}, false);
         return .{
             .ok = false,
             .elapsed_us = sys.elapsedUs(io, t0),

@@ -15,6 +15,7 @@ const binop_mod = @import("wasm_compile_binop.zig");
 const call_mod = @import("wasm_compile_call.zig");
 const handle_mod = @import("wasm_compile_handle.zig");
 const match_mod = @import("wasm_compile_match.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const compute_sig = ir.compute_sig;
 const SlabType = pir.SlabType;
@@ -302,17 +303,16 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
     }
 
     const order_col = tbl.orderColumn();
-    const col: *const pir.ColLayout = if (std.mem.eql(u8, field, "order"))
-        &order_col
-    else
-        tbl.findColumn(field) orelse return fc.failAt(field_pos, error.UnknownColumn);
+    const is_order = std.mem.eql(u8, field, "order");
+    const col: *const pir.ColLayout = if (is_order) &order_col else tbl.findColumn(field) orelse return fc.failAt(field_pos, error.UnknownColumn);
+    const is_aosoa = tbl.layout_kind == .aosoa4 and !is_order;
 
     var folded_off: u32 = 0;
     if (fc.peek() == .l_bracket) {
         fc.pos += 1;
         if (lit_mod.tryConsumeConstIndex(fc, col.len)) |k| {
             try fc.fb.i32Const(0);
-            folded_off = k *| col.elem_size;
+            folded_off = if (is_aosoa) aosoa.constElemOffset(tbl, k) else k *| col.elem_size;
         } else {
             fc.skipComments();
             const idx_start = fc.pos;
@@ -328,7 +328,7 @@ fn compileTableAccess(fc: *FuncCompiler, tbl: *const pir.TableLayout) CompileErr
                 try fc.coerce(idx_val.ty, .i32_t);
                 if (!fc.isGuardedComputeGidIndex(tbl, col.len, idx_start, idx_end)) try fc.emitBoundsCheck(col.len);
             }
-            try fc.emitStrideScale(col.elem_size);
+            if (is_aosoa) try aosoa.emitDynIndexOffset(fc, tbl.block_stride) else try fc.emitStrideScale(col.elem_size);
         }
     } else {
         try fc.fb.i32Const(0);

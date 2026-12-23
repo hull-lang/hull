@@ -35,6 +35,9 @@ pub fn emitSimModule(
     ir: *const ir_mod.IrModule,
     opts: EmitOptions,
 ) !SimBundle {
+    for (ir.tables.items) |*tbl| {
+        if (tbl.layout_kind == .aosoa4) return error.UnsupportedLayout;
+    }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.ensureTotalCapacity(gpa, 4096);

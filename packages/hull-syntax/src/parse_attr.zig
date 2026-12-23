@@ -6,6 +6,7 @@ const std = @import("std");
 const lexer = @import("lexer.zig");
 const ast = @import("ast.zig");
 const parse_tune = @import("parse_tune.zig");
+const parse_layout = @import("parse_layout.zig");
 
 const Tag = lexer.Tag;
 const TokenList = lexer.TokenList;
@@ -28,11 +29,14 @@ pub const DeclPrefix = struct {
     is_vertex: bool = false,
     is_fragment: bool = false,
     is_gpu_fn: bool = false,
+    has_layout: bool = false,
+    layout_kind: ast.LayoutKind = .soa,
     workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
     tune: ast.TuneSpec = .{},
     shared_tok: u32 = 0,
     compute_tok: u32 = 0,
     tune_tok: u32 = 0,
+    layout_tok: u32 = 0,
     gpu_tok: u32 = 0,
     ephemeral_tok: u32 = 0,
     varying_tok: u32 = 0,
@@ -71,6 +75,10 @@ pub fn isGpuFnAnnotation(source: []const u8, tokens: *const TokenList, idx: usiz
 
 pub fn isTuneAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return parse_tune.isTuneAnnotation(source, tokens, idx);
+}
+
+pub fn isLayoutAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return parse_layout.isLayoutAnnotation(source, tokens, idx);
 }
 
 fn isAnn(source: []const u8, tokens: *const TokenList, idx: usize, name: []const u8) bool {
@@ -260,6 +268,26 @@ pub fn parsePrefix(
                     idx = skipComments(tags, idx);
                 }
             }
+        } else if (parse_layout.isLayoutAnnotation(source, tokens, idx)) {
+            const bs = tokens.items(.start)[idx];
+            if (pref.has_layout) {
+                try parse_layout.emitLayoutDiag(gpa, result, source, bs, bs + 7, "duplicate `@layout` annotation on declaration", "@layout", "Specify `@layout(...)` at most once per `hull` declaration.");
+                idx = skipComments(tags, idx + 1);
+                if (idx < tags.len and tags[idx] == .l_paren) {
+                    idx = consumeBalanced(tags, idx, .l_paren, .r_paren) orelse idx + 1;
+                    idx = skipComments(tags, idx);
+                }
+            } else {
+                pref.has_layout = true;
+                pref.layout_tok = @intCast(idx);
+                idx = skipComments(tags, idx + 1);
+                if (idx < tags.len and tags[idx] == .l_paren) {
+                    idx = try parse_layout.parseLayoutArgs(gpa, result, source, tokens, idx, &pref.layout_kind);
+                    idx = skipComments(tags, idx);
+                } else {
+                    try parse_layout.emitLayoutDiag(gpa, result, source, bs, bs + 7, "`@layout` requires an argument (`soa` or `aosoa4`)", "@layout", "Write `@layout(soa)` or `@layout(aosoa4)` directly before `hull Name[Cap] { ... }`.");
+                }
+            }
         } else break;
     }
     pref.next_idx = idx;
@@ -291,6 +319,8 @@ pub fn validatePrefixTarget(
             try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "dangling `@varying` annotation with no `struct` declaration", "", "Follow `@varying` with `struct Name { @builtin(position) ... }`.");
         } else if (pref.is_ephemeral) {
             try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "dangling `@ephemeral` annotation with no `hull` declaration", "", "Follow `@ephemeral` with `hull Name[Cap] { ... }`.");
+        } else if (pref.has_layout) {
+            try parse_layout.emitLayoutDiag(gpa, result, source, starts[pref.layout_tok], starts[pref.layout_tok] + 7, "dangling `@layout` annotation with no `hull` declaration", "@layout", "Follow `@layout(aosoa4)` with `hull Name[Cap] { ... }`.");
         } else if (pref.tune.has_tune) {
             try parse_tune.emitTuneDiag(gpa, result, source, starts[pref.tune_tok], starts[pref.tune_tok] + 5, "dangling `@tune` annotation with no `action` or `fn` declaration", "@tune", "Follow `@tune` with `action`, `fn`, or `@compute fn`.");
         } else {
@@ -340,11 +370,17 @@ pub fn validatePrefixTarget(
         try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "`@ephemeral` can only annotate a `hull` declaration", "", "Write `@ephemeral hull Name[Cap] { ... }`.");
         pref.is_ephemeral = false;
     }
+    if (pref.has_layout and tags[idx] != .kw_hull) {
+        const ls = starts[pref.layout_tok];
+        try parse_layout.emitLayoutDiag(gpa, result, source, ls, ls + 7, "`@layout(...)` can only annotate a `hull` declaration", lexer.sliceOf(source, tokens, idx), "Place `@layout(aosoa4)` directly before `hull Name[Cap] { ... }`.");
+        pref.layout_kind = .soa;
+        pref.has_layout = false;
+    }
     if (pref.tune.has_tune) {
         const ts = starts[pref.tune_tok];
         const valid_decl = (tags[idx] == .kw_action or is_fn) and
             !pref.is_shared and !pref.is_vertex and !pref.is_fragment and !pref.is_gpu_fn and
-            !pref.is_varying and !pref.is_ephemeral and !pref.is_gpu_only;
+            !pref.is_varying and !pref.is_ephemeral and !pref.is_gpu_only and !pref.has_layout;
         if (!valid_decl) {
             try parse_tune.emitTuneDiag(gpa, result, source, ts, ts + 5, "`@tune` can only annotate `action`, `fn`, or `@compute fn`", lexer.sliceOf(source, tokens, idx), "Place `@tune` before a CPU `action`/`fn` or a GPU `@compute fn`.");
             pref.tune = .{};

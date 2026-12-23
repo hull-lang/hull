@@ -43,6 +43,15 @@ pub fn emitRustBundle(
     opts: RustEmitOptions,
     diag_out: ?*emit_wasm.CompileDiag,
 ) !RustBundle {
+    for (ir_mod.tables.items) |*tbl| {
+        if (tbl.layout_kind == .aosoa4) {
+            if (diag_out) |d| {
+                d.message = "`@layout(aosoa4)` tables are not supported by `--target=rust`";
+                d.hint = "Build with `--target=wasm` or remove `@layout(aosoa4)` to use default SoA.";
+            }
+            return error.UnsupportedLayout;
+        }
+    }
     var funcs = try emit_wasm.wasm_prog_ir.collectFunctions(gpa, source, unit, ir_mod);
     defer {
         for (funcs.items) |*f| f.deinit(gpa);

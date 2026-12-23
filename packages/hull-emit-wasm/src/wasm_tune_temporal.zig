@@ -12,6 +12,7 @@ const simd_emit = @import("wasm_simd_emit.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const tune_mod = @import("wasm_tune.zig");
 const tune_loop = @import("wasm_tune_loop.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const FuncBuilder = enc.FuncBuilder;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -167,6 +168,7 @@ pub fn tryEmitTemporalTiledLoop(
     defer fc.gpa.free(slots);
     @memset(slots, none);
 
+    const aosoa_stride = lifter.aosoaStride();
     var em: Emitter = .{
         .fc = fc,
         .fb = FuncBuilder.init(fc.gpa),
@@ -177,6 +179,8 @@ pub fn tryEmitTemporalTiledLoop(
         .lanes = slots[n .. 2 * n],
         .counts = slots[2 * n .. 3 * n],
         .base_ptrs = slots[3 * n ..],
+        .is_aosoa = aosoa_stride > 0,
+        .step_bytes = if (aosoa_stride > 0) aosoa_stride else 16,
     };
     defer em.fb.deinit();
 
@@ -266,7 +270,11 @@ pub fn tryEmitTemporalTiledLoop(
     try fb.localSet(base);
 
     try fb.loop(.void);
-    try tune_loop.emitTileChunkEnd(fb, tile_global, base, hi_excl, rem, t_loc, chunk_end);
+    if (em.is_aosoa) {
+        try aosoa.emitTileChunkEndAosoa(fb, tile_global, base, hi_excl, rem, t_loc, chunk_end);
+    } else {
+        try tune_loop.emitTileChunkEnd(fb, tile_global, base, hi_excl, rem, t_loc, chunk_end);
+    }
 
     try fb.localGet(chunk_end);
     try fb.localGet(base);
@@ -274,16 +282,13 @@ pub fn tryEmitTemporalTiledLoop(
     try fb.i32Const(-4);
     try fb.i32And();
     try fb.localSet(vec_rows);
-    try fb.localGet(base);
-    try fb.i32Const(2);
-    try fb.i32Shl();
+    try aosoa.emitRowToPtr(fb, base, em.is_aosoa, em.step_bytes);
     try fb.localSet(tile_ptr);
     try fb.localGet(base);
     try fb.localGet(vec_rows);
     try fb.i32Add();
-    try fb.localTee(tail_start);
-    try fb.i32Const(2);
-    try fb.i32Shl();
+    try fb.localSet(tail_start);
+    try aosoa.emitRowToPtr(fb, tail_start, em.is_aosoa, em.step_bytes);
     try fb.localSet(vec_end);
 
     try fb.localGet(step_start);

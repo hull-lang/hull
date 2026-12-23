@@ -270,6 +270,7 @@ fn parseNamedDecl(gpa: std.mem.Allocator, result: *ParseResult, source: []const 
         .is_gpu_only = pref.is_gpu_only,
         .is_uniform = pref.is_uniform,
         .is_ephemeral = pref.is_ephemeral,
+        .layout_kind = pref.layout_kind,
         .is_varying = pref.is_varying,
         .is_vertex = pref.is_vertex,
         .is_fragment = pref.is_fragment,
@@ -342,7 +343,7 @@ fn declKindAt(source: []const u8, tokens: *const TokenList, idx: usize, is_varyi
 
 fn isTopLevelStartAt(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     const t = tokens.items(.tag)[idx];
-    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isGpuHullPrefix(source, tokens, idx) or parse_attr.isUniformHullPrefix(source, tokens, idx) or parse_attr.isEphemeralAnnotation(source, tokens, idx) or parse_attr.isVaryingAnnotation(source, tokens, idx) or parse_attr.isVertexAnnotation(source, tokens, idx) or parse_attr.isFragmentAnnotation(source, tokens, idx) or parse_attr.isGpuFnAnnotation(source, tokens, idx) or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or parse_attr.isTuneAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx, false) != null;
+    return t == .kw_pub or t == .kw_use or t == .kw_budget or parse_attr.isGpuHullPrefix(source, tokens, idx) or parse_attr.isUniformHullPrefix(source, tokens, idx) or parse_attr.isEphemeralAnnotation(source, tokens, idx) or parse_attr.isLayoutAnnotation(source, tokens, idx) or parse_attr.isVaryingAnnotation(source, tokens, idx) or parse_attr.isVertexAnnotation(source, tokens, idx) or parse_attr.isFragmentAnnotation(source, tokens, idx) or parse_attr.isGpuFnAnnotation(source, tokens, idx) or parse_attr.isSharedAnnotation(source, tokens, idx) or parse_attr.isComputeAnnotation(source, tokens, idx) or parse_attr.isTuneAnnotation(source, tokens, idx) or declKindAt(source, tokens, idx, false) != null;
 }
 
 fn emitBlockChildren(gpa: std.mem.Allocator, result: *ParseResult, tags: []const Tag, start: usize, end: usize) !u16 {

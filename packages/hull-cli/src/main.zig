@@ -204,4 +204,5 @@ test {
     _ = @import("tests_guide_cli.zig");
     _ = @import("tests_rng_parity.zig");
     _ = @import("tests_tune_cli.zig");
+    _ = @import("tests_aosoa_cli.zig");
 }

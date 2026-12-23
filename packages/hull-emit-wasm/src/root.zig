@@ -441,5 +441,6 @@ test {
     _ = @import("tests_prog_shake.zig");
     _ = @import("tests_cpu_tune.zig");
     _ = @import("tests_gpu_tune.zig");
+    _ = @import("tests_aosoa.zig");
 }
 

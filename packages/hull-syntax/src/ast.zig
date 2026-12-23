@@ -7,7 +7,9 @@ const lexer = @import("lexer.zig");
 const intern_mod = @import("intern.zig");
 const parse_decl = @import("parse_decl.zig");
 const parse_tune = @import("parse_tune.zig");
+const parse_layout = @import("parse_layout.zig");
 pub const TuneSpec = parse_tune.TuneSpec;
+pub const LayoutKind = parse_layout.LayoutKind;
 
 const TokenList = lexer.TokenList;
 const InternPool = intern_mod.InternPool;
@@ -113,6 +115,8 @@ pub const Decl = struct {
     is_uniform: bool = false,
     /// `@ephemeral hull`: transient table excluded from canonical state hash/reset.
     is_ephemeral: bool = false,
+    /// Table memory layout (`@layout(soa)` default or `@layout(aosoa4)`).
+    layout_kind: LayoutKind = .soa,
     /// `@varying struct`: inter-stage vertex/fragment WGSL struct.
     is_varying: bool = false,
     /// `@vertex fn`: WGSL vertex shader entry point.

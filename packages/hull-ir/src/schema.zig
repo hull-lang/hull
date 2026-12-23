@@ -97,6 +97,8 @@ pub const ColumnSpec = struct {
     len: u32 = 1,
     byte_size: u32,
     byte_offset: u32 = 0,
+    /// Offset of this column's 4-lane SIMD block inside an AoSoA-4 block (`col_k * 16`).
+    block_offset: u32 = 0,
     is_optional: bool = false,
     is_untrusted: bool = false,
     is_ring_arena: bool = false,
@@ -136,10 +138,13 @@ pub const SlabTable = struct {
     is_gpu_only: bool = false,
     is_uniform: bool = false,
     is_ephemeral: bool = false,
+    layout_kind: ast.LayoutKind = .soa,
     columns: std.ArrayList(ColumnSpec) = .empty,
     indexes: std.ArrayList(IndexSpec) = .empty,
     derived: std.ArrayList(DerivedSpec) = .empty,
     header_bytes: u32 = 0,
+    data_offset: u32 = 0,
+    block_stride: u32 = 0,
     dirty_offset: u32 = 0,
     total_bytes: u32 = 0,
     has_overflow_cols: bool = false,
@@ -198,6 +203,7 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
                     decls.items(.is_gpu_only)[di],
                     decls.items(.is_uniform)[di],
                     decls.items(.is_ephemeral)[di],
+                    decls.items(.layout_kind)[di],
                     body_starts[di],
                     end_toks[di],
                     enums.items,
@@ -224,7 +230,7 @@ pub fn isStaggerColumn(c: *const ColumnSpec) bool {
 /// Returns true when a CPU SoA table has >= `STAGGER_MIN_COLS` page-multiple array columns
 /// (>= 4 KiB each) that would otherwise alias into the same L1d cache sets.
 pub fn shouldStaggerTable(tbl: *const SlabTable) bool {
-    if (tbl.is_uniform or tbl.is_gpu_only) return false;
+    if (tbl.is_uniform or tbl.is_gpu_only or tbl.layout_kind == .aosoa4) return false;
     var qual: u32 = 0;
     for (tbl.columns.items) |*c| {
         if (isStaggerColumn(c)) {
@@ -246,6 +252,7 @@ fn extractTable(
     is_gpu_only: bool,
     is_uniform: bool,
     is_ephemeral: bool,
+    layout_kind: ast.LayoutKind,
     body_start: u32,
     end_tok: u32,
     enums: []const EnumSpec,
@@ -259,6 +266,7 @@ fn extractTable(
         .is_gpu_only = is_gpu_only,
         .is_uniform = is_uniform,
         .is_ephemeral = is_ephemeral,
+        .layout_kind = layout_kind,
     };
     errdefer tbl.deinit(gpa);
     var ti: usize = body_start + 1;
@@ -302,6 +310,24 @@ fn layoutTable(tbl: *SlabTable) void {
     tbl.header_bytes = cursor;
 
     std.mem.sort(ColumnSpec, tbl.columns.items, {}, colOrderLess);
+    if (tbl.layout_kind == .aosoa4) {
+        const data_off = tu.alignUp(cursor, 16);
+        const stride: u32 = @as(u32, @intCast(tbl.columns.items.len)) *| 16;
+        tbl.data_offset = data_off;
+        tbl.block_stride = stride;
+        for (tbl.columns.items, 0..) |*c, k| {
+            if (c.kind == .scalar) c.len = tbl.capacity;
+            c.byte_size = tbl.capacity *| 4;
+            c.alignment = 16;
+            c.block_offset = @as(u32, @intCast(k)) *| 16;
+            c.byte_offset = data_off +| c.block_offset;
+        }
+        const data_bytes = (tbl.capacity / 4) *| stride;
+        cursor = tu.alignUp(data_off +| data_bytes, 4);
+        tbl.dirty_offset = cursor;
+        tbl.total_bytes = tu.alignUp(cursor +| 4, 16);
+        return;
+    }
     const stagger = shouldStaggerTable(tbl);
     var placed_qual: u32 = 0;
     var max_align: u32 = 4;

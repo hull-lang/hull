@@ -55,6 +55,7 @@ pub fn applyOverrides(
     const caps = decls.items(.capacity);
     const policies = decls.items(.policy);
     const uniforms = decls.items(.is_uniform);
+    const layouts = decls.items(.layout_kind);
 
     var edits: std.ArrayList(Edit) = .empty;
     defer edits.deinit(gpa);
@@ -104,6 +105,27 @@ pub fn applyOverrides(
                 );
                 defer gpa.free(tip);
                 info.setFull(gpa, "E_CONFIG_CAPACITY", loc.file, loc.line, pos.col, msg, tip);
+            }
+            return error.CapacityOverrideInvalid;
+        }
+        if (layouts[di] == .aosoa4 and (new_cap < 4 or (new_cap % 4) != 0)) {
+            if (err_info) |info| {
+                const pos = lineColAt(source, starts[name_toks[di]]);
+                const loc = mapSpanLine(spans, default_path, pos.line);
+                const rounded: u32 = if (new_cap < 4) 4 else if (new_cap > 0xFFFF_FFFC) 0xFFFF_FFFC else ((new_cap + 3) & ~@as(u32, 3));
+                const msg = try std.fmt.allocPrint(
+                    gpa,
+                    "cannot override `@layout(aosoa4)` table `{s}` capacity to {d} (must be >= 4 and a multiple of 4)",
+                    .{ name, new_cap },
+                );
+                defer gpa.free(msg);
+                const tip = try std.fmt.allocPrint(
+                    gpa,
+                    "Set `capacities.{s}` in `.config.hull` to a multiple of 4 >= 4 such as `{d}`.",
+                    .{ name, rounded },
+                );
+                defer gpa.free(tip);
+                info.setFull(gpa, "E_LAYOUT_INVALID", loc.file, loc.line, pos.col, msg, tip);
             }
             return error.CapacityOverrideInvalid;
         }

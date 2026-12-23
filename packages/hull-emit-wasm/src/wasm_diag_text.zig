@@ -50,6 +50,7 @@ pub fn errorMessage(err: CompileError) []const u8 {
         error.HandleCapacityExceeded => "table capacity exceeds 16-bit Handle(T) maximum (65534 slots)",
         error.UnknownKeepExport => "requested `--keep` export does not exist in this module",
         error.TuneIneligible => "`@tune` function has no eligible row-independent SIMD store loop",
+        error.InvalidLayout => "invalid `@layout(aosoa4)` table declaration or GPU usage",
         error.CompileFailed => "Wasm compilation failed",
         error.OutOfMemory => "out of memory",
     };
@@ -77,6 +78,7 @@ pub fn errorHint(err: CompileError) []const u8 {
         error.HandleCapacityExceeded => "Reduce the table capacity to at most 65534 slots when using generational Handle(T) operations.",
         error.UnknownKeepExport => "Pass only exported `pub` action/fn names, `<compute_fn>_dispatch`, `hull_slab_hash`, or `hull_reset_authoritative` to `--keep=`.",
         error.TuneIneligible => "Add a row-independent `for i in 0..n` SIMD store loop (or temporal `for step in 0..steps { for i in 0..n { ... } }`) with `cap >= 4` and no cross-row deps or reductions, or remove `@tune`.",
+        error.InvalidLayout => "Use `@layout(aosoa4)` only on CPU-only tables with `Cap >= 4`, `Cap % 4 == 0`, 4-byte `f32`/`i32`/`u32` columns, no `gpu`/`uniform`/`persist`/`index`/`derived`, and no GPU shader references.",
         error.CompileFailed => "Run `hull check` on this file to get more diagnostics.",
         error.OutOfMemory => "Free memory and run the build again.",
     };
