@@ -16,12 +16,12 @@ Execute compiled `.hull` or `.wasm` directly in Hull's built-in Wasm 2.0 + SIMD1
   ```sh
   hull run sim.hull --rollback-check="reset:step(0.016):120:16" --json
   ```
-  Proves saving linear memory, stepping forward, restoring, and replaying produces bit-identical memory hashes.
+  Proves saving linear memory, stepping forward, restoring, and replaying produces bit-identical memory hashes. On `.hull` inputs, mismatches report the exact `Table.column[row]` (`diff_table`, `diff_column`, `diff_row` in `--json`).
 - **Reset leak check:**
   ```sh
   hull run sim.hull --reset-leak-check="reset:step(0.016)" --json
   ```
-  Proves calling `reset` after stepping leaves linear memory bit-identical to a fresh reset instance.
+  Proves calling `reset` after stepping leaves linear memory bit-identical to a fresh reset instance, attributing any leaked byte to its exact `Table.column[row]`.
 - **Deterministic state hashing & micro-benchmarking:**
   ```sh
   hull run sim.hull --call="reset(42)" --call="step(0.016)*600" --hash --bench=10 --json

@@ -21,9 +21,10 @@ hull guide verify   # Offline, version-exact verification & determinism referenc
 Run before launching any browser or build deploy:
 
 ```sh
-# 1. Hull syntax, memory budgets, architectural [layers], dimensional units, prover & layout checks (when using .hull)
+# 1. Hull syntax, memory budgets, architectural [layers], lint.max_file_lines (W_FILE_TOO_LARGE), dimensional units, prover & layout checks (when using .hull)
 hull fmt --check src/*.hull
 hull check --budget src/<entry>.hull
+# On .hull sources, mismatches attribute the exact Table.column[row] (diff_table/diff_column/diff_row in --json)
 hull run src/<entry>.hull --rollback-check="reset:step(0.016):120:16" --reset-leak-check="reset:step(0.016)"
 
 # 2. Offline <5 ms WGSL validator + static fragment-cost analyzer
@@ -39,7 +40,7 @@ hull-vite smoke --json
 ### What `hull check --wgsl --json` Enforces
 
 - **Hard errors (`ok: false`, exit 1):**
-  - `E_WGSL_RESERVED_WORD` — WGSL §15.3 reserved identifiers (e.g., `filter`, `meta`, `mod`, `pass`, `range`, `ref`, `self`, `type`, `use`).
+  - `E_WGSL_RESERVED_WORD` / `E_WGSL_RESERVED_COLUMN` — WGSL §15.2/§15.3 reserved identifiers or table columns referenced by GPU shaders (e.g., `active`, `filter`, `meta`, `mod`, `pass`, `range`, `ref`, `self`, `type`, `use`).
   - `E_WGSL_DUPLICATE_BINDING` — WGSL §13.3 per-entry-point `@group(g) @binding(b)` conflicts.
   - `E_WGSL_DUPLICATE_DECLARATION` — two declarations of one name in the same function scope.
   - `E_WGSL_STORAGE_BUFFER_LIMIT` (`<= 8` per stage), `E_WGSL_STORAGE_TEXTURE_LIMIT` (`<= 4`), `E_WGSL_UNIFORM_BUFFER_LIMIT` (`<= 12`).
