@@ -401,4 +401,5 @@ test {
     _ = @import("cmd_test_dev.zig");
     _ = @import("tests_module_loader.zig");
     _ = @import("tests_capacities.zig");
+    _ = @import("tests_stagger_parity.zig");
 }

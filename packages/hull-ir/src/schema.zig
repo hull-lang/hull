@@ -6,6 +6,17 @@ const std = @import("std");
 const syntax = @import("hull_syntax");
 const tu = @import("tok_util.zig");
 const net = @import("net_schema.zig");
+const sp = @import("schema_parse.zig");
+
+/// Universal L1d set-associativity anti-aliasing column stagger:
+/// 3×128B Apple Silicon cache lines = 6×64B x86/ARM cache lines, 16-byte SIMD128 aligned.
+pub const COLUMN_STAGGER_BYTES: u32 = 384;
+pub const STAGGER_MIN_COLS: u32 = 4;
+pub const scalarFromName = sp.scalarFromName;
+
+pub fn isStaggerSize(byte_size: u64) bool {
+    return byte_size >= 4096 and (byte_size % 4096) == 0;
+}
 
 const lexer = syntax.lexer;
 const ast = syntax.ast;
@@ -176,10 +187,21 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
         switch (k) {
             .hull => {
                 try tables.ensureUnusedCapacity(gpa, 1);
-                tables.appendAssumeCapacity(try extractTable(gpa, source, tokens, dname, caps[di], policies[di], persists[di], body_starts[di], end_toks[di], enums.items));
-                tables.items[tables.items.len - 1].is_gpu_only = decls.items(.is_gpu_only)[di];
-                tables.items[tables.items.len - 1].is_uniform = decls.items(.is_uniform)[di];
-                tables.items[tables.items.len - 1].is_ephemeral = decls.items(.is_ephemeral)[di];
+                tables.appendAssumeCapacity(try extractTable(
+                    gpa,
+                    source,
+                    tokens,
+                    dname,
+                    caps[di],
+                    policies[di],
+                    persists[di],
+                    decls.items(.is_gpu_only)[di],
+                    decls.items(.is_uniform)[di],
+                    decls.items(.is_ephemeral)[di],
+                    body_starts[di],
+                    end_toks[di],
+                    enums.items,
+                ));
             },
             .wire => {
                 try wires.ensureUnusedCapacity(gpa, 1);
@@ -195,9 +217,49 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
     }
 }
 
-fn extractTable(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, name: []const u8, capacity: u32, policy: ast.OverflowPolicy, persist: bool, body_start: u32, end_tok: u32, enums: []const EnumSpec) !SlabTable {
+pub fn isStaggerColumn(c: *const ColumnSpec) bool {
+    return c.kind == .array and isStaggerSize(c.byte_size);
+}
+
+/// Returns true when a CPU SoA table has >= `STAGGER_MIN_COLS` page-multiple array columns
+/// (>= 4 KiB each) that would otherwise alias into the same L1d cache sets.
+pub fn shouldStaggerTable(tbl: *const SlabTable) bool {
+    if (tbl.is_uniform or tbl.is_gpu_only) return false;
+    var qual: u32 = 0;
+    for (tbl.columns.items) |*c| {
+        if (isStaggerColumn(c)) {
+            qual += 1;
+            if (qual >= STAGGER_MIN_COLS) return true;
+        }
+    }
+    return false;
+}
+
+fn extractTable(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    tokens: *const TokenList,
+    name: []const u8,
+    capacity: u32,
+    policy: ast.OverflowPolicy,
+    persist: bool,
+    is_gpu_only: bool,
+    is_uniform: bool,
+    is_ephemeral: bool,
+    body_start: u32,
+    end_tok: u32,
+    enums: []const EnumSpec,
+) !SlabTable {
     const tags = tokens.items(.tag);
-    var tbl: SlabTable = .{ .name = name, .capacity = capacity, .policy = policy, .persist = persist };
+    var tbl: SlabTable = .{
+        .name = name,
+        .capacity = capacity,
+        .policy = policy,
+        .persist = persist,
+        .is_gpu_only = is_gpu_only,
+        .is_uniform = is_uniform,
+        .is_ephemeral = is_ephemeral,
+    };
     errdefer tbl.deinit(gpa);
     var ti: usize = body_start + 1;
     const limit: usize = end_tok -| 1;
@@ -207,17 +269,17 @@ fn extractTable(gpa: std.mem.Allocator, source: []const u8, tokens: *const Token
             continue;
         }
         if (tags[ti] == .kw_index) {
-            ti = try parseIndexEntry(gpa, source, tokens, ti + 1, limit, capacity, &tbl.indexes);
+            ti = try sp.parseIndexEntry(gpa, source, tokens, ti + 1, limit, capacity, &tbl.indexes);
             continue;
         }
         if (tags[ti] == .kw_derived) {
-            ti = try parseDerivedEntry(gpa, source, tokens, ti + 1, limit, enums, &tbl.derived);
+            ti = try sp.parseDerivedEntry(gpa, source, tokens, ti + 1, limit, enums, &tbl.derived);
             continue;
         }
         if (tu.isWordTag(tags[ti])) {
             const colon_i = tu.skipComments(tags, ti + 1, limit);
             if (colon_i < limit and tags[colon_i] == .colon) {
-                const parsed = parseColumnType(source, tokens, colon_i + 1, limit, lexer.sliceOf(source, tokens, ti), enums);
+                const parsed = sp.parseColumnType(source, tokens, colon_i + 1, limit, lexer.sliceOf(source, tokens, ti), enums);
                 try tbl.columns.append(gpa, parsed.col);
                 ti = parsed.next_idx;
                 continue;
@@ -240,9 +302,15 @@ fn layoutTable(tbl: *SlabTable) void {
     tbl.header_bytes = cursor;
 
     std.mem.sort(ColumnSpec, tbl.columns.items, {}, colOrderLess);
+    const stagger = shouldStaggerTable(tbl);
+    var placed_qual: u32 = 0;
     var max_align: u32 = 4;
     for (tbl.columns.items) |*c| {
         if (c.alignment > max_align) max_align = c.alignment;
+        if (stagger and isStaggerColumn(c)) {
+            if (placed_qual > 0) cursor +|= COLUMN_STAGGER_BYTES;
+            placed_qual += 1;
+        }
         cursor = tu.alignUp(cursor, c.alignment);
         c.byte_offset = cursor;
         cursor +|= c.byte_size;
@@ -270,170 +338,4 @@ fn colOrderLess(_: void, a: ColumnSpec, b: ColumnSpec) bool {
     if (a_arena != b_arena) return !a_arena;
     if (a.alignment != b.alignment) return a.alignment > b.alignment;
     return std.mem.order(u8, a.name, b.name) == .lt;
-}
-
-fn parseIndexEntry(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, limit: usize, cap: u32, out: *std.ArrayList(IndexSpec)) !usize {
-    const tags = tokens.items(.tag);
-    var i = tu.skipComments(tags, start, limit);
-    if (i >= limit or !tu.isWordTag(tags[i])) return i;
-    var spec: IndexSpec = .{ .name = lexer.sliceOf(source, tokens, i), .byte_size = (2 *| cap) +| 2 };
-    i += 1;
-    while (i < limit) : (i += 1) {
-        if (i > start and lexer.hasNewlineBetween(source, tokens, i - 1, i)) break;
-        if (tags[i] == .kw_where) {
-            const c = tu.skipComments(tags, i + 1, limit);
-            if (c < limit) spec.where_col = lexer.sliceOf(source, tokens, c);
-            const op = tu.skipComments(tags, c + 1, limit);
-            if (op < limit) spec.where_op = lexer.sliceOf(source, tokens, op);
-            const v = tu.skipComments(tags, op + 1, limit);
-            if (v < limit) spec.where_val = lexer.sliceOf(source, tokens, v);
-        } else if (tags[i] == .kw_on) {
-            const lp = tu.skipComments(tags, i + 1, limit);
-            if (lp < limit and tags[lp] == .l_paren) {
-                var k = lp + 1;
-                var col_idx: u8 = 0;
-                while (k < limit and tags[k] != .r_paren) : (k += 1) {
-                    if (!tu.isWordTag(tags[k]) or tags[k] == .kw_asc or tags[k] == .kw_desc) continue;
-                    const nxt = tu.skipComments(tags, k + 1, limit);
-                    const is_desc = nxt < limit and tags[nxt] == .kw_desc;
-                    if (col_idx == 0) {
-                        spec.order_col = lexer.sliceOf(source, tokens, k);
-                        spec.order_desc = is_desc;
-                    } else if (col_idx == 1) {
-                        spec.secondary_col = lexer.sliceOf(source, tokens, k);
-                        spec.secondary_desc = is_desc;
-                    }
-                    col_idx += 1;
-                }
-                i = k;
-            }
-        }
-    }
-    try out.append(gpa, spec);
-    return i;
-}
-
-fn parseDerivedEntry(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenList, start: usize, limit: usize, enums: []const EnumSpec, out: *std.ArrayList(DerivedSpec)) !usize {
-    const tags = tokens.items(.tag);
-    var i = tu.skipComments(tags, start, limit);
-    if (i >= limit or !tu.isWordTag(tags[i])) return i;
-    var d: DerivedSpec = .{ .name = lexer.sliceOf(source, tokens, i), .type_name = "u32" };
-    i = tu.skipComments(tags, i + 1, limit);
-    if (i < limit and tags[i] == .colon) {
-        const pt = parseColumnType(source, tokens, i + 1, limit, d.name, enums);
-        d.type_name = pt.col.type_name;
-        d.byte_size = pt.col.byte_size;
-        d.alignment = pt.col.alignment;
-        i = pt.next_idx;
-    }
-    while (i < limit) : (i += 1) {
-        if (i > start and lexer.hasNewlineBetween(source, tokens, i - 1, i)) break;
-        if (tags[i] == .eq) {
-            const fn_i = tu.skipComments(tags, i + 1, limit);
-            if (fn_i < limit and tu.isWordTag(tags[fn_i])) {
-                d.agg_op = lexer.sliceOf(source, tokens, fn_i);
-                const lp = tu.skipComments(tags, fn_i + 1, limit);
-                if (lp < limit and tags[lp] == .l_paren) {
-                    const arg = tu.skipComments(tags, lp + 1, limit);
-                    if (arg < limit) d.target = lexer.sliceOf(source, tokens, arg);
-                }
-            }
-        }
-    }
-    try out.append(gpa, d);
-    return i;
-}
-
-const ParsedCol = struct { col: ColumnSpec, next_idx: usize };
-
-fn parseColumnType(source: []const u8, tokens: *const TokenList, start: usize, limit: usize, col_name: []const u8, enums: []const EnumSpec) ParsedCol {
-    const tags = tokens.items(.tag);
-    var i = tu.skipComments(tags, start, limit);
-    if (i >= limit) return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .u32_t, .type_name = "u32", .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = i };
-
-    if (tags[i] == .question) {
-        var inner = parseColumnType(source, tokens, i + 1, limit, col_name, enums);
-        inner.col.is_optional = true;
-        if (inner.col.elem_type != .handle_t) inner.col.byte_size = tu.alignUp(tu.alignUp(1, inner.col.alignment) +| inner.col.byte_size, inner.col.alignment);
-        return inner;
-    }
-    if (tags[i] == .l_bracket) {
-        i = tu.skipComments(tags, i + 1, limit);
-        var count: u32 = 1;
-        if (i < limit and tags[i] == .number) {
-            count = ast.parseUnsignedStripUnderscore(lexer.sliceOf(source, tokens, i)) orelse 1;
-            i = tu.skipComments(tags, i + 1, limit);
-        }
-        if (i < limit and tags[i] == .r_bracket) i += 1;
-        var elem = parseColumnType(source, tokens, i, limit, col_name, enums);
-        elem.col.kind = .array;
-        elem.col.len = count;
-        elem.col.byte_size = count *| elem.col.elem_size;
-        return elem;
-    }
-
-    const word = lexer.sliceOf(source, tokens, i);
-    if (std.mem.eql(u8, word, "Untrusted")) {
-        const lp = tu.skipComments(tags, i + 1, limit);
-        if (lp < limit and tags[lp] == .l_paren) {
-            var inner = parseColumnType(source, tokens, lp + 1, limit, col_name, enums);
-            inner.col.is_untrusted = true;
-            var end_i = tu.skipComments(tags, inner.next_idx, limit);
-            if (end_i < limit and tags[end_i] == .r_paren) end_i += 1;
-            inner.next_idx = end_i;
-            return inner;
-        }
-    }
-    if (std.mem.eql(u8, word, "Arena") or std.mem.eql(u8, word, "Utf8")) {
-        const is_arena = word[0] == 'A';
-        var j = tu.skipComments(tags, i + 1, limit);
-        var cap_bytes: u32 = 0;
-        var is_ring = false;
-        if (j < limit and tags[j] == .l_paren) {
-            j = tu.skipComments(tags, j + 1, limit);
-            if (j < limit and tags[j] == .number) {
-                cap_bytes = @intCast(@min(tu.parseByteSize(lexer.sliceOf(source, tokens, j)) orelse 0, std.math.maxInt(u32)));
-                j = tu.skipComments(tags, j + 1, limit);
-            }
-            if (j < limit and tags[j] == .comma) {
-                j = tu.skipComments(tags, j + 1, limit);
-                if (j < limit and std.mem.eql(u8, lexer.sliceOf(source, tokens, j), "ring")) is_ring = true;
-                while (j < limit and tags[j] != .r_paren) : (j += 1) {}
-            }
-            if (j < limit and tags[j] == .r_paren) j += 1;
-        }
-        return .{ .col = .{ .name = col_name, .kind = if (is_arena) .string_arena else .utf8_inline, .elem_type = if (is_arena) .arena_t else .utf8_t, .type_name = word, .elem_size = 1, .alignment = if (is_ring) 8 else 1, .len = cap_bytes, .byte_size = if (is_ring) cap_bytes +| 8 else cap_bytes, .is_ring_arena = is_ring }, .next_idx = j };
-    }
-    if (std.mem.eql(u8, word, "Handle")) {
-        var j = tu.skipComments(tags, i + 1, limit);
-        var target: ?[]const u8 = null;
-        if (j < limit and tags[j] == .l_paren) {
-            const inner = tu.skipComments(tags, j + 1, limit);
-            if (inner < limit and tu.isWordTag(tags[inner])) target = lexer.sliceOf(source, tokens, inner);
-            j = tu.skipBalancedParens(tags, j, limit);
-        }
-        return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .handle_t, .type_name = "Handle", .handle_target = target, .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = j };
-    }
-    if (scalarFromName(word)) |st| return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = st, .type_name = word, .elem_size = st.elemSize(), .alignment = st.elemAlign(), .byte_size = st.elemSize() }, .next_idx = i + 1 };
-    for (enums) |e| {
-        if (std.mem.eql(u8, e.name, word)) return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .enum_t, .type_name = word, .elem_size = e.byte_size, .alignment = e.byte_size, .byte_size = e.byte_size }, .next_idx = i + 1 };
-    }
-    var next_i = i + 1;
-    if (next_i < limit and tags[next_i] == .l_paren) next_i = tu.skipBalancedParens(tags, next_i, limit);
-    return .{ .col = .{ .name = col_name, .kind = .scalar, .elem_type = .u32_t, .type_name = word, .elem_size = 4, .alignment = 4, .byte_size = 4 }, .next_idx = next_i };
-}
-
-pub fn scalarFromName(w: []const u8) ?ScalarType {
-    const map = .{
-        .{ "u8", ScalarType.u8_t },       .{ "i8", ScalarType.i8_t },       .{ "bool", ScalarType.bool_t },
-        .{ "u16", ScalarType.u16_t },     .{ "Frames", ScalarType.u16_t },  .{ "i16", ScalarType.i16_t },
-        .{ "u32", ScalarType.u32_t },     .{ "Px", ScalarType.u32_t },      .{ "Ms", ScalarType.u32_t },
-        .{ "Bytes", ScalarType.u32_t },   .{ "i32", ScalarType.i32_t },     .{ "f32", ScalarType.f32_t },
-        .{ "u64", ScalarType.u64_t },     .{ "i64", ScalarType.i64_t },     .{ "f64", ScalarType.f64_t },
-        .{ "Vec2", ScalarType.vec2_t },   .{ "Vec3", ScalarType.vec3_t },   .{ "Vec4", ScalarType.vec4_t },
-        .{ "Quat", ScalarType.quat_t },   .{ "Mat4", ScalarType.mat4_t },   .{ "Aabb", ScalarType.aabb_t },
-        .{ "unit", ScalarType.unit_t },
-    };
-    inline for (map) |entry| if (std.mem.eql(u8, w, entry[0])) return entry[1];
-    return null;
 }

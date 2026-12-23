@@ -95,11 +95,27 @@ pub fn buildSlabLayout(
             }
             tlay.total_bytes = pir.alignUp(@max(@max(tbl.total_bytes, rel +| 4), 16), 16);
         } else {
+            var qual_count: u32 = 0;
+            if (!tbl.is_uniform and !tbl.is_gpu_only) {
+                for (tbl.columns.items) |*c| {
+                    const is_indexed = c.kind == .array or isColIndexed(source, unit, tbl.name, @intCast(ti), c.name, funcs);
+                    if (c.kind != .array and !(c.kind == .scalar and is_indexed)) continue;
+                    const bsize: u32 = if (c.kind == .array) c.byte_size else tlay.capacity *| c.byte_size;
+                    if (schema.isStaggerSize(bsize)) qual_count += 1;
+                }
+            }
+            const stagger = qual_count >= schema.STAGGER_MIN_COLS;
+            var placed_qual: u32 = 0;
             var rel: u32 = pir.alignUp(@max(tbl.header_bytes, 16), 16);
             for (tbl.columns.items) |*c| {
                 const is_indexed = c.kind == .array or isColIndexed(source, unit, tbl.name, @intCast(ti), c.name, funcs);
                 const eff_len: u32 = if (c.kind == .array) @max(@as(u32, 1), c.len) else if (is_indexed) tlay.capacity else 1;
-                const bsize: u32 = if (c.kind == .array or is_indexed) eff_len *| c.elem_size else c.byte_size;
+                const bsize: u32 = if (c.kind == .array) c.byte_size else if (is_indexed) eff_len *| c.byte_size else c.byte_size;
+                const is_qual_col = (c.kind == .array or (c.kind == .scalar and is_indexed)) and schema.isStaggerSize(bsize);
+                if (stagger and is_qual_col) {
+                    if (placed_qual > 0) rel +|= schema.COLUMN_STAGGER_BYTES;
+                    placed_qual += 1;
+                }
                 rel = pir.alignUp(rel, @max(c.alignment, 16));
                 try tlay.columns.append(gpa, .{
                     .name = c.name,
