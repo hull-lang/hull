@@ -21,6 +21,7 @@ pub const LinkedSource = struct {
     module_count: usize,
     embedded_files: []EmbeddedFile = &.{},
     spans: []ModuleSpan = &.{},
+    capacity_overrides_applied: u32 = 0,
 
     pub fn deinit(self: *LinkedSource, gpa: std.mem.Allocator) void {
         gpa.free(self.source);

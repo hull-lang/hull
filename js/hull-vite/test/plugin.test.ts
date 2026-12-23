@@ -1567,4 +1567,65 @@ fn step(i: u32, p: mut Particles) {
 
     rmSync(tmp, { recursive: true, force: true });
   });
+
+  test("capacities in .config.hull override both imported and direct package .hull entries and invalidate cache on edit", () => {
+    const tmp = "/tmp/hull-vite-capacities-test";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "engine", "core"), { recursive: true });
+
+    // Package ships its own .config.hull with layers and small default table capacities
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "engine", ".config.hull"),
+      'config {\n  layers {\n    layer core { dir: "core", allow: ["core"] }\n  }\n}\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "engine", "core", "surface.hull"),
+      "hull SurfaceMaterials[16] {\n  friction: [16]f32\n}\nfn mat_cap() -> i32 {\n  return i32(SurfaceMaterials.cap)\n}\n",
+      "utf8",
+    );
+
+    const cfgPath = join(tmp, ".config.hull");
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 128 }\n}\n',
+      "utf8",
+    );
+    const appSim = join(tmp, "src", "sim.hull");
+    writeFileSync(appSim, 'use "@test/engine/core/surface.hull"\nfn app_cap() -> i32 {\n  return mat_cap()\n}\n', "utf8");
+
+    // 1. App entry importing package table gets capacity 128 in HULL_LAYOUT and structs.wgsl
+    const appRes1 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: appSim, target: "wasm", check: true });
+    expect(readFileSync(appRes1.jsPath, "utf8")).toContain("capacity: 128");
+    expect(appRes1.wgslStructsPath).toBeTruthy();
+    if (appRes1.wgslStructsPath) {
+      expect(readFileSync(appRes1.wgslStructsPath, "utf8")).toContain("array<f32, 128>");
+    }
+
+    // 2. Direct package entry (whose nearest .config.hull is inside node_modules) receives root capacities via --capacities-from
+    const pkgEntry = join(tmp, "node_modules", "@test", "engine", "core", "surface.hull");
+    const pkgRes1 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: pkgEntry, target: "wasm", check: true });
+    expect(pkgRes1.deps).toContain(cfgPath);
+    expect(readFileSync(pkgRes1.jsPath, "utf8")).toContain("capacity: 128");
+    expect(pkgRes1.wgslStructsPath).toBeTruthy();
+    if (pkgRes1.wgslStructsPath) {
+      expect(readFileSync(pkgRes1.wgslStructsPath, "utf8")).toContain("array<f32, 128>");
+    }
+
+    // 3. Editing root .config.hull capacities invalidates cache and recompiles both to 256
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 256 }\n}\n',
+      "utf8",
+    );
+    const appRes2 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: appSim, target: "wasm", check: true });
+    const pkgRes2 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: pkgEntry, target: "wasm", check: true });
+    expect(appRes2.outDir).not.toBe(appRes1.outDir);
+    expect(pkgRes2.outDir).not.toBe(pkgRes1.outDir);
+    expect(readFileSync(appRes2.jsPath, "utf8")).toContain("capacity: 256");
+    expect(readFileSync(pkgRes2.jsPath, "utf8")).toContain("capacity: 256");
+
+    rmSync(tmp, { recursive: true, force: true });
+  });
 });

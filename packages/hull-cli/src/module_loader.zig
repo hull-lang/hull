@@ -9,6 +9,7 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const syntax = @import("hull_syntax");
 const config_loader = @import("config_loader.zig");
+const capacity_override = @import("capacity_override.zig");
 const embed_loader = @import("embed_loader.zig");
 const layer_check = @import("layer_check.zig");
 const mt = @import("module_types.zig");
@@ -46,19 +47,13 @@ const Loader = struct {
         self.gpa.free(self.ws_root_canon);
         if (self.cwd_canon) |c| self.gpa.free(c);
         var pit = self.pkg_roots.iterator();
-        while (pit.next()) |e| {
-            self.gpa.free(e.key_ptr.*);
-            self.gpa.free(e.value_ptr.*);
-        }
+        while (pit.next()) |e| { self.gpa.free(e.key_ptr.*); self.gpa.free(e.value_ptr.*); }
         self.pkg_roots.deinit(self.gpa);
         var it = self.states.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.states.deinit(self.gpa);
         var cit = self.canon_cache.iterator();
-        while (cit.next()) |e| {
-            self.gpa.free(e.key_ptr.*);
-            self.gpa.free(e.value_ptr.*);
-        }
+        while (cit.next()) |e| { self.gpa.free(e.key_ptr.*); self.gpa.free(e.value_ptr.*); }
         self.canon_cache.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.out.deinit(self.gpa);
@@ -377,8 +372,19 @@ const Loader = struct {
 };
 
 /// Loads `entry_path` and links all transitively imported `.hull` modules in
-/// topological order. Single-file entries without `use` pass through unchanged.
+/// topological order. Single-file entries without `use` pass through unchanged
+/// unless `.config.hull` `capacities` overrides rewrite table declarations.
 pub fn loadLinkedSource(io: Io, gpa: std.mem.Allocator, entry_path: []const u8, err_info: ?*LoadErrorInfo) !LinkedSource {
+    return loadLinkedSourceWithCaps(io, gpa, entry_path, null, err_info);
+}
+
+pub fn loadLinkedSourceWithCaps(
+    io: Io,
+    gpa: std.mem.Allocator,
+    entry_path: []const u8,
+    capacities_config_path: ?[]const u8,
+    err_info: ?*LoadErrorInfo,
+) !LinkedSource {
     const entry_canon = sys.realPathAlloc(io, gpa, entry_path) catch |err| {
         if (err_info) |info| info.set(gpa, try std.fmt.allocPrint(gpa, "entry module `{s}` not found", .{entry_path}));
         return err;
@@ -394,39 +400,39 @@ pub fn loadLinkedSource(io: Io, gpa: std.mem.Allocator, entry_path: []const u8, 
         return err;
     };
     defer cfg.deinit(gpa);
+    if (capacities_config_path) |cap_path| {
+        try capacity_override.mergeCapacitiesFromFile(io, gpa, &cfg, cap_path, err_info);
+    }
 
     const raw_root = cfg.config_dir orelse (std.fs.path.dirname(entry_canon) orelse ".");
     const ws_root_canon = sys.realPathAlloc(io, gpa, raw_root) catch try gpa.dupe(u8, raw_root);
     const cwd_canon = sys.realPathAlloc(io, gpa, ".") catch null;
 
-    var loader: Loader = .{
-        .io = io,
-        .gpa = gpa,
-        .config = &cfg,
-        .entry_canon = entry_canon,
-        .ws_root_canon = ws_root_canon,
-        .cwd_canon = cwd_canon,
-        .err_info = err_info,
-    };
+    var loader: Loader = .{ .io = io, .gpa = gpa, .config = &cfg, .entry_canon = entry_canon, .ws_root_canon = ws_root_canon, .cwd_canon = cwd_canon, .err_info = err_info };
     defer loader.deinit();
     try loader.initRoots();
 
     try loader.visit(entry_canon, entry_path, true, 1);
     const embedded_files: []EmbeddedFile = if (loader.embeds.items.len > 0) try loader.embeds.toOwnedSlice(gpa) else &.{};
-    errdefer {
-        for (embedded_files) |ef| ef.deinit(gpa);
-        if (embedded_files.len > 0) gpa.free(embedded_files);
-    }
+    errdefer { for (embedded_files) |ef| ef.deinit(gpa); if (embedded_files.len > 0) gpa.free(embedded_files); }
     const spans: []ModuleSpan = if (loader.spans.items.len > 0) try loader.spans.toOwnedSlice(gpa) else &.{};
-    errdefer {
-        for (spans) |sp| gpa.free(sp.path);
-        if (spans.len > 0) gpa.free(spans);
-    }
-    if (loader.single_raw) |raw| {
+    errdefer { for (spans) |sp| gpa.free(sp.path); if (spans.len > 0) gpa.free(spans); }
+    var final_src: []u8 = if (loader.single_raw) |raw| blk: {
         loader.single_raw = null;
-        return .{ .source = raw, .module_count = loader.module_count, .embedded_files = embedded_files, .spans = spans };
+        break :blk raw;
+    } else try loader.out.toOwnedSlice(gpa);
+    errdefer gpa.free(final_src);
+
+    var applied_caps: u32 = 0;
+    if (cfg.capacities.count() > 0) {
+        const res = try capacity_override.applyOverrides(gpa, final_src, &cfg.capacities, spans, entry_path, err_info);
+        applied_caps = res.applied_count;
+        if (res.source) |rewritten| {
+            gpa.free(final_src);
+            final_src = rewritten;
+        }
     }
-    return .{ .source = try loader.out.toOwnedSlice(gpa), .module_count = loader.module_count, .embedded_files = embedded_files, .spans = spans };
+    return .{ .source = final_src, .module_count = loader.module_count, .embedded_files = embedded_files, .spans = spans, .capacity_overrides_applied = applied_caps };
 }
 
 test {
@@ -434,4 +440,5 @@ test {
     _ = @import("tests_embed.zig");
     _ = @import("cmd_test_dev.zig");
     _ = @import("tests_module_loader.zig");
+    _ = @import("tests_capacities.zig");
 }

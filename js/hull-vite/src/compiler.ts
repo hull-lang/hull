@@ -585,6 +585,12 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
   if (configPath !== null && !visited.has(configPath)) {
     deps.push(configPath);
   }
+  if (root !== undefined) {
+    const rootCfg = join(resolve(root), ".config.hull");
+    if (existsSync(rootCfg) && rootCfg !== configPath && !visited.has(rootCfg)) {
+      deps.push(rootCfg);
+    }
+  }
   return deps;
 }
 
@@ -613,6 +619,12 @@ export function compileHullFile(opts: {
 }): CompiledHullResult {
   const absEntry = resolve(opts.entryFile);
   const deps = collectUseDeps(absEntry, opts.root);
+  const rootCfgPath = join(resolve(opts.root), ".config.hull");
+  const entryCfgPath = loadNearestHullConfig(dirname(absEntry), opts.root).configPath;
+  const capacitiesFromArg =
+    existsSync(rootCfgPath) && entryCfgPath !== rootCfgPath
+      ? `--capacities-from=${rootCfgPath}`
+      : null;
   const stem = basename(absEntry, extname(absEntry));
   const pathHash = createHash("sha256").update(absEntry).digest("hex").slice(0, 8);
   const buildTarget =
@@ -635,7 +647,9 @@ export function compileHullFile(opts: {
   const cwd = opts.root;
   const checked = join(outDir, ".checked");
   if (opts.check && !existsSync(checked)) {
-    execFileSync(opts.hullBin, ["check", absEntry], {
+    const checkArgs = ["check", absEntry];
+    if (capacitiesFromArg !== null) checkArgs.push(capacitiesFromArg);
+    execFileSync(opts.hullBin, checkArgs, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -649,6 +663,9 @@ export function compileHullFile(opts: {
     const args = ["build", absEntry, `--target=${buildTarget}`];
     if (buildTarget === "wasm" || buildTarget === "canvas") {
       args.push("--format=esm");
+    }
+    if (capacitiesFromArg !== null) {
+      args.push(capacitiesFromArg);
     }
     args.push(`--out=${outDir}`);
 

@@ -127,23 +127,22 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
     var apply_fix = false;
     var layout_mode = false;
     var budget_mode = false;
+    var cap_cfg: ?[]const u8 = null;
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(gpa);
 
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
-        if (std.mem.eql(u8, a, "--fix")) {
-            apply_fix = true;
-        } else if (std.mem.eql(u8, a, "--layout")) {
-            layout_mode = true;
-        } else if (std.mem.eql(u8, a, "--budget")) {
-            budget_mode = true;
+        if (std.mem.eql(u8, a, "--fix")) apply_fix = true else if (std.mem.eql(u8, a, "--layout")) layout_mode = true else if (std.mem.eql(u8, a, "--budget")) budget_mode = true else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
+            cap_cfg = a["--capacities-from=".len..];
+            if (cap_cfg.?.len == 0) {
+                try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--capacities-from=` requires a non-empty `.config.hull` path", "Pass `--capacities-from=/path/to/.config.hull`.");
+                return 1;
+            }
         } else if (std.mem.startsWith(u8, a, "-")) {
-            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "unknown flag for `hull check`", "Use `--json`, `--fix`, `--layout`, `--budget`, `--wgsl`, or `--debug`.");
+            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "unknown flag for `hull check`", "Use `--json`, `--fix`, `--layout`, `--budget`, `--wgsl`, `--capacities-from=<path>`, or `--debug`.");
             return 1;
-        } else {
-            try files.append(gpa, a);
-        }
+        } else try files.append(gpa, a);
     }
     if (files.items.len == 0) {
         try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`hull check` requires at least one `.hull` file", "Pass one or more `.hull` paths: `hull check --json app.hull`.");
@@ -165,7 +164,7 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
         const read_tok = if (tracer) |tr| tr.begin("read_file", "io") else undefined;
         var load_err: module_loader.LoadErrorInfo = .{};
         defer load_err.deinit(gpa);
-        var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+        var linked = module_loader.loadLinkedSourceWithCaps(io, gpa, path, cap_cfg, &load_err) catch |err| {
             if (tracer) |tr| try tr.end(gpa, read_tok);
             const meta = json_out.resolveLoadError(err, &load_err);
             const err_file = meta.file orelse path;
@@ -189,7 +188,7 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
         var src = linked.source;
         defer gpa.free(src);
         defer linked.deinitMeta(gpa);
-        const can_fix_in_place = linked.module_count == 1 and linked.embedded_files.len == 0;
+        const can_fix_in_place = linked.module_count == 1 and linked.embedded_files.len == 0 and linked.capacity_overrides_applied == 0;
         if (tracer) |tr| try tr.end(gpa, read_tok);
 
         var cfg_err: config_loader.ConfigErrorInfo = .{};

@@ -320,8 +320,20 @@ const Parser = struct {
                     cfg.strict_lint = parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict_lint` (expected `true` or `false`)", .{val});
                 } else return self.fail(key_pos, "unknown config key `{s}`", .{key});
             } else if (self.consume('{')) {
-                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
+                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "capacities")) try self.parseCapacities(cfg) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
             } else return self.fail(self.pos, "expected `:` or `{{` after config key `{s}`", .{key});
+        }
+    }
+
+    fn parseCapacities(self: *Parser, cfg: *SlabConfig) !void {
+        while (try self.nextEntry("capacities")) |e| {
+            if (!ct.isValidTableIdent(e.key)) return self.fail(e.key_pos, "invalid table name `{s}` in `capacities` section", .{e.key});
+            if (cfg.capacities.contains(e.key)) return self.fail(e.key_pos, "duplicate capacity override for table `{s}`", .{e.key});
+            const cap = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `capacities.{s}`", .{ e.val, e.key });
+            if (cap == 0) return self.fail(e.val_pos, "capacity for `{s}` must be a positive integer >= 1", .{e.key});
+            const k = try self.gpa.dupe(u8, e.key);
+            errdefer self.gpa.free(k);
+            try cfg.capacities.put(self.gpa, k, cap);
         }
     }
 
@@ -401,46 +413,14 @@ const Parser = struct {
     }
 };
 
-fn isIdentChar(c: u8) bool { return std.ascii.isAlphanumeric(c) or c == '_'; }
-fn replaceStr(gpa: std.mem.Allocator, slot: *?[]u8, val: []const u8) !void {
-    const next = try gpa.dupe(u8, val);
-    if (slot.*) |old| gpa.free(old);
-    slot.* = next;
-}
-fn parseBoolStrict(raw: []const u8) ?bool {
-    if (std.mem.eql(u8, raw, "true")) return true;
-    if (std.mem.eql(u8, raw, "false")) return false;
-    return null;
-}
-fn isValidContrast(c: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(c, "off") or std.ascii.eqlIgnoreCase(c, "none") or
-        std.ascii.eqlIgnoreCase(c, "warn") or std.ascii.eqlIgnoreCase(c, "aa") or std.ascii.eqlIgnoreCase(c, "aaa");
-}
-fn isValidFocusRing(fr: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(fr, "off") or std.ascii.eqlIgnoreCase(fr, "none") or
-        std.ascii.eqlIgnoreCase(fr, "warn") or std.ascii.eqlIgnoreCase(fr, "error");
-}
-fn parseUint(comptime T: type, raw: []const u8) ?T {
-    var val: T = 0;
-    var digits: usize = 0;
-    for (raw) |c| {
-        if (c == '_') continue;
-        if (c < '0' or c > '9') return null;
-        val = std.math.add(T, std.math.mul(T, val, 10) catch return null, @intCast(c - '0')) catch return null;
-        digits += 1;
-    }
-    return if (digits > 0) val else null;
-}
-fn parseU32Suffix(raw: []const u8, suffix: []const u8) ?u32 {
-    const s = if (std.mem.endsWith(u8, raw, suffix)) raw[0 .. raw.len - suffix.len] else raw;
-    return parseUint(u32, s);
-}
-fn parseBytes(raw: []const u8) ?u64 {
-    if (std.mem.endsWith(u8, raw, "MB")) return std.math.mul(u64, parseUint(u64, raw[0 .. raw.len - 2]) orelse return null, 1024 * 1024) catch null;
-    if (std.mem.endsWith(u8, raw, "KB")) return std.math.mul(u64, parseUint(u64, raw[0 .. raw.len - 2]) orelse return null, 1024) catch null;
-    if (std.mem.endsWith(u8, raw, "B")) return parseUint(u64, raw[0 .. raw.len - 1]);
-    return parseUint(u64, raw);
-}
+const isIdentChar = ct.isIdentChar;
+const replaceStr = ct.replaceStr;
+const parseBoolStrict = ct.parseBoolStrict;
+const isValidContrast = ct.isValidContrast;
+const isValidFocusRing = ct.isValidFocusRing;
+const parseUint = ct.parseUint;
+const parseU32Suffix = ct.parseU32Suffix;
+const parseBytes = ct.parseBytes;
 
 test {
     _ = @import("tests_config_loader.zig");

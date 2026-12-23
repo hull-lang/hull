@@ -79,6 +79,7 @@ pub const BudgetConfig = struct {
 pub const SlabConfig = struct {
     config_dir: ?[]u8 = null,
     packages: std.StringHashMapUnmanaged([]u8) = .empty,
+    capacities: std.StringHashMapUnmanaged(u32) = .empty,
     layers: std.ArrayList(LayerRule) = .empty,
     a11y: A11yConfig = .{},
     motion: MotionConfig = .{},
@@ -94,6 +95,9 @@ pub const SlabConfig = struct {
             gpa.free(e.value_ptr.*);
         }
         self.packages.deinit(gpa);
+        var cit = self.capacities.keyIterator();
+        while (cit.next()) |k| gpa.free(k.*);
+        self.capacities.deinit(gpa);
         for (self.layers.items) |*l| l.deinit(gpa);
         self.layers.deinit(gpa);
         self.a11y.deinit(gpa);
@@ -146,3 +150,60 @@ pub const SlabConfig = struct {
         return opts;
     }
 };
+
+pub fn isIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+pub fn isValidTableIdent(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
+    for (name[1..]) |c| if (!isIdentChar(c)) return false;
+    return true;
+}
+
+pub fn replaceStr(gpa: std.mem.Allocator, slot: *?[]u8, val: []const u8) !void {
+    const next = try gpa.dupe(u8, val);
+    if (slot.*) |old| gpa.free(old);
+    slot.* = next;
+}
+
+pub fn parseBoolStrict(raw: []const u8) ?bool {
+    if (std.mem.eql(u8, raw, "true")) return true;
+    if (std.mem.eql(u8, raw, "false")) return false;
+    return null;
+}
+
+pub fn isValidContrast(c: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(c, "off") or std.ascii.eqlIgnoreCase(c, "none") or
+        std.ascii.eqlIgnoreCase(c, "warn") or std.ascii.eqlIgnoreCase(c, "aa") or std.ascii.eqlIgnoreCase(c, "aaa");
+}
+
+pub fn isValidFocusRing(fr: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(fr, "off") or std.ascii.eqlIgnoreCase(fr, "none") or
+        std.ascii.eqlIgnoreCase(fr, "warn") or std.ascii.eqlIgnoreCase(fr, "error");
+}
+
+pub fn parseUint(comptime T: type, raw: []const u8) ?T {
+    var val: T = 0;
+    var digits: usize = 0;
+    for (raw) |c| {
+        if (c == '_') continue;
+        if (c < '0' or c > '9') return null;
+        val = std.math.add(T, std.math.mul(T, val, 10) catch return null, @intCast(c - '0')) catch return null;
+        digits += 1;
+    }
+    return if (digits > 0) val else null;
+}
+
+pub fn parseU32Suffix(raw: []const u8, suffix: []const u8) ?u32 {
+    const s = if (std.mem.endsWith(u8, raw, suffix)) raw[0 .. raw.len - suffix.len] else raw;
+    return parseUint(u32, s);
+}
+
+pub fn parseBytes(raw: []const u8) ?u64 {
+    if (std.mem.endsWith(u8, raw, "MB")) return std.math.mul(u64, parseUint(u64, raw[0 .. raw.len - 2]) orelse return null, 1024 * 1024) catch null;
+    if (std.mem.endsWith(u8, raw, "KB")) return std.math.mul(u64, parseUint(u64, raw[0 .. raw.len - 2]) orelse return null, 1024) catch null;
+    if (std.mem.endsWith(u8, raw, "B")) return parseUint(u64, raw[0 .. raw.len - 1]);
+    return parseUint(u64, raw);
+}
