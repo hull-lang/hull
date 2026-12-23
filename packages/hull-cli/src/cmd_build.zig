@@ -197,21 +197,30 @@ pub fn runBuild(
         return err;
     };
     defer cfg.deinit(gpa);
-    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, cfg.toVerifyOptions());
+    var verify_opts = cfg.toVerifyOptions();
+    linked.applyToVerifyOptions(&verify_opts);
+    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, verify_opts);
     defer vrep.deinit(gpa);
     if (tracer) |tr| try tr.end(gpa, verify_tok);
 
-    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0) {
+    var err_count: usize = unit.parse.diagnostics.items.len;
+    for (vrep.diagnostics.items) |d| if (!d.isWarning()) { err_count += 1; };
+    if (err_count > 0) {
         for (unit.parse.diagnostics.items) |d| {
             const loc = linked.mapLine(path, d.line);
             try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
         }
         for (vrep.diagnostics.items) |d| {
             const loc = linked.mapLine(path, d.line);
-            try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+            const sev: []const u8 = if (d.isWarning()) "warning" else "error";
+            try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message, d.tip });
             if (d.counterexample.len > 0) try stdout.print("  counterexample: {s}\n", .{d.counterexample});
         }
         return 1;
+    }
+    for (vrep.diagnostics.items) |d| {
+        const loc = linked.mapLine(path, d.line);
+        try stdout.print("warning[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
     }
 
     if (target != .wasm and target != .rust) if (gpu_only.targetDiag(src, &unit)) |d| {

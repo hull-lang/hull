@@ -21,6 +21,34 @@ fn loadDevSource(io: Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     return linked.source;
 }
 
+fn loadDevSourceDiag(io: Io, gpa: std.mem.Allocator, path: []const u8, out_diag: *slab_dev.LoadDiag) ![]u8 {
+    var load_err: module_loader.LoadErrorInfo = .{};
+    defer load_err.deinit(gpa);
+    var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+        const meta = json_out.resolveLoadError(err, &load_err);
+        out_diag.code = gpa.dupe(u8, meta.code) catch null;
+        out_diag.file = gpa.dupe(u8, meta.file orelse path) catch null;
+        out_diag.line = meta.line;
+        out_diag.col = meta.col;
+        out_diag.message = gpa.dupe(u8, meta.message) catch null;
+        out_diag.tip = gpa.dupe(u8, meta.tip) catch null;
+        return err;
+    };
+    defer linked.deinitMeta(gpa);
+    return linked.source;
+}
+
+fn loadDevVerifyOptions(io: Io, gpa: std.mem.Allocator, path: []const u8) !verify_mod.VerifyOptions {
+    var cfg = try config_loader.loadNearestConfig(io, gpa, path);
+    defer cfg.deinit(gpa);
+    var opts = cfg.toVerifyOptions();
+    if (sys.realPathAlloc(io, gpa, path)) |canon| {
+        defer gpa.free(canon);
+        opts.entry_is_external = verify_mod.lint_file_size.isExternalDepPath(canon);
+    } else |_| {}
+    return opts;
+}
+
 fn hasOptimisticAction(unit: *const syntax.ParsedUnit) bool {
     const kinds = unit.parse.decls.items(.kind);
     const optimistic = unit.parse.decls.items(.is_optimistic);
@@ -211,6 +239,8 @@ pub fn runDev(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: 
         .port = port,
         .host = host,
         .load_source = &loadDevSource,
+        .load_source_diag = &loadDevSourceDiag,
+        .load_verify_options = &loadDevVerifyOptions,
     });
     return 0;
 }
@@ -280,12 +310,17 @@ pub fn runRender(
         return err;
     };
     defer cfg.deinit(gpa);
-    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, cfg.toVerifyOptions());
+    var verify_opts = cfg.toVerifyOptions();
+    linked.applyToVerifyOptions(&verify_opts);
+    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, verify_opts);
     defer vrep.deinit(gpa);
-    if (vrep.diagnostics.items.len > 0) {
+    var verify_errs: usize = 0;
+    for (vrep.diagnostics.items) |d| if (!d.isWarning()) { verify_errs += 1; };
+    if (verify_errs > 0) {
         for (vrep.diagnostics.items) |d| {
             const loc = linked.mapLine(path, d.line);
-            try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+            const sev: []const u8 = if (d.isWarning()) "warning" else "error";
+            try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message, d.tip });
         }
         return 1;
     }

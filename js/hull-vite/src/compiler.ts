@@ -292,6 +292,7 @@ export interface CompiledHullResult {
   readonly wgslComputePath: string | null;
   readonly wgslRenderPath: string | null;
   readonly deps: readonly string[];
+  readonly warnings: readonly string[];
 }
 
 export function parseHullImportId(id: string): ParsedHullId | null {
@@ -754,16 +755,22 @@ export function compileHullFile(opts: {
   // instead of polluting source directories like `src/.hull/cas/`.
   const cwd = opts.root;
   const checked = join(outDir, ".checked");
-  if (opts.check && !existsSync(checked)) {
-    const checkArgs = ["check", absEntry];
-    if (capacitiesFromArg !== null) checkArgs.push(capacitiesFromArg);
-    execFileSync(opts.hullBin, checkArgs, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    mkdirSync(outDir, { recursive: true });
-    writeFileSync(checked, "");
+  let warnings: string[] = [];
+  if (opts.check) {
+    if (!existsSync(checked)) {
+      const checkArgs = ["check", "--json", absEntry];
+      if (capacitiesFromArg !== null) checkArgs.push(capacitiesFromArg);
+      const rawCheck = execFileSync(opts.hullBin, checkArgs, {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      warnings = parseHullCheckWarnings(rawCheck);
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(checked, JSON.stringify({ warnings }));
+    } else {
+      warnings = readCachedCheckWarnings(checked);
+    }
   }
 
   if (!existsSync(primaryJsPath) && !existsSync(fallbackSimJsPath)) {
@@ -826,7 +833,55 @@ export function compileHullFile(opts: {
     wgslComputePath: existsSync(computeCandidate) ? computeCandidate : null,
     wgslRenderPath: existsSync(renderCandidate) ? renderCandidate : null,
     deps,
+    warnings,
   };
+}
+
+function parseHullCheckWarnings(rawJson: string): string[] {
+  const trimmed = rawJson.trim();
+  if (trimmed.length === 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  if (!isJsonObject(parsed) || !Array.isArray(parsed.diagnostics)) return [];
+  const defaultFile = typeof parsed.file === "string" ? parsed.file : "";
+  const out: string[] = [];
+  for (const item of parsed.diagnostics) {
+    if (!isJsonObject(item)) continue;
+    const code = typeof item.code === "string" ? item.code : "";
+    const sev = typeof item.severity === "string" ? item.severity : "";
+    if (sev !== "warning" && !code.startsWith("W_")) continue;
+    const file = typeof item.file === "string" ? item.file : defaultFile;
+    const line = typeof item.line === "number" ? item.line : 1;
+    const col = typeof item.col === "number" ? item.col : 1;
+    const message = typeof item.message === "string" ? item.message : "";
+    const tip = typeof item.tip === "string" ? item.tip : "";
+    out.push(
+      tip.length > 0
+        ? `[hull-vite] warning[${code}] ${file}:${line}:${col}: ${message}\n  tip: ${tip}`
+        : `[hull-vite] warning[${code}] ${file}:${line}:${col}: ${message}`,
+    );
+  }
+  return out;
+}
+
+function readCachedCheckWarnings(checkedPath: string): string[] {
+  try {
+    const raw = readFileSync(checkedPath, "utf8").trim();
+    if (raw.length === 0) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!isJsonObject(parsed) || !Array.isArray(parsed.warnings)) return [];
+    return parsed.warnings.filter((w): w is string => typeof w === "string");
+  } catch {
+    return [];
+  }
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 const GPU_TABLE_BLOCK_RE =

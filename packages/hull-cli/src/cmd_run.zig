@@ -126,10 +126,18 @@ fn loadWasmBytes(
     };
     defer cfg.deinit(gpa);
 
-    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, cfg.toVerifyOptions());
+    var verify_opts = cfg.toVerifyOptions();
+    linked.applyToVerifyOptions(&verify_opts);
+    var vrep = try verify_mod.verifyWithOptions(gpa, linked.source, &unit, verify_opts);
     defer vrep.deinit(gpa);
-    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0) {
-        const d = if (unit.parse.diagnostics.items.len > 0) unit.parse.diagnostics.items[0] else vrep.diagnostics.items[0];
+    var first_err: ?syntax.ast.Diagnostic = if (unit.parse.diagnostics.items.len > 0) unit.parse.diagnostics.items[0] else null;
+    if (first_err == null) {
+        for (vrep.diagnostics.items) |d| if (!d.isWarning()) {
+            first_err = d;
+            break;
+        };
+    }
+    if (first_err) |d| {
         const loc = linked.mapLine(path, d.line);
         try json_out.writeCliError(stdout, json_mode, d.code, loc.file, loc.line, d.col, d.message, d.tip);
         return null;

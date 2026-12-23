@@ -31,6 +31,7 @@ pub const lint_dom_refs = @import("lint_dom_refs.zig");
 pub const lint_a11y_strict = @import("lint_a11y_strict.zig");
 pub const lint_perf_safety = @import("lint_perf_safety.zig");
 pub const lint_data_safety = @import("lint_data_safety.zig");
+pub const lint_file_size = @import("lint_file_size.zig");
 pub const suggest = @import("suggest.zig");
 pub const typo_check = @import("typo_check.zig");
 pub const shared_fn_check = @import("shared_fn_check.zig");
@@ -45,6 +46,9 @@ pub const VerifyOptions = struct {
     gpu_only_motion: bool = true,
     strict_boundaries: bool = false,
     strict_lint: bool = true,
+    max_file_lines: u32 = lint_file_size.DEFAULT_MAX_FILE_LINES,
+    entry_is_external: bool = false,
+    external_module_lines: []const u32 = &.{},
 };
 
 pub const VerifyReport = struct {
@@ -161,6 +165,7 @@ pub fn verifyWithOptions(
         try lint_a11y_strict.check(gpa, source, unit, sink);
         try lint_perf_safety.check(gpa, source, unit, sink);
         try lint_data_safety.check(gpa, source, unit, sink);
+        try lint_file_size.check(gpa, source, unit, options.max_file_lines, options.entry_is_external, options.external_module_lines, sink);
         try typo_check.check(gpa, source, unit, report.slabs.items, sink);
     }
 
@@ -191,6 +196,7 @@ test {
     _ = lint_a11y_strict;
     _ = lint_perf_safety;
     _ = lint_data_safety;
+    _ = lint_file_size;
     _ = suggest;
     _ = typo_check;
     _ = shared_fn_check;

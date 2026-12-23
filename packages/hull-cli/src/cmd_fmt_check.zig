@@ -181,6 +181,7 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
                 if (multi_json) try stdout.writeAll("  ");
                 try json_out.writeJsonKv(stdout, "{\"ok\":false,\"file\":", err_file);
                 try json_out.writeJsonKv(stdout, ",\"diagnostics\":[{\"code\":", meta.code);
+                try stdout.writeAll(",\"severity\":\"error\"");
                 try json_out.writeJsonKv(stdout, ",\"file\":", err_file);
                 try stdout.print(",\"line\":{d},\"col\":{d},\"message\":", .{ meta.line, meta.col });
                 try writeJsonStr(stdout, meta.message);
@@ -210,7 +211,8 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
             return err;
         };
         defer cfg.deinit(gpa);
-        const verify_opts = cfg.toVerifyOptions();
+        var verify_opts = cfg.toVerifyOptions();
+        linked.applyToVerifyOptions(&verify_opts);
 
         const parse_tok = if (tracer) |tr| tr.begin("parse", "fe") else undefined;
         var unit = try syntax.parseUnit(gpa, src);
@@ -385,4 +387,5 @@ pub fn runTrace(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
 
 test {
     _ = @import("tests_cmd_check.zig");
+    _ = @import("tests_file_size.zig");
 }

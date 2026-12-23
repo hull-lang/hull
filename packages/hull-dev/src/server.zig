@@ -15,6 +15,8 @@ const ServerState = struct {
     opts: root.DevOptions,
     mutex: Io.Mutex = .init,
     watch: watcher.WatchState = .{},
+    last_failed: bool = false,
+    last_load_err_hash: ?[32]u8 = null,
     assets: ?http.AssetBundle = null,
     ws_clients: std.ArrayList(Io.net.Stream) = .empty,
     running: std.atomic.Value(bool) = .init(true),
@@ -74,44 +76,130 @@ const ServerState = struct {
         return outcome;
     }
 
+    fn reportLoadError(self: *ServerState, diag: *const root.LoadDiag, err: anyerror) void {
+        const code = diag.code orelse "E_MODULE_LOAD";
+        const file = diag.file orelse self.opts.entry_path;
+        const line: u32 = if (diag.line == 0) 1 else diag.line;
+        const col: u32 = if (diag.col == 0) 1 else diag.col;
+        const msg = diag.message orelse @errorName(err);
+        const tip = diag.tip orelse "Fix the module import, syntax, or `.config.hull` error.";
+
+        var h = std.crypto.hash.Blake3.init(.{});
+        for ([_][]const u8{ code, file, msg, tip }) |part| {
+            h.update(part);
+            h.update(&.{0});
+        }
+        h.update(std.mem.asBytes(&line));
+        h.update(std.mem.asBytes(&col));
+        var digest: [32]u8 = undefined;
+        h.final(&digest);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.last_load_err_hash) |prev| if (std.mem.eql(u8, &prev, &digest)) return;
+        self.last_load_err_hash = digest;
+        self.last_failed = true;
+
+        var err_buf: [1024]u8 = undefined;
+        var ew: Io.File.Writer = .initStreaming(.stderr(), self.io, &err_buf);
+        ew.interface.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ code, file, line, col, msg, tip }) catch {};
+        ew.interface.flush() catch {};
+        const payload = ws.formatErrorMessage(self.gpa, &.{.{
+            .code = code,
+            .file = file,
+            .line = line,
+            .col = col,
+            .message = msg,
+            .tip = tip,
+        }}) catch return;
+        defer self.gpa.free(payload);
+        self.broadcastText(payload);
+    }
+
     fn pollOnce(self: *ServerState) !void {
         {
             self.mutex.lockUncancelable(self.io);
-            const unchanged = self.watch.isDiskUnchanged(self.io, self.gpa, self.opts.entry_path) catch false;
+            const unchanged = self.last_load_err_hash == null and (self.watch.isDiskUnchanged(self.io, self.gpa, self.opts.entry_path) catch false);
             self.mutex.unlock(self.io);
             if (unchanged) return;
         }
 
-        const src = (if (self.opts.load_source) |loader|
+        var load_diag: root.LoadDiag = .{};
+        defer load_diag.deinit(self.gpa);
+        const src = (if (self.opts.load_source_diag) |loader|
+            loader(self.io, self.gpa, self.opts.entry_path, &load_diag)
+        else if (self.opts.load_source) |loader|
             loader(self.io, self.gpa, self.opts.entry_path)
         else
-            sys.readFileAlloc(self.io, self.gpa, self.opts.entry_path)) catch return;
+            sys.readFileAlloc(self.io, self.gpa, self.opts.entry_path)) catch |err| {
+            self.reportLoadError(&load_diag, err);
+            return;
+        };
         defer self.gpa.free(src);
+
+        const vopts: @import("hull_verify").VerifyOptions = if (self.opts.load_verify_options) |fn_opts|
+            fn_opts(self.io, self.gpa, self.opts.entry_path) catch .{}
+        else
+            .{};
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.last_load_err_hash != null) {
+            self.last_load_err_hash = null;
+            self.watch.invalidateSourceCache();
+        }
 
-        var step = try self.watch.processSource(self.io, self.gpa, src);
+        var step = try self.watch.processSourceWithOptions(self.io, self.gpa, src, vopts);
         self.watch.recordDiskHash(self.io, self.gpa, self.opts.entry_path) catch {};
         switch (step) {
             .unchanged => {},
             .compiled => |*c| {
+                defer {
+                    for (c.warnings.items) |*w| w.deinit(self.gpa);
+                    c.warnings.deinit(self.gpa);
+                }
+                if (c.warnings.items.len > 0) {
+                    var err_buf: [1024]u8 = undefined;
+                    var ew: Io.File.Writer = .initStreaming(.stderr(), self.io, &err_buf);
+                    for (c.warnings.items) |*w| {
+                        const loc = watcher.mapLinkedLine(src, self.opts.entry_path, w.line);
+                        ew.interface.print("warning[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ w.code, loc.file, loc.line, w.col, w.message, w.tip }) catch {};
+                    }
+                    ew.interface.flush() catch {};
+                }
                 if (self.assets) |*old| old.deinit(self.gpa);
                 self.assets = c.assets;
                 const a = &self.assets.?;
-                if (try root.formatHmrBroadcast(self.gpa, c.kind, a)) |m| {
+                const effective_kind: watcher.UpdateKind = if (self.last_failed and c.kind == .none) .css_hot else c.kind;
+                self.last_failed = false;
+                if (try root.formatHmrBroadcast(self.gpa, effective_kind, a)) |m| {
                     defer self.gpa.free(m);
                     self.broadcastText(m);
                 }
             },
             .failed => |*f| {
+                self.last_failed = true;
                 defer {
                     for (f.diagnostics.items) |*d| d.deinit(self.gpa);
                     f.diagnostics.deinit(self.gpa);
                 }
+                var err_buf: [1024]u8 = undefined;
+                var ew: Io.File.Writer = .initStreaming(.stderr(), self.io, &err_buf);
                 var items: std.ArrayList(ws.DiagItem) = .empty;
                 defer items.deinit(self.gpa);
-                for (f.diagnostics.items) |*d| try items.append(self.gpa, d.asItem());
+                for (f.diagnostics.items) |*d| {
+                    const loc = watcher.mapLinkedLine(src, self.opts.entry_path, d.line);
+                    ew.interface.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip }) catch {};
+                    try items.append(self.gpa, .{
+                        .code = d.code,
+                        .file = loc.file,
+                        .line = loc.line,
+                        .col = d.col,
+                        .message = d.message,
+                        .tip = d.tip,
+                    });
+                }
+                ew.interface.flush() catch {};
                 const msg = try ws.formatErrorMessage(self.gpa, items.items);
                 defer self.gpa.free(msg);
                 self.broadcastText(msg);

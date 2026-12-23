@@ -11,6 +11,9 @@ config {
     layer content { dir: "content", allow: ["@hull-lang/engine", "self"], data_only: true }
     layer sim { dir: "sim", allow: ["@hull-lang/engine", "content", "self"], deny_libs: ["hull-3d"] }
   }
+  lint {
+    max_file_lines: 500
+  }
   capacities {
     Transforms: 8192
     Colliders: 8192
@@ -36,6 +39,10 @@ Scale `hull`, `gpu hull`, and `@ephemeral hull` capacities per workspace without
 - Tables absent from a compilation unit are ignored cleanly.
 - Rejects overriding `uniform hull != 1` or `ring` tables to non-power-of-2 capacities (`E_CONFIG_CAPACITY`), and disables `--fix` while overrides are active.
 - **Precedence:** `--capacities-from=<.config.hull>` merges only `capacities` on top of the nearest config (higher precedence) while preserving its `layers` and `packages`. `@hull-lang/vite` automatically passes `--capacities-from` for package-owned entries (`node_modules/` or external configured `packages`).
+
+## `lint`
+- `max_file_lines`: default `500` — emits non-blocking `W_FILE_TOO_LARGE` per `.hull` module (counts each module separately across `use` imports; skips `node_modules/`).
+- Set `max_file_lines: 0` to disable `W_FILE_TOO_LARGE` independently; top-level `strict_lint: false` disables all Pass 17 lints including `W_FILE_TOO_LARGE`.
 
 ## Lockfiles (`hull lock`)
 `hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>` records content-addressed BLAKE3 module hashes and verifies reproducible builds in CI.

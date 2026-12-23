@@ -616,6 +616,10 @@ export function hull(options: HullPluginOptions = {}): Plugin {
         check: options.check ?? false,
         ...(hasLoadWasmOpts ? { wasmOptions: loadWasmOptions } : {}),
       });
+      for (const warnMsg of compiled.warnings) {
+        if (config) config.logger.warn(warnMsg);
+        else console.warn(warnMsg);
+      }
 
       for (const dep of compiled.deps) {
         this.addWatchFile(dep);

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const syntax = @import("hull_syntax");
+const verify_mod = @import("hull_verify");
 const embed_loader = @import("embed_loader.zig");
 
 pub const EmbeddedFile = embed_loader.EmbeddedFile;
@@ -33,6 +34,8 @@ pub const LinkedSource = struct {
     spans: []ModuleSpan = &.{},
     capacity_overrides_applied: u32 = 0,
     capacity_spans: []CapacitySpan = &.{},
+    entry_is_external: bool = false,
+    external_module_lines: []u32 = &.{},
 
     pub fn deinit(self: *LinkedSource, gpa: std.mem.Allocator) void {
         gpa.free(self.source);
@@ -45,9 +48,16 @@ pub const LinkedSource = struct {
         for (self.spans) |sp| gpa.free(sp.path);
         if (self.spans.len > 0) gpa.free(self.spans);
         if (self.capacity_spans.len > 0) gpa.free(self.capacity_spans);
+        if (self.external_module_lines.len > 0) gpa.free(self.external_module_lines);
         self.embedded_files = &.{};
         self.spans = &.{};
         self.capacity_spans = &.{};
+        self.external_module_lines = &.{};
+    }
+
+    pub fn applyToVerifyOptions(self: *const LinkedSource, opts: *verify_mod.VerifyOptions) void {
+        opts.entry_is_external = self.entry_is_external;
+        opts.external_module_lines = self.external_module_lines;
     }
 
     pub fn canFixInPlace(self: *const LinkedSource) bool {

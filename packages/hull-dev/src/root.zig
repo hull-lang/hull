@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const verify_mod = @import("hull_verify");
 
 pub const http = @import("http.zig");
 pub const ws = @import("ws.zig");
@@ -16,12 +17,31 @@ pub const serve = server.serve;
 
 pub const MAX_WS_CLIENTS: usize = 64;
 
+pub const LoadDiag = struct {
+    code: ?[]u8 = null,
+    file: ?[]u8 = null,
+    line: u32 = 1,
+    col: u32 = 1,
+    message: ?[]u8 = null,
+    tip: ?[]u8 = null,
+
+    pub fn deinit(self: *LoadDiag, gpa: std.mem.Allocator) void {
+        if (self.code) |s| gpa.free(s);
+        if (self.file) |s| gpa.free(s);
+        if (self.message) |s| gpa.free(s);
+        if (self.tip) |s| gpa.free(s);
+        self.* = .{};
+    }
+};
+
 pub const DevOptions = struct {
     entry_path: []const u8,
     port: u16 = 4173,
     host: []const u8 = "127.0.0.1",
     poll_interval_ms: u32 = 150,
     load_source: ?*const fn (Io, std.mem.Allocator, []const u8) anyerror![]u8 = null,
+    load_source_diag: ?*const fn (Io, std.mem.Allocator, []const u8, *LoadDiag) anyerror![]u8 = null,
+    load_verify_options: ?*const fn (Io, std.mem.Allocator, []const u8) anyerror!verify_mod.VerifyOptions = null,
 };
 
 pub const DispatchOutcome = union(enum) {

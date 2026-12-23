@@ -40,6 +40,7 @@ pub fn writeDiagJson(w: anytype, d: syntax.ast.Diagnostic) !void {
 
 pub fn writeDiagJsonAt(w: anytype, d: syntax.ast.Diagnostic, mapped_file: ?[]const u8, mapped_line: u32) !void {
     try writeJsonKv(w, "{\"code\":", d.code);
+    try w.print(",\"severity\":\"{s}\"", .{if (d.isWarning()) "warning" else "error"});
     if (mapped_file) |f| try writeJsonKv(w, ",\"file\":", f);
     try w.print(",\"line\":{d},\"col\":{d},\"byte_span\":[{d},{d}],\"message\":", .{
         if (mapped_line == 0) 1 else mapped_line,

@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -69,6 +70,13 @@ describe("@hull-lang/vite starter templates", () => {
     const expectedRange = `^${pkgMeta.version}`;
     for (const template of HULL_TEMPLATES) {
       const tmplDir = join(TEMPLATES_ROOT, template);
+      expect(existsSync(join(tmplDir, ".config.hull"))).toBe(true);
+      expect(existsSync(join(tmplDir, "AGENTS.md"))).toBe(true);
+      const packagedDir = join(PLUGIN_DIR, "templates", template);
+      if (existsSync(packagedDir)) {
+        expect(existsSync(join(packagedDir, ".config.hull"))).toBe(true);
+        expect(existsSync(join(packagedDir, "AGENTS.md"))).toBe(true);
+      }
       const pkgRaw: unknown = JSON.parse(readFileSync(join(tmplDir, "package.json"), "utf8"));
       expect(isRecord(pkgRaw)).toBe(true);
       if (isRecord(pkgRaw)) {
@@ -120,6 +128,12 @@ describe("@hull-lang/vite starter templates", () => {
       expect(readFileSync(join(goodDir, "index.html"), "utf8")).toContain("nebula-demo");
       expect(readFileSync(join(goodDir, "worker", "index.ts"), "utf8")).toContain('"nebula-demo"');
       expect(readFileSync(join(goodDir, "src", "App.tsx"), "utf8")).not.toContain("hull-compute-vfx");
+      expect(existsSync(join(goodDir, ".config.hull"))).toBe(true);
+      expect(readFileSync(join(goodDir, ".config.hull"), "utf8")).toContain("max_file_lines: 500");
+      expect(existsSync(join(goodDir, "AGENTS.md"))).toBe(true);
+      const agentsMd = readFileSync(join(goodDir, "AGENTS.md"), "utf8");
+      expect(agentsMd).toContain("npx skills add hull-lang/skills");
+      expect(agentsMd).toContain("hull guide");
     } finally {
       rmSync(workRoot, { recursive: true, force: true });
     }
@@ -142,6 +156,8 @@ describe("@hull-lang/vite starter templates", () => {
           });
           expect(res.template).toBe(template);
           expect(res.workerName).toBe(workerName);
+          expect(existsSync(join(targetDir, ".config.hull"))).toBe(true);
+          expect(existsSync(join(targetDir, "AGENTS.md"))).toBe(true);
 
           const srcFiles = walkFiles(join(targetDir, "src"));
           const hullFiles = srcFiles.filter((f) => f.endsWith(".hull"));
@@ -258,4 +274,27 @@ describe("@hull-lang/vite starter templates", () => {
     },
     { timeout: 30_000 },
   );
+
+  test("compileHullFile surfaces W_FILE_TOO_LARGE warnings on cold and cached runs and honors lint.max_file_lines: 0", () => {
+    const workRoot = mkdtempSync(join(tmpdir(), "hull-vite-warn-"));
+    try {
+      const entry = join(workRoot, "big.hull");
+      const lines = ["hull Big {", "  x: u32", "}", "pub action inc() effects pure {", "  Big.x += 1", "}"];
+      while (lines.length < 520) lines.push("// pad");
+      writeFileSync(entry, `${lines.join("\n")}\n`, "utf8");
+
+      const cold = compileHullFile({ hullBin: HULL_BIN, root: workRoot, entryFile: entry, target: "wasm", check: true });
+      expect(cold.warnings.length).toBe(1);
+      expect(cold.warnings[0]).toContain("W_FILE_TOO_LARGE");
+
+      const cached = compileHullFile({ hullBin: HULL_BIN, root: workRoot, entryFile: entry, target: "wasm", check: true });
+      expect(cached.warnings).toEqual(cold.warnings);
+
+      writeFileSync(join(workRoot, ".config.hull"), "config {\n  lint { max_file_lines: 0 }\n}\n", "utf8");
+      const disabled = compileHullFile({ hullBin: HULL_BIN, root: workRoot, entryFile: entry, target: "wasm", check: true });
+      expect(disabled.warnings).toEqual([]);
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  });
 });

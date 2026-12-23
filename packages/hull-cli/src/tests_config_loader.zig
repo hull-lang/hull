@@ -16,6 +16,7 @@ test "parseConfig resolves relative packages and typed sections" {
         \\  a11y { contrast: "aa", min_font_px: 12, min_tap_px: 24, focus_ring: "error" }
         \\  motion { gpu_only: true, max_duration_ms: 250 }
         \\  budget { cold_bytes: 48KB, hull_bytes: 2MB, max_dom_nodes: 256, max_dirty_ops: 16 }
+        \\  lint { max_file_lines: 350 }
         \\  strict: true
         \\}
     ;
@@ -28,6 +29,8 @@ test "parseConfig resolves relative packages and typed sections" {
     try std.testing.expect(cfg.a11y.min_font_px == 12 and cfg.a11y.min_tap_px == 24 and cfg.strict);
     try std.testing.expect(cfg.motion.gpu_only and cfg.motion.max_duration_ms == 250);
     try std.testing.expect(cfg.budget.cold_bytes == 48 * 1024 and cfg.budget.hull_bytes == 2 * 1024 * 1024 and cfg.budget.max_dom_nodes == 256 and cfg.budget.max_dirty_ops == 16);
+    try std.testing.expectEqual(@as(u32, 350), cfg.lint.max_file_lines);
+    try std.testing.expectEqual(@as(u32, 350), cfg.toVerifyOptions().max_file_lines);
 }
 
 test "parseConfig strictly rejects unknown keys, bad suffixes, negatives, overflow, and unterminated strings (Finding #39)" {
@@ -42,6 +45,10 @@ test "parseConfig strictly rejects unknown keys, bad suffixes, negatives, overfl
         "config { budget { hull_kb: 99999999999999999999999 } }",
         "config { budget { tables: 999999999999 } }",
         "config { budget { bad_budget_key: 10 } }",
+        "config { lint { max_file_lines: -1 } }",
+        "config { lint { max_file_lines: nope } }",
+        "config { lint { max_file_lines: 999999999999 } }",
+        "config { lint { bogus: 100 } }",
         "config { a11y { contrast: \"super_aaa\" } }",
         "config { a11y { min_font_px: -12 } }",
         "config { packages { \"ui\": \"../ui\n } }",

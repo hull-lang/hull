@@ -4,7 +4,7 @@ Fail-closed 3-tier verification keeps Wasm sims, WGSL shaders, and WebGPU render
 
 ## Tier 1: `<5 ms` Static Proofs (Zero Browser/GPU)
 - `hull fmt --check <files.hull>` — canonical formatting check.
-- `hull check --budget <entry.hull>` — parser, IR, `preventer`, `hull-prover`, dimensional `@unit` checks, `@budget` caps, `.config.hull` `[layers]` & `capacities`, `W_BOOL_STATE_SOUP`.
+- `hull check --budget <entry.hull>` — parser, IR, `preventer`, `hull-prover`, dimensional `@unit` checks, `@budget` caps, `.config.hull` `[layers]` & `capacities`, `W_BOOL_STATE_SOUP`, and per-module `W_FILE_TOO_LARGE` (default `lint.max_file_lines: 500`, `0` or `strict_lint: false` disables).
 - `hull check --wgsl --json <file.wgsl|dir>` — WGSL syntax, Core resource limits, `derivative_uniformity`, `var<uniform>` alignment, fragment tap/loop perf budgets.
 - `hull test <file.hull>` — inline `test` suites (`fuzz`/`bench` blocks are parsed, not executed).
 - `hull audit --seal=pure|ui|charts|full <file.hull>` — capability and determinism seal check.

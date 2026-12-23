@@ -286,6 +286,9 @@ export function processWgslFile(opts: {
       ...(opts.cacheRoot !== undefined ? { cacheRoot: opts.cacheRoot } : {}),
     });
     for (const d of compiled.deps) hullDeps.push(d);
+    if (opts.warn) {
+      for (const w of compiled.warnings) opts.warn(w);
+    }
     if (!compiled.wgslStructsPath || !existsSync(compiled.wgslStructsPath)) {
       throw new Error(`${absWgsl}: ${relHull} did not emit structs.wgsl`);
     }

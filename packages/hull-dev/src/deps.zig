@@ -42,26 +42,54 @@ pub fn freePaths(gpa: std.mem.Allocator, list: *std.ArrayList([]u8)) void {
     list.deinit(gpa);
 }
 
+fn startsWithParentDir(p: []const u8) bool {
+    return std.mem.eql(u8, p, "..") or std.mem.startsWith(u8, p, "../") or std.mem.startsWith(u8, p, "..\\");
+}
+
 /// Walks parent directories from `entry_path` to locate the nearest `.config.hull`.
+/// Preserves relative paths within cwd for portable hashing; resolves canonical paths
+/// when `entry_path` traverses `..` or walks above cwd.
 pub fn findNearestConfig(io: Io, gpa: std.mem.Allocator, entry_path: []const u8) !?[]u8 {
     const start_dir = std.fs.path.dirname(entry_path) orelse ".";
-    var cur = try gpa.dupe(u8, start_dir);
+    var cur = if (startsWithParentDir(start_dir)) blk: {
+        if (sys.realPathAlloc(io, gpa, entry_path)) |c| {
+            defer gpa.free(c);
+            break :blk try gpa.dupe(u8, std.fs.path.dirname(c) orelse c);
+        } else |_| {}
+        break :blk sys.realPathAlloc(io, gpa, start_dir) catch try gpa.dupe(u8, start_dir);
+    } else try gpa.dupe(u8, start_dir);
     defer gpa.free(cur);
 
     var depth: usize = 0;
     while (depth < 16) : (depth += 1) {
-        const cand = try std.fs.path.join(gpa, &.{ cur, ".config.hull" });
+        const cand = if (std.mem.eql(u8, cur, "."))
+            try gpa.dupe(u8, ".config.hull")
+        else
+            try std.fs.path.join(gpa, &.{ cur, ".config.hull" });
         if (sys.readFileAlloc(io, gpa, cand)) |bytes| {
             gpa.free(bytes);
             return cand;
         } else |_| {
             gpa.free(cand);
         }
-        const parent = std.fs.path.dirname(cur) orelse break;
-        if (std.mem.eql(u8, parent, cur)) break;
-        const next = try gpa.dupe(u8, parent);
-        gpa.free(cur);
-        cur = next;
+        if (std.fs.path.dirname(cur)) |parent| {
+            if (std.mem.eql(u8, parent, cur)) break;
+            const next = try gpa.dupe(u8, parent);
+            gpa.free(cur);
+            cur = next;
+        } else if (!std.fs.path.isAbsolute(cur) and !std.mem.eql(u8, cur, ".")) {
+            const next = try gpa.dupe(u8, ".");
+            gpa.free(cur);
+            cur = next;
+        } else if (!std.fs.path.isAbsolute(cur)) {
+            const cwd_canon = sys.realPathAlloc(io, gpa, ".") catch break;
+            defer gpa.free(cwd_canon);
+            const parent = std.fs.path.dirname(cwd_canon) orelse break;
+            if (std.mem.eql(u8, parent, cwd_canon)) break;
+            const next = try gpa.dupe(u8, parent);
+            gpa.free(cur);
+            cur = next;
+        } else break;
     }
     return null;
 }

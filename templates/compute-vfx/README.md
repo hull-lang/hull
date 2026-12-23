@@ -19,7 +19,14 @@ bun run perf
 
 ## Files
 
+- `.config.hull` — workspace layer DAG and `lint.max_file_lines` guardrails
+- `AGENTS.md` — coding-agent instructions and verification commands
 - `src/field.hull` — `Params[1]`, `Particles[8192]`, `@shared fn` curl field, `init_particles()`, and `@compute(64) fn step_particles(...)`
 - `src/render.wgsl` — `// @hull-structs "./field.hull"` instanced glowing particle quads with linear → sRGB output
 - `src/App.tsx` — Solid 2 + `@hull-lang/sdk` (`createGpuContext`, `compileShaders`, `createTableBuffers`, `createShaderBindGroup`, `createRenderBindGroup`, `dispatchChainedCompute`, `createFixedStepLoop`)
 - `worker/index.ts` — Optional Cloudflare Worker with `/api/health` and static asset fallback
+
+## Docs & Agent Skills
+
+- Run `hull guide` (or `hull guide list` / `hull guide <topic>`) for version-locked offline compiler docs.
+- Install portable agent skills with `npx skills add hull-lang/skills`.
