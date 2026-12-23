@@ -6,6 +6,8 @@ export { discoverHullPackages, hull, loadHullComputeJs, loadHullRenderJs, rewrit
 export type { HullPluginOptions } from "./plugin";
 export { analyzeModuleAst, createBundleUsageState, parseProgramBridgeMeta } from "./wasm_prune";
 export type { BundleUsageState, HullKeepExportsSpec, HullTreeShakeWasmConfig, HullTreeShakeWasmOptions, ProgramBridgeMeta } from "./wasm_prune";
+export { pruneWasm, shakeWasmFile } from "./wasm_asset_prune";
+export type { PruneWasmModuleRule, PruneWasmPluginOptions, ShakeWasmBinaryResult } from "./wasm_asset_prune";
 export {
   buildWgslModuleDtsBody,
   buildWgslModuleJs,

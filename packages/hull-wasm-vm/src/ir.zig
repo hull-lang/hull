@@ -33,6 +33,7 @@ pub const VmError = error{
     InvalidLocalIndex,
     InvalidGlobalIndex,
     InvalidMemoryIndex,
+    InvalidTableIndex,
     InvalidBranchDepth,
     InvalidAlignment,
     InvalidLaneIndex,
@@ -44,6 +45,8 @@ pub const VmError = error{
     CallStackExhausted,
     MemoryOutOfBounds,
     UnreachableExecuted,
+    UndefinedTableElement,
+    IndirectCallTypeMismatch,
     IntegerDivideByZero,
     IntegerOverflow,
     InvalidConversionToInteger,
@@ -164,7 +167,7 @@ pub const Addr = enum(u2) { reg, abs, idx, chk };
 pub const Act = enum(u2) { br_if, br_unless, trap_if, trap_unless };
 
 pub const Misc = enum(u8) {
-    halt, unreachable_op, jmp, call, enter_slow,
+    halt, unreachable_op, jmp, call, call_indirect, enter_slow,
     ret, ret32, ret64, ret_imm,
     br_nz, br_z, trap_nz, trap_z,
     mov32, mov64, mov128, imm64, imm128,
@@ -362,6 +365,13 @@ pub const DataSeg = struct {
     bytes: []u8,
 };
 
+pub const IndirectTraceFn = *const fn (ctx: *anyopaque, table_idx: u32, slot_idx: u32) void;
+
+pub const IndirectTraceHook = struct {
+    ctx: *anyopaque,
+    callback: IndirectTraceFn,
+};
+
 /// A decoded module. Every slice lives in one arena, so a failed parse frees
 /// everything at once and `deinit` cannot miss an allocation.
 pub const Module = struct {
@@ -371,6 +381,9 @@ pub const Module = struct {
     exports: []Export = &.{},
     globals: []GlobalDef = &.{},
     data_segs: []DataSeg = &.{},
+    table_entries: []?u32 = &.{},
+    table_unsupported: bool = false,
+    table_oob: bool = false,
     consts128: [][16]u8 = &.{},
     has_memory: bool = false,
     memory_min_pages: u32 = 0,

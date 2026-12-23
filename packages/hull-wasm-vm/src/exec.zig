@@ -45,6 +45,7 @@ fn miscHandler(comptime m: ir.Misc) eng.Handler {
         .unreachable_op => &ctrl.trapUnreachable,
         .jmp => &ctrl.jmp,
         .call => &ctrl.call,
+        .call_indirect => &ctrl.callIndirect,
         .enter_slow => &ctrl.enterSlow,
         .ret => &ctrl.ret,
         .ret32 => ctrl.retValue(u32),
@@ -94,12 +95,14 @@ pub const Instance = struct {
     memory: []u8,
     globals: [][16]u8,
     stack: []align(8) u8,
+    indirect_trace: ?ir.IndirectTraceHook = null,
 
     pub fn init(gpa: std.mem.Allocator, mod: *const ir.Module) VmError!Instance {
         return initWithMinPages(gpa, mod, mod.memory_min_pages);
     }
 
     pub fn initWithMinPages(gpa: std.mem.Allocator, mod: *const ir.Module, min_pages_override: u32) VmError!Instance {
+        if (mod.table_oob) return error.InvalidTableIndex;
         const pages: u32 = if (mod.has_memory) @max(mod.memory_min_pages, min_pages_override) else 0;
         if (pages > ir.max_memory_pages) return error.MemoryOutOfBounds;
         const memory = try gpa.alloc(u8, @as(usize, pages) * ir.page_size);
@@ -160,6 +163,7 @@ pub const Instance = struct {
             .memory = self.memory,
             .globals = self.globals,
             .stack = self.stack,
+            .indirect_trace = self.indirect_trace,
         };
         // The run may move the stack or memory, including on a trap.
         defer {
