@@ -62,3 +62,65 @@ pub fn isUniformComputeParam(toks: []const Token, name_tok: usize, open: usize) 
     }
     return false;
 }
+
+/// Checks that no `@vertex` or `@compute` entry point (or helper reachable from one) calls a
+/// fragment-only derivative builtin (`dpdx`, `dpdy`, `fwidth`, `textureSample`, ...).
+pub fn checkNonFragmentDerivatives(
+    gpa: std.mem.Allocator,
+    toks: []const Token,
+    spans: []const FuncSpan,
+    rep: anytype,
+    addDiag: anytype,
+) !void {
+    if (spans.len == 0) return;
+    const n = spans.len;
+    const non_frag = try gpa.alloc(bool, n);
+    defer gpa.free(non_frag);
+    var has_seed = false;
+    for (spans, 0..) |s, i| {
+        const is_non_frag_entry = s.is_entry and !s.is_fragment;
+        non_frag[i] = is_non_frag_entry;
+        if (is_non_frag_entry) has_seed = true;
+    }
+    if (!has_seed) return;
+
+    // Fixed-point call reachability from @vertex / @compute entry points into helpers.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (spans, 0..) |s, fi| {
+            if (!non_frag[fi]) continue;
+            var k = s.body_l + 1;
+            while (k + 1 < s.body_r) : (k += 1) {
+                if (toks[k].kind != .ident or toks[k + 1].kind != .l_paren) continue;
+                if (k > s.body_l and toks[k - 1].kind == .punct and eql(toks[k - 1], ".")) continue;
+                for (spans, 0..) |callee, ci| {
+                    if (!non_frag[ci] and !callee.is_entry and eql(toks[k], callee.name)) {
+                        non_frag[ci] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (spans, 0..) |s, fi| {
+        if (!non_frag[fi]) continue;
+        var k = s.body_l + 1;
+        while (k < s.body_r) : (k += 1) {
+            if (toks[k].kind != .ident) continue;
+            if (k > s.body_l and toks[k - 1].kind == .punct and eql(toks[k - 1], ".")) continue;
+            if (eql(toks[k], "discard")) {
+                try addDiag(gpa, rep, .derivative_uniformity, .err, toks[k].loc(), "'discard' cannot be used in a vertex or compute pipeline stage", .{});
+                continue;
+            }
+            if (k + 1 >= s.body_r or toks[k + 1].kind != .l_paren) continue;
+            if (!isDerivativeCall(toks[k].text)) continue;
+            const user_defined = for (spans) |sp| {
+                if (eql(toks[k], sp.name)) break true;
+            } else false;
+            if (user_defined) continue;
+            try addDiag(gpa, rep, .derivative_uniformity, .err, toks[k].loc(), "'{s}' cannot be used in a vertex or compute pipeline stage", .{toks[k].text});
+        }
+    }
+}

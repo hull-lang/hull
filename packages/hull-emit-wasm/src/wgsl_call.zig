@@ -106,7 +106,7 @@ pub fn parseCall(low: *Lowerer, name_tok: usize) CompileError!Expr {
         return e;
     }
     const shape = builtins.get(name) orelse
-        return low.failWith(name_tok, error.UnknownFunction, "GPU functions can call only `@shared fn`s and WGSL math builtins", "Mark the callee with `@shared`, or inline its code.");
+        return low.failWith(name_tok, error.UnknownFunction, "GPU functions can call only `@shared fn`s, `@gpu_fn`s, and WGSL math builtins", "Mark the callee with `@shared` or `@gpu_fn`, or inline its code.");
     return parseBuiltin(low, name_tok, name, shape);
 }
 
@@ -132,14 +132,31 @@ fn closeCall(low: *Lowerer) CompileError!void {
 
 fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!Expr {
     var args: std.ArrayList(Expr) = .empty;
-    for (f.params, 0..) |ty, i| {
+    for (f.params, 0..) |param, i| {
         if (i > 0) try expectComma(low);
         if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
-        try args.append(low.arena, try expr_mod.parseExprAs(low, ty));
+        if (param.table_name) |expected_tbl| {
+            const arg_tok = try low.expectWord("expected table parameter argument");
+            const arg_name = low.sliceAt(arg_tok);
+            const matches = if (low.findTable(arg_name)) |alias|
+                std.mem.eql(u8, alias.table.name, expected_tbl)
+            else
+                low.findLocal(arg_name) == null and std.mem.eql(u8, arg_name, expected_tbl);
+            if (!matches) {
+                return low.failWith(arg_tok, error.TypeMismatch, "table argument does not match `@gpu_fn` parameter table type", "Pass the matching table parameter or table name.");
+            }
+            continue;
+        }
+        const arg = try expr_mod.parseExprAs(low, param.ty);
+        if (param.struct_idx) |vi| if (arg.struct_idx != vi) {
+            return low.fail(name_tok, error.TypeMismatch, "struct argument does not match parameter type");
+        };
+        try args.append(low.arena, arg);
     }
     try closeCall(low);
     low.inlined_bytes +|= f.inlined_bytes;
     var call = try finish(low, name_tok, f.name, f.ret, args.items);
+    call.struct_idx = f.ret_struct;
     call.stable = false;
     return call;
 }
@@ -229,8 +246,8 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         .wrapping_mul => return parseWrapping(low, tok, .mul),
         .wrapping_sub => return parseWrapping(low, tok, .sub),
         .deriv => {
-            if (low.stage != .fragment and low.stage != .shared) {
-                return low.unsupported(tok, "derivative builtins (`dpdx`, `dpdy`, `fwidth`) require a `@fragment fn`", "Call `dpdx`/`dpdy`/`fwidth` from a `@fragment fn` or a `@shared fn` helper.");
+            if (low.stage != .fragment and low.stage != .shared and low.stage != .gpu_fn_fragment) {
+                return low.unsupported(tok, "derivative builtins (`dpdx`, `dpdy`, `fwidth`) require a fragment-only stage", "Call `dpdx`/`dpdy`/`fwidth` only in `@fragment fn` or a fragment-only `@gpu_fn` helper (not reachable from `@vertex` or `@compute`).");
             }
             const a = try floatArg(low, try parseArg(low, .f32_t));
             try closeCall(low);

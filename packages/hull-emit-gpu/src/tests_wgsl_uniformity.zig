@@ -302,3 +302,83 @@ test "P1-6 & P1-7: workgroupUniformLoad produces a uniform value AND requires un
     try std.testing.expect(!r_bad.isOk());
     try std.testing.expect(r_bad.hasCode(.barrier_uniformity));
 }
+
+test "wgsl_check rejects fragment-only derivative builtins reachable from @vertex or @compute" {
+    const gpa = std.testing.allocator;
+    const bad_vs =
+        \\fn helper(x: f32) -> f32 { return dpdx(x); }
+        \\@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        \\  return vec4<f32>(helper(f32(vi)), 0.0, 0.0, 1.0);
+        \\}
+    ;
+    var r_vs = try wchk.check(gpa, bad_vs);
+    defer r_vs.deinit(gpa);
+    try std.testing.expect(!r_vs.isOk());
+    try std.testing.expect(r_vs.hasCode(.derivative_uniformity));
+
+    const bad_cs =
+        \\fn helper(x: f32) -> f32 { return fwidth(x); }
+        \\@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  _ = helper(f32(gid.x));
+        \\}
+    ;
+    var r_cs = try wchk.check(gpa, bad_cs);
+    defer r_cs.deinit(gpa);
+    try std.testing.expect(!r_cs.isOk());
+    try std.testing.expect(r_cs.hasCode(.derivative_uniformity));
+
+    const bad_vs_discard =
+        \\fn cut(x: f32) -> f32 { if (x < 0.5) { discard; } return x; }
+        \\@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        \\  return vec4<f32>(cut(f32(vi)), 0.0, 0.0, 1.0);
+        \\}
+    ;
+    var r_vs_d = try wchk.check(gpa, bad_vs_discard);
+    defer r_vs_d.deinit(gpa);
+    try std.testing.expect(!r_vs_d.isOk());
+    try std.testing.expect(r_vs_d.hasCode(.derivative_uniformity));
+
+    // Fragment-only helper calling dpdx alongside a vertex entry point that does NOT call it is valid.
+    const ok_fs =
+        \\fn frag_only(x: f32) -> f32 { return dpdx(x); }
+        \\@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        \\  return vec4<f32>(f32(vi), 0.0, 0.0, 1.0);
+        \\}
+        \\@fragment fn fs(@location(0) u: f32) -> @location(0) vec4<f32> {
+        \\  return vec4<f32>(frag_only(u));
+        \\}
+    ;
+    var r_ok = try wchk.check(gpa, ok_fs);
+    defer r_ok.deinit(gpa);
+    try std.testing.expect(r_ok.isOk());
+
+    // User-defined helper named `dpdx` called from @vertex and inside non-uniform control flow must not false-positive.
+    const ok_shadow =
+        \\fn dpdx(x: f32) -> f32 { return x * 2.0; }
+        \\fn wrap(x: f32) -> f32 { if (x > 1.0) { return dpdx(x); } return x; }
+        \\@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+        \\  return vec4<f32>(wrap(f32(vi)), 0.0, 0.0, 1.0);
+        \\}
+        \\@fragment fn fs(@location(0) u: f32) -> @location(0) vec4<f32> {
+        \\  return vec4<f32>(wrap(u));
+        \\}
+    ;
+    var r_sh = try wchk.check(gpa, ok_shadow);
+    defer r_sh.deinit(gpa);
+    try std.testing.expect(r_sh.isOk());
+}
+
+test "shadowed derivative with uniform result does not make a return varying" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@group(0) @binding(0) var<uniform> k: f32;
+        \\fn dpdx(x: f32) -> f32 { return x * 2.0; }
+        \\@fragment fn fs(@location(0) u: f32) -> @location(0) vec4<f32> {
+        \\  if (dpdx(k) > 1.0) { return vec4<f32>(0.0); }
+        \\  return vec4<f32>(dpdy(u));
+        \\}
+    ;
+    var r = try wchk.check(gpa, src);
+    defer r.deinit(gpa);
+    try std.testing.expect(r.isOk());
+}

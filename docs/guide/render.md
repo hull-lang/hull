@@ -47,7 +47,9 @@ hull Transforms[32] {
 ```
 
 - `uniform hull Name[1] { ... }` emits std140-aligned `<Name>Uniform` bound as `var<uniform>`.
-- `@vertex fn` and `@fragment fn` call `@shared fn`, read `uniform hull` / `hull` / `gpu hull`, and support `fwidth`, `dpdx`, `dpdy`, `discard`, `bitcast_u32`, `bitcast_f32`.
+- `@gpu_fn` marks a GPU-only WGSL helper that may read `hull`, `gpu hull`, and `uniform hull` tables (read-only; never emitted to Wasm and never callable from CPU `action`/`@shared fn` -> `E_GPU_FN_CPU_CALL`). Table parameters are stripped from the WGSL signature and lowered to `_tbl_<Table>` module-scope bindings, with reachable tables added to `ENTRY_BINDINGS`. Direct or mutual recursion fails closed (`E_GPU_FN_RECURSION`).
+- `@vertex fn` and `@fragment fn` call `@shared fn` and `@gpu_fn`, read `uniform hull` / `hull` / `gpu hull`, and support `fwidth`, `dpdx`, `dpdy` (fragment-only, including fragment-only `@gpu_fn` -> `E_GPU_FN_STAGE` if reached from `@vertex`/`@compute`), `discard`, `bitcast_u32`, `bitcast_f32`.
+- Unused CPU tables are stripped from `render.wgsl` and `compute.wgsl`; tables referenced by any GPU shader cannot declare WGSL §15.2/§15.3 reserved column names (`active`, `filter`, `pass`, `type`, ...) -> `E_WGSL_RESERVED_COLUMN`.
 - Keep complex texture/sampler/MRT shaders in explicit `.wgsl` files with `// @hull-structs`.
 
 ## Explicit `.wgsl` + `// @hull-structs`

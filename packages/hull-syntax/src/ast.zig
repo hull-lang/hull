@@ -117,6 +117,8 @@ pub const Decl = struct {
     is_vertex: bool = false,
     /// `@fragment fn`: WGSL fragment shader entry point.
     is_fragment: bool = false,
+    /// `@gpu_fn fn`: GPU-only WGSL helper function reading hull tables.
+    is_gpu_fn: bool = false,
     workgroup_size: [3]u32 = DEFAULT_WORKGROUP_SIZE,
     name_id: InternId,
     name_tok: u32,

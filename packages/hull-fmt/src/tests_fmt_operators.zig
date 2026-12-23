@@ -55,3 +55,27 @@ test "formatter keeps ..= tight before a parenthesized bound" {
     ;
     try expectFormat(source, source);
 }
+
+test "formatter preserves @gpu_fn inline, multiline, and pub forms idempotently" {
+    const source =
+        \\gpu hull Occ[1024] {
+        \\  mat: [1024]u32
+        \\}
+        \\
+        \\@gpu_fn
+        \\fn march(p: Vec2, dir: Vec2, occ: Occ) -> Vec3 {
+        \\  let m = occ.mat[u32(p.x) & u32(1023)]
+        \\  return Vec3(dir.x, dir.y, f32(m))
+        \\}
+        \\
+        \\@gpu_fn fn inline_helper(x: f32) -> f32 {
+        \\  return x * 2.0
+        \\}
+        \\
+        \\pub @gpu_fn fn pub_helper(x: f32) -> f32 {
+        \\  return x + 1.0
+        \\}
+        \\
+    ;
+    try expectFormat(source, source);
+}

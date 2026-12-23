@@ -26,6 +26,7 @@ pub const DeclPrefix = struct {
     is_varying: bool = false,
     is_vertex: bool = false,
     is_fragment: bool = false,
+    is_gpu_fn: bool = false,
     workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
     shared_tok: u32 = 0,
     compute_tok: u32 = 0,
@@ -33,6 +34,7 @@ pub const DeclPrefix = struct {
     ephemeral_tok: u32 = 0,
     varying_tok: u32 = 0,
     stage_tok: u32 = 0,
+    gpu_fn_tok: u32 = 0,
     next_idx: usize = 0,
 };
 
@@ -58,6 +60,10 @@ pub fn isVertexAnnotation(source: []const u8, tokens: *const TokenList, idx: usi
 
 pub fn isFragmentAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return isAnn(source, tokens, idx, "@fragment");
+}
+
+pub fn isGpuFnAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@gpu_fn");
 }
 
 fn isAnn(source: []const u8, tokens: *const TokenList, idx: usize, name: []const u8) bool {
@@ -213,6 +219,10 @@ pub fn parsePrefix(
             pref.is_fragment = true;
             pref.stage_tok = @intCast(idx);
             idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_gpu_fn and isGpuFnAnnotation(source, tokens, idx)) {
+            pref.is_gpu_fn = true;
+            pref.gpu_fn_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
         } else if (!pref.is_shared and isSharedAnnotation(source, tokens, idx)) {
             pref.is_shared = true;
             pref.shared_tok = @intCast(idx);
@@ -250,6 +260,8 @@ pub fn validatePrefixTarget(
         } else if (pref.is_vertex or pref.is_fragment) {
             const len: u32 = if (pref.is_vertex) 7 else 9;
             try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + len, "E_SYNTAX_RENDER", "dangling render stage annotation with no `fn` declaration", "", "Follow `@vertex` or `@fragment` with `fn name(...) -> Ret { ... }`.");
+        } else if (pref.is_gpu_fn) {
+            try emitDiag(gpa, result, source, starts[pref.gpu_fn_tok], starts[pref.gpu_fn_tok] + 7, "E_SYNTAX_GPU_FN", "dangling `@gpu_fn` annotation with no `fn` declaration", "", "Follow `@gpu_fn` with `fn name(...) -> Ret { ... }`.");
         } else if (pref.is_varying) {
             try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "dangling `@varying` annotation with no `struct` declaration", "", "Follow `@varying` with `struct Name { @builtin(position) ... }`.");
         } else if (pref.is_ephemeral) {
@@ -279,10 +291,19 @@ pub fn validatePrefixTarget(
         pref.is_vertex = false;
         pref.is_fragment = false;
     }
-    if ((pref.is_vertex and pref.is_fragment) or ((pref.is_vertex or pref.is_fragment) and (pref.is_compute or pref.is_shared))) {
-        try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + 7, "E_SYNTAX_RENDER", "cannot combine multiple GPU stage annotations on the same `fn`", "", "Use one of `@shared`, `@compute`, `@vertex`, or `@fragment` per `fn`.");
+    if ((pref.is_vertex and pref.is_fragment) or ((pref.is_vertex or pref.is_fragment) and (pref.is_compute or pref.is_shared or pref.is_gpu_fn))) {
+        try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + 7, "E_SYNTAX_RENDER", "cannot combine multiple GPU stage annotations on the same `fn`", "", "Use one of `@shared`, `@gpu_fn`, `@compute`, `@vertex`, or `@fragment` per `fn`.");
         pref.is_vertex = false;
         pref.is_fragment = false;
+        pref.is_gpu_fn = false;
+    }
+    if (pref.is_gpu_fn and !is_fn) {
+        try emitDiag(gpa, result, source, starts[pref.gpu_fn_tok], starts[pref.gpu_fn_tok] + 7, "E_SYNTAX_GPU_FN", "`@gpu_fn` can only annotate a `fn` declaration", "", "Place `@gpu_fn` directly before `fn name(...) -> Ret { ... }`.");
+        pref.is_gpu_fn = false;
+    }
+    if (pref.is_gpu_fn and (pref.is_compute or pref.is_shared)) {
+        try emitDiag(gpa, result, source, starts[pref.gpu_fn_tok], starts[pref.gpu_fn_tok] + 7, "E_SYNTAX_GPU_FN", "`@gpu_fn` cannot be combined with `@shared` or `@compute`", "", "Use `@gpu_fn` for GPU-only helpers reading hull tables, `@shared` for CPU+GPU math, or `@compute` for compute kernels.");
+        pref.is_gpu_fn = false;
     }
     if (pref.is_varying and !is_struct) {
         try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "`@varying` can only annotate a `struct` declaration", "", "Write `@varying struct VsOut { @builtin(position) clip_pos: Vec4 }`.");

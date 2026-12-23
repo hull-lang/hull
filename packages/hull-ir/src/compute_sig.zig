@@ -219,31 +219,66 @@ fn findCloseBracket(tags: []const lexer.Tag, open: usize, end: usize) usize {
     return end;
 }
 
-/// Returns the first table column whose name WGSL reserves. Column names become struct members, so one
-/// such name makes the complete `compute.wgsl` module invalid.
-pub fn reservedColumnTok(source: []const u8, unit: *const syntax.ParsedUnit) ?usize {
-    const tags = unit.tokens.items(.tag);
+/// Returns the first column token of table `table_name` whose name WGSL reserves
+/// (keyword or §15.3 reserved word). Skips `index`/`derived` entries and nested blocks.
+pub fn reservedColumnTokForTable(source: []const u8, unit: *const syntax.ParsedUnit, table_name: []const u8) ?usize {
     const decls = &unit.parse.decls;
-    for (decls.items(.kind), decls.items(.start_tok), decls.items(.end_tok)) |kind, start, end| {
-        if (kind != .hull) continue;
-        for (start..end) |i| {
-            if (!tu.isWordTag(tags[i])) continue;
-            const colon = tu.skipComments(tags, i + 1, end);
-            if (colon >= end or tags[colon] != .colon) continue;
-            const name = lexer.sliceOf(source, &unit.tokens, i);
-            if (wgsl_names.isKeyword(name) or wgsl_names.isReservedWord(name)) return i;
-        }
+    for (decls.items(.kind), decls.items(.name_id), decls.items(.body_start_tok), decls.items(.end_tok)) |kind, name_id, bstart, end| {
+        if (kind != .hull or !std.mem.eql(u8, unit.pool.slice(name_id), table_name)) continue;
+        return nextReservedColumnTok(source, unit, bstart + 1, end -| 1, bstart + 1);
     }
     return null;
 }
 
-/// Returns true if a `@shared fn` or `@compute fn` body calls `name`. A kernel with that name would hide
-/// the WGSL builtin that the call needs, or WGSL would reject the call because the kernel is an entry point.
+/// Scans `from..limit` (within a `hull` body starting at `body_start`) for the next stored column
+/// whose name is a WGSL keyword or §15.3 reserved word. Skips `index`/`derived` entries and nested blocks.
+pub fn nextReservedColumnTok(
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    body_start: usize,
+    limit: usize,
+    from: usize,
+) ?usize {
+    const tags = unit.tokens.items(.tag);
+    var depth: usize = 0;
+    for (body_start..limit) |i| {
+        switch (tags[i]) {
+            .l_brace, .l_paren, .l_bracket => {
+                depth += 1;
+                continue;
+            },
+            .r_brace, .r_paren, .r_bracket => {
+                depth -|= 1;
+                continue;
+            },
+            else => {},
+        }
+        if (i < from or depth != 0 or !tu.isWordTag(tags[i])) continue;
+        const colon = tu.skipComments(tags, i + 1, limit);
+        if (colon >= limit or tags[colon] != .colon) continue;
+        if (prevToken(tags, i)) |prev| {
+            if (tags[prev] == .kw_derived or tags[prev] == .kw_index) continue;
+        }
+        const name = lexer.sliceOf(source, &unit.tokens, i);
+        if (wgsl_names.isKeyword(name) or wgsl_names.isReservedWord(name)) return i;
+    }
+    return null;
+}
+
+/// Returns true if any GPU function (`@shared`, `@gpu_fn`, `@compute`, `@vertex`, `@fragment`) calls `name`.
 pub fn isCalledInGpuCode(source: []const u8, unit: *const syntax.ParsedUnit, name: []const u8) bool {
     const tags = unit.tokens.items(.tag);
     const decls = &unit.parse.decls;
-    for (decls.items(.is_shared), decls.items(.is_compute), decls.items(.is_vertex), decls.items(.is_fragment), decls.items(.body_start_tok), decls.items(.end_tok)) |is_shared, is_compute, is_vertex, is_fragment, start, end| {
-        if (!is_shared and !is_compute and !is_vertex and !is_fragment) continue;
+    for (
+        decls.items(.is_shared),
+        decls.items(.is_gpu_fn),
+        decls.items(.is_compute),
+        decls.items(.is_vertex),
+        decls.items(.is_fragment),
+        decls.items(.body_start_tok),
+        decls.items(.end_tok),
+    ) |is_shared, is_gpu_fn, is_compute, is_vertex, is_fragment, start, end| {
+        if (!is_shared and !is_gpu_fn and !is_compute and !is_vertex and !is_fragment) continue;
         for (start..end) |i| {
             if (!tu.isWordTag(tags[i])) continue;
             const next = tu.skipComments(tags, i + 1, end);

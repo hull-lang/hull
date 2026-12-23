@@ -430,6 +430,7 @@ test {
     _ = @import("tests_compute_grid.zig");
     _ = @import("tests_wgsl_lower.zig");
     _ = @import("tests_render_wgsl.zig");
+    _ = @import("tests_gpu_fn.zig");
     _ = @import("tests_simd_reduce.zig");
     _ = @import("tests_wgsl_unroll.zig");
     _ = @import("wasm_diag_text.zig");

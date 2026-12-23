@@ -99,15 +99,20 @@ pub fn check(
 
     var shared_names: std.ArrayList([]const u8) = .empty;
     defer shared_names.deinit(gpa);
+    var gpu_fn_names: std.ArrayList([]const u8) = .empty;
+    defer gpu_fn_names.deinit(gpa);
     var non_shared_fns: std.ArrayList([]const u8) = .empty;
     defer non_shared_fns.deinit(gpa);
 
+    const is_gpu_fn = decls.items(.is_gpu_fn);
     for (kinds, 0..) |k, di| {
         if (k != .action) continue;
         const name = unit.pool.slice(name_ids[di]);
         if (name.len == 0) continue;
         if (is_shared[di]) {
             try shared_names.append(gpa, name);
+        } else if (is_gpu_fn[di]) {
+            try gpu_fn_names.append(gpa, name);
         } else {
             try non_shared_fns.append(gpa, name);
         }
@@ -128,7 +133,7 @@ pub fn check(
 
         try checkHeader(gpa, source, tokens, fn_name, st, @min(bs, et), slabs, &table_params, sink);
         if (bs < et and tags[bs] == .l_brace and et >= bs + 2) {
-            try checkBody(gpa, source, tokens, fn_name, bs + 1, et - 1, slabs, table_params.items, shared_names.items, non_shared_fns.items, sink);
+            try checkBody(gpa, source, tokens, fn_name, bs + 1, et - 1, slabs, table_params.items, shared_names.items, gpu_fn_names.items, non_shared_fns.items, sink);
         }
     }
 }
@@ -246,6 +251,7 @@ fn checkBody(
     slabs: []const SlabLayout,
     table_params: []const []const u8,
     shared_names: []const []const u8,
+    gpu_fn_names: []const []const u8,
     non_shared_fns: []const []const u8,
     sink: DiagSink,
 ) !void {
@@ -308,6 +314,8 @@ fn checkBody(
             } else if (inList(&UNSUPPORTED_CTORS, word)) {
                 const ce = try sink.allocPrint(gpa, "`{s}(...)` is not a supported WGSL type in @shared fn '{s}'", .{ word, fn_name });
                 try emitErr(gpa, source, tokens, i, "E_SHARED_FN_UNSUPPORTED_TYPE", "unsupported type constructor/cast in `@shared fn`", ce, "Use `f32`, `i32`, `u32`, `bool`, `Vec2`, `Vec3`, `Vec4`, `Quat`, or `Mat4`.", sink);
+            } else if (inList(gpu_fn_names, word)) {
+                // Reported as `E_GPU_FN_CPU_CALL` by `gpu_fn_check.zig`.
             } else if (!isAllowedCall(word, shared_names)) {
                 const is_non_shared = inList(non_shared_fns, word);
                 const ce = try sink.allocPrint(gpa, "@shared fn '{s}' calls non-shared function '{s}'", .{ fn_name, word });

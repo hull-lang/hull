@@ -69,7 +69,7 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
             } else if (std.mem.eql(u8, ann, "@compute")) {
                 res.is_compute = true;
                 steps += 1;
-            } else if (std.mem.eql(u8, ann, "@vertex") or std.mem.eql(u8, ann, "@fragment")) {
+            } else if (std.mem.eql(u8, ann, "@vertex") or std.mem.eql(u8, ann, "@fragment") or std.mem.eql(u8, ann, "@gpu_fn")) {
                 res.is_render = true;
                 steps += 1;
             } else break;

@@ -84,7 +84,7 @@ fn validateFunctionNames(
     }
 }
 
-/// Removes kernels that use a `gpu hull` table: they run on the GPU only and have no Wasm body.
+/// Removes kernels that use a `gpu hull` table or call a `@gpu_fn`: they run on the GPU only and have no Wasm body.
 /// Runs after `buildSlabLayout`, because their bodies decide which columns are arrays.
 fn dropGpuOnlyKernels(
     gpa: std.mem.Allocator,
@@ -95,7 +95,7 @@ fn dropGpuOnlyKernels(
     diag_out: ?*CompileDiag,
 ) ctx_mod.CompileError!void {
     const tables = ir_mod.tables.items;
-    if (!ir.gpu_only.hasTables(tables)) return;
+    if (!ir.gpu_only.hasTables(tables) and !ir.gpu_only.hasGpuFns(unit)) return;
     var kept: usize = 0;
     const count = funcs.items.len;
     for (0..count) |i| {
@@ -108,7 +108,17 @@ fn dropGpuOnlyKernels(
             funcs.shrinkRetainingCapacity(kept + count - i);
             return error.GpuOnlyTable;
         }
-        if (f.is_compute and ir.gpu_only.tableRefTok(tables, source, unit, decl_idx) != null) {
+        if (ir.gpu_only.cpuGpuFnCallTok(source, unit, decl_idx)) |tok| {
+            if (diag_out) |d| {
+                ctx_mod.populateDiag(d, error.UnsupportedWgsl, source, &unit.tokens, f.name, tok);
+                d.message = "CPU code cannot call a GPU-only `@gpu_fn`";
+                d.hint = "Use `@shared fn` for CPU+GPU pure math, or call `@gpu_fn` only from `@vertex`, `@fragment`, `@compute`, or another `@gpu_fn`.";
+            }
+            std.mem.copyForwards(pir.ProgFunc, funcs.items[kept..], funcs.items[i..count]);
+            funcs.shrinkRetainingCapacity(kept + count - i);
+            return error.UnsupportedWgsl;
+        }
+        if (f.is_compute and ir.gpu_only.isGpuOnlyKernel(tables, source, unit, decl_idx)) {
             f.deinit(gpa);
             continue;
         }

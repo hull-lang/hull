@@ -61,10 +61,43 @@ pub fn tableRefTok(tables: anytype, source: []const u8, unit: *const syntax.Pars
     return null;
 }
 
+/// Returns true if `unit` declares any `@gpu_fn` helper function.
+pub fn hasGpuFns(unit: *const syntax.ParsedUnit) bool {
+    return std.mem.indexOfScalar(bool, unit.parse.decls.items(.is_gpu_fn), true) != null;
+}
+
+/// Returns the first call-site token in declaration `decl_idx` that calls any `@gpu_fn`.
+pub fn gpuFnCallTok(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
+    if (!hasGpuFns(unit)) return null;
+    const decls = &unit.parse.decls;
+    const tags = unit.tokens.items(.tag);
+    const start: usize = decls.items(.body_start_tok)[decl_idx];
+    const end: usize = decls.items(.end_tok)[decl_idx];
+    var after_dot = false;
+    for (start..end) |i| {
+        if (tags[i] == .comment) continue;
+        defer after_dot = tags[i] == .dot;
+        if (after_dot or !tu.isWordTag(tags[i])) continue;
+        const open = tu.skipComments(tags, i + 1, end);
+        if (open >= end or tags[open] != .l_paren) continue;
+        const callee = lexer.sliceOf(source, &unit.tokens, i);
+        for (decls.items(.is_gpu_fn), decls.items(.name_id)) |is_gf, name_id| {
+            if (is_gf and std.mem.eql(u8, unit.pool.slice(name_id), callee)) return i;
+        }
+    }
+    return null;
+}
+
+/// True when a `@compute fn` cannot run in Wasm32 because it uses a `gpu hull` table or calls a `@gpu_fn`.
+pub fn isGpuOnlyKernel(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
+    return (hasTables(tables) and tableRefTok(tables, source, unit, decl_idx) != null) or
+        gpuFnCallTok(source, unit, decl_idx) != null;
+}
+
 /// First token of a CPU declaration that names a `gpu hull` table or calls a kernel that names one.
 pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
     const decls = &unit.parse.decls;
-    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx]) return null;
+    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx] or decls.items(.is_gpu_fn)[decl_idx]) return null;
     if (tableRefTok(tables, source, unit, decl_idx)) |tok| return tok;
 
     const tags = unit.tokens.items(.tag);
@@ -77,6 +110,31 @@ pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.Parsed
         for (decls.items(.is_compute), decls.items(.name_id), 0..) |is_compute, name_id, di| {
             if (!is_compute or !std.mem.eql(u8, unit.pool.slice(name_id), callee)) continue;
             if (tableRefTok(tables, source, unit, di) != null) return i;
+        }
+    }
+    return null;
+}
+
+/// First token of a CPU declaration that calls a `@gpu_fn` or a `@compute fn` that calls a `@gpu_fn`.
+pub fn cpuGpuFnCallTok(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
+    if (!hasGpuFns(unit)) return null;
+    const decls = &unit.parse.decls;
+    if (decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx] or decls.items(.is_gpu_fn)[decl_idx]) return null;
+    if (gpuFnCallTok(source, unit, decl_idx)) |tok| return tok;
+
+    const tags = unit.tokens.items(.tag);
+    const end: usize = decls.items(.end_tok)[decl_idx];
+    var after_dot = false;
+    for (decls.items(.body_start_tok)[decl_idx]..end) |i| {
+        if (tags[i] == .comment) continue;
+        defer after_dot = tags[i] == .dot;
+        if (after_dot or !tu.isWordTag(tags[i])) continue;
+        const open = tu.skipComments(tags, i + 1, end);
+        if (open >= end or tags[open] != .l_paren) continue;
+        const callee = lexer.sliceOf(source, &unit.tokens, i);
+        for (decls.items(.is_compute), decls.items(.name_id), 0..) |is_compute, name_id, di| {
+            if (!is_compute or !std.mem.eql(u8, unit.pool.slice(name_id), callee)) continue;
+            if (gpuFnCallTok(source, unit, di) != null) return i;
         }
     }
     return null;
