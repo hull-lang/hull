@@ -293,6 +293,28 @@ pub fn call(self: *Lower, func_idx: u32) VmError!void {
     try self.pushTemps(ft.results);
 }
 
+pub fn callIndirect(self: *Lower, type_idx: u32, table_idx: u32) VmError!void {
+    if (table_idx != 0) return error.InvalidTableIndex;
+    if (self.env.table_unsupported) return error.UnsupportedOpcode;
+    const idx_val = try self.pop(.i32);
+    const idx_slot = try self.slot(idx_val);
+    const ft = self.env.types[type_idx];
+    try self.checkTypes(ft.params);
+    const args = self.stack.items[self.stack.items.len - ft.params.len ..];
+    const base: u16 = @intCast(if (args.len > 0) args[0].home else self.off);
+    for (args) |v| {
+        if (v.src != .temp) try self.moveTo(v, v.home);
+    }
+    for (ft.params) |_| _ = try self.popAny();
+    _ = try self.emit(.{
+        .op = code.misc(.call_indirect),
+        .a = base,
+        .b = idx_slot,
+        .x = .{ .w = .{ .lo = type_idx, .hi = table_idx } },
+    });
+    try self.pushTemps(ft.results);
+}
+
 /// Length (up to 6) of the leading run of 32-bit lazy locals.
 fn localRun(vals: []const Val) usize {
     for (vals, 0..) |v, i| {

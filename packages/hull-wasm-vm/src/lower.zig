@@ -66,6 +66,7 @@ pub const Env = struct {
     has_memory: bool,
     /// Linear memory never shrinks below this, so accesses under it need no check.
     min_memory_bytes: u64,
+    table_unsupported: bool = false,
 };
 
 pub const Lower = struct {

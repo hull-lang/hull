@@ -17,6 +17,7 @@ const cmd_test_dev = @import("cmd_test_dev.zig");
 const cmd_lock = @import("cmd_lock.zig");
 const cmd_vqa = @import("cmd_vqa.zig");
 const cmd_run = @import("cmd_run.zig");
+const cmd_shake = @import("cmd_shake.zig");
 const config_loader = @import("config_loader.zig");
 
 const LspConfigCtx = struct { io: Io };
@@ -77,6 +78,8 @@ pub fn main(init: std.process.Init) !void {
         exit_code = try cmd_build.runBuild(io, gpa, rest, stdout, tr_ptr);
     } else if (std.mem.eql(u8, cmd, "run")) {
         exit_code = try cmd_run.runWasm(io, gpa, rest, stdout, tr_ptr);
+    } else if (std.mem.eql(u8, cmd, "shake")) {
+        exit_code = try cmd_shake.runShake(io, gpa, rest, stdout, tr_ptr);
     } else if (std.mem.eql(u8, cmd, "dev")) {
         exit_code = try cmd_test_dev.runDev(io, gpa, rest, stdout);
     } else if (std.mem.eql(u8, cmd, "render")) {
@@ -137,6 +140,7 @@ pub fn printUsage(w: anytype) !void {
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
         \\  hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|arm64|x64|sim|rust] [--keep=<fn1,fn2,...>] [--no-simd] [--strip-columns] [--capacities-from=<.config.hull>] [--debug] [--trace=f.json]
         \\  hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--capacities-from=<.config.hull>] [--json]
+        \\  hull shake <in.wasm> --keep=<fn1,fn2,...> --out=<out.wasm> [--dts=<out.d.ts>] [--trace-call=<fn(args)>...] [--strip-custom] [--json]
         \\  hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
         \\  hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
         \\  hull verify [--debug] <file.hull...>
@@ -172,5 +176,6 @@ test {
     _ = @import("tests_compute_grid_cli.zig");
     _ = @import("tests_rust_cli.zig");
     _ = @import("tests_run_cli.zig");
+    _ = @import("tests_shake_cli.zig");
     _ = @import("tests_rng_parity.zig");
 }

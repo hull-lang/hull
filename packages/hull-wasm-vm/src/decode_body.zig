@@ -115,6 +115,10 @@ fn skipDead(lw: *Lower, r: *dec.Reader, op: u8, depth: *u32) VmError!void {
         0x00, 0x01, 0x0F, 0x1A, 0x1B => {},
         0x0C, 0x0D => _ = try readIndex(r, lw.frames.items.len + depth.*, error.InvalidBranchDepth),
         0x10 => _ = try readIndex(r, lw.env.func_types.len, error.InvalidFunctionIndex),
+        0x11 => {
+            _ = try readIndex(r, lw.env.types.len, error.InvalidTypeIndex);
+            _ = try r.readU32();
+        },
         0x20, 0x21, 0x22 => _ = try readIndex(r, lw.locals.items.len, error.InvalidLocalIndex),
         0x23, 0x24 => _ = try readIndex(r, lw.env.globals.len, error.InvalidGlobalIndex),
         0x28...0x3E => _ = try readMemArg(r, ir.memSig(@enumFromInt(op)).bytes, lw.env.has_memory),
@@ -193,6 +197,7 @@ fn lowerOp(lw: *Lower, r: *dec.Reader, op: u8) VmError!void {
             try ctl.kill(lw);
         },
         0x10 => try ops.call(lw, try readIndex(r, lw.env.func_types.len, error.InvalidFunctionIndex)),
+        0x11 => try ops.callIndirect(lw, try readIndex(r, lw.env.types.len, error.InvalidTypeIndex), try r.readU32()),
         0x1A => _ = try lw.popAny(),
         0x1B => try ops.select(lw),
         0x20 => try lw.pushLocal(try readIndex(r, lw.locals.items.len, error.InvalidLocalIndex)),

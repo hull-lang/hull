@@ -50,6 +50,30 @@ pub fn call(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) E
     return eng.next(callee.insts.ptr, base, mem, len, m, table);
 }
 
+fn funcTypesEqual(a: ir.FuncType, b: ir.FuncType) bool {
+    return std.mem.eql(ir.ValType, a.params, b.params) and std.mem.eql(ir.ValType, a.results, b.results);
+}
+
+pub fn callIndirect(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
+    const slot = eng.get(u32, fp, ip[0].b);
+    if (slot >= m.mod.table_entries.len) return .undefined_table_element;
+    const func_idx = m.mod.table_entries[slot] orelse return .undefined_table_element;
+    const callee = &m.mod.funcs[func_idx];
+    if (!funcTypesEqual(m.mod.types[callee.type_idx], m.mod.types[ip[0].x.w.lo])) {
+        return .indirect_call_type_mismatch;
+    }
+    if (m.indirect_trace) |hook| hook.callback(hook.ctx, ip[0].x.w.hi, slot);
+    if (m.depth == ir.max_call_depth) return .call_stack_exhausted;
+    m.frames[m.depth] = .{ .ip = ip + 1, .fp_delta = ip[0].a };
+    m.depth += 1;
+    const at = (@intFromPtr(fp) - @intFromPtr(m.stack.ptr)) + ip[0].a;
+    const end = at + callee.frame_bytes;
+    if (end > m.stack.len) m.growStack(end) catch |err| return eng.exitOf(err);
+    const base: Fp = @alignCast(m.stack.ptr + at);
+    if (callee.zero_len > 0) @memset(base[callee.zero_off..][0..callee.zero_len], 0);
+    return eng.next(callee.insts.ptr, base, mem, len, m, table);
+}
+
 const enter_slow = [1]ir.Inst{.{ .op = ir.code.misc(.enter_slow) }};
 
 /// Finishes a call that needs a larger stack or zeroed locals. Kept out of `call` so

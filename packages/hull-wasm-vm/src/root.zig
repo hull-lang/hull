@@ -12,6 +12,8 @@ pub const FuncType = ir.FuncType;
 pub const ExportKind = ir.ExportKind;
 pub const Export = ir.Export;
 pub const VmError = ir.VmError;
+pub const IndirectTraceFn = ir.IndirectTraceFn;
+pub const IndirectTraceHook = ir.IndirectTraceHook;
 pub const SimdOp = ir.S;
 pub const page_size = ir.page_size;
 
@@ -72,6 +74,14 @@ pub const Instance = struct {
 
     pub fn call(self: *Instance, name: []const u8, args: []const Value) VmError!?Value {
         return self.inner.call(name, args);
+    }
+
+    pub fn setIndirectTrace(self: *Instance, hook: ?IndirectTraceHook) void {
+        self.inner.indirect_trace = hook;
+    }
+
+    pub fn globalsSliceConst(self: *const Instance) []const [16]u8 {
+        return self.inner.globals;
     }
 
     pub fn memorySlice(self: *Instance) []u8 {

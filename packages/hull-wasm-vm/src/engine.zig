@@ -23,6 +23,8 @@ pub const Exit = enum(u8) {
     done,
     yield,
     unreachable_executed,
+    undefined_table_element,
+    indirect_call_type_mismatch,
     memory_out_of_bounds,
     divide_by_zero,
     integer_overflow,
@@ -36,6 +38,8 @@ pub const Exit = enum(u8) {
             .done => {},
             .yield => unreachable,
             .unreachable_executed => error.UnreachableExecuted,
+            .undefined_table_element => error.UndefinedTableElement,
+            .indirect_call_type_mismatch => error.IndirectCallTypeMismatch,
             .memory_out_of_bounds => error.MemoryOutOfBounds,
             .divide_by_zero => error.IntegerDivideByZero,
             .integer_overflow => error.IntegerOverflow,
@@ -60,6 +64,7 @@ pub const Machine = struct {
     /// Resume point for the non-tail-call dispatch loop.
     ip: Ip = undefined,
     fp: Fp = undefined,
+    indirect_trace: ?ir.IndirectTraceHook = null,
     frames: [ir.max_call_depth]CallFrame = undefined,
 
     /// Ensures `end` bytes of stack, returning false past the cap. May move the stack.

@@ -86,6 +86,12 @@ pub fn build(b: *std.Build) void {
         .omit_frame_pointer = true,
     });
 
+    const mod_wasm_shake = b.createModule(.{
+        .root_source_file = b.path("packages/hull-wasm-shake/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const mod_emit_wasm = b.createModule(.{
         .root_source_file = b.path("packages/hull-emit-wasm/src/root.zig"),
         .target = target,
@@ -263,6 +269,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hull_headless", .module = mod_headless },
             .{ .name = "hull_vqa", .module = mod_vqa },
             .{ .name = "hull_wasm_vm", .module = mod_wasm_vm },
+            .{ .name = "hull_wasm_shake", .module = mod_wasm_shake },
         },
     });
 
@@ -300,6 +307,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-prover", .mod = mod_prover },
         .{ .name = "test-vqa", .mod = mod_vqa },
         .{ .name = "test-wasm-vm", .mod = mod_wasm_vm },
+        .{ .name = "test-wasm-shake", .mod = mod_wasm_shake },
         .{ .name = "test-dev", .mod = mod_dev },
         .{ .name = "test-lsp", .mod = mod_lsp },
         .{ .name = "test-headless", .mod = mod_headless },

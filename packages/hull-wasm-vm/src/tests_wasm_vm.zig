@@ -340,3 +340,83 @@ test "SIMD128: v128.load/store, splat, eq, le_u, bitmask, f32x4 add/mul/pmin/pma
     try inst2.resetState();
     try std.testing.expect(h1 != try inst2.fnv1aHash(32, 16));
 }
+
+test "call_indirect supports flags 0 and 4 elem segments, traps null/oob/type-mismatch, and invokes IndirectTraceHook" {
+    // Types: t0 = (i32)->(i32), t1 = (i32, i32)->(i32), t2 = ()->(i32)
+    // Funcs: f0 = x+10 [t0], f1 = x+20 [t0], f2 = return 99 [t2], f3 = dispatch(slot, x) -> call_indirect t0 [t1]
+    // Table 0: funcref min=4
+    // Elem seg 0 (flags=0): offset 0 -> [f0, f2]
+    // Elem seg 1 (flags=4): offset 0 -> [ref.func f1] (overwrites slot 0 with f1!)
+    const wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type section (len=16)
+        0x01, 16, 3,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 0, 1, 0x7F,
+        // Function section
+        0x03, 5, 4, 0, 0, 2, 1,
+        // Table section: 1 funcref table min=4
+        0x04, 4, 1, 0x70, 0x00, 4,
+        // Export section: "d" -> f3
+        0x07, 5, 1, 1, 'd', 0x00, 3,
+        // Element section (2 segments: flags=0 then flags=4 overwriting slot 0!)
+        0x09, 16, 2,
+        0x00, 0x41, 0, 0x0B, 2, 0, 2,
+        0x04, 0x41, 0, 0x0B, 1, 0xD2, 1, 0x0B,
+        // Code section
+        0x0A, 33, 4,
+        7, 0, 0x20, 0, 0x41, 10, 0x6A, 0x0B, // f0
+        7, 0, 0x20, 0, 0x41, 20, 0x6A, 0x0B, // f1
+        5, 0, 0x41, 0xE3, 0x00, 0x0B, // f2 (99)
+        9, 0, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0B, // f3: call_indirect t0
+    };
+
+    var mod = try vm.Module.parse(gpa, &wasm);
+    defer mod.deinit(gpa);
+    var inst = try vm.Instance.init(gpa, &mod);
+    defer inst.deinit();
+
+    const TraceState = struct {
+        count: u32 = 0,
+        last_slot: u32 = 999,
+        fn cb(ctx: *anyopaque, _: u32, slot: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            self.last_slot = slot;
+        }
+    };
+    var ts: TraceState = .{};
+    inst.setIndirectTrace(.{ .ctx = @ptrCast(&ts), .callback = &TraceState.cb });
+
+    // Slot 0 was overwritten by flags=4 segment with f1 (x + 20)
+    const got = (try inst.call("d", &.{ .{ .i32 = 0 }, .{ .i32 = 5 } })).?.i32;
+    try std.testing.expectEqual(@as(i32, 25), got);
+    try std.testing.expectEqual(@as(u32, 1), ts.count);
+    try std.testing.expectEqual(@as(u32, 0), ts.last_slot);
+
+    // Slot 1 holds f2 (type ()->i32 != (i32)->i32) -> IndirectCallTypeMismatch
+    try std.testing.expectError(error.IndirectCallTypeMismatch, inst.call("d", &.{ .{ .i32 = 1 }, .{ .i32 = 5 } }));
+    // Slot 2 is uninitialized (null) -> UndefinedTableElement
+    try std.testing.expectError(error.UndefinedTableElement, inst.call("d", &.{ .{ .i32 = 2 }, .{ .i32 = 5 } }));
+    // Slot 99 is out of bounds -> UndefinedTableElement
+    try std.testing.expectError(error.UndefinedTableElement, inst.call("d", &.{ .{ .i32 = 99 }, .{ .i32 = 5 } }));
+}
+
+test "externref table 0 with active externref elem segment instantiates and runs cleanly" {
+    const wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 5, 1, 0x60, 0, 1, 0x7F, // t0: ()->i32
+        0x03, 2, 1, 0, // f0
+        0x04, 4, 1, 0x6F, 0x00, 2, // table 0: externref min=2
+        0x07, 5, 1, 1, 'a', 0x00, 0, // export "a" -> f0
+        // active elem seg (flags=6, table=0, offset=0, reftype=externref, 1 item: ref.null externref)
+        0x09, 11, 1, 0x06, 0, 0x41, 0, 0x0B, 0x6F, 1, 0xD0, 0x6F, 0x0B,
+        0x0A, 6, 1, 4, 0, 0x41, 5, 0x0B, // f0 returns 5
+    };
+    var mod = try vm.Module.parse(gpa, &wasm);
+    defer mod.deinit(gpa);
+    var inst = try vm.Instance.init(gpa, &mod);
+    defer inst.deinit();
+    try std.testing.expectEqual(@as(i32, 5), (try inst.call("a", &.{})).?.i32);
+}

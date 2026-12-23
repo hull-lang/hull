@@ -194,6 +194,8 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
     const a = arena.allocator();
     var mod: ir.Module = .{};
     var func_types: []u32 = &.{};
+    var table0_is_funcref = false;
+    var table0_min: u32 = 0;
 
     var last_rank: u8 = 0;
     while (r.remaining() > 0) {
@@ -206,7 +208,28 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
         last_rank = rank;
 
         switch (sec_id) {
-            0x04, 0x09, 0x0C => continue, // table, element, data_count
+            0x0C => continue, // data_count
+            0x04 => { // table section: support table 0 funcref table for call_indirect
+                const count = try readCount(&sr);
+                for (0..count) |ti| {
+                    const elem_ty = try sr.readByte();
+                    const lim = try readLimits(&sr);
+                    if (ti == 0) {
+                        table0_min = lim.min;
+                        if (elem_ty == 0x70) {
+                            table0_is_funcref = true;
+                            if (lim.min > 65536) {
+                                mod.table_unsupported = true;
+                            } else {
+                                const entries = try a.alloc(?u32, lim.min);
+                                @memset(entries, null);
+                                mod.table_entries = entries;
+                            }
+                        }
+                    }
+                }
+            },
+            0x09 => try decodeElemSection(&sr, &mod, table0_is_funcref, table0_min),
             0x01 => {
                 mod.types = try a.alloc(ir.FuncType, try readCount(&sr));
                 for (mod.types) |*t| {
@@ -274,6 +297,7 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
     }
 
     if (mod.funcs.len != func_types.len) return error.SectionLengthMismatch;
+    for (mod.table_entries) |opt_fi| if (opt_fi) |fi| if (fi >= mod.funcs.len) return error.InvalidFunctionIndex;
     for (mod.exports) |e| switch (e.kind) {
         .func => if (e.index >= mod.funcs.len) return error.InvalidFunctionIndex,
         .memory => if (e.index != 0 or !mod.has_memory) return error.InvalidMemoryIndex,
@@ -282,6 +306,113 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
     };
     mod.arena = arena.state;
     return mod;
+}
+
+fn skipConstExprToEnd(r: *Reader) VmError!void {
+    while (true) {
+        const op = try r.readByte();
+        switch (op) {
+            0x0B => return,
+            0x41 => _ = try r.readI32(),
+            0x42 => _ = try r.readI64(),
+            0x43 => _ = try r.readBytes(4),
+            0x44 => _ = try r.readBytes(8),
+            0x23, 0xD2 => _ = try r.readU32(),
+            0xD0 => _ = try r.readByte(),
+            0xFD => {
+                if (try r.readU32() != 0x0C) return error.InvalidInitExpr;
+                _ = try r.readBytes(16);
+            },
+            0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E => {}, // extended-const add/sub/mul
+            else => return error.InvalidInitExpr,
+        }
+    }
+}
+
+fn readOptionalI32Offset(r: *Reader) VmError!?u32 {
+    const start = r.pos;
+    if (readConstExpr(r, .i32)) |bytes| {
+        return std.mem.readInt(u32, bytes[0..4], .little);
+    } else |_| {
+        r.pos = start;
+        try skipConstExprToEnd(r);
+        return null;
+    }
+}
+
+fn decodeElemRefExpr(r: *Reader) VmError!union(enum) { func: u32, null_ref: void, unsupported: void } {
+    const op = try r.readByte();
+    if (op == 0xD2) {
+        const fi = try r.readU32();
+        if ((try r.readByte()) == 0x0B) return .{ .func = fi };
+        return error.InvalidInitExpr;
+    }
+    if (op == 0xD0) {
+        _ = try r.readByte();
+        if ((try r.readByte()) == 0x0B) return .{ .null_ref = {} };
+        return error.InvalidInitExpr;
+    }
+    r.pos -= 1;
+    try skipConstExprToEnd(r);
+    return .{ .unsupported = {} };
+}
+
+fn decodeElemSection(sr: *Reader, mod: *ir.Module, table0_is_funcref: bool, table0_min: u32) VmError!void {
+    const count = try readCount(sr);
+    for (0..count) |_| {
+        const flags = try sr.readU32();
+        if (flags > 7) return error.InvalidInitExpr;
+        const is_active = flags == 0 or flags == 2 or flags == 4 or flags == 6;
+        const tbl_idx: u32 = if (flags == 2 or flags == 6) try sr.readU32() else 0;
+        const opt_offset: ?u32 = if (is_active) try readOptionalI32Offset(sr) else null;
+        if (flags == 1 or flags == 2 or flags == 3 or flags == 5 or flags == 6 or flags == 7) {
+            _ = try sr.readByte(); // elemkind or reftype
+        }
+        const n = try readCount(sr);
+        if (flags <= 3) {
+            for (0..n) |i| {
+                const fidx = try sr.readU32();
+                if (is_active and tbl_idx == 0) {
+                    const off = opt_offset orelse {
+                        mod.table_unsupported = true;
+                        continue;
+                    };
+                    if (mod.table_unsupported) continue;
+                    const slot = std.math.add(usize, off, i) catch {
+                        mod.table_oob = true;
+                        continue;
+                    };
+                    if (slot >= table0_min) {
+                        mod.table_oob = true;
+                    } else if (table0_is_funcref) {
+                        mod.table_entries[slot] = fidx;
+                    }
+                }
+            }
+        } else {
+            for (0..n) |i| {
+                const item = try decodeElemRefExpr(sr);
+                if (is_active and tbl_idx == 0) {
+                    const off = opt_offset orelse {
+                        mod.table_unsupported = true;
+                        continue;
+                    };
+                    if (mod.table_unsupported) continue;
+                    const slot = std.math.add(usize, off, i) catch {
+                        mod.table_oob = true;
+                        continue;
+                    };
+                    if (slot >= table0_min) {
+                        mod.table_oob = true;
+                    } else if (table0_is_funcref) switch (item) {
+                        .func => |fi| mod.table_entries[slot] = fi,
+                        .null_ref => mod.table_entries[slot] = null,
+                        .unsupported => mod.table_unsupported = true,
+                    };
+                }
+            }
+        }
+    }
 }
 
 fn readMemoryType(r: *Reader, mod: *ir.Module) VmError!void {
@@ -299,6 +430,7 @@ fn decodeCode(gpa: std.mem.Allocator, arena: std.mem.Allocator, r: *Reader, mod:
         .globals = mod.globals,
         .has_memory = mod.has_memory,
         .min_memory_bytes = @as(u64, mod.memory_min_pages) * ir.page_size,
+        .table_unsupported = mod.table_unsupported,
     } };
     defer lw.deinit();
     const funcs = try arena.alloc(ir.FuncDef, func_types.len);
