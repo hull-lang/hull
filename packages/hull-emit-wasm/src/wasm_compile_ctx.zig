@@ -59,6 +59,7 @@ pub const CompileError = error{
     UnsupportedEmitDispatch,
     NonExhaustiveMatch,
     HandleCapacityExceeded,
+    UnknownKeepExport,
 };
 
 pub const CompileDiag = struct {

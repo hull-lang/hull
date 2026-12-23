@@ -8,6 +8,14 @@ const std = @import("std");
 const ir = @import("hull_ir");
 const pir = @import("wasm_prog_ir.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
+const prune = @import("wasm_prog_prune.zig");
+
+pub const DtsOptions = struct {
+    include_simd: bool = true,
+    include_layout_columns: bool = true,
+    use_explicit_dispatch: bool = false,
+    state_helpers: prune.StateHelperFlags = .{},
+};
 
 fn appendFmt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {
     try out.print(gpa, fmt, args);
@@ -57,6 +65,21 @@ pub fn emitProgramDts(
     layout: *const pir.SlabLayout,
     funcs: []const pir.ProgFunc,
 ) ![]u8 {
+    const has_helpers = hash_mod.hasStateHelpers(layout);
+    return emitProgramDtsWithOptions(gpa, layout, funcs, .{
+        .state_helpers = .{
+            .emit_slab_hash = has_helpers and !hash_mod.hasUserFunc(funcs, "hull_slab_hash"),
+            .emit_reset_authoritative = has_helpers and !hash_mod.hasUserFunc(funcs, "hull_reset_authoritative"),
+        },
+    });
+}
+
+pub fn emitProgramDtsWithOptions(
+    gpa: std.mem.Allocator,
+    layout: *const pir.SlabLayout,
+    funcs: []const pir.ProgFunc,
+    opts: DtsOptions,
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
 
@@ -95,8 +118,10 @@ pub fn emitProgramDts(
         if (tbl.is_uniform) try out.appendSlice(gpa, "  readonly uniform: true;\n");
         if (tbl.is_ephemeral) try out.appendSlice(gpa, "  readonly ephemeral: true;\n");
         try out.appendSlice(gpa, "  readonly columns: {\n");
-        for (tbl.columns.items) |*c| {
-            try appendFmt(gpa, &out, "    readonly {s}: HullColumnLayout;\n", .{c.name});
+        if (opts.include_layout_columns) {
+            for (tbl.columns.items) |*c| {
+                try appendFmt(gpa, &out, "    readonly {s}: HullColumnLayout;\n", .{c.name});
+            }
         }
         try out.appendSlice(gpa, "  };\n}\n");
     }
@@ -150,28 +175,27 @@ pub fn emitProgramDts(
     try out.appendSlice(gpa, "}\n\nexport interface HullActions {\n");
 
     for (funcs) |*f| {
-        if (!f.is_exported) continue;
-        try appendFmt(gpa, &out, "  readonly {s}: (", .{f.name});
-        var param_idx: usize = 0;
-        for (f.params.items) |p| {
-            if (p.table_idx != null) continue;
-            if (param_idx > 0) try out.appendSlice(gpa, ", ");
-            const suffix: []const u8 = if (isTsReservedWord(p.name)) "_" else "";
-            try appendFmt(gpa, &out, "{s}{s}: {s}", .{ p.name, suffix, slabTypeToTs(p.scalar_type) });
-            param_idx += 1;
+        if (f.is_exported) {
+            try appendFmt(gpa, &out, "  readonly {s}: (", .{f.name});
+            var param_idx: usize = 0;
+            for (f.params.items) |p| {
+                if (p.table_idx != null) continue;
+                if (param_idx > 0) try out.appendSlice(gpa, ", ");
+                const suffix: []const u8 = if (isTsReservedWord(p.name)) "_" else "";
+                try appendFmt(gpa, &out, "{s}{s}: {s}", .{ p.name, suffix, slabTypeToTs(p.scalar_type) });
+                param_idx += 1;
+            }
+            try appendFmt(gpa, &out, ") => {s};\n", .{slabTypeToTs(f.ret_type)});
         }
-        try appendFmt(gpa, &out, ") => {s};\n", .{slabTypeToTs(f.ret_type)});
-        if (pir.hasBatchDispatch(f, funcs)) {
+        if (if (opts.use_explicit_dispatch) f.export_dispatch else pir.hasBatchDispatch(f, funcs)) {
             try appendFmt(gpa, &out, "  readonly {s}_dispatch: (start: number, count: number) => void;\n", .{f.name});
         }
     }
-    if (hash_mod.hasStateHelpers(layout)) {
-        if (!hash_mod.hasUserFunc(funcs, "hull_slab_hash")) {
-            try out.appendSlice(gpa, "  readonly hull_slab_hash: () => number;\n");
-        }
-        if (!hash_mod.hasUserFunc(funcs, "hull_reset_authoritative")) {
-            try out.appendSlice(gpa, "  readonly hull_reset_authoritative: () => void;\n");
-        }
+    if (opts.state_helpers.emit_slab_hash) {
+        try out.appendSlice(gpa, "  readonly hull_slab_hash: () => number;\n");
+    }
+    if (opts.state_helpers.emit_reset_authoritative) {
+        try out.appendSlice(gpa, "  readonly hull_reset_authoritative: () => void;\n");
     }
 
     try out.appendSlice(gpa,
@@ -247,7 +271,12 @@ pub fn emitProgramDts(
         \\  readonly memory: WebAssembly.Memory;
         \\  readonly tables: HullTables;
         \\  readonly actions: HullActions;
-        \\  readonly simd: HullSimdKernels;
+        \\
+    );
+    if (opts.include_simd) {
+        try out.appendSlice(gpa, "  readonly simd: HullSimdKernels;\n");
+    }
+    try out.appendSlice(gpa,
         \\  readonly exports: WebAssembly.Exports;
         \\  readonly disposed: boolean;
         \\  createFixedLoop(opts: HullFixedLoopOptions): HullFixedLoop;

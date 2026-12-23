@@ -651,10 +651,61 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
   return deps;
 }
 
-function hashDeps(deps: readonly string[], target: HullQueryTarget, hullBin: string): string {
+export interface CompileWasmOptions {
+  readonly keepExports?: readonly string[];
+  readonly noSimd?: boolean;
+  readonly stripColumns?: boolean;
+}
+
+const buildPruneSupportCache = new Map<string, boolean>();
+
+/**
+ * Checks once per binary (keyed by path + mtime + size) whether `hull build --target=wasm`
+ * supports `--keep=`, `--no-simd`, and `--strip-columns`.
+ */
+export function supportsBuildWasmPrune(hullBin: string): boolean {
+  let cacheKey = hullBin;
+  try {
+    const st = statSync(hullBin);
+    cacheKey = `${hullBin}\0${st.mtimeMs}:${st.size}`;
+  } catch {
+    return false;
+  }
+  const cached = buildPruneSupportCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  let supported = false;
+  try {
+    const help = execFileSync(hullBin, ["--help"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    supported =
+      help.includes("--keep=") &&
+      help.includes("--no-simd") &&
+      help.includes("--strip-columns");
+  } catch {
+    supported = false;
+  }
+  buildPruneSupportCache.set(cacheKey, supported);
+  return supported;
+}
+
+function hashDeps(
+  deps: readonly string[],
+  target: HullQueryTarget,
+  hullBin: string,
+  wasmOptions?: CompileWasmOptions,
+): string {
   const h = createHash("sha256");
   h.update(target);
   h.update("\0" + hullBin);
+  if (wasmOptions && target === "wasm") {
+    if (wasmOptions.keepExports && wasmOptions.keepExports.length > 0) {
+      h.update("\0keep=" + [...wasmOptions.keepExports].sort().join(","));
+    }
+    if (wasmOptions.noSimd) h.update("\0no-simd");
+    if (wasmOptions.stripColumns) h.update("\0strip-columns");
+  }
   if (existsSync(hullBin)) {
     const compiler = statSync(hullBin);
     h.update(`\0${compiler.mtimeMs}:${compiler.size}`);
@@ -673,6 +724,7 @@ export function compileHullFile(opts: {
   readonly target: HullQueryTarget;
   readonly check: boolean;
   readonly cacheRoot?: string;
+  readonly wasmOptions?: CompileWasmOptions;
 }): CompiledHullResult {
   const absEntry = resolve(opts.entryFile);
   const absRoot = resolve(opts.root);
@@ -686,7 +738,8 @@ export function compileHullFile(opts: {
     opts.target === "structs" || opts.target === "compute" || opts.target === "render"
       ? "wasm"
       : opts.target;
-  const contentHash = hashDeps(deps, buildTarget, opts.hullBin);
+  const effectiveWasmOpts = opts.target === "wasm" ? opts.wasmOptions : undefined;
+  const contentHash = hashDeps(deps, buildTarget, opts.hullBin, effectiveWasmOpts);
   const cacheBase = opts.cacheRoot ?? join(opts.root, ".hull-cache");
   const outDir = join(cacheBase, `${stem}-${pathHash}-${buildTarget}-${contentHash}`);
 
@@ -721,6 +774,13 @@ export function compileHullFile(opts: {
     }
     if (capacitiesFromArg !== null) {
       args.push(capacitiesFromArg);
+    }
+    if (effectiveWasmOpts) {
+      if (effectiveWasmOpts.keepExports && effectiveWasmOpts.keepExports.length > 0) {
+        args.push(`--keep=${effectiveWasmOpts.keepExports.join(",")}`);
+      }
+      if (effectiveWasmOpts.noSimd) args.push("--no-simd");
+      if (effectiveWasmOpts.stripColumns) args.push("--strip-columns");
     }
     args.push(`--out=${outDir}`);
 

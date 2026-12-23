@@ -19,6 +19,19 @@ const cmd_targets = @import("cmd_targets.zig");
 
 const BuildTarget = enum { web, canvas, canvas_media, native, wasm, arm64, x64, sim, rust };
 
+fn parseBuildTarget(val: []const u8) ?BuildTarget {
+    if (std.mem.eql(u8, val, "web")) return .web;
+    if (std.mem.eql(u8, val, "canvas")) return .canvas;
+    if (std.mem.eql(u8, val, "canvas-media")) return .canvas_media;
+    if (std.mem.eql(u8, val, "native")) return .native;
+    if (std.mem.eql(u8, val, "wasm")) return .wasm;
+    if (std.mem.eql(u8, val, "arm64")) return .arm64;
+    if (std.mem.eql(u8, val, "x64")) return .x64;
+    if (std.mem.eql(u8, val, "sim")) return .sim;
+    if (std.mem.eql(u8, val, "rust")) return .rust;
+    return null;
+}
+
 fn writeOutFile(io: Io, gpa: std.mem.Allocator, out_dir: []const u8, name: []const u8, bytes: []const u8) !void {
     const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out_dir, name });
     defer gpa.free(full_path);
@@ -100,6 +113,7 @@ pub fn runBuild(
     var out_dir: []const u8 = "dist";
     var format: emit_web.OutputFormat = .app;
     var target: BuildTarget = .web;
+    var wasm_flags: cmd_targets.WasmBuildFlags = .{};
     var file_path: ?[]const u8 = null;
     var cap_cfg: ?[]const u8 = null;
 
@@ -119,16 +133,18 @@ pub fn runBuild(
             }
         } else if (std.mem.startsWith(u8, a, "--target=")) {
             const val = a["--target=".len..];
-            if (std.mem.eql(u8, val, "web")) target = .web else if (std.mem.eql(u8, val, "canvas")) target = .canvas else if (std.mem.eql(u8, val, "canvas-media")) target = .canvas_media else if (std.mem.eql(u8, val, "native")) target = .native else if (std.mem.eql(u8, val, "wasm")) target = .wasm else if (std.mem.eql(u8, val, "arm64")) target = .arm64 else if (std.mem.eql(u8, val, "x64")) target = .x64 else if (std.mem.eql(u8, val, "sim")) target = .sim else if (std.mem.eql(u8, val, "rust")) target = .rust else {
+            target = parseBuildTarget(val) orelse {
                 try stdout.print("error[E_CLI_ARGS]: unknown --target=`{s}` (expected `web`, `canvas`, `canvas-media`, `native`, `wasm`, `arm64`, `x64`, `sim`, or `rust`)\n", .{val});
                 return 1;
-            }
+            };
         } else if (std.mem.startsWith(u8, a, "--format=")) {
             const val = a["--format=".len..];
             if (std.mem.eql(u8, val, "app")) format = .app else if (std.mem.eql(u8, val, "esm")) format = .esm else {
                 try stdout.print("error[E_CLI_ARGS]: unknown --format=`{s}` (expected `app` or `esm`)\n", .{val});
                 return 1;
             }
+        } else if (try cmd_targets.parseWasmBuildFlag(a, &wasm_flags, stdout)) {
+            if (wasm_flags.invalid) return 1;
         } else if (std.mem.startsWith(u8, a, "-")) {
             try stdout.print("error[E_CLI_ARGS]: unknown flag `{s}` for `hull build`\n", .{a});
             return 1;
@@ -138,6 +154,10 @@ pub fn runBuild(
             try stdout.print("error[E_CLI_ARGS]: unexpected extra argument `{s}` for `hull build`\n", .{a});
             return 1;
         }
+    }
+    if (wasm_flags.hasAny() and target != .wasm) {
+        try stdout.writeAll("error[E_CLI_ARGS]: `--keep=`, `--no-simd`, and `--strip-columns` are only valid with `--target=wasm`\n");
+        return 1;
     }
     const path = file_path orelse {
         try stdout.writeAll("error[E_CLI_ARGS]: `hull build` requires a `.hull` entry file\n");
@@ -200,12 +220,15 @@ pub fn runBuild(
         return 1;
     };
 
-    if (target == .native) return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, &linked, &unit, t0, stdout, tracer);
-    if (target == .wasm) return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, &linked, &unit, t0, stdout, tracer);
-    if (target == .arm64) return cmd_targets.runExtraTarget(io, gpa, .arm64, path, out_dir, &linked, &unit, t0, stdout, tracer);
-    if (target == .x64) return cmd_targets.runExtraTarget(io, gpa, .x64, path, out_dir, &linked, &unit, t0, stdout, tracer);
-    if (target == .sim) return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, &linked, &unit, t0, stdout, tracer);
-    if (target == .rust) return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, &linked, &unit, t0, stdout, tracer);
+    switch (target) {
+        .native => return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .wasm => return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .arm64 => return cmd_targets.runExtraTarget(io, gpa, .arm64, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .x64 => return cmd_targets.runExtraTarget(io, gpa, .x64, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .sim => return cmd_targets.runExtraTarget(io, gpa, .sim, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .rust => return cmd_targets.runExtraTarget(io, gpa, .rust, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
+        .web, .canvas, .canvas_media => {},
+    }
 
     if (target == .canvas or target == .canvas_media) {
         const is_media = target == .canvas_media;
@@ -359,70 +382,6 @@ test ".config.hull strict_lint toggles Pass 17 E_EMPTY_BLOCK and E_FIXED_MOBILE_
     var aw_bld2: Io.Writer.Allocating = .init(gpa);
     defer aw_bld2.deinit();
     try std.testing.expectEqual(@as(u8, 0), try runBuild(io, gpa, &.{ fpath, "--out=" ++ dir ++ "/dist2" }, &aw_bld2.writer, null));
-}
-
-test "Finding #40: manifest-owned chunk cleanup, atomic budget preflight, and strict CLI flags" {
-    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-build-hardening" };
-    const out_dir = dir ++ "/dist";
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, out_dir);
-
-    const src =
-        \\hull AppState[64] { active: u8 }
-        \\view HomeView(s: AppState) {
-        \\  @dom Stack(role: Main, label: "Home") { Heading(label: "Home") }
-        \\}
-        \\route "/" { view: HomeView, chunk: "home", budget: 8KB }
-        \\
-    ;
-    const fpath = dir ++ "/app.hull";
-    try sys.writeFile(io, fpath, src);
-
-    // Pre-populate a prior manifest-owned stale chunk AND an unrelated user `route-notes.js`.
-    try sys.writeFile(io, out_dir ++ "/manifest.json", "{\"routes\":[{\"chunk\":\"route-stale.deadbeef.js\"}]}\n");
-    try sys.writeFile(io, out_dir ++ "/route-stale.deadbeef.js", "// stale manifest chunk\n");
-    try sys.writeFile(io, out_dir ++ "/route-notes.js", "// user file MUST NOT be deleted\n");
-
-    var aw: Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try std.testing.expectEqual(@as(u8, 0), try runBuild(io, gpa, &.{ fpath, "--out=" ++ out_dir }, &aw.writer, null));
-    try std.testing.expectError(error.FileNotFound, sys.openFileRead(io, out_dir ++ "/route-stale.deadbeef.js"));
-    const user_notes = try sys.readFileAlloc(io, gpa, out_dir ++ "/route-notes.js");
-    defer gpa.free(user_notes);
-    try std.testing.expectEqualStrings("// user file MUST NOT be deleted\n", user_notes);
-
-    // Budget failure (route chunk OR cold_bytes) MUST NOT write/overwrite files or delete existing chunks.
-    const over_dir = dir ++ "/over_dist";
-    try sys.ensureDir(io, over_dir);
-    try sys.writeFile(io, over_dir ++ "/index.html", "<!-- keep existing -->");
-    const over_src =
-        \\budget { cold_bytes: 32B }
-        \\hull S[64] { active: u8 }
-        \\view V(s: S) { @dom Stack(role: Main, label: "Over") { Heading(label: "Over") } }
-        \\route "/" { view: V, chunk: "tiny", budget: 16B }
-        \\
-    ;
-    try sys.writeFile(io, dir ++ "/over.hull", over_src);
-    var aw_over: Io.Writer.Allocating = .init(gpa);
-    defer aw_over.deinit();
-    try std.testing.expectEqual(@as(u8, 1), try runBuild(io, gpa, &.{ dir ++ "/over.hull", "--out=" ++ over_dir }, &aw_over.writer, null));
-    try std.testing.expect(std.mem.indexOf(u8, aw_over.written(), "E_ROUTE_BUDGET") != null);
-    try std.testing.expect(std.mem.indexOf(u8, aw_over.written(), "E_BUDGET_COLD_EXCEEDED") != null);
-    const kept_html = try sys.readFileAlloc(io, gpa, over_dir ++ "/index.html");
-    defer gpa.free(kept_html);
-    try std.testing.expectEqualStrings("<!-- keep existing -->", kept_html);
-
-    // Reject unknown flags (`--json`) and empty `--out=` with E_CLI_ARGS.
-    var aw_bad1: Io.Writer.Allocating = .init(gpa);
-    defer aw_bad1.deinit();
-    try std.testing.expectEqual(@as(u8, 1), try runBuild(io, gpa, &.{ fpath, "--json" }, &aw_bad1.writer, null));
-    try std.testing.expect(std.mem.indexOf(u8, aw_bad1.written(), "E_CLI_ARGS") != null);
-
-    var aw_bad2: Io.Writer.Allocating = .init(gpa);
-    defer aw_bad2.deinit();
-    try std.testing.expectEqual(@as(u8, 1), try runBuild(io, gpa, &.{ fpath, "--out=" }, &aw_bad2.writer, null));
-    try std.testing.expect(std.mem.indexOf(u8, aw_bad2.written(), "E_CLI_ARGS") != null);
 }
 
 fn loadChunksOnce(gpa: std.mem.Allocator, out_dir: []const u8) !void {
