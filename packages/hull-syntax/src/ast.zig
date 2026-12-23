@@ -6,6 +6,8 @@ const std = @import("std");
 const lexer = @import("lexer.zig");
 const intern_mod = @import("intern.zig");
 const parse_decl = @import("parse_decl.zig");
+const parse_tune = @import("parse_tune.zig");
+pub const TuneSpec = parse_tune.TuneSpec;
 
 const TokenList = lexer.TokenList;
 const InternPool = intern_mod.InternPool;
@@ -120,6 +122,7 @@ pub const Decl = struct {
     /// `@gpu_fn fn`: GPU-only WGSL helper function reading hull tables.
     is_gpu_fn: bool = false,
     workgroup_size: [3]u32 = DEFAULT_WORKGROUP_SIZE,
+    tune: TuneSpec = .{},
     name_id: InternId,
     name_tok: u32,
     start_tok: u32,

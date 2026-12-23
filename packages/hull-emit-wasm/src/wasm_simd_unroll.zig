@@ -56,7 +56,7 @@ pub fn peelToAlignment(em: *Emitter, loop: emit_mod.ScalarLoop, end: u32) error{
 /// Safe upper bound on `memarg.offset` so `n.imm + 48` never overflows `u32`.
 const max_safe_imm: u32 = std.math.maxInt(u32) - 64;
 
-fn allMemImmsSafe(em: *const Emitter) bool {
+pub fn allMemImmsSafe(em: *const Emitter) bool {
     for (em.nodes, 0..) |n, id| {
         if (!em.isLiveOp(id)) continue;
         const is_mem = n.kind == .store or (n.kind == .vec and n.op == @intFromEnum(Simd.v128_load));
@@ -178,6 +178,47 @@ pub fn emitStore2Loop(
     try fb.localSet(em.ptr);
     try fb.localGet(em.ptr);
     try fb.localGet(end32);
+    try fb.i32LtU();
+    try fb.brIf(0);
+    try fb.end();
+
+    try fb.end();
+}
+
+/// Emits a 4× unrolled 16-lane (`64 B/iter`) main loop for CPU `@tune` store loops.
+/// Each sub-iteration completes before the next starts, reusing temp `v128` locals with zero aliasing.
+pub fn emitStore4Loop(
+    em: *Emitter,
+    end: u32,
+    crosses_store: []const bool,
+) error{OutOfMemory}!void {
+    const fb = &em.fb;
+    const end64 = try em.fc.allocLocal(.i32);
+
+    try fb.localGet(em.ptr);
+    try fb.localGet(end);
+    try fb.localGet(em.ptr);
+    try fb.i32Sub();
+    try fb.i32Const(-64);
+    try fb.i32And();
+    try fb.i32Add();
+    try fb.localSet(end64);
+
+    try fb.localGet(em.ptr);
+    try fb.localGet(end64);
+    try fb.i32LtU();
+    try fb.ifBlock(.void);
+
+    try fb.loop(.void);
+    inline for (0..4) |k| {
+        try em.emitSubIter(crosses_store, @as(u32, k) * 16, null);
+    }
+    try fb.localGet(em.ptr);
+    try fb.i32Const(64);
+    try fb.i32Add();
+    try fb.localSet(em.ptr);
+    try fb.localGet(em.ptr);
+    try fb.localGet(end64);
     try fb.i32LtU();
     try fb.brIf(0);
     try fb.end();

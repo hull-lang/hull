@@ -15,27 +15,12 @@ const cli = @import("main.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const det = @import("cmd_run_det.zig");
+const tune_run = @import("cmd_run_tune.zig");
 const json_out = @import("json_out.zig");
 
-const CallSpec = struct {
-    name: []const u8,
-    raw_args: []const u8,
-    repeat: u32,
-};
-
-const ResolvedCall = struct {
-    name: []const u8,
-    repeat: u32,
-    args: []vm.Value,
-};
-
-const CallResult = struct {
-    name: []const u8,
-    repeat: u32,
-    result: ?vm.Value,
-    elapsed_us: u64,
-};
-
+const CallSpec = struct { name: []const u8, raw_args: []const u8, repeat: u32 };
+const ResolvedCall = tune_run.ResolvedCall;
+const CallResult = struct { name: []const u8, repeat: u32, result: ?vm.Value, elapsed_us: u64 };
 const ByteRange = struct { offset: usize, len: usize };
 
 const RunOpts = struct {
@@ -52,6 +37,7 @@ const RunOpts = struct {
     rollback_spec: ?det.RollbackSpec = null,
     reset_leak_spec: ?det.ResetLeakSpec = null,
     cap_cfg: ?[]const u8 = null,
+    tune_mode: bool = false,
 };
 
 fn parseRange(spec: []const u8) ?ByteRange {
@@ -82,24 +68,21 @@ fn parseCallSpec(raw: []const u8) ?CallSpec {
 
 const LoadedModule = struct {
     wasm_bytes: []u8,
+    baseline_wasm_bytes: ?[]u8 = null,
     layout: ?det.MemLayout = null,
+    tune_spaces: []emit_wasm.ResolvedTuneSpace = &.{},
+    tune_budget_ms: u32 = (config_loader.TuneConfig{}).budget_ms,
 
     fn deinit(self: *LoadedModule, gpa: std.mem.Allocator) void {
         gpa.free(self.wasm_bytes);
+        if (self.baseline_wasm_bytes) |bw| gpa.free(bw);
         if (self.layout) |*lay| lay.deinit(gpa);
+        for (self.tune_spaces) |*sp| sp.deinit(gpa);
+        if (self.tune_spaces.len > 0) gpa.free(self.tune_spaces);
     }
 };
 
-fn loadWasmModule(
-    io: Io,
-    gpa: std.mem.Allocator,
-    path: []const u8,
-    cap_cfg: ?[]const u8,
-    need_layout: bool,
-    json_mode: bool,
-    stdout: anytype,
-    tracer: ?*trace.Tracer,
-) !?LoadedModule {
+fn loadWasmModule(io: Io, gpa: std.mem.Allocator, path: []const u8, cap_cfg: ?[]const u8, need_layout: bool, need_tune: bool, json_mode: bool, stdout: anytype, tracer: ?*trace.Tracer) !?LoadedModule {
     if (std.mem.endsWith(u8, path, ".wasm")) {
         const tok = if (tracer) |tr| tr.begin("read_wasm", "io") else undefined;
         const bytes = sys.readFileAlloc(io, gpa, path) catch |err| {
@@ -159,28 +142,44 @@ fn loadWasmModule(
         return null;
     }
 
+    if (need_tune and !cfg.tune.enabled) {
+        try json_out.writeCliError(stdout, json_mode, "E_TUNE_DISABLED", path, 1, 1, "autotuning is disabled by `.config.hull` (`tune.enabled: false`)", "Set `tune { enabled: true }` in `.config.hull` to run `hull run --tune`.");
+        return null;
+    }
+
     const emit_tok = if (tracer) |tr| tr.begin("compile_wasm", "be") else undefined;
     var ir = try ir_mod.lower(gpa, linked.source, &unit);
     defer ir.deinit(gpa);
     var diag: emit_wasm.CompileDiag = .{};
-    var prog = emit_wasm.compileProgramWasmWithDiag(gpa, linked.source, &unit, &ir, &diag) catch |err| switch (err) {
+    var prog = emit_wasm.compileProgramWasmWithOptions(gpa, linked.source, &unit, &ir, .{ .tune_enabled = cfg.tune.enabled }, &diag) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             const loc = linked.mapLine(path, diag.line);
-            try json_out.writeCliError(stdout, json_mode, if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else "E_WASM_COMPILE", loc.file, loc.line, diag.col, diag.message, diag.hint);
+            const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else "E_WASM_COMPILE";
+            try json_out.writeCliError(stdout, json_mode, code, loc.file, loc.line, diag.col, diag.message, diag.hint);
             return null;
         },
     };
     defer prog.deinit(gpa);
+    var base_wasm: ?[]u8 = null;
+    errdefer if (base_wasm) |bw| gpa.free(bw);
+    if (need_tune and prog.tune_spaces.len > 0) {
+        var base_prog = try emit_wasm.compileProgramWasmWithOptions(gpa, linked.source, &unit, &ir, .{ .tune_enabled = false }, null);
+        defer base_prog.deinit(gpa);
+        base_wasm = try gpa.dupe(u8, base_prog.wasm_bytes);
+    }
     if (tracer) |tr| try tr.end(gpa, emit_tok);
 
     const wasm_copy = try gpa.dupe(u8, prog.wasm_bytes);
     errdefer gpa.free(wasm_copy);
-    const layout: ?det.MemLayout = if (need_layout)
-        try det.MemLayout.build(gpa, linked.source, &unit, &ir)
-    else
-        null;
-    return .{ .wasm_bytes = wasm_copy, .layout = layout };
+    const tune_spaces = prog.tune_spaces;
+    prog.tune_spaces = &.{};
+    errdefer {
+        for (tune_spaces) |*sp| sp.deinit(gpa);
+        if (tune_spaces.len > 0) gpa.free(tune_spaces);
+    }
+    const layout: ?det.MemLayout = if (need_layout) try det.MemLayout.build(gpa, linked.source, &unit, &ir) else null;
+    return .{ .wasm_bytes = wasm_copy, .baseline_wasm_bytes = base_wasm, .layout = layout, .tune_spaces = tune_spaces, .tune_budget_ms = cfg.tune.budget_ms };
 }
 
 fn failArg(w: anytype, json_mode: bool, code: []const u8, file: []const u8, msg: []const u8, tip: []const u8) !u8 {
@@ -239,6 +238,8 @@ pub fn runWasm(
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
         if (std.mem.eql(u8, a, "--no-reset")) {
             opts.no_reset = true;
+        } else if (std.mem.eql(u8, a, "--tune")) {
+            opts.tune_mode = true;
         } else if (std.mem.eql(u8, a, "--hash")) {
             opts.want_hash = true;
         } else if (std.mem.startsWith(u8, a, "--hash=")) {
@@ -278,9 +279,14 @@ pub fn runWasm(
 
     const path = opts.file_path orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`hull run` requires a `.hull` or `.wasm` file", "Usage: hull run <file.hull|file.wasm> --call=<fn>");
     if (opts.dump_range != null and opts.out_path == null) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--dump=<offset:len>` requires `--out=<file>`", "Pass `--out=<file>` alongside `--dump=`.");
+    if (opts.tune_mode) {
+        if (std.mem.endsWith(u8, path, ".wasm")) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--tune` requires a `.hull` source file", "Pass a `.hull` file with `@tune` functions.");
+        if (opts.no_reset or opts.want_hash or opts.dump_range != null or opts.out_path != null or opts.rollback_spec != null or opts.reset_leak_spec != null)
+            return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--tune` cannot be combined with `--hash`, `--dump`, `--out`, `--no-reset`, `--rollback-check`, or `--reset-leak-check`", "Run `--tune` separately from hash/dump/determinism flags.");
+    }
 
     const need_layout = opts.rollback_spec != null or opts.reset_leak_spec != null;
-    var loaded = (try loadWasmModule(io, gpa, path, opts.cap_cfg, need_layout, opts.json_mode, stdout, tracer)) orelse return 1;
+    var loaded = (try loadWasmModule(io, gpa, path, opts.cap_cfg, need_layout, opts.tune_mode, opts.json_mode, stdout, tracer)) orelse return 1;
     defer loaded.deinit(gpa);
 
     const parse_tok = if (tracer) |tr| tr.begin("vm_parse", "vm") else undefined;
@@ -315,6 +321,10 @@ pub fn runWasm(
         };
         resolved[resolved_count] = .{ .name = spec.name, .repeat = spec.repeat, .args = parsed_args };
         resolved_count += 1;
+    }
+
+    if (opts.tune_mode) {
+        return tune_run.runTune(io, gpa, path, &inst, loaded.baseline_wasm_bytes, opts.min_pages, resolved, opts.repeat_seq, opts.bench_iters, loaded.tune_spaces, loaded.tune_budget_ms, opts.json_mode, stdout);
     }
 
     const results = try gpa.alloc(CallResult, resolved.len);
@@ -395,9 +405,7 @@ pub fn runWasm(
 
     if (opts.json_mode) {
         try stdout.print("{{\"ok\":{s}", .{if (all_ok) "true" else "false"});
-        if (!all_ok) {
-            try json_out.writeJsonKv(stdout, ",\"code\":", if (!rb_ok) "E_RUN_ROLLBACK_MISMATCH" else "E_RUN_RESET_LEAK");
-        }
+        if (!all_ok) try json_out.writeJsonKv(stdout, ",\"code\":", if (!rb_ok) "E_RUN_ROLLBACK_MISMATCH" else "E_RUN_RESET_LEAK");
         try json_out.writeJsonKv(stdout, ",\"file\":", path);
         try stdout.print(",\"memory_bytes\":{d},\"calls\":[", .{mem.len});
         for (results, 0..) |cr, i| {
@@ -409,37 +417,19 @@ pub fn runWasm(
             try stdout.print(",\"elapsed_us\":{d}}}", .{cr.elapsed_us});
         }
         try stdout.print("],\"total_us\":{d}", .{total_us});
-        if (opts.bench_iters > 0) {
-            try stdout.print(",\"bench\":{{\"iters\":{d},\"min_us\":{d},\"p50_us\":{d},\"p95_us\":{d},\"mean_us\":{d:.2}}}", .{
-                opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean,
-            });
-        }
-        if (opts.want_hash) {
-            try stdout.print(",\"hash\":{{\"offset\":{d},\"len\":{d},\"fnv1a\":\"{x:0>16}\",\"sha256\":\"{s}\"}}", .{
-                hash_off, hash_len, fnv_val, &sha_hex,
-            });
-        }
+        if (opts.bench_iters > 0) try stdout.print(",\"bench\":{{\"iters\":{d},\"min_us\":{d},\"p50_us\":{d},\"p95_us\":{d},\"mean_us\":{d:.2}}}", .{ opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean });
+        if (opts.want_hash) try stdout.print(",\"hash\":{{\"offset\":{d},\"len\":{d},\"fnv1a\":\"{x:0>16}\",\"sha256\":\"{s}\"}}", .{ hash_off, hash_len, fnv_val, &sha_hex });
         try det.writeJsonFields(stdout, rollback_rep, reset_leak_rep);
         try stdout.writeAll("}\n");
     } else {
         try stdout.print("ran {s} (memory={d}B, total={d} us)\n", .{ path, mem.len, total_us });
         for (results) |cr| {
-            if (cr.repeat > 1) {
-                try stdout.print("  {s}*{d} -> ", .{ cr.name, cr.repeat });
-            } else {
-                try stdout.print("  {s} -> ", .{cr.name});
-            }
+            if (cr.repeat > 1) try stdout.print("  {s}*{d} -> ", .{ cr.name, cr.repeat }) else try stdout.print("  {s} -> ", .{cr.name});
             try writeValue(stdout, cr.result, false);
             try stdout.print(" ({d} us)\n", .{cr.elapsed_us});
         }
-        if (opts.bench_iters > 0) {
-            try stdout.print("  bench ({d} iters): min={d} us | p50={d} us | p95={d} us | mean={d:.2} us\n", .{
-                opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean,
-            });
-        }
-        if (opts.want_hash) {
-            try stdout.print("  hash [{d}..{d}]: fnv1a={x:0>16} sha256={s}\n", .{ hash_off, hash_off + hash_len, fnv_val, &sha_hex });
-        }
+        if (opts.bench_iters > 0) try stdout.print("  bench ({d} iters): min={d} us | p50={d} us | p95={d} us | mean={d:.2} us\n", .{ opts.bench_iters, bench_min, bench_p50, bench_p95, bench_mean });
+        if (opts.want_hash) try stdout.print("  hash [{d}..{d}]: fnv1a={x:0>16} sha256={s}\n", .{ hash_off, hash_off + hash_len, fnv_val, &sha_hex });
         try det.writeHuman(stdout, path, rollback_rep, reset_leak_rep);
     }
     return if (all_ok) 0 else 1;

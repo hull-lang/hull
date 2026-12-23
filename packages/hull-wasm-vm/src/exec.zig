@@ -96,6 +96,7 @@ pub const Instance = struct {
     globals: [][16]u8,
     stack: []align(8) u8,
     indirect_trace: ?ir.IndirectTraceHook = null,
+    global_read_mask: ?[]bool = null,
 
     pub fn init(gpa: std.mem.Allocator, mod: *const ir.Module) VmError!Instance {
         return initWithMinPages(gpa, mod, mod.memory_min_pages);
@@ -164,6 +165,7 @@ pub const Instance = struct {
             .globals = self.globals,
             .stack = self.stack,
             .indirect_trace = self.indirect_trace,
+            .global_read_mask = self.global_read_mask,
         };
         // The run may move the stack or memory, including on a trap.
         defer {

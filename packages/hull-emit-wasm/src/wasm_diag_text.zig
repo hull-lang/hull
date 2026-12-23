@@ -49,6 +49,7 @@ pub fn errorMessage(err: CompileError) []const u8 {
         error.NonExhaustiveMatch => "match expression is not exhaustive",
         error.HandleCapacityExceeded => "table capacity exceeds 16-bit Handle(T) maximum (65534 slots)",
         error.UnknownKeepExport => "requested `--keep` export does not exist in this module",
+        error.TuneIneligible => "`@tune` function has no eligible row-independent SIMD store loop",
         error.CompileFailed => "Wasm compilation failed",
         error.OutOfMemory => "out of memory",
     };
@@ -75,6 +76,7 @@ pub fn errorHint(err: CompileError) []const u8 {
         error.NonExhaustiveMatch => "Handle every variant of the enum or add a trailing `_ => ...` wildcard arm.",
         error.HandleCapacityExceeded => "Reduce the table capacity to at most 65534 slots when using generational Handle(T) operations.",
         error.UnknownKeepExport => "Pass only exported `pub` action/fn names, `<compute_fn>_dispatch`, `hull_slab_hash`, or `hull_reset_authoritative` to `--keep=`.",
+        error.TuneIneligible => "Add a row-independent `for i in 0..n` SIMD store loop (or temporal `for step in 0..steps { for i in 0..n { ... } }`) with `cap >= 4` and no cross-row deps or reductions, or remove `@tune`.",
         error.CompileFailed => "Run `hull check` on this file to get more diagnostics.",
         error.OutOfMemory => "Free memory and run the build again.",
     };

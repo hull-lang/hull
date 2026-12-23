@@ -11,6 +11,7 @@
   - `simd_integrate_pos_f32`, `simd_radius_mask_f32`, `simd_count_zero_u8`, `simd_minmax_f32`, `simd_filter_u16_le`, `simd_filter_u8_eq`, `simd_sum_minmax_f32`.
 - `prog.createFixedLoop({ hz, maxSubsteps, idleFps, targetMs, step, render, onBudgetViolation })` guarantees 1.00× wall-clock pacing across 30/60/120 Hz monitors with zero-alloc 120-frame rolling stats (`getPerfStats()`).
 - `HULL_LAYOUT` separates `layoutHash` (storage ABI) from `buildHash` (code) for safe `migrateHullSlab` HMR.
+- CPU `@tune` / `@tune(tile: [...], unroll: [1, 2, 4])` on `action`/`fn` with row-independent SIMD store loops (or temporal `for s in 0..steps { for i in 0..n { ... } }`) emits bit-exact runtime-tiled/unrolled Wasm, `HULL_TUNE_SPACES`, and atomic `prog.setTuneConfig` / `prog.getTuneConfig` (compatible with `@hull-lang/sdk` `tuneWasmProgram`).
 
 ## Layer 1: Compile-Time `.hull` Export Pruning
 Prune unreachable exports, SIMD bytes, and column metadata at compile time while preserving bit-exact `SlabLayout`, `layoutHash`, and WGSL outputs:

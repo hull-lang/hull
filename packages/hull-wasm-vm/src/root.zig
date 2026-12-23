@@ -80,6 +80,10 @@ pub const Instance = struct {
         self.inner.indirect_trace = hook;
     }
 
+    pub fn setGlobalReadMask(self: *Instance, mask: ?[]bool) void {
+        self.inner.global_read_mask = mask;
+    }
+
     pub fn globalsSliceConst(self: *const Instance) []const [16]u8 {
         return self.inner.globals;
     }

@@ -9,6 +9,7 @@ const ir = @import("hull_ir");
 const pir = @import("wasm_prog_ir.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
+const tune_mod = @import("wasm_tune.zig");
 
 pub const DtsOptions = struct {
     include_simd: bool = true,
@@ -280,13 +281,20 @@ pub fn emitProgramDtsWithOptions(
         \\  readonly exports: WebAssembly.Exports;
         \\  readonly disposed: boolean;
         \\  createFixedLoop(opts: HullFixedLoopOptions): HullFixedLoop;
+        \\  setTuneConfig(fnName: string, tile: number, unroll: number): void;
+        \\  setTuneConfig(fnName: string, cfg: HullTuneConfig): void;
+        \\  getTuneConfig(fnName: string): HullTuneConfigState;
         \\  dispose(): void;
         \\}
         \\
+    );
+    try tune_mod.emitDtsTuneTypes(gpa, &out);
+    try out.appendSlice(gpa,
         \\export declare const WASM_BYTES: Uint8Array;
         \\export declare const WASM_MODULE: WebAssembly.Module;
         \\export declare const SIMD_WASM_BYTES: Uint8Array;
         \\export declare const HULL_LAYOUT: HullLayout;
+        \\export declare const HULL_TUNE_SPACES: Readonly<Record<string, HullCpuTuneSpace>>;
         \\
         \\export function createProgram(memory?: WebAssembly.Memory): HullProgram;
         \\export function createProgramFromBytes(bytes: BufferSource, memory?: WebAssembly.Memory): HullProgram;

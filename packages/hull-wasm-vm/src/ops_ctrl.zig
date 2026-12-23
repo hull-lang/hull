@@ -159,7 +159,11 @@ pub fn select(comptime T: type) eng.Handler {
 pub fn globalGet(comptime T: type) eng.Handler {
     return struct {
         fn h(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
-            const cell: *align(1) const T = @ptrCast(&m.globals[@intCast(ip[0].x.u64)]);
+            const idx: usize = @intCast(ip[0].x.u64);
+            if (m.global_read_mask) |mask| {
+                if (idx < mask.len) mask[idx] = true;
+            }
+            const cell: *align(1) const T = @ptrCast(&m.globals[idx]);
             eng.set(T, fp, ip[0].a, cell.*);
             return eng.next(ip + 1, fp, mem, len, m, table);
         }

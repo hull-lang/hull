@@ -229,6 +229,7 @@ pub fn runBuild(
         return 1;
     };
 
+    wasm_flags.tune_enabled = cfg.tune.enabled;
     switch (target) {
         .native => return cmd_targets.runExtraTarget(io, gpa, .native, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),
         .wasm => return cmd_targets.runExtraTarget(io, gpa, .wasm, path, out_dir, &linked, &unit, wasm_flags, t0, stdout, tracer),

@@ -14,6 +14,7 @@ pub const SectionId = enum(u8) {
     import_sec = 0x02,
     function_sec = 0x03,
     memory_sec = 0x05,
+    global_sec = 0x06,
     export_sec = 0x07,
     code_sec = 0x0A,
 };
@@ -272,6 +273,8 @@ pub const ModuleBuilder = struct {
     funcs: std.ArrayList(u32) = .empty,
     memories: std.ArrayList(u8) = .empty,
     memory_count: u32 = 0,
+    globals: std.ArrayList(u8) = .empty,
+    global_count: u32 = 0,
     exports: std.ArrayList(u8) = .empty,
     export_count: u32 = 0,
     bodies: std.ArrayList([]u8) = .empty,
@@ -286,6 +289,7 @@ pub const ModuleBuilder = struct {
         self.imports.deinit(self.gpa);
         self.funcs.deinit(self.gpa);
         self.memories.deinit(self.gpa);
+        self.globals.deinit(self.gpa);
         self.exports.deinit(self.gpa);
         for (self.bodies.items) |body| self.gpa.free(body);
         self.bodies.deinit(self.gpa);
@@ -342,6 +346,17 @@ pub const ModuleBuilder = struct {
         self.memory_count += 1;
     }
 
+    pub fn addGlobalI32(self: *ModuleBuilder, mutable: bool, init_val: i32) !u32 {
+        const idx = self.global_count;
+        try self.globals.append(self.gpa, @intFromEnum(ValType.i32));
+        try self.globals.append(self.gpa, if (mutable) 1 else 0);
+        try self.globals.append(self.gpa, 0x41);
+        try writeSleb128(self.gpa, &self.globals, init_val);
+        try self.globals.append(self.gpa, 0x0B);
+        self.global_count += 1;
+        return idx;
+    }
+
     pub fn addFunction(self: *ModuleBuilder, type_idx: u32, body: []u8) !u32 {
         errdefer self.gpa.free(body);
         const func_idx: u32 = @intCast(self.funcs.items.len);
@@ -389,6 +404,7 @@ pub const ModuleBuilder = struct {
         }
 
         try emitCountedSection(self.gpa, &out, .memory_sec, self.memory_count, self.memories.items);
+        try emitCountedSection(self.gpa, &out, .global_sec, self.global_count, self.globals.items);
         try emitCountedSection(self.gpa, &out, .export_sec, self.export_count, self.exports.items);
 
         if (self.bodies.items.len > 0) {

@@ -44,5 +44,9 @@ Scale `hull`, `gpu hull`, and `@ephemeral hull` capacities per workspace without
 - `max_file_lines`: default `500` — emits non-blocking `W_FILE_TOO_LARGE` per `.hull` module (counts each module separately across `use` imports; skips `node_modules/`).
 - Set `max_file_lines: 0` to disable `W_FILE_TOO_LARGE` independently; top-level `strict_lint: false` disables all Pass 17 lints including `W_FILE_TOO_LARGE`.
 
+## `tune`
+- `enabled`: default `true` — set `false` to omit CPU `@tune` runtime globals/dispatch from `--target=wasm` builds and disable `hull run --tune`.
+- `budget_ms`: default `400` (`1..30000`) — time budget in milliseconds for `hull run --tune`. `capacities` overrides run before `@tune` tile clamping.
+
 ## Lockfiles (`hull lock`)
 `hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>` records content-addressed BLAKE3 module hashes and verifies reproducible builds in CI.

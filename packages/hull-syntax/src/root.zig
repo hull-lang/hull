@@ -80,6 +80,7 @@ test {
     _ = @import("tests_syntax_stress.zig");
     _ = @import("tests_syntax_hints.zig");
     _ = @import("tests_syntax_compute.zig");
+    _ = @import("tests_syntax_tune.zig");
 }
 
 test "applyFixes removes forbidden semicolons cleanly" {

@@ -22,6 +22,7 @@ pub const WasmBuildFlags = struct {
     keep_raw: ?[]const u8 = null,
     no_simd: bool = false,
     strip_columns: bool = false,
+    tune_enabled: bool = true,
     invalid: bool = false,
 
     pub fn hasAny(self: WasmBuildFlags) bool {
@@ -174,6 +175,7 @@ pub fn runExtraTarget(
                     .keep_exports = if (keep_list) |kl| kl.items else null,
                     .include_simd = !wasm_flags.no_simd,
                     .include_layout_columns = !wasm_flags.strip_columns,
+                    .tune_enabled = wasm_flags.tune_enabled,
                 };
                 var diag: emit_wasm.CompileDiag = .{};
                 var prog = emit_wasm.compileProgramWasmWithOptions(gpa, src, unit, &ir, compile_opts, &diag) catch |err| switch (err) {
@@ -183,7 +185,8 @@ pub fn runExtraTarget(
                         return 1;
                     },
                     else => {
-                        try printCompileDiag(stdout, if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else "E_WASM_COMPILE", path, linked, diag);
+                        const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else "E_WASM_COMPILE";
+                        try printCompileDiag(stdout, code, path, linked, diag);
                         return 1;
                     },
                 };

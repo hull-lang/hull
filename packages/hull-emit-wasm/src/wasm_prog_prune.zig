@@ -6,6 +6,7 @@ const syntax = @import("hull_syntax");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
+const tune_mod = @import("wasm_tune.zig");
 
 const lexer = syntax.lexer;
 
@@ -20,6 +21,9 @@ pub const CompileOptions = struct {
     /// When false, omits `HULL_LAYOUT.tables[T].columns` reflection metadata from `program.js`
     /// while preserving table offsets, capacities, `layoutHash`, `buildHash`, and runtime views.
     include_layout_columns: bool = true,
+    /// When false (e.g. `.config.hull` `tune { enabled: false }` or untuned reference builds),
+    /// skips `@tune` runtime global/dispatch emission and emits empty `HULL_TUNE_SPACES`.
+    tune_enabled: bool = true,
 };
 
 pub const StateHelperFlags = struct {
@@ -144,6 +148,7 @@ pub fn resolveExports(
     layout: *const pir.SlabLayout,
     funcs: *std.ArrayList(pir.ProgFunc),
     keep_exports: ?[]const []const u8,
+    tune_enabled: bool,
     diag_out: ?*ctx_mod.CompileDiag,
 ) ctx_mod.CompileError!StateHelperFlags {
     const has_helpers = hash_mod.hasStateHelpers(layout);
@@ -180,6 +185,10 @@ pub fn resolveExports(
                     break;
                 }
             }
+            if (tune_enabled and tune_mod.isCpuTunableFunc(f) and tune_mod.isTuneExportFor(req, f.name)) {
+                matched = true;
+                break;
+            }
         }
         if (!matched) {
             if (diag_out) |d| {
@@ -202,9 +211,16 @@ pub fn resolveExports(
         for (funcs.items, 0..) |*f, idx| {
             const keep_fn = f.is_exported and sliceContains(keep, f.name);
             const keep_disp = pir.hasBatchDispatch(f, funcs.items) and sliceContainsDispatch(keep, f.name);
+            var keep_tune = false;
+            if (tune_enabled and tune_mod.isCpuTunableFunc(f)) {
+                for (keep) |req| if (tune_mod.isTuneExportFor(req, f.name)) {
+                    keep_tune = true;
+                    break;
+                };
+            }
             f.is_exported = keep_fn;
             f.export_dispatch = keep_disp;
-            if (keep_fn or keep_disp) {
+            if (keep_fn or keep_disp or keep_tune) {
                 reachable[idx] = true;
                 try queue.append(gpa, idx);
             }

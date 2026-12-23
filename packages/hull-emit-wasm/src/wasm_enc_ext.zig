@@ -29,6 +29,8 @@ pub fn unreachableOp(fb: *FuncBuilder) !void { try op(fb, 0x00); }
 pub fn nop(fb: *FuncBuilder) !void { try op(fb, 0x01); }
 pub fn call(fb: *FuncBuilder, func_idx: u32) !void { try opU32(fb, 0x10, func_idx); }
 pub fn drop(fb: *FuncBuilder) !void { try op(fb, 0x1A); }
+pub fn globalGet(fb: *FuncBuilder, idx: u32) !void { try opU32(fb, 0x23, idx); }
+pub fn globalSet(fb: *FuncBuilder, idx: u32) !void { try opU32(fb, 0x24, idx); }
 
 // --- Additional Linear Memory Loads & Stores ---
 pub fn i64Load(fb: *FuncBuilder, align_log2: u32, offset: u32) !void { try opMem(fb, 0x29, align_log2, offset); }

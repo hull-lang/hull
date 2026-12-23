@@ -79,3 +79,29 @@ test "formatter preserves @gpu_fn inline, multiline, and pub forms idempotently"
     ;
     try expectFormat(source, source);
 }
+
+test "formatter preserves @tune bare and parameterized CPU/GPU forms idempotently" {
+    const source =
+        \\@tune
+        \\pub action integrate(n: u32, dt: f32) {
+        \\  for i in 0..n {
+        \\    Body.x[i] += Body.vx[i] * dt
+        \\  }
+        \\}
+        \\
+        \\@tune(tile: [256, 512, 0], unroll: [1, 2, 4])
+        \\pub action step_sim(steps: u32, n: u32, dt: f32) {
+        \\  for s in 0..steps {
+        \\    for i in 0..n {
+        \\      Body.x[i] += Body.vx[i] * dt
+        \\    }
+        \\  }
+        \\}
+        \\
+        \\pub @tune(workgroup: [64, 128, 256], items: [1, 2, 4], vec: [1, 4]) @compute(64) fn gpu_step(gid: u32) {
+        \\  Body.x[gid] += 1.0
+        \\}
+        \\
+    ;
+    try expectFormat(source, source);
+}
