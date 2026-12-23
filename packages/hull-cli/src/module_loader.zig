@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const sys = @import("hull_sys");
 const syntax = @import("hull_syntax");
+const verify_mod = @import("hull_verify");
 const config_loader = @import("config_loader.zig");
 const capacity_override = @import("capacity_override.zig");
 const embed_loader = @import("embed_loader.zig");
@@ -39,6 +40,7 @@ const Loader = struct {
     out: std.ArrayList(u8) = .empty,
     out_line: u32 = 1,
     spans: std.ArrayList(ModuleSpan) = .empty,
+    external_module_lines: std.ArrayList(u32) = .empty,
     embeds: std.ArrayList(EmbeddedFile) = .empty,
     embed_seen: std.StringHashMapUnmanaged(void) = .empty,
     single_raw: ?[]u8 = null,
@@ -66,6 +68,7 @@ const Loader = struct {
         self.out.deinit(self.gpa);
         for (self.spans.items) |sp| self.gpa.free(sp.path);
         self.spans.deinit(self.gpa);
+        self.external_module_lines.deinit(self.gpa);
         for (self.embeds.items) |ef| ef.deinit(self.gpa);
         self.embeds.deinit(self.gpa);
         var eit = self.embed_seen.keyIterator();
@@ -293,6 +296,9 @@ const Loader = struct {
             .linked_start_line = mod_start_line,
             .linked_end_line = mod_end_line,
         });
+        if (verify_mod.lint_file_size.isExternalDepPath(key)) {
+            try self.external_module_lines.append(self.gpa, mod_start_line);
+        }
         self.module_count += 1;
         try self.states.put(self.gpa, key, .visited);
     }
@@ -358,6 +364,8 @@ pub fn loadLinkedSourceWithCaps(
         for (spans) |sp| gpa.free(sp.path);
         if (spans.len > 0) gpa.free(spans);
     }
+    const ext_lines: []u32 = if (loader.external_module_lines.items.len > 0) try loader.external_module_lines.toOwnedSlice(gpa) else &.{};
+    errdefer if (ext_lines.len > 0) gpa.free(ext_lines);
     var final_src: []u8 = if (loader.single_raw) |raw| blk: {
         loader.single_raw = null;
         break :blk raw;
@@ -382,6 +390,8 @@ pub fn loadLinkedSourceWithCaps(
         .spans = spans,
         .capacity_overrides_applied = applied_caps,
         .capacity_spans = capacity_spans,
+        .entry_is_external = verify_mod.lint_file_size.isExternalDepPath(entry_canon),
+        .external_module_lines = ext_lines,
     };
 }
 

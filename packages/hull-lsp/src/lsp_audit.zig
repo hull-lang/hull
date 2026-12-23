@@ -153,10 +153,14 @@ pub fn runAuditJsonRpc(gpa: std.mem.Allocator, id: []const u8, uri: []const u8, 
     var unit = try syntax.parseUnit(gpa, src);
     defer unit.deinit(gpa);
     const fmt_res = try checkFmt(gpa, src, &unit.tokens);
-    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, vopts);
+    var opts = vopts;
+    opts.entry_is_external = opts.entry_is_external or verify_mod.lint_file_size.isExternalDepPath(uri);
+    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, opts);
     defer vrep.deinit(gpa);
     const parse_errs = unit.parse.diagnostics.items.len;
-    const total_errs = parse_errs + vrep.diagnostics.items.len;
+    var verify_errs: usize = 0;
+    for (vrep.diagnostics.items) |d| if (!d.isWarning()) { verify_errs += 1; };
+    const total_errs = parse_errs + verify_errs;
     const verify_ok = total_errs == 0;
 
     var metrics: lsp_budget.BudgetMetrics = .{};
@@ -204,7 +208,7 @@ pub fn runAuditJsonRpc(gpa: std.mem.Allocator, id: []const u8, uri: []const u8, 
         if (idx > 0) try out.append(gpa, ',');
         idx += 1;
         try out.appendSlice(gpa, "{\"code\":"); try appendJsonStr(gpa, &out, d.code);
-        try out.print(gpa, ",\"line\":{d},\"col\":{d},\"message\":", .{ d.line, d.col });
+        try out.print(gpa, ",\"severity\":\"{s}\",\"line\":{d},\"col\":{d},\"message\":", .{ if (d.isWarning()) "warning" else "error", d.line, d.col });
         try appendJsonStr(gpa, &out, d.message); try out.append(gpa, '}');
     };
     try out.appendSlice(gpa, "]},\"budget\":");

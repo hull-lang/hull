@@ -42,3 +42,5 @@ bun run dev
 bun run build
 bun run perf
 ```
+
+Every starter template ships `.config.hull` (`lint.max_file_lines` + `layers`) and `AGENTS.md`. Run `hull guide` for version-locked offline docs and install portable skills with `npx skills add hull-lang/skills`.

@@ -126,7 +126,8 @@ fn auditEntry(io: Io, gpa: std.mem.Allocator, path: []const u8, opts: AuditOpts,
         return err;
     };
     defer cfg.deinit(gpa);
-    const verify_opts = cfg.toVerifyOptions();
+    var verify_opts = cfg.toVerifyOptions();
+    linked.applyToVerifyOptions(&verify_opts);
 
     const parse_tok = if (tracer) |tr| tr.begin("parse", "fe") else undefined;
     var unit = try syntax.parseUnit(gpa, src);

@@ -51,6 +51,84 @@ pub fn hashBytes(bytes: []const u8) [32]u8 {
     return digest;
 }
 
+fn hashOptU64(h: *std.crypto.hash.Blake3, v: ?u64) void {
+    h.update(&.{@intFromBool(v != null)});
+    if (v) |n| h.update(std.mem.asBytes(&n));
+}
+
+fn hashOptU32(h: *std.crypto.hash.Blake3, v: ?u32) void {
+    h.update(&.{@intFromBool(v != null)});
+    if (v) |n| h.update(std.mem.asBytes(&n));
+}
+
+pub fn hashVerifyOptions(vopts: verify_mod.VerifyOptions) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    const flags = [_]u8{
+        @intFromEnum(vopts.a11y.contrast),
+        @intFromEnum(vopts.a11y.focus_ring),
+        @intFromBool(vopts.a11y.heading_order),
+        @intFromBool(vopts.gpu_only_motion),
+        @intFromBool(vopts.strict_boundaries),
+        @intFromBool(vopts.strict_lint),
+        @intFromBool(vopts.entry_is_external),
+    };
+    h.update(&flags);
+    h.update(std.mem.asBytes(&@as(u32, @bitCast(vopts.a11y.min_font_px))));
+    h.update(std.mem.asBytes(&@as(u32, @bitCast(vopts.a11y.min_tap_px))));
+    h.update(std.mem.asBytes(&vopts.max_file_lines));
+    hashOptU64(&h, vopts.budget.hull_bytes);
+    hashOptU64(&h, vopts.budget.cold_bytes);
+    hashOptU32(&h, vopts.budget.tables);
+    hashOptU32(&h, vopts.budget.gpu_canvases);
+    hashOptU32(&h, vopts.budget.view_nodes);
+    hashOptU32(&h, vopts.budget.machines);
+    hashOptU32(&h, vopts.budget.max_dom_nodes);
+    hashOptU32(&h, vopts.budget.max_dirty_ops);
+    hashOptU64(&h, vopts.budget.measured_cold_bytes);
+    const ext_len: u64 = vopts.external_module_lines.len;
+    h.update(std.mem.asBytes(&ext_len));
+    for (vopts.external_module_lines) |ln| h.update(std.mem.asBytes(&ln));
+    const tgt_len: u64 = vopts.spec.targets.len;
+    h.update(std.mem.asBytes(&tgt_len));
+    for (vopts.spec.targets) |t| {
+        h.update(&.{ @intFromEnum(t.browser), @intFromBool(t.gpu_blocklisted) });
+        h.update(std.mem.asBytes(&t.version));
+    }
+    if (vopts.spec.response_headers) |hdrs| {
+        h.update(&.{1});
+        for (hdrs) |hdr| {
+            h.update(hdr.name);
+            h.update(&.{0});
+            h.update(hdr.value);
+            h.update(&.{0});
+        }
+    } else h.update(&.{0});
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
+
+pub const MappedLoc = struct { file: []const u8, line: u32 };
+
+/// Maps a 1-based line number in linked `// @module` source back to its module path & line.
+pub fn mapLinkedLine(source: []const u8, default_path: []const u8, linked_line: u32) MappedLoc {
+    const target = if (linked_line == 0) 1 else linked_line;
+    var cur_file = default_path;
+    var mod_start: u32 = 1;
+    var line_no: u32 = 1;
+    var pos: usize = 0;
+    while (pos < source.len and line_no <= target) : (line_no += 1) {
+        const nl = std.mem.indexOfScalarPos(u8, source, pos, '\n');
+        const raw = source[pos..(nl orelse source.len)];
+        if (std.mem.startsWith(u8, raw, "// @module ")) {
+            cur_file = std.mem.trim(u8, raw["// @module ".len..], " \t\r");
+            mod_start = line_no + 1;
+        }
+        pos = if (nl) |n| n + 1 else source.len;
+    }
+    return .{ .file = cur_file, .line = if (target >= mod_start) target - mod_start + 1 else 1 };
+}
+
 pub const OwnedDiag = struct {
     code: []u8,
     line: u32,
@@ -86,24 +164,36 @@ pub const CompileResult = struct {
 
 /// Runs parse -> verify -> lower IR (for `@canvas` WGSL) -> emitWebBundle -> HMR injection.
 pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u64) !CompileResult {
+    return compileSourceWithOptions(io, gpa, source, rev, .{});
+}
+
+pub fn compileSourceWithOptions(
+    io: Io,
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    rev: u64,
+    vopts: verify_mod.VerifyOptions,
+) !CompileResult {
     const t0 = sys.nowMonotonic(io);
 
     var unit = try syntax.parseUnit(gpa, source);
     defer unit.deinit(gpa);
 
-    var vrep = try verify_mod.verify(gpa, source, &unit);
+    var vrep = try verify_mod.verifyWithOptions(gpa, source, &unit, vopts);
     defer vrep.deinit(gpa);
 
     const gpu_diag = ir_mod.gpu_only.targetDiag(source, &unit);
-    if (unit.parse.diagnostics.items.len > 0 or vrep.diagnostics.items.len > 0 or gpu_diag != null) {
+    var verify_errs: usize = 0;
+    for (vrep.diagnostics.items) |d| if (!d.isWarning()) { verify_errs += 1; };
+    if (unit.parse.diagnostics.items.len > 0 or verify_errs > 0 or gpu_diag != null) {
         var diags: std.ArrayList(OwnedDiag) = .empty;
         errdefer {
             for (diags.items) |*d| d.deinit(gpa);
             diags.deinit(gpa);
         }
-        try copyDiags(gpa, &diags, unit.parse.diagnostics.items);
-        try copyDiags(gpa, &diags, vrep.diagnostics.items);
-        if (gpu_diag) |d| try copyDiags(gpa, &diags, &.{d});
+        try copyDiags(gpa, &diags, unit.parse.diagnostics.items, false);
+        try copyDiags(gpa, &diags, vrep.diagnostics.items, true);
+        if (gpu_diag) |d| try copyDiags(gpa, &diags, &.{d}, false);
         return .{
             .ok = false,
             .elapsed_us = sys.elapsedUs(io, t0),
@@ -112,6 +202,13 @@ pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u6
             .diagnostics = diags,
         };
     }
+
+    var warnings: std.ArrayList(OwnedDiag) = .empty;
+    errdefer {
+        for (warnings.items) |*w| w.deinit(gpa);
+        warnings.deinit(gpa);
+    }
+    try copyDiags(gpa, &warnings, vrep.diagnostics.items, false);
 
     var ir = try ir_mod.lower(gpa, source, &unit);
     defer ir.deinit(gpa);
@@ -163,6 +260,7 @@ pub fn compileSource(io: Io, gpa: std.mem.Allocator, source: []const u8, rev: u6
             .js_hash = hashBytes(app_js),
             .rev = rev,
         },
+        .diagnostics = warnings,
     };
 }
 
@@ -172,6 +270,7 @@ pub const WatchStep = union(enum) {
         kind: UpdateKind,
         elapsed_us: u64,
         assets: http.AssetBundle,
+        warnings: std.ArrayList(OwnedDiag) = .empty,
     },
     failed: struct {
         elapsed_us: u64,
@@ -181,7 +280,11 @@ pub const WatchStep = union(enum) {
     pub fn deinit(self: *WatchStep, gpa: std.mem.Allocator) void {
         switch (self.*) {
             .unchanged => {},
-            .compiled => |*c| c.assets.deinit(gpa),
+            .compiled => |*c| {
+                c.assets.deinit(gpa);
+                for (c.warnings.items) |*w| w.deinit(gpa);
+                c.warnings.deinit(gpa);
+            },
             .failed => |*f| {
                 for (f.diagnostics.items) |*d| d.deinit(gpa);
                 f.diagnostics.deinit(gpa);
@@ -192,6 +295,7 @@ pub const WatchStep = union(enum) {
 
 pub const WatchState = struct {
     initialized: bool = false,
+    has_processed: bool = false,
     rev: u64 = 0,
     last_source_hash: [32]u8 = [_]u8{0} ** 32,
     last_composite_hash: ?[32]u8 = null,
@@ -200,6 +304,7 @@ pub const WatchState = struct {
     last_css_hash: [32]u8 = [_]u8{0} ** 32,
     last_gpu_hash: [32]u8 = [_]u8{0} ** 32,
     last_js_hash: [32]u8 = [_]u8{0} ** 32,
+    last_vopts_hash: [32]u8 = [_]u8{0} ** 32,
     tracked_paths: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *WatchState, gpa: std.mem.Allocator) void {
@@ -212,9 +317,13 @@ pub const WatchState = struct {
         self.tracked_paths = next;
     }
 
+    pub fn invalidateSourceCache(self: *WatchState) void {
+        self.has_processed = false;
+    }
+
     /// Fast composite BLAKE3 poll check across entry, all `// @module` deps, and `.config.hull`.
     pub fn isDiskUnchanged(self: *WatchState, io: Io, gpa: std.mem.Allocator, entry_path: []const u8) !bool {
-        if (!self.initialized) return false;
+        if (!self.has_processed) return false;
         const prev = self.last_composite_hash orelse return false;
         const cur = (try deps.computeCompositeHash(io, gpa, entry_path, self.tracked_paths.items)) orelse return false;
         return std.mem.eql(u8, &prev, &cur);
@@ -225,22 +334,33 @@ pub const WatchState = struct {
     }
 
     pub fn processSource(self: *WatchState, io: Io, gpa: std.mem.Allocator, source: []const u8) !WatchStep {
+        return self.processSourceWithOptions(io, gpa, source, .{});
+    }
+
+    pub fn processSourceWithOptions(self: *WatchState, io: Io, gpa: std.mem.Allocator, source: []const u8, vopts: verify_mod.VerifyOptions) !WatchStep {
         try self.updateTrackedModules(gpa, source);
         const src_hash = hashBytes(source);
-        if (self.initialized and std.mem.eql(u8, &self.last_source_hash, &src_hash)) {
+        const vopts_hash = hashVerifyOptions(vopts);
+        if (self.has_processed and std.mem.eql(u8, &self.last_source_hash, &src_hash) and
+            std.mem.eql(u8, &self.last_vopts_hash, &vopts_hash))
+        {
             return .unchanged;
         }
 
         const next_rev = self.rev + 1;
-        var res = try compileSource(io, gpa, source, next_rev);
+        var res = try compileSourceWithOptions(io, gpa, source, next_rev, vopts);
         if (!res.ok) {
+            self.has_processed = true;
             self.last_source_hash = src_hash;
+            self.last_vopts_hash = vopts_hash;
             const diags = res.diagnostics;
             res.diagnostics = .empty;
             return .{ .failed = .{ .elapsed_us = res.elapsed_us, .diagnostics = diags } };
         }
 
         const assets = res.assets.?;
+        const warnings = res.diagnostics;
+        res.diagnostics = .empty;
         const kind: UpdateKind = if (!self.initialized)
             .full_reload
         else
@@ -253,20 +373,22 @@ pub const WatchState = struct {
             );
 
         self.initialized = true;
+        self.has_processed = true;
         self.rev = next_rev;
         self.last_source_hash = src_hash;
+        self.last_vopts_hash = vopts_hash;
         self.last_sig_hash = assets.sig_hash;
         self.last_html_hash = assets.html_hash;
         self.last_css_hash = assets.css_hash;
         self.last_gpu_hash = assets.gpu_hash;
         self.last_js_hash = assets.js_hash;
-
-        return .{ .compiled = .{ .kind = kind, .elapsed_us = res.elapsed_us, .assets = assets } };
+        return .{ .compiled = .{ .kind = kind, .elapsed_us = res.elapsed_us, .assets = assets, .warnings = warnings } };
     }
 };
 
-fn copyDiags(gpa: std.mem.Allocator, dst: *std.ArrayList(OwnedDiag), src: []const syntax.ast.Diagnostic) !void {
+fn copyDiags(gpa: std.mem.Allocator, dst: *std.ArrayList(OwnedDiag), src: []const syntax.ast.Diagnostic, skip_warnings: bool) !void {
     for (src) |d| {
+        if (skip_warnings and d.isWarning()) continue;
         const code = try gpa.dupe(u8, d.code);
         errdefer gpa.free(code);
         const msg = try gpa.dupe(u8, d.message);
@@ -277,163 +399,6 @@ fn copyDiags(gpa: std.mem.Allocator, dst: *std.ArrayList(OwnedDiag), src: []cons
     }
 }
 
-test "classifyUpdate distinguishes none, css_hot, gpu_hot, slab_hot, and full_reload" {
-    const sig_a = hashBytes("sig_a");
-    const sig_b = hashBytes("sig_b");
-
-    try std.testing.expectEqual(UpdateKind.none, classifyUpdate(sig_a, sig_a, false, false, false));
-    try std.testing.expectEqual(UpdateKind.css_hot, classifyUpdate(sig_a, sig_a, true, false, false));
-    try std.testing.expectEqual(UpdateKind.gpu_hot, classifyUpdate(sig_a, sig_a, false, true, false));
-    try std.testing.expectEqual(UpdateKind.gpu_hot, classifyUpdate(sig_a, sig_a, true, true, false));
-    try std.testing.expectEqual(UpdateKind.slab_hot, classifyUpdate(sig_a, sig_a, false, false, true));
-    try std.testing.expectEqual(UpdateKind.slab_hot, classifyUpdate(sig_a, sig_a, true, true, true));
-    try std.testing.expectEqual(UpdateKind.full_reload, classifyUpdate(sig_a, sig_b, false, false, false));
-    try std.testing.expectEqual(UpdateKind.full_reload, classifyUpdate(sig_a, sig_b, true, true, true));
-}
-
-test "multi-file // @module extraction and composite BLAKE3 hash track deps and .config.hull" {
-    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-dev-multifile" };
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, dir ++ "/ui");
-    try sys.writeFile(io, dir ++ "/.config.hull", "config { packages { \"ui\": \"./ui\" } }\n");
-    try sys.writeFile(io, dir ++ "/ui/tokens.hull", "theme Base { bg: #0b0d11 }\n");
-    try sys.writeFile(io, dir ++ "/app.hull", "hull C { v: i32 }\n");
-
-    const linked = "// @module " ++ dir ++ "/ui/tokens.hull\ntheme Base { bg: #0b0d11 }\n// @module " ++ dir ++ "/app.hull\n// @module " ++ dir ++ "/ui/tokens.hull\nhull C { v: i32 }\n";
-    var paths = try extractModulePaths(gpa, linked);
-    defer deps.freePaths(gpa, &paths);
-    try std.testing.expectEqual(@as(usize, 2), paths.items.len);
-    try std.testing.expectEqualStrings(dir ++ "/ui/tokens.hull", paths.items[0]);
-    try std.testing.expectEqualStrings(dir ++ "/app.hull", paths.items[1]);
-
-    const h1 = (try computeCompositeHash(io, gpa, dir ++ "/app.hull", paths.items)).?;
-    const h2 = (try computeCompositeHash(io, gpa, dir ++ "/app.hull", paths.items)).?;
-    try std.testing.expectEqualSlices(u8, &h1, &h2);
-
-    // Editing a dependent module invalidates composite hash immediately
-    try sys.writeFile(io, dir ++ "/ui/tokens.hull", "theme Base { bg: #111827 }\n");
-    const h3 = (try computeCompositeHash(io, gpa, dir ++ "/app.hull", paths.items)).?;
-    try std.testing.expect(!std.mem.eql(u8, &h1, &h3));
-
-    // Editing .config.hull also invalidates composite hash
-    try sys.writeFile(io, dir ++ "/.config.hull", "config { packages { \"ui\": \"./ui2\" } }\n");
-    const h4 = (try computeCompositeHash(io, gpa, dir ++ "/app.hull", paths.items)).?;
-    try std.testing.expect(!std.mem.eql(u8, &h3, &h4));
-}
-
-test "WatchState tracks all 4 HMR tiers: css_hot, gpu_hot, slab_hot, full_reload, and diagnostics" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var state: WatchState = .{};
-    defer state.deinit(gpa);
-
-    const v1 =
-        \\theme Base { bg: #0b0d11, primary: #2563eb, accent: #10b981, pad_md: 16px }
-        \\hull Counter[64, ring] { step: i32, value: i32, samples: [64]f32 }
-        \\action inc(c: mut Counter) effects pure { c.value += c.step }
-        \\view App(c: Counter) uses Base {
-        \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
-        \\    Text(label: "Count", role: Status, value: c.value)
-        \\    Button(action: inc, label: "Inc")
-        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
-        \\      Path(data: c.samples, reduce: minmax(64), stroke: Base.primary)
-        \\    }
-        \\  }
-        \\}
-    ;
-    var s1 = try state.processSource(io, gpa, v1);
-    defer s1.deinit(gpa);
-    try std.testing.expect(s1 == .compiled and s1.compiled.kind == .full_reload);
-    try std.testing.expect(std.mem.indexOf(u8, s1.compiled.assets.gpu_wgsl, "fs_path") != null);
-
-    var s_same = try state.processSource(io, gpa, v1);
-    defer s_same.deinit(gpa);
-    try std.testing.expect(s_same == .unchanged);
-
-    // 1. Theme token hex edit -> css_hot (0 state loss!)
-    const v2_css =
-        \\theme Base { bg: #111827, primary: #2563eb, accent: #10b981, pad_md: 16px }
-        \\hull Counter[64, ring] { step: i32, value: i32, samples: [64]f32 }
-        \\action inc(c: mut Counter) effects pure { c.value += c.step }
-        \\view App(c: Counter) uses Base {
-        \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
-        \\    Text(label: "Count", role: Status, value: c.value)
-        \\    Button(action: inc, label: "Inc")
-        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
-        \\      Path(data: c.samples, reduce: minmax(64), stroke: Base.primary)
-        \\    }
-        \\  }
-        \\}
-    ;
-    var s2 = try state.processSource(io, gpa, v2_css);
-    defer s2.deinit(gpa);
-    try std.testing.expect(s2 == .compiled and s2.compiled.kind == .css_hot);
-
-    // 2. @canvas Canvas / WGSL mark edit (slab & JS unchanged!) -> gpu_hot!
-    const v3_gpu =
-        \\theme Base { bg: #111827, primary: #2563eb, accent: #10b981, pad_md: 16px }
-        \\hull Counter[64, ring] { step: i32, value: i32, samples: [64]f32 }
-        \\action inc(c: mut Counter) effects pure { c.value += c.step }
-        \\view App(c: Counter) uses Base {
-        \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
-        \\    Text(label: "Count", role: Status, value: c.value)
-        \\    Button(action: inc, label: "Inc")
-        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
-        \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
-        \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
-        \\    }
-        \\  }
-        \\}
-    ;
-    var s3 = try state.processSource(io, gpa, v3_gpu);
-    defer s3.deinit(gpa);
-    try std.testing.expect(s3 == .compiled);
-    try std.testing.expectEqual(UpdateKind.gpu_hot, s3.compiled.kind);
-    try std.testing.expect(std.mem.indexOf(u8, s3.compiled.assets.gpu_wgsl, "fs_circle") != null);
-
-    // 3. Action body edit (same slab sig_hash, JS changed) -> slab_hot!
-    const v4_js =
-        \\theme Base { bg: #111827, primary: #2563eb, accent: #10b981, pad_md: 16px }
-        \\hull Counter[64, ring] { step: i32, value: i32, samples: [64]f32 }
-        \\action inc(c: mut Counter) effects pure { c.value += 2 }
-        \\view App(c: Counter) uses Base {
-        \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
-        \\    Text(label: "Count", role: Status, value: c.value)
-        \\    Button(action: inc, label: "Inc")
-        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
-        \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
-        \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
-        \\    }
-        \\  }
-        \\}
-    ;
-    var s4 = try state.processSource(io, gpa, v4_js);
-    defer s4.deinit(gpa);
-    try std.testing.expect(s4 == .compiled and s4.compiled.kind == .slab_hot);
-
-    // 4. Slab schema edit (slab_sig_hex changes) -> full_reload!
-    const v5_schema =
-        \\theme Base { bg: #111827, primary: #2563eb, accent: #10b981, pad_md: 16px }
-        \\hull Counter[64, ring] { step: i32, value: i32, extra: u32, samples: [64]f32 }
-        \\action inc(c: mut Counter) effects pure { c.value += 2 }
-        \\view App(c: Counter) uses Base {
-        \\  @dom Stack(dir: Row, pad: Base.pad_md, role: Main) {
-        \\    Text(label: "Count", role: Status, value: c.value)
-        \\    Button(action: inc, label: "Inc")
-        \\    @canvas Canvas(label: "Wave", role: Img, bg: Base.bg) {
-        \\      Path(data: c.samples, reduce: bin(32), stroke: Base.accent)
-        \\      Circle(x: 10, y: 10, r: raw(4px), fill: Base.primary)
-        \\    }
-        \\  }
-        \\}
-    ;
-    var s5 = try state.processSource(io, gpa, v5_schema);
-    defer s5.deinit(gpa);
-    try std.testing.expect(s5 == .compiled and s5.compiled.kind == .full_reload);
-
-    // 5. Verification error -> failed with diagnostics
-    var s6 = try state.processSource(io, gpa, "hull BadRing[1000, ring] { code: [1000]u16 }");
-    defer s6.deinit(gpa);
-    try std.testing.expect(s6 == .failed and s6.failed.diagnostics.items.len > 0);
+test {
+    _ = @import("tests_watcher.zig");
 }

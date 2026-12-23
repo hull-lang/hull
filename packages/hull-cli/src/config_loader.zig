@@ -14,6 +14,7 @@ pub const ConfigErrorInfo = ct.ConfigErrorInfo;
 pub const A11yConfig = ct.A11yConfig;
 pub const MotionConfig = ct.MotionConfig;
 pub const BudgetConfig = ct.BudgetConfig;
+pub const LintConfig = ct.LintConfig;
 pub const SlabConfig = ct.SlabConfig;
 pub const LayerRule = ct.LayerRule;
 
@@ -320,7 +321,7 @@ const Parser = struct {
                     cfg.strict_lint = parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict_lint` (expected `true` or `false`)", .{val});
                 } else return self.fail(key_pos, "unknown config key `{s}`", .{key});
             } else if (self.consume('{')) {
-                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "capacities")) try self.parseCapacities(cfg) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
+                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "capacities")) try self.parseCapacities(cfg) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else if (std.mem.eql(u8, key, "lint")) try self.parseLint(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
             } else return self.fail(self.pos, "expected `:` or `{{` after config key `{s}`", .{key});
         }
     }
@@ -409,6 +410,14 @@ const Parser = struct {
             } else if (std.mem.eql(u8, e.key, "max_dirty_ops")) {
                 cfg.budget.max_dirty_ops = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.max_dirty_ops`", .{e.val});
             } else return self.fail(e.key_pos, "unknown key `{s}` in `budget` section", .{e.key});
+        }
+    }
+
+    fn parseLint(self: *Parser, cfg: *SlabConfig) !void {
+        while (try self.nextEntry("lint")) |e| {
+            if (std.mem.eql(u8, e.key, "max_file_lines")) {
+                cfg.lint.max_file_lines = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `lint.max_file_lines` (use a non-negative integer, or `0` to disable)", .{e.val});
+            } else return self.fail(e.key_pos, "unknown key `{s}` in `lint` section", .{e.key});
         }
     }
 };

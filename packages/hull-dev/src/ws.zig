@@ -7,6 +7,7 @@ pub const MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 pub const DiagItem = struct {
     code: []const u8,
+    file: []const u8 = "",
     line: u32,
     col: u32,
     message: []const u8,
@@ -144,6 +145,10 @@ pub fn formatErrorMessage(gpa: std.mem.Allocator, diags: []const DiagItem) ![]u8
         if (i > 0) try out.append(gpa, ',');
         try out.appendSlice(gpa, "{\"code\":");
         try appendJsonString(gpa, &out, d.code);
+        if (d.file.len > 0) {
+            try out.appendSlice(gpa, ",\"file\":");
+            try appendJsonString(gpa, &out, d.file);
+        }
         try out.print(gpa, ",\"line\":{d},\"col\":{d},\"message\":", .{ d.line, d.col });
         try appendJsonString(gpa, &out, d.message);
         try out.appendSlice(gpa, ",\"tip\":");

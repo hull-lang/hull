@@ -44,6 +44,10 @@ pub const A11yConfig = struct {
 
 pub const MotionConfig = struct { gpu_only: bool = true, max_duration_ms: ?u32 = null };
 
+pub const LintConfig = struct {
+    max_file_lines: u32 = verify_mod.lint_file_size.DEFAULT_MAX_FILE_LINES,
+};
+
 pub const BudgetConfig = struct {
     cold_bytes: ?u64 = null,
     hull_bytes: ?u64 = null,
@@ -84,6 +88,7 @@ pub const SlabConfig = struct {
     a11y: A11yConfig = .{},
     motion: MotionConfig = .{},
     budget: BudgetConfig = .{},
+    lint: LintConfig = .{},
     strict: bool = false,
     strict_lint: bool = true,
 
@@ -136,6 +141,7 @@ pub const SlabConfig = struct {
         var opts: verify_mod.VerifyOptions = .{
             .gpu_only_motion = self.motion.gpu_only,
             .strict_lint = self.strict_lint,
+            .max_file_lines = self.lint.max_file_lines,
         };
         if (self.a11y.contrast) |c| {
             if (std.ascii.eqlIgnoreCase(c, "off") or std.ascii.eqlIgnoreCase(c, "none")) opts.a11y.contrast = .off else if (std.ascii.eqlIgnoreCase(c, "warn")) opts.a11y.contrast = .warn else if (std.ascii.eqlIgnoreCase(c, "aaa")) opts.a11y.contrast = .aaa else if (std.ascii.eqlIgnoreCase(c, "aa")) opts.a11y.contrast = .aa;

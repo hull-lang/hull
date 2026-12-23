@@ -230,7 +230,9 @@ pub fn runWithOptions(io: Io, gpa: std.mem.Allocator, load_options: ?OptionsLoad
 fn buildDiagnosticsPayload(gpa: std.mem.Allocator, uri: []const u8, src: []const u8, vopts: verify_mod.VerifyOptions) ![]u8 {
     var unit = try syntax.parseUnit(gpa, src);
     defer unit.deinit(gpa);
-    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, vopts);
+    var opts = vopts;
+    opts.entry_is_external = opts.entry_is_external or verify_mod.lint_file_size.isExternalDepPath(uri);
+    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, opts);
     defer vrep.deinit(gpa);
 
     var out: std.ArrayList(u8) = .empty;
@@ -251,8 +253,9 @@ fn appendDiagList(gpa: std.mem.Allocator, out: *std.ArrayList(u8), emitted: *usi
         emitted.* += 1;
         const line0 = d.line -| 1;
         const col0 = d.col -| 1;
-        try out.print(gpa, "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":1,\"code\":\"{s}\",\"source\":\"slab\",\"message\":", .{
-            line0, col0, line0, col0 + 1, d.code,
+        const sev: u8 = if (d.isWarning()) 2 else 1;
+        try out.print(gpa, "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":{d},\"code\":\"{s}\",\"source\":\"slab\",\"message\":", .{
+            line0, col0, line0, col0 + 1, sev, d.code,
         });
         const full = try std.fmt.allocPrint(gpa, "{s} — tip: {s}", .{ d.message, d.tip });
         defer gpa.free(full);

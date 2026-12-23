@@ -1,0 +1,10 @@
+config {
+  lint {
+    // Set to 0 to disable the per-module file-size warning (W_FILE_TOO_LARGE).
+    max_file_lines: 500
+  }
+  layers {
+    layer core { dir: "src/core", allow: ["self"] }
+    layer app { dir: "src", allow: ["core", "self"] }
+  }
+}
