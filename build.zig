@@ -240,6 +240,12 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    const mod_guide_docs = b.createModule(.{
+        .root_source_file = b.path("docs/guide/index.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("packages/hull-cli/src/main.zig"),
         .target = target,
@@ -270,6 +276,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hull_vqa", .module = mod_vqa },
             .{ .name = "hull_wasm_vm", .module = mod_wasm_vm },
             .{ .name = "hull_wasm_shake", .module = mod_wasm_shake },
+            .{ .name = "hull_guide_docs", .module = mod_guide_docs },
         },
     });
 
