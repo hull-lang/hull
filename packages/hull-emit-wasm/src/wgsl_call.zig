@@ -100,7 +100,7 @@ pub fn parseCall(low: *Lowerer, name_tok: usize) CompileError!Expr {
     if (Ty.fromHull(name)) |ty| {
         if (ty.lanes() > 0 or ty == .mat4_t) return parseConstructor(low, name_tok, ty);
         var e = try low.coerce(name_tok, try parseArg(low, ty), ty);
-        try closeCall(low);
+        try closeCall(low, true);
         e.int_lit = false;
         e.place = .none;
         return e;
@@ -126,7 +126,8 @@ fn expectComma(low: *Lowerer) CompileError!void {
     if (!low.accept(.comma)) return low.fail(low.pos, error.ArityMismatch, arity_message);
 }
 
-fn closeCall(low: *Lowerer) CompileError!void {
+fn closeCall(low: *Lowerer, allow_trailing_comma: bool) CompileError!void {
+    if (allow_trailing_comma) _ = low.accept(.comma);
     if (!low.accept(.r_paren)) return low.fail(low.pos, error.ArityMismatch, arity_message);
 }
 
@@ -153,7 +154,7 @@ fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!
         };
         try args.append(low.arena, arg);
     }
-    try closeCall(low);
+    try closeCall(low, f.params.len > 0);
     low.inlined_bytes +|= f.inlined_bytes;
     var call = try finish(low, name_tok, f.name, f.ret, args.items);
     call.struct_idx = f.ret_struct;
@@ -182,7 +183,7 @@ fn parseVaryingCtor(low: *Lowerer, name_tok: usize, vi: u16) CompileError!Expr {
         if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
         try args.append(low.arena, try expr_mod.parseExprAs(low, f.ty));
     }
-    try closeCall(low);
+    try closeCall(low, v.fields.len > 0);
     var res = try finish(low, name_tok, v.name, .struct_t, args.items);
     res.struct_idx = vi;
     return res;
@@ -193,15 +194,15 @@ fn parseConstructor(low: *Lowerer, name_tok: usize, ty: Ty) CompileError!Expr {
     var args: std.ArrayList(Expr) = .empty;
     var components: u32 = 0;
     while (low.peek() != .r_paren) {
-        if (args.items.len > 0) try expectComma(low);
         low.skipComments();
         const tok = low.pos;
         var arg = try parseArg(low, .f32_t);
         if (arg.ty.lanes() == 0) arg = try low.coerce(tok, arg, .f32_t);
         components += @max(1, arg.ty.lanes());
         try args.append(low.arena, arg);
+        if (!low.accept(.comma)) break;
     }
-    try closeCall(low);
+    try closeCall(low, false);
     const is_splat = ty != .mat4_t and args.items.len == 1 and args.items[0].ty == .f32_t;
     const all_columns = for (args.items) |a| {
         if (a.ty != .vec4_t) break false;
@@ -228,7 +229,7 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         .min_max => {
             const a = try parseArg(low, null);
             const b = try nextArg(low, adoptedHint(a));
-            try closeCall(low);
+            try closeCall(low, true);
             return minMax(low, tok, name, a, b);
         },
         .clamp => return parseClamp(low, tok),
@@ -236,7 +237,7 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         .hash_u32, .rand_f32 => {
             if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
             const seed = try expr_mod.parseExprAs(low, .u32_t);
-            try closeCall(low);
+            try closeCall(low, true);
             low.inlined_bytes +|= rng.WGSL_HASH_U32.len + if (shape == .rand_f32) rng.WGSL_RAND_F32.len else 0;
             const helper = if (shape == .hash_u32) "_hull_hash_u32" else "_hull_rand_f32";
             return finish(low, tok, helper, if (shape == .hash_u32) .u32_t else .f32_t, &.{seed});
@@ -250,7 +251,7 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
                 return low.unsupported(tok, "derivative builtins (`dpdx`, `dpdy`, `fwidth`) require a fragment-only stage", "Call `dpdx`/`dpdy`/`fwidth` only in `@fragment fn` or a fragment-only `@gpu_fn` helper (not reachable from `@vertex` or `@compute`).");
             }
             const a = try floatArg(low, try parseArg(low, .f32_t));
-            try closeCall(low);
+            try closeCall(low, true);
             return finish(low, tok, name, a.ty, &.{a});
         },
         .bitcast_u32 => return parseBitcast(low, tok, .u32_t, "u32"),
@@ -268,7 +269,7 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         if (i > 0) try expectComma(low);
         arg.* = try floatArg(low, try parseArg(low, if (shape == .unary_unhinted) null else .f32_t));
     }
-    try closeCall(low);
+    try closeCall(low, true);
 
     const ty = args[0].ty;
     // `mix(vecN, vecN, f32)` is the only builtin here that accepts different argument types.
@@ -300,7 +301,7 @@ fn checkSmoothstepEdges(low: *Lowerer, tok: usize, e0: Expr, e1: Expr) CompileEr
 
 fn parseAbs(low: *Lowerer, tok: usize) CompileError!Expr {
     const e = try parseArg(low, null);
-    try closeCall(low);
+    try closeCall(low, true);
     if (e.ty == .bool_t or e.ty == .mat4_t) return low.fail(tok, error.TypeMismatch, "`abs` needs a number or a vector");
     if (e.value) |v| switch (v) {
         .int => |bits| return low.constant(.{ .int = if (e.isNegative()) 0 -% bits else bits }, e.ty),
@@ -324,7 +325,7 @@ fn minMax(low: *Lowerer, tok: usize, name: []const u8, a: Expr, b: Expr) Compile
 fn parseWrapping(low: *Lowerer, tok: usize, op: val.BinOp) CompileError!Expr {
     const a = try parseArg(low, null);
     const b = try nextArg(low, adoptedHint(a));
-    try closeCall(low);
+    try closeCall(low, true);
     if (!a.ty.isInt() or !b.ty.isInt()) return low.fail(tok, error.TypeMismatch, "wrapping arithmetic needs two i32 or two u32 arguments");
     const ty = try expr_mod.resolveIntPair(low, tok, a, b);
     return expr_mod.finishBinary(low, tok, op, ty, try low.coerce(tok, a, ty), try low.coerce(tok, b, ty));
@@ -345,7 +346,7 @@ fn parseAtomicAdd(low: *Lowerer, tok: usize) CompileError!Expr {
     try expectComma(low);
     if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
     const amount = try expr_mod.parseExprAs(low, target.ty);
-    try closeCall(low);
+    try closeCall(low, true);
     low.atomic_add_count += 1;
     return .{ .text = try low.text("{s}(&{s}, {s})", .{ try low.callee(tok, "atomicAdd"), place, amount.text }), .ty = target.ty };
 }
@@ -366,7 +367,7 @@ fn parseClamp(low: *Lowerer, tok: usize) CompileError!Expr {
     const lower = try sameType(low, tok, x, lo);
     // An int literal pair stays an i32 result here, but it is no longer a literal. This matches Wasm.
     const hi = try nextArg(low, adoptedHint(.{ .text = "", .ty = lower[0].ty }));
-    try closeCall(low);
+    try closeCall(low, true);
     const upper = try sameType(low, tok, .{ .text = "", .ty = lower[0].ty }, hi);
     const ty = upper[0].ty;
     const args: [3]Expr = .{ try low.coerce(tok, lower[0], ty), try low.coerce(tok, lower[1], ty), upper[1] };
@@ -384,7 +385,7 @@ fn parseClamp(low: *Lowerer, tok: usize) CompileError!Expr {
 fn parseBitcast(low: *Lowerer, tok: usize, out_ty: Ty, wgsl_ty: []const u8) CompileError!Expr {
     const in_hint: Ty = if (out_ty == .u32_t) .f32_t else .u32_t;
     const arg = try parseArg(low, in_hint);
-    try closeCall(low);
+    try closeCall(low, true);
     if (arg.ty != .f32_t and arg.ty != .i32_t and arg.ty != .u32_t) {
         return low.fail(tok, error.TypeMismatch, "`bitcast` needs a 32-bit scalar (f32, i32, or u32)");
     }
@@ -399,7 +400,7 @@ fn parseSelect(low: *Lowerer, tok: usize) CompileError!Expr {
     const on_false = try parseArg(low, null);
     const on_true = try nextArg(low, adoptedHint(on_false));
     const cond = try low.coerce(tok, try nextArg(low, null), .bool_t);
-    try closeCall(low);
+    try closeCall(low, true);
     const pair = if (on_false.ty == .bool_t and on_true.ty == .bool_t) [2]Expr{ on_false, on_true } else try sameType(low, tok, on_false, on_true);
     return finish(low, tok, "select", pair[0].ty, &.{ pair[0], pair[1], cond });
 }

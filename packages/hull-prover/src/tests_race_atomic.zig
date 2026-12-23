@@ -106,6 +106,19 @@ test "race_check atomic: allows single-counter, base+slot, multi-batch compactio
         \\  if idx_b < 256 { o.val[idx_b] = i }
         \\}
         ,
+        // 9. Trailing commas in multi-line `atomic_add` and preserving casts (`u32(i,)`)
+        \\hull Out[64] { val: [64]u32 }
+        \\hull Ind[4] { args: [4]u32 }
+        \\@compute(64)
+        \\fn atomic_trailing_comma(i: u32, o: mut Out, ind: mut Ind) {
+        \\  let slot = atomic_add(
+        \\    ind.args[0],
+        \\    u32(1,), // trailing comma + comment
+        \\  )
+        \\  let idx = u32(i,)
+        \\  if slot < 64 { o.val[slot] = idx }
+        \\}
+        ,
     };
     for (safe_kernels, 0..) |src, idx| {
         var rep = try root.verifySource(gpa, src);

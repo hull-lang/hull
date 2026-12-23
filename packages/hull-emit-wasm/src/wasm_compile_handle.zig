@@ -110,6 +110,7 @@ fn expectComma(fc: *FuncCompiler) CompileError!void {
 }
 
 fn expectCloseParen(fc: *FuncCompiler) CompileError!void {
+    if (fc.peek() == .comma) fc.pos += 1;
     if (fc.peek() != .r_paren) return error.ArityMismatch;
     fc.pos += 1;
 }

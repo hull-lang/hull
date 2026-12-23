@@ -175,6 +175,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "hull_ir", .module = mod_ir },
             .{ .name = "hull_emit_wasm", .module = mod_emit_wasm },
             .{ .name = "hull_emit_gpu", .module = mod_emit_gpu },
+            // Tests only: formats multi-line calls before compiling to Rust/WGSL.
+            .{ .name = "hull_fmt", .module = mod_fmt },
         },
     });
 

@@ -43,6 +43,7 @@ pub fn compileAtomicAdd(fc: *FuncCompiler) CompileError!ExprVal {
     try expr.compileExprAs(fc, ty);
     const value = try fc.allocLocal(.i32);
     try fc.fb.localSet(value);
+    if (fc.peek() == .comma) fc.pos += 1;
     if (fc.peek() != .r_paren) return fc.fail(error.ArityMismatch);
     fc.pos += 1;
 

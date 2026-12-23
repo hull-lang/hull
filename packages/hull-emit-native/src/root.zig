@@ -14,6 +14,7 @@ const ir_mod = @import("hull_ir");
 pub const msl_marks = @import("msl_marks.zig");
 pub const msl_compute = @import("msl_compute.zig");
 pub const native_slab_c = @import("native_slab_c.zig");
+pub const native_table_layout = @import("native_table_layout.zig");
 pub const metal_harness = @import("metal_harness.zig");
 pub const metal_compute_harness = @import("metal_compute_harness.zig");
 
@@ -115,10 +116,11 @@ fn emitManifestJson(
 
     for (ir.tables.items, 0..) |*t, ti| {
         if (ti > 0) try out.append(gpa, ',');
+        const m = native_table_layout.computeMetrics(t);
         try out.appendSlice(gpa, "{\"name\":");
         try native_slab_c.appendJsonStr(gpa, &out, t.name);
         try native_slab_c.appendFmt(gpa, &out, ",\"capacity\":{d},\"total_bytes\":{d},\"dirty_offset\":{d}}}", .{
-            t.capacity, t.total_bytes, t.dirty_offset,
+            t.capacity, m.total_bytes, m.dirty_offset,
         });
     }
 
@@ -245,9 +247,11 @@ test "emitNativeBundle emits all 5 marks, SoA offsets, 1-byte machine jump table
     try std.testing.expect(std.mem.indexOf(u8, bundle.metal_src, "vs_circle") != null);
     try std.testing.expect(std.mem.indexOf(u8, bundle.metal_src, "vs_arc") != null);
 
-    // Exact SoA table total bytes & column offsets match IR
+    // Exact 16-byte GPU-padded SoA table total bytes match Slab_Telemetry & Wasm/WGSL/Rust
     const tbl = ir.findTable("Telemetry").?;
-    const tot_needle = try std.fmt.allocPrint(gpa, "SLAB_TBL_Telemetry_TOTAL_BYTES = {d}", .{tbl.total_bytes});
+    const expected_total = native_table_layout.tableTotalBytes(tbl);
+    try std.testing.expectEqual(@as(u32, 0), expected_total % 16);
+    const tot_needle = try std.fmt.allocPrint(gpa, "SLAB_TBL_Telemetry_TOTAL_BYTES = {d}", .{expected_total});
     defer gpa.free(tot_needle);
     try std.testing.expect(std.mem.indexOf(u8, bundle.host_objc, tot_needle) != null);
 

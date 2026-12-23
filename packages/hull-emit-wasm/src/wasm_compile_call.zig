@@ -25,7 +25,8 @@ fn expectComma(fc: *FuncCompiler) CompileError!void {
     fc.pos += 1;
 }
 
-fn expectCloseParen(fc: *FuncCompiler) CompileError!void {
+fn expectCloseParen(fc: *FuncCompiler, allow_trailing_comma: bool) CompileError!void {
+    if (allow_trailing_comma and fc.peek() == .comma) fc.pos += 1;
     if (fc.peek() != .r_paren) return error.ArityMismatch;
     fc.pos += 1;
 }
@@ -44,7 +45,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         const val = try expr.compileExprVal(fc, target);
         if (val.ty == .void_t) return error.TypeMismatch;
         try fc.coerce(val.ty, target);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         return .{ .ty = target };
     }
 
@@ -64,7 +65,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         const val = try expr.compileExprVal(fc, null);
         if (val.ty == .void_t) return error.TypeMismatch;
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         if (val.ty == .f64_t) {
             if (std.mem.eql(u8, name, "sqrt")) try ext.f64Sqrt(&fc.fb)
             else if (std.mem.eql(u8, name, "floor")) try ext.f64Floor(&fc.fb)
@@ -85,7 +86,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
     if (std.mem.eql(u8, name, "fract")) {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         const ta = try fc.scratchF32A();
         try fc.fb.localTee(ta);
         try fc.fb.localGet(ta);
@@ -97,7 +98,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
     if (std.mem.eql(u8, name, "sign")) {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         const ta = try fc.scratchF32A();
         try fc.fb.localTee(ta);
         try fc.fb.f32Const(0.0);
@@ -125,7 +126,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         try fc.fb.f32Mul();
         try expectComma(fc);
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         try fc.fb.f32Add();
         return .{ .ty = .f32_t };
     }
@@ -141,7 +142,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         try fc.fb.f32Sub();
         try expectComma(fc);
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         try fc.fb.f32Mul();
         try fc.fb.f32Add();
         return .{ .ty = .f32_t };
@@ -159,7 +160,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         try fc.fb.localSet(le1);
         try expectComma(fc);
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         try fc.fb.localGet(le0);
         try fc.fb.f32Sub();
         try fc.fb.localGet(le1);
@@ -185,7 +186,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
     if (std.mem.eql(u8, name, "sin") or std.mem.eql(u8, name, "cos") or std.mem.eql(u8, name, "exp")) {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         if (std.mem.eql(u8, name, "sin")) try ext.call(&fc.fb, fc.math_helpers.sin.?)
         else if (std.mem.eql(u8, name, "cos")) try ext.call(&fc.fb, fc.math_helpers.cos.?)
         else try ext.call(&fc.fb, fc.math_helpers.exp.?);
@@ -198,7 +199,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         try expr.compileExprAs(fc, .f32_t);
         try expectComma(fc);
         try expr.compileExprAs(fc, .f32_t);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         try ext.call(&fc.fb, if (name[0] == 'a') fc.math_helpers.atan2.? else fc.math_helpers.pow.?);
         return .{ .ty = .f32_t };
     }
@@ -207,7 +208,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         const val = try expr.compileExprVal(fc, null);
         if (val.ty == .void_t) return error.TypeMismatch;
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         if (val.ty == .f32_t) { try ext.f32Abs(&fc.fb); return .{ .ty = .f32_t }; }
         if (val.ty == .f64_t) { try ext.f64Abs(&fc.fb); return .{ .ty = .f64_t }; }
         if (val.ty == .u32_t or val.ty == .u64_t) return .{ .ty = val.ty };
@@ -241,7 +242,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         const va = try expr.compileExprVal(fc, null);
         try expectComma(fc);
         const vb = try expr.compileExprVal(fc, if (!va.is_int_lit) va.ty else null);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         return emitMinMax(fc, is_min, va, vb);
     }
 
@@ -253,7 +254,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         const v1 = try emitMinMax(fc, false, vx, vlo);
         try expectComma(fc);
         const vhi = try expr.compileExprVal(fc, if (!v1.is_int_lit) v1.ty else null);
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, true);
         return emitMinMax(fc, true, v1, vhi);
     }
 
@@ -283,7 +284,7 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
             if (fc.peek() == .comma) fc.pos += 1 else break;
         }
         if (pi != callee.params.items.len) return error.ArityMismatch;
-        try expectCloseParen(fc);
+        try expectCloseParen(fc, false);
         try ext.call(&fc.fb, callee.wasm_func_idx);
         return .{
             .ty = callee.ret_type,

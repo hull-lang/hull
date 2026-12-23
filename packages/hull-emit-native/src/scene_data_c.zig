@@ -171,8 +171,10 @@ fn emitInstArray(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ty: []const u8
 pub fn emitSlabSeed(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *const ir_mod.IrModule) !void {
     try out.appendSlice(gpa, "\ntypedef struct { uint64_t hash; uint32_t bytes; float* samples; uint32_t sample_count; uint32_t ring_mask; void* slab_mem; } SlabProof;\n");
     try out.appendSlice(gpa, "static SlabProof slab_seed(void) {\n    SlabProof p = {0};\n");
-    if (ir.tables.items.len > 0) {
-        const t = &ir.tables.items[0];
+    const seed_tbl: ?*const ir_mod.schema.SlabTable = for (ir.tables.items) |*t| {
+        if (!t.is_uniform) break t;
+    } else null;
+    if (seed_tbl) |t| {
         const tn = try slab_c.sanitizeIdentAlloc(gpa, t.name);
         defer gpa.free(tn);
         const cap = @max(t.capacity, 1);
