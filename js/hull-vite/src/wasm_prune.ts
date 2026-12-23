@@ -436,6 +436,14 @@ const FAIL_OPEN_HULL_IMPORTS: ReadonlySet<string> = new Set([
   "WASM_MODULE",
 ]);
 
+function isHullWasmSpecifier(spec: string | null): boolean {
+  if (spec === null) return false;
+  const qIdx = spec.indexOf("?");
+  if (qIdx < 0) return false;
+  if (!spec.slice(0, qIdx).endsWith(".hull")) return false;
+  return new URLSearchParams(spec.slice(qIdx + 1)).has("wasm");
+}
+
 /**
  * Walks a parsed ESTree Program AST for a non-hull JS module and updates `state`.
  * Fails open on any dynamic indexing, unwhitelisted `.actions`/`.exports` context,
@@ -471,7 +479,7 @@ export function analyzeModuleAst(
     switch (node.type) {
       case "ImportDeclaration": {
         const src = readStringLiteral(node.source);
-        const isHullWasm = src !== null && /\.hull\?.*\bwasm\b/.test(src);
+        const isHullWasm = isHullWasmSpecifier(src);
         if (!isHullWasm || !Array.isArray(node.specifiers)) break;
         for (const spec of node.specifiers) {
           if (!isAstNode(spec)) continue;
@@ -500,7 +508,7 @@ export function analyzeModuleAst(
       case "ExportAllDeclaration":
       case "ExportNamedDeclaration": {
         const src = readStringLiteral(node.source);
-        if (src !== null && /\.hull\?.*\bwasm\b/.test(src)) {
+        if (isHullWasmSpecifier(src)) {
           state.hasDynamicActions = true;
           state.usesSimd = true;
         }
