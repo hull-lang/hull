@@ -402,8 +402,8 @@ test "atomic_add, nested outer loops, and aliased table parameters" {
     );
     defer prog.deinit();
     try std.testing.expectEqual(@as(usize, 0), try prog.mod.countSimd("bump", null));
-    try std.testing.expectEqual(@as(usize, 1), try prog.mod.countSimd("nested", .f32x4_add));
-    try std.testing.expectEqual(@as(usize, 1), try prog.mod.countSimd("same_row", .f32x4_add));
+    try std.testing.expectEqual(@as(usize, 3), try prog.mod.countSimd("nested", .f32x4_add));
+    try std.testing.expectEqual(@as(usize, 3), try prog.mod.countSimd("same_row", .f32x4_add));
     try std.testing.expectEqual(@as(usize, 0), try prog.mod.countSimd("shifted", null));
     try runNode(prog.bundle.bridge_js, "import assert from 'node:assert/strict';\n",
         \\const { actions: a, tables: t } = createProgram();
@@ -421,7 +421,7 @@ test "250,000 and 250,007 particles: user loop, scalar twin, and prog.simd agree
         "pub action scalar(n: i32, dt: f32) { let mut i = 0\n while i < n { B.x[i] += B.vx[i] * dt\n B.y[i] += B.vy[i] * dt\n i += 1 } }\n";
     var prog = try Program.init(src);
     defer prog.deinit();
-    try std.testing.expectEqual(@as(usize, 2), try prog.mod.countSimd("simd", .f32x4_mul));
+    try std.testing.expectEqual(@as(usize, 6), try prog.mod.countSimd("simd", .f32x4_mul));
     try runNode(prog.bundle.bridge_js, "import assert from 'node:assert/strict';\n",
         \\const cols = HULL_LAYOUT.tables.B.columns, N = 250007, dt = Math.fround(1 / 60);
         \\const fill = (p) => ["x", "y", "vx", "vy"].forEach((k, j) => {

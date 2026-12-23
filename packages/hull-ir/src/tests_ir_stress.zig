@@ -94,10 +94,16 @@ fn verifyTableSoaLayout(gpa: std.mem.Allocator, tbl: *const schema.SlabTable) !u
     var max_align: u32 = 4;
     var cursor: u64 = expected_hdr;
     var saw_arena = false;
-    for (tbl.columns.items) |c| {
+    const stagger = schema.shouldStaggerTable(tbl);
+    var placed_qual: u32 = 0;
+    for (tbl.columns.items) |*c| {
         try std.testing.expect(c.alignment >= 1 and @popCount(c.alignment) == 1 and c.byte_offset % c.alignment == 0);
         if (c.kind == .string_arena) saw_arena = true else try std.testing.expect(!saw_arena);
         if (c.alignment > max_align) max_align = c.alignment;
+        if (stagger and schema.isStaggerColumn(c)) {
+            if (placed_qual > 0) cursor += schema.COLUMN_STAGGER_BYTES;
+            placed_qual += 1;
+        }
         cursor = alignUpU64(cursor, c.alignment);
         try std.testing.expectEqual(@as(u32, @intCast(cursor)), c.byte_offset);
         const col_end: u64 = @as(u64, c.byte_offset) + c.byte_size;
@@ -338,4 +344,45 @@ test "M126.4 10x fresh-allocator 32-byte BLAKE3 IR determinism" {
     }
     const hex = std.fmt.bytesToHex(baseline, .lower);
     try std.testing.expectEqualStrings("1a35c9aac085cabed8b09529a72aba50000021e1fd1e52ab4eccc11310069eb6", &hex);
+}
+
+test "L1d anti-aliasing column stagger (+384B) applies only to qualifying CPU tables" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull Small[512] { a: [512]f32, b: [512]f32, c: [512]f32, d: [512]f32 }
+        \\hull ThreeCols[1024] { a: [1024]f32, b: [1024]f32, c: [1024]f32 }
+        \\uniform hull Params { a: [1024]f32, b: [1024]f32, c: [1024]f32, d: [1024]f32 }
+        \\gpu hull GpuParticles[2048] { x: [2048]f32, y: [2048]f32, vx: [2048]f32, vy: [2048]f32 }
+        \\hull Wide1024[1024] { x: [1024]f32, y: [1024]f32, vx: [1024]f32, vy: [1024]f32 }
+        \\hull WideVec4[256] { a: [256]Vec4, b: [256]Vec4, c: [256]Vec4, d: [256]Vec4 }
+        \\hull Wide16K[16384] { x: [16384]f32, y: [16384]f32, vx: [16384]f32, vy: [16384]f32 }
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    var mod = try ir.lower(gpa, src, &unit);
+    defer mod.deinit(gpa);
+
+    // Non-qualifying tables get 0 stagger bytes.
+    for ([_][]const u8{ "Small", "ThreeCols", "Params", "GpuParticles" }) |tname| {
+        const tbl = mod.findTable(tname).?;
+        try std.testing.expect(!schema.shouldStaggerTable(tbl));
+        _ = try verifyTableSoaLayout(gpa, tbl);
+        for (tbl.columns.items[1..], tbl.columns.items[0 .. tbl.columns.items.len - 1]) |cur, prev| {
+            try std.testing.expectEqual(prev.byte_offset + prev.byte_size, cur.byte_offset);
+        }
+    }
+
+    // Qualifying wide power-of-2 CPU tables get exact +384B stagger between qualifying columns.
+    for ([_][]const u8{ "Wide1024", "WideVec4", "Wide16K" }) |tname| {
+        const tbl = mod.findTable(tname).?;
+        try std.testing.expect(schema.shouldStaggerTable(tbl));
+        _ = try verifyTableSoaLayout(gpa, tbl);
+        for (tbl.columns.items[1..], tbl.columns.items[0 .. tbl.columns.items.len - 1]) |cur, prev| {
+            try std.testing.expectEqual(prev.byte_offset + prev.byte_size + schema.COLUMN_STAGGER_BYTES, cur.byte_offset);
+            try std.testing.expectEqual(@as(u32, 0), schema.COLUMN_STAGGER_BYTES % 16);
+        }
+    }
+    const wv = mod.findTable("WideVec4").?;
+    for (wv.columns.items) |c| try std.testing.expectEqual(@as(u32, 0), c.byte_offset % 16);
 }

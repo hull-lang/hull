@@ -374,3 +374,68 @@ test "layout emits E_LAYOUT_OVERFLOW on dim*elem_size overflow and expands index
     try std.testing.expect(r2.total_hull_bytes >= 4096);
     try std.testing.expect(r2.hasCode("E_BUDGET_HULL_EXCEEDED"));
 }
+
+test "layout stagger (+384B) matches hull-ir on canonical, optional-array, gpu, and shorthand tables" {
+    const gpa = std.testing.allocator;
+    const ir_mod = @import("hull_ir");
+    const root = @import("root.zig");
+    const src =
+        \\hull Particles[1024] {
+        \\  x: [1024]f32
+        \\  y: [1024]f32
+        \\  vx: [1024]f32
+        \\  vy: [1024]f32
+        \\}
+        \\gpu hull GpuOnly[1024] {
+        \\  x: [1024]f32
+        \\  y: [1024]f32
+        \\  vx: [1024]f32
+        \\  vy: [1024]f32
+        \\}
+        \\hull OptArr[512] {
+        \\  a: [512]?f32
+        \\  b: [512]?f32
+        \\  c: [512]?f32
+        \\  d: [512]?f32
+        \\}
+        \\hull Short[2048] {
+        \\  x: f32
+        \\  y: f32
+        \\  vx: f32
+        \\  vy: f32
+        \\}
+        \\action step(dt: f32) effects pure {
+        \\  Short.x[0] += Short.vx[0] * dt
+        \\  Short.y[0] += Short.vy[0] * dt
+        \\}
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    var rep = try root.verify(gpa, src, &unit);
+    defer rep.deinit(gpa);
+    var ir = try ir_mod.lower(gpa, src, &unit);
+    defer ir.deinit(gpa);
+
+    // Canonical, gpu hull, and optional-array ([512]?f32 -> 4096B each) match hull-ir byte-for-byte.
+    for (0..3) |si| {
+        const s = &rep.slabs.items[si];
+        const tbl = &ir.tables.items[si];
+        try std.testing.expectEqual(tbl.total_bytes, @as(u32, @intCast(s.hull_bytes)));
+        for (s.fields.items, tbl.columns.items) |f, c| {
+            try std.testing.expectEqual(@as(u64, c.byte_offset), f.offset);
+            try std.testing.expectEqual(@as(u64, c.byte_size), f.byte_size);
+        }
+    }
+    const p = &rep.slabs.items[0];
+    try std.testing.expectEqual(p.fields.items[0].offset + 4096 + 384, p.fields.items[1].offset);
+    const g = &rep.slabs.items[1];
+    try std.testing.expectEqual(g.fields.items[0].offset + 4096, g.fields.items[1].offset);
+    const o = &rep.slabs.items[2];
+    try std.testing.expectEqual(o.fields.items[0].offset + 4096 + 384, o.fields.items[1].offset);
+    // Indexed shorthand Short[2048] expands to 8192B cols and staggers by +384B (16B aligned).
+    const sh = &rep.slabs.items[3];
+    for (sh.fields.items[1..], sh.fields.items[0 .. sh.fields.items.len - 1]) |cur, prev| {
+        try std.testing.expectEqual(prev.offset + 8192 + 384, cur.offset);
+        try std.testing.expectEqual(@as(u64, 0), cur.offset % 16);
+    }
+}

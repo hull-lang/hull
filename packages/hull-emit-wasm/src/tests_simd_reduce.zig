@@ -100,14 +100,14 @@ test "64-element MLP dot-product and sum reductions emit SIMD128 and match scala
     var mod = try vm.Module.parse(gpa, prog.wasm_bytes);
     defer mod.deinit(gpa);
 
-    // Verify real SIMD128 instructions were emitted for all 3 reduction functions.
+    // Verify 4-accumulator 16-lane SIMD128 unrolling + 4-lane cleanup + 4 lane extracts.
     try std.testing.expect(try mod.countSimd("mlp_dot_simd", null) > 0);
-    try std.testing.expect(try mod.countSimd("mlp_dot_simd", .f32x4_mul) > 0);
-    try std.testing.expect(try mod.countSimd("mlp_dot_simd", .f32x4_add) > 0);
+    try std.testing.expectEqual(@as(usize, 5), try mod.countSimd("mlp_dot_simd", .f32x4_mul));
+    try std.testing.expectEqual(@as(usize, 8), try mod.countSimd("mlp_dot_simd", .f32x4_add));
     try std.testing.expectEqual(@as(usize, 4), try mod.countSimd("mlp_dot_simd", .f32x4_extract_lane));
-    try std.testing.expect(try mod.countSimd("dot_simd", .f32x4_mul) > 0);
-    try std.testing.expect(try mod.countSimd("dot_simd", .f32x4_add) > 0);
-    try std.testing.expect(try mod.countSimd("sum_simd", .f32x4_add) > 0);
+    try std.testing.expectEqual(@as(usize, 5), try mod.countSimd("dot_simd", .f32x4_mul));
+    try std.testing.expectEqual(@as(usize, 8), try mod.countSimd("dot_simd", .f32x4_add));
+    try std.testing.expectEqual(@as(usize, 8), try mod.countSimd("sum_simd", .f32x4_add));
 
     // Scalar twins & ineligible recurrences must have 0 SIMD ops.
     try std.testing.expectEqual(@as(usize, 0), try mod.countSimd("mlp_dot_scalar", null));
@@ -130,60 +130,150 @@ test "64-element MLP dot-product and sum reductions emit SIMD128 and match scala
     const a_off = layout.findTable("Obs").?.findColumn("alt").?.abs_offset;
 
     for (0..512) |k| {
-        const v: f32 = @sin(@as(f32, @floatFromInt(k)) * 0.17) * 0.5;
+        const s: i32 = @as(i32, @intCast((k * 37 + 11) % 127)) - 63;
+        const v: f32 = @as(f32, @floatFromInt(s)) * 0.0078125; // exact dyadic /128
         std.mem.writeInt(u32, mem[w_off + k * 4 ..][0..4], @bitCast(v), .little);
     }
     for (0..67) |k| {
-        const v: f32 = @cos(@as(f32, @floatFromInt(k)) * 0.23) * 0.75;
-        const u: f32 = (@as(f32, @floatFromInt(@as(i32, @intCast(k)) - 33))) * 0.03;
+        const s1: i32 = @as(i32, @intCast((k * 53 + 7) % 113)) - 56;
+        const s2: i32 = @as(i32, @intCast(k)) - 33;
+        const v: f32 = @as(f32, @floatFromInt(s1)) * 0.015625; // exact dyadic /64
+        const u: f32 = @as(f32, @floatFromInt(s2)) * 0.03125; // exact dyadic /32
         std.mem.writeInt(u32, mem[o_off + k * 4 ..][0..4], @bitCast(v), .little);
         std.mem.writeInt(u32, mem[a_off + k * 4 ..][0..4], @bitCast(u), .little);
     }
 
-    const lengths = [_]i32{ 0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65, 67 };
     const bases = [_]i32{ 0, 1, 64, 192, 445 };
-    for (lengths) |n| {
+    var v8_checks: std.ArrayList(u8) = .empty;
+    defer v8_checks.deinit(gpa);
+    try v8_checks.appendSlice(gpa,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const p = createProgram();
+        \\const f32Bits = (v) => { const b = new Float32Array([v]); return new Uint32Array(b.buffer)[0]; };
+        \\for (let k = 0; k < 512; k++) p.tables.Weights.data[k] = (((k * 37 + 11) % 127) - 63) * 0.0078125;
+        \\for (let k = 0; k < 67; k++) {
+        \\  p.tables.Obs.data[k] = (((k * 53 + 7) % 113) - 56) * 0.015625;
+        \\  p.tables.Obs.alt[k] = (k - 33) * 0.03125;
+        \\}
+        \\
+    );
+    // Exhaustive lengths 0..=67 across hull-wasm-vm and Node V8 (exact bit-equality VM == V8).
+    for (0..68) |nu| {
+        const n: i32 = @intCast(nu);
         for (bases) |base| {
             const got = (try inst.call("mlp_dot_simd", &.{ .{ .i32 = base }, .{ .i32 = n }, .{ .f32 = 0.25 } })).?.f32;
             const ref = (try inst.call("mlp_dot_scalar", &.{ .{ .i32 = base }, .{ .i32 = n }, .{ .f32 = 0.25 } })).?.f32;
             try std.testing.expect(@abs(got - ref) < 1e-5);
+            try v8_checks.print(gpa, "assert.equal(f32Bits(p.actions.mlp_dot_simd({d},{d},0.25)), {d});\n", .{ base, n, @as(u32, @bitCast(got)) });
         }
         const d_got = (try inst.call("dot_simd", &.{ .{ .i32 = n }, .{ .f32 = -0.125 } })).?.f32;
         const d_ref = (try inst.call("dot_scalar", &.{ .{ .i32 = n }, .{ .f32 = -0.125 } })).?.f32;
         try std.testing.expect(@abs(d_got - d_ref) < 1e-5);
+        try v8_checks.print(gpa, "assert.equal(f32Bits(p.actions.dot_simd({d},-0.125)), {d});\n", .{ n, @as(u32, @bitCast(d_got)) });
 
         const s_got = (try inst.call("sum_simd", &.{.{ .i32 = n }})).?.f32;
         const s_ref = (try inst.call("sum_scalar", &.{.{ .i32 = n }})).?.f32;
         try std.testing.expect(@abs(s_got - s_ref) < 1e-5);
+        try v8_checks.print(gpa, "assert.equal(f32Bits(p.actions.sum_simd({d})), {d});\n", .{ n, @as(u32, @bitCast(s_got)) });
     }
 
     // Exact trap parity when `base + i` goes out of bounds (negative base or tail past 512).
-    try std.testing.expectError(error.UnreachableExecuted, inst.call("mlp_dot_simd", &.{ .{ .i32 = -1 }, .{ .i32 = 8 }, .{ .f32 = 0.0 } }));
-    try std.testing.expectError(error.UnreachableExecuted, inst.call("mlp_dot_simd", &.{ .{ .i32 = 508 }, .{ .i32 = 8 }, .{ .f32 = 0.0 } }));
-    try std.testing.expectError(error.UnreachableExecuted, inst.call("mlp_dot_simd", &.{ .{ .i32 = 512 }, .{ .i32 = 4 }, .{ .f32 = 0.0 } }));
+    for ([_][2]i32{ .{ -1, 8 }, .{ -1, 64 }, .{ 490, 30 }, .{ 508, 8 }, .{ 512, 4 } }) |pair| {
+        try std.testing.expectError(error.UnreachableExecuted, inst.call("mlp_dot_simd", &.{ .{ .i32 = pair[0] }, .{ .i32 = pair[1] }, .{ .f32 = 0.0 } }));
+        try v8_checks.print(gpa, "assert.throws(() => p.actions.mlp_dot_simd({d}, {d}, 0), WebAssembly.RuntimeError);\n", .{ pair[0], pair[1] });
+    }
 
-    // Live Node V8 verification of 64-element MLP dot-product + tails + OOB traps.
-    try harness.runNodeTest(gpa, prog.bridge_js,
+    try harness.runNodeTest(gpa, prog.bridge_js, v8_checks.items);
+}
+
+test "large 4096-element 4-accum reduction VM==V8 bit-exactness + SoA stagger WGSL parity" {
+    const src =
+        \\hull Vecs[4096] { a: [4096]f32, b: [4096]f32, c: [4096]f32, d: [4096]f32 }
+        \\hull Short[2048] { x: f32, y: f32, vx: f32, vy: f32 }
+        \\pub fn dot_large(n: i32) -> f32 {
+        \\  let mut acc: f32 = 0.0
+        \\  for i in 0..n { acc += Vecs.a[i] * Vecs.b[i] }
+        \\  return acc
+        \\}
+        \\pub fn dot_large_scalar(n: i32) -> f32 {
+        \\  let mut acc: f32 = 0.0
+        \\  let mut i = 0
+        \\  while i < n { acc += Vecs.a[i] * Vecs.b[i]; i += 1 }
+        \\  return acc
+        \\}
+        \\pub action step_short(dt: f32) {
+        \\  for i in 0..2048 {
+        \\    Short.x[i] += Short.vx[i] * dt
+        \\    Short.y[i] += Short.vy[i] * dt
+        \\  }
+        \\}
+    ;
+    // Strip semicolons (Hull uses newlines).
+    const clean_src = try std.mem.replaceOwned(u8, gpa, src, "; ", "\n    ");
+    defer gpa.free(clean_src);
+
+    var prog = try harness.compileSrc(gpa, clean_src);
+    defer prog.deinit(gpa);
+
+    // Verify canonical [4096] and shorthand [2048] both stagger by +384B and emit `_pad*: array<u32, 96>` in WGSL.
+    var unit = try syntax.parseUnit(gpa, clean_src);
+    defer unit.deinit(gpa);
+    var ir = try ir_mod.lower(gpa, clean_src, &unit);
+    defer ir.deinit(gpa);
+    var funcs = try root.wasm_prog_ir.collectFunctions(gpa, clean_src, &unit, &ir);
+    defer {
+        for (funcs.items) |*f| f.deinit(gpa);
+        funcs.deinit(gpa);
+    }
+    var layout = try root.wasm_prog_ir.buildSlabLayout(gpa, clean_src, &unit, &ir, funcs.items);
+    defer layout.deinit(gpa);
+
+    for ([_][]const u8{ "Vecs", "Short" }) |tname| {
+        const tbl = layout.findTable(tname).?;
+        for (tbl.columns.items[1..], tbl.columns.items[0 .. tbl.columns.items.len - 1]) |cur, prev| {
+            try std.testing.expectEqual(prev.rel_offset + prev.byte_size + ir_mod.schema.COLUMN_STAGGER_BYTES, cur.rel_offset);
+        }
+    }
+    const short_tbl = layout.findTable("Short").?;
+    for (short_tbl.columns.items) |c| try std.testing.expectEqual(@as(u32, 0), c.rel_offset % 16);
+    try std.testing.expect(std.mem.indexOf(u8, prog.wgsl_structs, "array<u32, 96>,") != null);
+
+    // Verify VM == V8 exact bit-equality for 128, 1024, 4096 dot products.
+    var mod = try vm.Module.parse(gpa, prog.wasm_bytes);
+    defer mod.deinit(gpa);
+    var inst = try vm.Instance.init(gpa, &mod);
+    defer inst.deinit();
+    const mem = inst.memorySlice();
+    const a_off = layout.findTable("Vecs").?.findColumn("a").?.abs_offset;
+    const b_off = layout.findTable("Vecs").?.findColumn("b").?.abs_offset;
+    for (0..4096) |k| {
+        const sa: i32 = @as(i32, @intCast((k * 41 + 3) % 127)) - 63;
+        const sb: i32 = @as(i32, @intCast((k * 59 + 17) % 113)) - 56;
+        const av: f32 = @as(f32, @floatFromInt(sa)) * 0.00390625; // exact dyadic /256
+        const bv: f32 = @as(f32, @floatFromInt(sb)) * 0.00390625;
+        std.mem.writeInt(u32, mem[a_off + k * 4 ..][0..4], @bitCast(av), .little);
+        std.mem.writeInt(u32, mem[b_off + k * 4 ..][0..4], @bitCast(bv), .little);
+    }
+
+    var js: std.ArrayList(u8) = .empty;
+    defer js.deinit(gpa);
+    try js.appendSlice(gpa,
         \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
         \\const p = createProgram();
-        \\for (let k = 0; k < 512; k++) p.tables.Weights.data[k] = Math.fround(Math.sin(k * 0.17) * 0.5);
-        \\for (let k = 0; k < 67; k++) {
-        \\  p.tables.Obs.data[k] = Math.fround(Math.cos(k * 0.23) * 0.75);
-        \\  p.tables.Obs.alt[k] = Math.fround((k - 33) * 0.03);
+        \\const f32Bits = (v) => { const b = new Float32Array([v]); return new Uint32Array(b.buffer)[0]; };
+        \\for (let k = 0; k < 4096; k++) {
+        \\  p.tables.Vecs.a[k] = (((k * 41 + 3) % 127) - 63) * 0.00390625;
+        \\  p.tables.Vecs.b[k] = (((k * 59 + 17) % 113) - 56) * 0.00390625;
         \\}
-        \\for (const n of [0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 63, 64, 65, 67]) {
-        \\  for (const base of [0, 1, 64, 192, 445]) {
-        \\    const got = p.actions.mlp_dot_simd(base, n, 0.25);
-        \\    const ref = p.actions.mlp_dot_scalar(base, n, 0.25);
-        \\    assert.ok(Math.abs(got - ref) < 1e-5, `mlp_dot mismatch base=${base} n=${n}: ${got} vs ${ref}`);
-        \\  }
-        \\  assert.ok(Math.abs(p.actions.dot_simd(n, -0.125) - p.actions.dot_scalar(n, -0.125)) < 1e-5);
-        \\  assert.ok(Math.abs(p.actions.sum_simd(n) - p.actions.sum_scalar(n)) < 1e-5);
-        \\}
-        \\assert.throws(() => p.actions.mlp_dot_simd(-1, 8, 0), WebAssembly.RuntimeError);
-        \\assert.throws(() => p.actions.mlp_dot_simd(508, 8, 0), WebAssembly.RuntimeError);
-        \\assert.throws(() => p.actions.mlp_dot_simd(512, 4, 0), WebAssembly.RuntimeError);
+        \\
     );
+    for ([_]i32{ 128, 1024, 4096 }) |n| {
+        const got = (try inst.call("dot_large", &.{.{ .i32 = n }})).?.f32;
+        const ref = (try inst.call("dot_large_scalar", &.{.{ .i32 = n }})).?.f32;
+        try std.testing.expect(@abs(got - ref) < 1e-4);
+        try js.print(gpa, "assert.equal(f32Bits(p.actions.dot_large({d})), {d});\n", .{ n, @as(u32, @bitCast(got)) });
+    }
+    try harness.runNodeTest(gpa, prog.bridge_js, js.items);
 }
 
 test "reduction reading a column written in the same loop stays scalar and preserves exact sum in VM and V8" {

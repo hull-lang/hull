@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const syntax = @import("hull_syntax");
+const ir_schema = @import("hull_ir").schema;
 const layout = @import("layout.zig");
 const layout_types = @import("layout_types.zig");
 const scan = @import("scan.zig");
@@ -105,6 +106,7 @@ pub fn solveLayouts(
             },
         }
 
+        const is_uniform = decls.items(.is_uniform)[di];
         var slab: layout.SlabLayout = .{
             .name = name,
             .decl_idx = @intCast(di),
@@ -216,7 +218,7 @@ pub fn solveLayouts(
         var need_expand = false;
         if (cap > 1) {
             for (slab.fields.items) |*f| {
-                if (f.kind == .scalar and isSlabFieldIndexed(source, unit, name, f.name)) {
+                if (f.kind == .scalar and layout_types.isSlabFieldIndexed(source, unit, name, f.name)) {
                     need_expand = true;
                     break;
                 }
@@ -225,7 +227,7 @@ pub fn solveLayouts(
         if (need_expand) {
             cursor = checkedAlign(&slab_overflow, @max(cursor, 16), 16);
             for (slab.fields.items) |*f| {
-                if (f.kind == .scalar and isSlabFieldIndexed(source, unit, name, f.name)) {
+                if (f.kind == .scalar and layout_types.isSlabFieldIndexed(source, unit, name, f.name)) {
                     if (std.math.mul(u64, cap64, f.byte_size)) |expanded| {
                         f.byte_size = expanded;
                         f.elem_count = cap;
@@ -244,9 +246,21 @@ pub fn solveLayouts(
         // Sort fields deterministically: non-arenas first by alignment DESC (then name ASC), arenas at tail.
         std.mem.sort(layout.FieldLayout, slab.fields.items, {}, fieldOrderLessThan);
 
+        var qual_cols: u32 = 0;
+        if (!is_uniform and !slab.is_gpu_only) {
+            for (slab.fields.items) |*f| {
+                if (f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) qual_cols += 1;
+            }
+        }
+        const stagger = qual_cols >= ir_schema.STAGGER_MIN_COLS;
+        var placed_qual: u32 = 0;
         for (slab.fields.items, 0..) |*f, fi| {
             f.dirty_bit = @intCast(fi);
             if (f.alignment > max_align) max_align = f.alignment;
+            if (stagger and f.kind == .column and ir_schema.isStaggerSize(f.byte_size)) {
+                if (placed_qual > 0) cursor = checkedAdd(&slab_overflow, cursor, ir_schema.COLUMN_STAGGER_BYTES);
+                placed_qual += 1;
+            }
             cursor = checkedAlign(&slab_overflow, cursor, f.alignment);
             f.offset = cursor;
             cursor = checkedAdd(&slab_overflow, cursor, f.byte_size);
@@ -320,75 +334,6 @@ fn emitLayoutOverflow(
         "Reduce array dimensions, capacity, or Arena byte size so total slab layout fits safely in memory.",
         null,
     );
-}
-
-fn isSlabFieldIndexed(
-    source: []const u8,
-    unit: *const syntax.ParsedUnit,
-    slab_name: []const u8,
-    field_name: []const u8,
-) bool {
-    const tokens = &unit.tokens;
-    const tags = tokens.items(.tag);
-    const decls = &unit.parse.decls;
-    const kinds = decls.items(.kind);
-    const body_starts = decls.items(.body_start_tok);
-    const end_toks = decls.items(.end_tok);
-
-    for (kinds, 0..) |k, di| {
-        switch (k) {
-            .action, .view, .test_block, .fuzz_block, .bench_block => {},
-            else => continue,
-        }
-        const b_start: usize = body_starts[di] + 1;
-        const b_end: usize = end_toks[di] -| 1;
-        if (b_start >= b_end) continue;
-        // Direct `SlabName.field[` or param `p: [mut] SlabName` -> `p.field[`
-        if (bodyIndexesField(source, tokens, b_start, b_end, slab_name, field_name)) return true;
-        var pi: usize = decls.items(.name_tok)[di] + 1;
-        while (pi < body_starts[di] and tags[pi] != .l_paren) : (pi += 1) {}
-        if (pi >= body_starts[di]) continue;
-        const rp = scan.findMatchingParen(tags, pi, body_starts[di]) orelse continue;
-        var j = pi + 1;
-        while (j < rp) : (j += 1) {
-            if (!scan.isWordTag(tags[j])) continue;
-            const col = scan.skipComments(tags, j + 1, rp);
-            if (col >= rp or tags[col] != .colon) continue;
-            var t_i = scan.skipComments(tags, col + 1, rp);
-            if (t_i < rp and (tags[t_i] == .kw_mut or tags[t_i] == .kw_borrow or tags[t_i] == .kw_consume)) {
-                t_i = scan.skipComments(tags, t_i + 1, rp);
-            }
-            if (t_i < rp and tags[t_i] == .question) t_i = scan.skipComments(tags, t_i + 1, rp);
-            if (t_i < rp and tags[t_i] == .ident and std.mem.eql(u8, lexer.sliceOf(source, tokens, t_i), slab_name)) {
-                const pname = lexer.sliceOf(source, tokens, j);
-                if (bodyIndexesField(source, tokens, b_start, b_end, pname, field_name)) return true;
-            }
-        }
-    }
-    return false;
-}
-
-fn bodyIndexesField(
-    source: []const u8,
-    tokens: *const TokenList,
-    start: usize,
-    end: usize,
-    obj_name: []const u8,
-    field_name: []const u8,
-) bool {
-    const tags = tokens.items(.tag);
-    var i = start;
-    while (i + 3 < end) : (i += 1) {
-        if (tags[i] != .ident or !std.mem.eql(u8, lexer.sliceOf(source, tokens, i), obj_name)) continue;
-        const dot_i = scan.skipComments(tags, i + 1, end);
-        if (dot_i >= end or tags[dot_i] != .dot) continue;
-        const f_i = scan.skipComments(tags, dot_i + 1, end);
-        if (f_i >= end or !scan.isWordTag(tags[f_i])) continue;
-        if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, f_i), field_name)) continue;
-        const lb_i = scan.skipComments(tags, f_i + 1, end);
-        if (lb_i < end and tags[lb_i] == .l_bracket) return true;
-    }
-    return false;
 }
 
 fn findCapacityNumTok(tags: []const lexer.Tag, name_tok: u32, body_start: u32) ?u32 {
