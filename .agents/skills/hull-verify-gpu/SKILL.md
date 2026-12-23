@@ -26,8 +26,10 @@ hull fmt --check src/*.hull
 hull check --budget src/<entry>.hull
 # On .hull sources, mismatches attribute the exact Table.column[row] (diff_table/diff_column/diff_row in --json)
 hull run src/<entry>.hull --rollback-check="reset:step(0.016):120:16" --reset-leak-check="reset:step(0.016)"
+# When using CPU @tune, sweep configs against an independent untuned compile and assert exercised: true + full_coverage: true for every entry in tuned_functions (add calls or raise tune.budget_ms if incomplete; E_TUNE_UNEXERCISED fires only when no @tune function runs; E_TUNE_NONDETERMINISTIC fires on divergence)
+hull run src/<entry>.hull --call="reset(42)" --call="step(0.016)*16" --tune --json
 
-# 2. Offline <5 ms WGSL validator + static fragment-cost analyzer
+# 2. Offline <5 ms WGSL validator + static fragment-cost analyzer + tune_spaces reflection
 hull check --wgsl --json src/shaders
 
 # 3. Generated module declarations + strict TypeScript (with @webgpu/types) + Vite dev boot smoke check
@@ -46,7 +48,7 @@ hull-vite smoke --json
   - `E_WGSL_STORAGE_BUFFER_LIMIT` (`<= 8` per stage), `E_WGSL_STORAGE_TEXTURE_LIMIT` (`<= 4`), `E_WGSL_UNIFORM_BUFFER_LIMIT` (`<= 12`).
   - `E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS` — Core WebGPU allows `read_write` ONLY on `r32uint`, `r32sint`, `r32float`.
   - `E_WGSL_DERIVATIVE_UNIFORMITY` — `dpdx*`, `dpdy*`, `fwidth*`, `textureSample`, `textureSampleCompare`, `textureSampleBias` inside non-uniform control flow.
-  - `E_WGSL_UNIFORM_ARRAY_STRIDE`, `E_WGSL_UNIFORM_RUNTIME_ARRAY`, `E_WGSL_UNIFORM_STRUCT_ALIGN`, `E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION`, `E_WGSL_INVALID_ALIGN_ATTR`, `E_WGSL_MISSING_WORKGROUP_SIZE`, `E_WGSL_UNBALANCED_DELIMITER`.
+  - `E_WGSL_UNIFORM_ARRAY_STRIDE`, `E_WGSL_UNIFORM_RUNTIME_ARRAY`, `E_WGSL_UNIFORM_STRUCT_ALIGN`, `E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION`, `E_WGSL_INVALID_ALIGN_ATTR`, `E_WGSL_MISSING_WORKGROUP_SIZE`, `E_WGSL_UNBALANCED_DELIMITER`, `E_WGSL_INVALID_TUNE_META` (strict `// @hull-tune-meta` validation + top-level `tune_spaces` reflection for `@hull-lang/vite` `TUNE_SPACES`).
 - **Static fragment-cost warnings (inspect `frag_costs` in JSON & fix hot shaders):**
   - `W_WGSL_FRAG_TAP_BUDGET` — `> 16` unconditional texture taps or `> 28` total static taps per `@fragment`.
   - `W_WGSL_FRAG_LOOP_MAT_MUL` — `mat3`/`mat4` multiplication inside a `@fragment` loop (hoist linear step outside loop).
@@ -131,6 +133,7 @@ Runs headless Chrome with `--disable-gpu-vsync --disable-frame-rate-limit --run-
   - `dispose()` — idempotent; restores `device` methods when the last guard detaches.
 - When `p95Ms > 8.33 ms`, instrument passes with `createGpuPassTimer(device, passLabels)` (or `graph.timer` from `createGpuGraph`) in `@hull-lang/sdk` and expose `timer.getPassUs()` on the app's perf hook. Always call `timer.resolve(encoder)` before `encoder.finish()`, submit the command buffer (`device.queue.submit([cmd])`), and call `timer.poll()` **after** `submit()` (calling `poll()` before `submit()` throws fail-fast). Optimize the single largest `µs` pass first — never guess.
 - `hull-vite capture` automatically requests Dawn `timestamp-query` when the adapter supports it, enabling headless GPU pass timing alongside `hull vqa`.
+- **GPU `@tune @compute` parity & leak gate:** When autotuning compute kernels with `tuneComputeKernel` (`@hull-lang/sdk`) or `createTunedGpuParticlePool` (`@hull-lang/engine`), run a headless Dawn/WebGPU check asserting **0-byte output diff** across `(workgroup, items, vec)` configs (including `vec: 4` non-multiple-of-4 tails) and **`0/0/0` GPU leaks** (`liveTexturesDelta === 0`, `liveBuffersDelta === 0`, `msaaStoreViolations === 0`) under `installGpuLeakGuard(device)` after tuning and disposal.
 
 ---
 

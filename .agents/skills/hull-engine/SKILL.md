@@ -5,7 +5,7 @@ description: Build deterministic 2D, isometric, 3D, RL, and multiplayer games wi
 
 # `@hull-lang/engine` — Opt-In Game Engine Layer
 
-Authoring guide for **[`@hull-lang/engine`](https://github.com/hull-lang/hull-engine)**, an **opt-in** deterministic Struct-of-Arrays (SoA) game engine layer built on top of **[Hull](https://hull-lang.org)**.
+Authoring guide for **[`@hull-lang/engine`](https://github.com/hull-lang/hull-engine)** (`@hull-lang/engine@0.4.0` on **Hull 0.9.0**: `@hull-lang/sdk@^0.9.0`, `@hull-lang/vite@^0.9.0`), an **opt-in** deterministic Struct-of-Arrays (SoA) game engine layer built on top of **[Hull](https://hull-lang.org)**.
 
 - **When NOT to use this skill:** Standalone shaders, CAD, physics demos, charts, and non-game simulations should use [hull-dev](../hull-dev/SKILL.md) directly without `@hull-lang/engine`.
 - **When to opt in:** 2D, isometric, 3D, FPS/TPS, RL-bot, or multiplayer games that want a canonical SoA world slab, 3D spatial physics, a universal 5-mode camera, 3-pass GPU frustum culling, preset sky/water/particle passes, Wasm SIMD128 MLP policies, rollback netcode, and terminal slab inspection—with **zero hand-written `.wgsl` files** and **zero UI framework dependencies**.
@@ -45,7 +45,7 @@ config {
 }
 ```
 
-- **5-layer game starter (`templates/game/`):** Start new games with the shipped 5-layer layout (`src/content/` `data_only: true`, `src/sim/schema.hull` `< 200` lines + `step.hull`, `src/assets/`, `src/render/*.hull` zero `.wgsl`, `src/host/`) and default-on `lint { max_file_lines: 500 }` (`0` disables).
+- **5-layer game starter (`templates/game/`):** Start new games directly from the repo template (excluded from the npm library tarball) via `npx degit hull-lang/hull-engine/templates/game my-hull-game` — ships the 5-layer layout (`src/content/` `data_only: true`, `src/sim/schema.hull` `< 200` lines + `step.hull`, `src/assets/`, `src/render/*.hull` zero `.wgsl`, `src/host/`) and default-on `lint { max_file_lines: 500 }` (`0` disables).
 - **Workspace table sizing (`capacities`):** Scale engine tables up for dense scenes or shrink them down for tight Wasm/GPU budgets in your game's `.config.hull` without forking `@hull-lang/engine` (`Transforms`, `Colliders`, `Contacts`, `Input`, `CullItems`, `CullVisible`, `VfxParticles`, `SurfaceMaterials`, `BoneMats`; `Contacts` is a `ring` table and must remain a power of 2 or fail closed with `E_CONFIG_CAPACITY`). `@hull-lang/vite` forwards workspace capacities to package-owned `@hull-lang/engine` shaders (`?compute`/`?render`/`?wasm`) automatically via `--capacities-from`.
 - **Never leak game logic into `core/` or `parts/`.** Keep genre rules, game HUD overlays, entity tables, and custom shaders inside your game layer.
 - **Zero hand-written `.wgsl`:** Author shaders in `.hull` (`@compute`, `@vertex`, `@fragment`, `@shared fn`, `@gpu_fn`), import via `.hull?compute` / `.hull?render`, and bind using compiler-emitted `ENTRY_BINDINGS`, `STRUCT_SIZES`, and `GPU_TABLES` column offsets.
@@ -87,7 +87,7 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 - `mat4LookAt` accepts arbitrary `up` vectors with collinear nadir/zenith fallback.
 
 ### GPU Frustum Culling, Targets, Debug, glTF 2.0 `.glb`, Assets, Levels & Scene (`core/`)
-- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`, zero `W_PROVER_COMPUTE_RACE` under Hull 0.8.0) for up to `CullItems.cap` / `CullVisible.cap` items (default `2048`) / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
+- **`createGpuFrustumCuller`** (`core/render/cull.ts`): Metal-safe 3-pass `dispatchChainedCompute` (`reset -> cull_transforms|cull_items -> clamp`, zero `W_PROVER_COMPUTE_RACE` under Hull 0.9.0; stays plain `@compute(64)` because `cull_transforms`/`cull_items` rely on schedule-dependent `atomic_add` compaction indices) for up to `CullItems.cap` / `CullVisible.cap` items (default `2048`) / `8` batches. Read `culler.batchIndirectOffset(b)` and `culler.batchBase(b)`. **Allocate one culler per view** (`encode()` throws if called twice on the same `GPUCommandEncoder`).
 - **`createCoreRenderTargets`** (`core/render/targets.ts`), **`createDebugLinePass`** (`core/render/debug.ts`), **`createCorePassTimer` / `installCoreGpuLeakGuard`** (`core/render/graph.ts`), and **`projectAabb` / `exportGbufferFrame`** (`core/render/projection.ts`).
 - **glTF 2.0 `.glb` + `@gpu_fn` GPU Skinning (`core/mesh/`):**
   - Prefer `.glb` authored by headless 3D toolchains (`sculta`, `hullyeah`, `bonedry`, `caulker`) or standard glTF 2.0 producers over hand-typed TS vertex soup.
@@ -108,7 +108,7 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 | :--- | :--- | :--- |
 | **Atmosphere** | `parts/atmosphere/sky.{ts,hull}` | `createSkyPass({ device, format, preset, overrides })` with `"clear_day" \| "overcast" \| "storm" \| "night" \| "space"`. `rainStrength = 0` disables all rain math. Re-exportable `@shared fn`: `tonemap_output`, `atmos_fog`, `atmos_horizon`, `atmos_reflection`. |
 | **Water** | `parts/water/{surface,buoyancy,ocean}.{hull,ts}` | `WaveParams[1]` (`init_wave_preset(0..3)` — zero amplitude floor), `BuoyancyParams[1]` (`init_buoyancy_defaults()`, `sample_buoyancy_4pt`, `step_floating_body` using `WaveParams[0]` directly for CPU/GPU parity), `createOceanPass` (`"calm" \| "swell" \| "storm"`, `readWaveParamsFromSlab`, custom `waves` + `wakes`). Compose game water shaders over `@shared fn ocean_surface_shade`. |
-| **Particles** | `parts/particles/{pool,render}.{hull,ts}` | `createGpuParticlePool({ device, killY: null })` (`killY` disabled by default so negative `Y` caves/underwater survive; pass a number to enable kill plane) + `createParticleRenderPass` (defaults to `msaaCount: 4`, auto-sRGB, `"alpha" \| "additive"`). |
+| **Particles** | `parts/particles/{pool,render}.{hull,ts}` | `pool.hull` annotates `step_particles` with `@tune(workgroup: [32, 64, 128, 256], items: [1, 2, 4], vec: [1, 4])` (`TUNE_SPACES.step_particles` / `STEP_PARTICLES_TUNE_SPACE`). Use `createGpuParticlePool({ device, killY: null })` for synchronous zero-cost defaults (`killY` disabled by default so negative `Y` caves/underwater survive; pass a number to enable kill plane), or `await createTunedGpuParticlePool({ device, killY: null, tune? })` to autotune over isolated scratch buffers (0-byte diff parity, unconditional `0/0/0` GPU leak cleanup, returns `{ ...pool, tuneResult }`). Pair with `createParticleRenderPass` (defaults to `msaaCount: 4`, auto-sRGB, `"alpha" \| "additive"`). |
 | **Micro-NN** | `parts/nn/{mlp_infer,rl_slab,weights}` | `64 -> 64 -> 6` Wasm SIMD128 MLP (`18,200 B` weights): `createWasmMlpRunner(prog, weights).inferVector(obs, off, outVec)`, `encodeWeightsBinary`/`decodeWeightsBinary`, `quantizeWeightsInt8`, `AgentObs[32]`, `Episode[1]`. |
 | **Netcode** | `parts/net/{snapshot_ring,timing}.ts` | `SnapshotRing` (`saveFromMemory`, `restoreToMemory`, `pruneBefore`; rejects negative ticks) + `NetTimingController` (RFC 6298 RTT/jitter EWMA, `computeDesiredClientTick`, clock slew). |
 
@@ -116,7 +116,7 @@ Zero-allocation right-handed Y-up WebGPU `[0, 1]` math supporting 5 `CameraRig` 
 
 ## 4. Host Runtime, Glass-Box Inspector & Verification
 
-- **Host utilities (`core/host/`):** `SlabRuntime` (`snapshotInto`, `restore`, `fork`, `safeStep` with pre-tick trap rollback, `readCell`/`writeCell`, `diffWith`), `createFixedStepAccumulator({ hz })`, `KeyboardState`/`PointerTracker` (auto-reset on blur/hidden/pointercancel), `createCoreAudioContext`, and `RollingCommandTape`/`saveCapture`.
+- **Host utilities (`core/host/`):** `SlabRuntime` (`snapshotInto`, `restore`, `fork`, `safeStep` with pre-tick trap rollback, `autotune(probeInvoke, opts?)` delegating to `@hull-lang/sdk` `tuneWasmProgram` with locked full-slab `[0, layout.totalBytes)` snapshot/restore, regression guards, `HULL_LAYOUT`-keyed persistent caching, and mid-tune disposal safety returning `{ aborted: true }`, `readCell`/`writeCell`, `diffWith`), `createFixedStepAccumulator({ hz })`, `KeyboardState`/`PointerTracker` (auto-reset on blur/hidden/pointercancel), `createCoreAudioContext`, and `RollingCommandTape`/`saveCapture`.
 - **Glass-box terminal CLI (`core/host/inspect.ts`):** Always pass `--reset="action(args)"` or `--snap=<file>` (fails closed otherwise):
   ```sh
   bun core/host/inspect.ts look --module=dist/game/program.js --reset="reset_world(42,0.0166667)" --ticks=10 --json
