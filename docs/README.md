@@ -77,7 +77,9 @@ Hull supports a thin, typed `.hull -> WGSL` render shader subset (`--target=wasm
 
 - `uniform hull Name[1] { ... }` emits std140-aligned `<Name>Uniform` structs bound as `var<uniform>`.
 - `@varying struct Name { ... }` declares vertex-to-fragment interpolants (`@builtin(position)` + `@location(k)`).
-- `@vertex fn` and `@fragment fn` read `uniform hull` and `hull` / `gpu hull` tables, call `@shared fn` math, and support `fwidth`, `dpdx`, `dpdy`, and `discard`.
+- `@gpu_fn` declares GPU-only read-only WGSL helpers that read `hull`, `gpu hull`, and `uniform hull` tables without duplicating helper code across passes (never emitted to Wasm; direct/mutual recursion fails with `E_GPU_FN_RECURSION`).
+- `@vertex fn` and `@fragment fn` read `uniform hull` and `hull` / `gpu hull` tables, call `@shared fn` and `@gpu_fn` math, and support `fwidth`, `dpdx`, `dpdy`, and `discard`.
+- Unused CPU tables are stripped from `render.wgsl` and `compute.wgsl`; shader-referenced tables with WGSL §15.2/§15.3 reserved column names fail closed at `hull check` (`E_WGSL_RESERVED_COLUMN`).
 - Keep `.hull` render shaders focused on typed procedural/uniform/storage pipelines; complex texture/sampler/MRT shaders remain explicit `.wgsl` with `// @hull-structs`.
 
 ## Architectural Layers (`.config.hull` `[layers]`)
@@ -126,7 +128,8 @@ config {
 - **Generational `Handle(T)` & `lru` eviction:** `hull Name[Cap, lru]` and `Handle(T)` columns enforce generational validity checks on slot lookup so stale handles never alias recycled rows.
 - **Exhaustive `match` & `W_BOOL_STATE_SOUP`:** Model entity phases as `enum` + exhaustive `match` (compiler rejects missing arms; `W_BOOL_STATE_SOUP` flags tables accumulating sprawling boolean flags).
 - **`@ephemeral` tables & authoritative hashing:** Mark scratch/render-only tables `@ephemeral hull ...` so compiler-generated `hull_slab_hash()` hashes only authoritative gameplay state and `hull_reset_authoritative()` zeroes authoritative tables cleanly. `HULL_LAYOUT` separates `layoutHash` (storage schema) from `buildHash` (code changes) for safe `migrateHullSlab` hot-reload.
-- **Headless determinism gates:** `hull run sim.hull --rollback-check=reset:step:120:16` proves save/restore bit-exactness across rollbacks, and `--reset-leak-check=reset:step` proves clean resets leave zero stale authoritative bytes.
+- **Headless determinism gates:** `hull run sim.hull --rollback-check=reset:step:120:16` proves save/restore bit-exactness across rollbacks, and `--reset-leak-check=reset:step` proves clean resets leave zero stale authoritative bytes — mapping any mismatched byte offset directly to `Table.column[row]` (`diff_table`, `diff_column`, `diff_row` in `--json`).
+- **Configurable module-size lint:** `.config.hull` defaults `lint { max_file_lines: 500 }` (non-blocking `W_FILE_TOO_LARGE` per module; set `0` or `strict_lint: false` to disable).
 
 ## Deterministic Math
 
