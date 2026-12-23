@@ -13,10 +13,13 @@ const layout_box = @import("layout_box.zig");
 const a11y_tree = @import("a11y_tree.zig");
 const source_link = @import("source_link.zig");
 
+pub const LoadSourceFn = *const fn (io: Io, gpa: std.mem.Allocator, path: []const u8) anyerror![]u8;
+
 pub const SuiteOptions = struct {
     viewport: dom_sim.Viewport = .{},
     max_threads: usize = 0, // 0 = auto-detect CPU count
     parallel: bool = true,
+    load_source: ?LoadSourceFn = null,
 };
 
 pub const FileResult = struct {
@@ -55,6 +58,7 @@ const SharedCtx = struct {
     paths: []const []const u8,
     results: []FileResult,
     viewport: dom_sim.Viewport,
+    load_source: ?LoadSourceFn,
     next_idx: std.atomic.Value(usize),
 };
 
@@ -83,6 +87,7 @@ pub fn runSuite(
         .paths = paths,
         .results = results,
         .viewport = opts.viewport,
+        .load_source = opts.load_source,
         .next_idx = std.atomic.Value(usize).init(0),
     };
 
@@ -122,11 +127,21 @@ fn workerMain(ctx: *SharedCtx) void {
     while (true) {
         const idx = ctx.next_idx.fetchAdd(1, .monotonic);
         if (idx >= ctx.paths.len) break;
-        ctx.results[idx] = runOneFile(ctx.io, ctx.gpa, ctx.paths[idx], ctx.viewport);
+        ctx.results[idx] = runOneFileWithLoader(ctx.io, ctx.gpa, ctx.paths[idx], ctx.viewport, ctx.load_source);
     }
 }
 
 pub fn runOneFile(io: Io, gpa: std.mem.Allocator, path: []const u8, viewport: dom_sim.Viewport) FileResult {
+    return runOneFileWithLoader(io, gpa, path, viewport, null);
+}
+
+fn runOneFileWithLoader(
+    io: Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    viewport: dom_sim.Viewport,
+    load_source: ?LoadSourceFn,
+) FileResult {
     const t0 = sys.nowMonotonic(io);
     var res: FileResult = .{ .path = path };
 
@@ -134,7 +149,7 @@ pub fn runOneFile(io: Io, gpa: std.mem.Allocator, path: []const u8, viewport: do
     defer arena.deinit();
     const wa = arena.allocator();
 
-    const src = source_link.loadLinkedSource(io, wa, path) catch |err| {
+    const src = (if (load_source) |loader| loader(io, wa, path) else source_link.loadLinkedSource(io, wa, path)) catch |err| {
         res.err_name = @errorName(err);
         res.elapsed_us = sys.elapsedUs(io, t0);
         return res;

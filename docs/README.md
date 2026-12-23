@@ -98,6 +98,28 @@ config {
 - `data_only: true` restricts files to `use`, `hull`, `enum`, and pure literal `populate_defs*` actions (no `if`, `for`, `while`, `match`, host effects, or non-constructor calls).
 - Enforced across both `.hull` `use` imports and WGSL `// @hull-structs "..."` directives.
 
+## Compile-Time Table Capacity Overrides (`.config.hull` `capacities`)
+
+Override static `hull` table capacities per workspace without forking shared packages or introducing generic syntax:
+
+```hull
+config {
+  packages { "@hull-lang/engine": "./node_modules/@hull-lang/engine" }
+  capacities {
+    Transforms: 8192
+    Colliders: 8192
+    SurfaceMaterials: 256
+    VfxParticles: 16384
+  }
+}
+```
+
+- Rewrites matching `hull Name[Cap]` headers and matching `[Cap]` column lengths at link time with exact line preservation across `hull check`, `hull build`, `hull run`, `hull audit`, `hull test` (including `--headless`), `hull render`, and `hull dev` (Wasm, WGSL, `structs.wgsl`, `HULL_LAYOUT`, `hull-prover`, and `@budget` proofs).
+- Library/engine `.hull` code should loop and bounds-check against `Table.cap` rather than hardcoded capacity literals.
+- Tables not declared in a given compilation unit are ignored cleanly; overriding a `uniform hull` to a capacity other than `1`, or overriding a `ring` table to a non-power-of-2 capacity, fails closed (`E_CONFIG_CAPACITY`).
+- **Precedence:** each compilation loads the nearest ancestor `.config.hull`. Passing `--capacities-from=<path>` merges only `capacities` from `<path>` on top of the nearest config (higher precedence) while preserving the nearest config's `layers` and `packages`.
+- `@hull-lang/vite` automatically forwards the nearest workspace `.config.hull` (walking up from the Vite root) via `--capacities-from=<path>` **only** for package-owned entries (inside `node_modules/`, configured `packages` including symlinked workspace packages, or outside the Vite root), so app-owned nested `.config.hull` files keep exact CLI parity while package shaders (`?compute`/`?render`/`?wasm`) inherit workspace capacities and invalidate cache on edit.
+
 ## State Safety, Handles & Rollback Proofs
 
 - **Generational `Handle(T)` & `lru` eviction:** `hull Name[Cap, lru]` and `Handle(T)` columns enforce generational validity checks on slot lookup so stale handles never alias recycled rows.

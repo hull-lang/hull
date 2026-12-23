@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
 import { createServer as createViteServer, resolveConfig } from "vite";
@@ -1565,6 +1565,140 @@ fn step(i: u32, p: mut Particles) {
     expect(procPkg.structs.some((s) => s.name === "ExtSlabSlab")).toBe(true);
     expect(procPkg.hullDeps).toContain(join(tmp, ".config.hull"));
 
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test("capacities in .config.hull override both imported and direct package .hull entries and invalidate cache on edit", () => {
+    const tmp = "/tmp/hull-vite-capacities-test";
+    rmSync(tmp, { recursive: true, force: true });
+    mkdirSync(join(tmp, "src"), { recursive: true });
+    mkdirSync(join(tmp, "node_modules", "@test", "engine", "core"), { recursive: true });
+
+    // Package ships its own .config.hull with layers and small default table capacities
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "engine", ".config.hull"),
+      'config {\n  layers {\n    layer core { dir: "core", allow: ["core"] }\n  }\n}\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "node_modules", "@test", "engine", "core", "surface.hull"),
+      "hull SurfaceMaterials[16] {\n  friction: [16]f32\n}\nfn mat_cap() -> i32 {\n  return i32(SurfaceMaterials.cap)\n}\n",
+      "utf8",
+    );
+
+    const cfgPath = join(tmp, ".config.hull");
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 128 }\n}\n',
+      "utf8",
+    );
+    const appSim = join(tmp, "src", "sim.hull");
+    writeFileSync(appSim, 'use "@test/engine/core/surface.hull"\nfn app_cap() -> i32 {\n  return mat_cap()\n}\n', "utf8");
+
+    // 1. App entry importing package table gets capacity 128 in HULL_LAYOUT and structs.wgsl
+    const appRes1 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: appSim, target: "wasm", check: true });
+    expect(readFileSync(appRes1.jsPath, "utf8")).toContain("capacity: 128");
+    expect(appRes1.wgslStructsPath).toBeTruthy();
+    if (appRes1.wgslStructsPath) {
+      expect(readFileSync(appRes1.wgslStructsPath, "utf8")).toContain("array<f32, 128>");
+    }
+
+    // 2. Direct package entry (whose nearest .config.hull is inside node_modules) receives root capacities via --capacities-from
+    const pkgEntry = join(tmp, "node_modules", "@test", "engine", "core", "surface.hull");
+    const pkgRes1 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: pkgEntry, target: "wasm", check: true });
+    expect(pkgRes1.deps).toContain(cfgPath);
+    expect(readFileSync(pkgRes1.jsPath, "utf8")).toContain("capacity: 128");
+    expect(pkgRes1.wgslStructsPath).toBeTruthy();
+    if (pkgRes1.wgslStructsPath) {
+      expect(readFileSync(pkgRes1.wgslStructsPath, "utf8")).toContain("array<f32, 128>");
+    }
+
+    // 3. Editing root .config.hull capacities invalidates cache and recompiles both to 256
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 256 }\n}\n',
+      "utf8",
+    );
+    const appRes2 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: appSim, target: "wasm", check: true });
+    const pkgRes2 = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: pkgEntry, target: "wasm", check: true });
+    expect(appRes2.outDir).not.toBe(appRes1.outDir);
+    expect(pkgRes2.outDir).not.toBe(pkgRes1.outDir);
+    expect(readFileSync(appRes2.jsPath, "utf8")).toContain("capacity: 256");
+    expect(readFileSync(pkgRes2.jsPath, "utf8")).toContain("capacity: 256");
+
+    // 4. App-owned nested .config.hull retains precedence over root .config.hull (matches CLI)
+    mkdirSync(join(tmp, "src", "nested"), { recursive: true });
+    writeFileSync(
+      join(tmp, "src", "nested", ".config.hull"),
+      "config {\n  capacities { LocalTbl: 64 }\n}\n",
+      "utf8",
+    );
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 256, LocalTbl: 128 }\n}\n',
+      "utf8",
+    );
+    const nestedFile = join(tmp, "src", "nested", "local.hull");
+    writeFileSync(nestedFile, "hull LocalTbl[16] {\n  v: [16]f32\n}\nfn cap_v() -> i32 {\n  return i32(LocalTbl.cap)\n}\n", "utf8");
+    const nestedRes = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: nestedFile, target: "wasm", check: true });
+    expect(readFileSync(nestedRes.jsPath, "utf8")).toContain("capacity: 64");
+    expect(nestedRes.deps).not.toContain(cfgPath);
+
+    // 5. Monorepo-level .config.hull above Vite root is tracked in deps and invalidates cache on edit
+    const monoRoot = "/tmp/hull-vite-monorepo-cap-test";
+    rmSync(monoRoot, { recursive: true, force: true });
+    mkdirSync(join(monoRoot, "apps", "g", "src"), { recursive: true });
+    const monoCfg = join(monoRoot, ".config.hull");
+    const monoEntry = join(monoRoot, "apps", "g", "src", "t.hull");
+    writeFileSync(monoCfg, "config { capacities { MonoTbl: 64 } }\n", "utf8");
+    writeFileSync(monoEntry, "hull MonoTbl[16] { v: [16]f32 }\nfn m() -> i32 { return i32(MonoTbl.cap) }\n", "utf8");
+    const monoRes1 = compileHullFile({ hullBin: HULL_BIN, root: join(monoRoot, "apps", "g"), entryFile: monoEntry, target: "wasm", check: true });
+    expect(monoRes1.deps).toContain(monoCfg);
+    expect(readFileSync(monoRes1.jsPath, "utf8")).toContain("capacity: 64");
+    writeFileSync(monoCfg, "config { capacities { MonoTbl: 128 } }\n", "utf8");
+    const monoRes2 = compileHullFile({ hullBin: HULL_BIN, root: join(monoRoot, "apps", "g"), entryFile: monoEntry, target: "wasm", check: true });
+    expect(monoRes2.outDir).not.toBe(monoRes1.outDir);
+    expect(readFileSync(monoRes2.jsPath, "utf8")).toContain("capacity: 128");
+
+    // 6. Monorepo config above Vite root is also forwarded to package entries with their own .config.hull
+    mkdirSync(join(monoRoot, "node_modules", "@test", "mono-pkg", "core"), { recursive: true });
+    writeFileSync(
+      join(monoRoot, "node_modules", "@test", "mono-pkg", ".config.hull"),
+      'config { layers { layer core { dir: "core", allow: ["core"] } } }\n',
+      "utf8",
+    );
+    const monoPkgEntry = join(monoRoot, "node_modules", "@test", "mono-pkg", "core", "mat.hull");
+    writeFileSync(monoPkgEntry, "hull MonoTbl[16] { v: [16]f32 }\nfn p() -> i32 { return i32(MonoTbl.cap) }\n", "utf8");
+    const monoPkgRes = compileHullFile({
+      hullBin: HULL_BIN,
+      root: join(monoRoot, "apps", "g"),
+      entryFile: monoPkgEntry,
+      target: "wasm",
+      check: true,
+    });
+    expect(monoPkgRes.deps).toContain(monoCfg);
+    expect(readFileSync(monoPkgRes.jsPath, "utf8")).toContain("capacity: 128");
+
+    // 7. Symlinked workspace package (resolved to realpath packages/e inside Vite root) inherits workspace capacities
+    mkdirSync(join(tmp, "packages", "sym-eng", "core"), { recursive: true });
+    writeFileSync(
+      join(tmp, "packages", "sym-eng", ".config.hull"),
+      'config { layers { layer core { dir: "core", allow: ["core"] } } }\n',
+      "utf8",
+    );
+    const symRealEntry = join(tmp, "packages", "sym-eng", "core", "mat.hull");
+    writeFileSync(symRealEntry, "hull SurfaceMaterials[16] { v: [16]f32 }\nfn s() -> i32 { return i32(SurfaceMaterials.cap) }\n", "utf8");
+    symlinkSync(join(tmp, "packages", "sym-eng"), join(tmp, "node_modules", "@test", "sym-eng"), "dir");
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine", "@test/sym-eng": "./node_modules/@test/sym-eng" }\n  capacities { SurfaceMaterials: 256 }\n}\n',
+      "utf8",
+    );
+    const symRes = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: symRealEntry, target: "wasm", check: true });
+    expect(symRes.deps).toContain(cfgPath);
+    expect(readFileSync(symRes.jsPath, "utf8")).toContain("capacity: 256");
+
+    rmSync(monoRoot, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });
   });
 });

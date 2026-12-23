@@ -51,6 +51,7 @@ const RunOpts = struct {
     out_path: ?[]const u8 = null,
     rollback_spec: ?det.RollbackSpec = null,
     reset_leak_spec: ?det.ResetLeakSpec = null,
+    cap_cfg: ?[]const u8 = null,
 };
 
 fn parseRange(spec: []const u8) ?ByteRange {
@@ -83,6 +84,7 @@ fn loadWasmBytes(
     io: Io,
     gpa: std.mem.Allocator,
     path: []const u8,
+    cap_cfg: ?[]const u8,
     json_mode: bool,
     stdout: anytype,
     tracer: ?*trace.Tracer,
@@ -100,7 +102,7 @@ fn loadWasmBytes(
     const read_tok = if (tracer) |tr| tr.begin("read_hull", "io") else undefined;
     var load_err: module_loader.LoadErrorInfo = .{};
     defer load_err.deinit(gpa);
-    var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+    var linked = module_loader.loadLinkedSourceWithCaps(io, gpa, path, cap_cfg, &load_err) catch |err| {
         const meta = json_out.resolveLoadError(err, &load_err);
         try json_out.writeCliError(stdout, json_mode, meta.code, meta.file orelse path, meta.line, meta.col, meta.message, meta.tip);
         return null;
@@ -237,6 +239,9 @@ pub fn runWasm(
             opts.rollback_spec = det.parseRollbackSpec(a["--rollback-check=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--rollback-check=<reset_fn>:<step_fn>:<ticks>:<depth>`", "Require ticks >= 1, depth >= 1, and depth <= ticks.");
         } else if (std.mem.startsWith(u8, a, "--reset-leak-check=")) {
             opts.reset_leak_spec = det.parseResetLeakSpec(a["--reset-leak-check=".len..]) orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "invalid `--reset-leak-check=<reset_fn>:<step_fn>`", "Pass `<reset_fn>:<step_fn>`.");
+        } else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
+            opts.cap_cfg = a["--capacities-from=".len..];
+            if (opts.cap_cfg.?.len == 0) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`--capacities-from=` requires a non-empty `.config.hull` path", "Pass `--capacities-from=/path/to/.config.hull`.");
         } else if (std.mem.startsWith(u8, a, "-")) {
             return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", a, "Unknown flag for `hull run`.");
         } else if (opts.file_path == null) {
@@ -249,7 +254,7 @@ pub fn runWasm(
     const path = opts.file_path orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`hull run` requires a `.hull` or `.wasm` file", "Usage: hull run <file.hull|file.wasm> --call=<fn>");
     if (opts.dump_range != null and opts.out_path == null) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--dump=<offset:len>` requires `--out=<file>`", "Pass `--out=<file>` alongside `--dump=`.");
 
-    const wasm_bytes = (try loadWasmBytes(io, gpa, path, opts.json_mode, stdout, tracer)) orelse return 1;
+    const wasm_bytes = (try loadWasmBytes(io, gpa, path, opts.cap_cfg, opts.json_mode, stdout, tracer)) orelse return 1;
     defer gpa.free(wasm_bytes);
 
     const parse_tok = if (tracer) |tr| tr.begin("vm_parse", "vm") else undefined;

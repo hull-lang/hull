@@ -1,9 +1,19 @@
 //! Shared data types, source-line mapping, and strict `use`-line parsing for `module_loader.zig`.
 
 const std = @import("std");
+const syntax = @import("hull_syntax");
 const embed_loader = @import("embed_loader.zig");
 
 pub const EmbeddedFile = embed_loader.EmbeddedFile;
+
+pub const VisitState = enum { visiting, visited };
+
+pub const CapacitySpan = struct {
+    orig_start: u32,
+    orig_end: u32,
+    new_start: u32,
+    new_end: u32,
+};
 
 pub const ModuleSpan = struct {
     path: []u8,
@@ -21,6 +31,8 @@ pub const LinkedSource = struct {
     module_count: usize,
     embedded_files: []EmbeddedFile = &.{},
     spans: []ModuleSpan = &.{},
+    capacity_overrides_applied: u32 = 0,
+    capacity_spans: []CapacitySpan = &.{},
 
     pub fn deinit(self: *LinkedSource, gpa: std.mem.Allocator) void {
         gpa.free(self.source);
@@ -32,8 +44,42 @@ pub const LinkedSource = struct {
         if (self.embedded_files.len > 0) gpa.free(self.embedded_files);
         for (self.spans) |sp| gpa.free(sp.path);
         if (self.spans.len > 0) gpa.free(self.spans);
+        if (self.capacity_spans.len > 0) gpa.free(self.capacity_spans);
         self.embedded_files = &.{};
         self.spans = &.{};
+        self.capacity_spans = &.{};
+    }
+
+    pub fn canFixInPlace(self: *const LinkedSource) bool {
+        return self.module_count == 1 and self.embedded_files.len == 0 and self.capacity_overrides_applied == 0;
+    }
+
+    /// Maps diagnostic `byte_span` and `fix` byte offsets from capacity-rewritten
+    /// source back to the original source file. Drops `fix` if it overlaps an
+    /// overridden capacity span so callers never corrupt overridden tokens on disk.
+    pub fn mapDiagToOriginal(self: *const LinkedSource, d: syntax.ast.Diagnostic) syntax.ast.Diagnostic {
+        if (self.capacity_spans.len == 0) return d;
+        var out = d;
+        out.byte_start = mapByteToOriginal(self.capacity_spans, d.byte_start);
+        out.byte_end = mapByteToOriginal(self.capacity_spans, d.byte_end);
+        const clamped_start = @min(@as(usize, d.byte_start), self.source.len);
+        const line_start_new: u32 = if (std.mem.lastIndexOfScalar(u8, self.source[0..clamped_start], '\n')) |nl|
+            @intCast(nl + 1)
+        else
+            0;
+        const line_start_orig = mapByteToOriginal(self.capacity_spans, line_start_new);
+        out.col = if (out.byte_start >= line_start_orig) (out.byte_start - line_start_orig) + 1 else d.col;
+        if (d.fix) |f| {
+            if (fixOverlapsCapacitySpan(self.capacity_spans, f.start_byte, f.end_byte)) {
+                out.fix = null;
+            } else {
+                var mf = f;
+                mf.start_byte = mapByteToOriginal(self.capacity_spans, f.start_byte);
+                mf.end_byte = mapByteToOriginal(self.capacity_spans, f.end_byte);
+                out.fix = mf;
+            }
+        }
+        return out;
     }
 
     /// Maps a 1-based line number in `self.source` back to its originating module path & line.
@@ -171,4 +217,30 @@ pub fn splitPackageSpec(spec: []const u8) PackageSpec {
     }
     const slash = std.mem.indexOfScalar(u8, spec, '/') orelse return .{ .pkg = spec, .sub = null };
     return .{ .pkg = spec[0..slash], .sub = spec[slash + 1 ..] };
+}
+
+fn mapByteToOriginal(spans: []const CapacitySpan, pos: u32) u32 {
+    var delta: i64 = 0;
+    for (spans) |sp| {
+        if (pos < sp.new_start) break;
+        if (pos <= sp.new_end) {
+            return if (pos == sp.new_end) sp.orig_end else sp.orig_start;
+        }
+        const orig_len: i64 = @as(i64, sp.orig_end) - @as(i64, sp.orig_start);
+        const new_len: i64 = @as(i64, sp.new_end) - @as(i64, sp.new_start);
+        delta += new_len - orig_len;
+    }
+    const mapped = @as(i64, pos) - delta;
+    return if (mapped < 0) 0 else @intCast(mapped);
+}
+
+fn fixOverlapsCapacitySpan(spans: []const CapacitySpan, start: u32, end: u32) bool {
+    for (spans) |sp| {
+        if (start == end) {
+            if (start > sp.new_start and start < sp.new_end) return true;
+        } else {
+            if (start < sp.new_end and end > sp.new_start) return true;
+        }
+    }
+    return false;
 }

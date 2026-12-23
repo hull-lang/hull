@@ -130,6 +130,14 @@ pub fn resolveLoadError(err: anyerror, info: *const module_loader.LoadErrorInfo)
             .message = raw_msg,
             .tip = info.tip orelse "Fix invalid keys, types, or syntax in `.config.hull`.",
         },
+        error.CapacityOverrideInvalid => .{
+            .code = info.code orelse "E_CONFIG_CAPACITY",
+            .file = info.file,
+            .line = line,
+            .col = col,
+            .message = raw_msg,
+            .tip = info.tip orelse "Remove invalid capacity overrides from `.config.hull`.",
+        },
         error.LayerImportViolation => .{
             .code = info.code orelse "E_LAYER_IMPORT",
             .file = info.file,

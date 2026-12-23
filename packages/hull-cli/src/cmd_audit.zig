@@ -113,7 +113,7 @@ fn auditEntry(io: Io, gpa: std.mem.Allocator, path: []const u8, opts: AuditOpts,
     defer gpa.free(src);
     defer linked.deinitMeta(gpa);
     const module_count = linked.module_count;
-    const can_fix_in_place = module_count == 1 and linked.embedded_files.len == 0;
+    const can_fix_in_place = linked.canFixInPlace();
     if (tracer) |tr| try tr.end(gpa, load_tok);
 
     var cfg_err: config_loader.ConfigErrorInfo = .{};
@@ -164,9 +164,9 @@ fn auditEntry(io: Io, gpa: std.mem.Allocator, path: []const u8, opts: AuditOpts,
 
     // Gate 1: canonical formatting check on <entry.hull>
     const fmt_tok = if (tracer) |tr| tr.begin("gate_fmt", "fe") else undefined;
-    const raw_entry_owned: ?[]u8 = if (module_count > 1) try sys.readFileAlloc(io, gpa, path) else null;
+    const raw_entry_owned: ?[]u8 = if (module_count > 1 or linked.capacity_overrides_applied > 0) try sys.readFileAlloc(io, gpa, path) else null;
     defer if (raw_entry_owned) |buf| gpa.free(buf);
-    const fmt_res = try checkFmt(gpa, raw_entry_owned orelse src, if (module_count == 1) &unit.tokens else null);
+    const fmt_res = try checkFmt(gpa, raw_entry_owned orelse src, if (raw_entry_owned == null) &unit.tokens else null);
     if (tracer) |tr| try tr.end(gpa, fmt_tok);
 
     // Gate 3 & Gate 4: single IR lowering -> prover + budget + 3-viewport layout proof
@@ -316,7 +316,8 @@ fn writeAuditHuman(w: anytype, r: *const AuditResult) !void {
     if (r.all_ok) {
         for (r.diags) |d| {
             const loc = r.linked.mapLine(r.path, d.line);
-            try w.print("  warning[{s}] {s}:{d}:{d}: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message });
+            const md = r.linked.mapDiagToOriginal(d);
+            try w.print("  warning[{s}] {s}:{d}:{d}: {s}\n", .{ md.code, loc.file, loc.line, md.col, md.message });
         }
         return;
     }
@@ -325,8 +326,9 @@ fn writeAuditHuman(w: anytype, r: *const AuditResult) !void {
     });
     for (r.diags) |d| {
         const loc = r.linked.mapLine(r.path, d.line);
-        const sev: []const u8 = if (d.isWarning()) "warning" else "error";
-        try w.print("  {s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message });
+        const md = r.linked.mapDiagToOriginal(d);
+        const sev: []const u8 = if (md.isWarning()) "warning" else "error";
+        try w.print("  {s}[{s}] {s}:{d}:{d}: {s}\n", .{ sev, md.code, loc.file, loc.line, md.col, md.message });
     }
     if (r.budget) |br| if (!br.ok()) try cmd_budget.writeHuman(&br, r.path, w);
     if (r.layout) |lr| if (!lr.ok()) try headless.responsive_proof.writeHuman(lr, r.path, w);
@@ -356,7 +358,8 @@ fn writeAuditJson(w: anytype, r: *const AuditResult) !void {
     for (r.diags, 0..) |d, i| {
         if (i > 0) try w.writeByte(',');
         const loc = r.linked.mapLine(r.path, d.line);
-        try json_out.writeDiagJsonAt(w, d, if (r.module_count > 1) loc.file else null, loc.line);
+        const mapped_d = r.linked.mapDiagToOriginal(d);
+        try json_out.writeDiagJsonAt(w, mapped_d, if (r.module_count > 1) loc.file else null, loc.line);
     }
     try w.writeAll("]},");
     if (r.budget) |br| try cmd_budget.writeJsonField(&br, w) else try w.writeAll("\"budget\":{\"ok\":false,\"skipped\":true}");
@@ -391,58 +394,4 @@ fn writeAuditJson(w: anytype, r: *const AuditResult) !void {
         try w.print(",\"formatted_in_place\":{s}", .{if (r.formatted_in_place) "true" else "false"});
     }
     try w.writeByte('}');
-}
-
-test "slab audit passes all 5 gates on tests/fixtures/counter.hull and tests/fixtures/gpu_compute_flow.hull (human + valid JSON)" {
-    const io, const gpa = .{ std.testing.io, std.testing.allocator };
-    for ([_][]const u8{ "tests/fixtures/counter.hull", "tests/fixtures/gpu_compute_flow.hull" }) |target| {
-        var aw_h: Io.Writer.Allocating = .init(gpa);
-        defer aw_h.deinit();
-        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, gpa, &.{target}, &aw_h.writer, null));
-        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "audit[PASS]") != null);
-        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "fmt=PASS verify=PASS(0) budget=PASS(") != null);
-        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "layout=PASS(375/768/1280)") != null);
-
-        var aw_j: Io.Writer.Allocating = .init(gpa);
-        defer aw_j.deinit();
-        try std.testing.expectEqual(@as(u8, 0), try runAudit(io, gpa, &.{ "--json", target }, &aw_j.writer, null));
-        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw_j.written(), .{});
-        defer parsed.deinit();
-        const root = parsed.value.object;
-        const gates = root.get("gates").?.object;
-        try std.testing.expect(root.get("ok").?.bool and std.mem.eql(u8, target, root.get("file").?.string));
-        try std.testing.expect(gates.get("fmt").?.object.get("ok").?.bool);
-        try std.testing.expect(gates.get("verify").?.object.get("ok").?.bool and gates.get("verify").?.object.get("error_count").?.integer == 0);
-        try std.testing.expect(gates.get("budget").?.object.get("ok").?.bool and gates.get("layout").?.object.get("ok").?.bool and gates.get("caps").?.object.get("ok").?.bool);
-    }
-}
-
-test "slab audit fails fmt gate on unformatted source with exit 1 and valid JSON" {
-    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-audit-fmt" };
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, dir);
-    const fpath = dir ++ "/ugly.hull";
-    try sys.writeFile(io, fpath, "hull   Ugly   {   x:i32   }\n");
-
-    var aw: Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, gpa, &.{ "--json", fpath }, &aw.writer, null));
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
-    defer parsed.deinit();
-    const fmt_gate = parsed.value.object.get("gates").?.object.get("fmt").?.object;
-    try std.testing.expect(!parsed.value.object.get("ok").?.bool and !fmt_gate.get("ok").?.bool and fmt_gate.get("diff_line").?.integer >= 1);
-}
-
-test "slab audit fails caps gate when --seal=pure is violated by @dom or @canvas module" {
-    const io, const gpa = .{ std.testing.io, std.testing.allocator };
-    var aw: Io.Writer.Allocating = .init(gpa);
-    defer aw.deinit();
-    try std.testing.expectEqual(@as(u8, 1), try runAudit(io, gpa, &.{ "--json", "--seal=pure", "tests/fixtures/gpu_compute_flow.hull" }, &aw.writer, null));
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
-    defer parsed.deinit();
-    const caps = parsed.value.object.get("gates").?.object.get("caps").?.object;
-    try std.testing.expect(!parsed.value.object.get("ok").?.bool and !caps.get("ok").?.bool);
-    try std.testing.expectEqualStrings("E_CAP_ESCALATION", caps.get("code").?.string);
-    try std.testing.expect(caps.get("escalated").?.array.items.len >= 2);
 }

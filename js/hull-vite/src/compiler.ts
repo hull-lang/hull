@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -539,9 +540,65 @@ export function resolveBarePackageFile(spec: string, fromDir: string): string | 
   return null;
 }
 
+function tryRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isPathWithin(child: string, parent: string): boolean {
+  const c = resolve(child);
+  const p = resolve(parent);
+  if (c === p) return true;
+  const prefix = p.endsWith("/") ? p : `${p}/`;
+  return c.startsWith(prefix);
+}
+
+function hasNodeModulesSegment(absChild: string, absParent: string): boolean {
+  if (!isPathWithin(absChild, absParent)) return false;
+  const rel = absChild.slice(absParent.length).replace(/^\/+/, "");
+  return rel.split("/").includes("node_modules");
+}
+
+function isPackageOwnedEntry(
+  absEntry: string,
+  absRoot: string,
+  wsPackages: ReadonlyMap<string, string>,
+): boolean {
+  const realEntry = tryRealpath(absEntry);
+  const realRoot = tryRealpath(absRoot);
+  if (!isPathWithin(realEntry, realRoot)) return true;
+  if (hasNodeModulesSegment(absEntry, absRoot) || hasNodeModulesSegment(realEntry, realRoot)) {
+    return true;
+  }
+  for (const pkgRoot of wsPackages.values()) {
+    if (isPathWithin(absEntry, pkgRoot) || isPathWithin(realEntry, tryRealpath(pkgRoot))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveWorkspaceCapacitiesConfig(
+  absEntry: string,
+  absRoot: string,
+  entryCfgPath: string | null,
+): string | null {
+  const wsCfg = loadNearestHullConfig(absRoot);
+  const wsCfgPath = wsCfg.configPath;
+  if (wsCfgPath === null) return null;
+  if (entryCfgPath !== null && tryRealpath(entryCfgPath) === tryRealpath(wsCfgPath)) {
+    return null;
+  }
+  if (!isPackageOwnedEntry(absEntry, absRoot, wsCfg.packages)) return null;
+  return wsCfgPath;
+}
+
 export function collectUseDeps(entryFile: string, root?: string): readonly string[] {
   const absEntry = resolve(entryFile);
-  const { configPath, packages } = loadNearestHullConfig(dirname(absEntry), root);
+  const { configPath, packages } = loadNearestHullConfig(dirname(absEntry));
   const visited = new Set<string>();
   const stack: string[] = [absEntry];
 
@@ -584,6 +641,12 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
   const deps = Array.from(visited);
   if (configPath !== null && !visited.has(configPath)) {
     deps.push(configPath);
+  }
+  if (root !== undefined) {
+    const wsCapCfg = resolveWorkspaceCapacitiesConfig(absEntry, resolve(root), configPath);
+    if (wsCapCfg !== null && !visited.has(wsCapCfg) && !deps.includes(wsCapCfg)) {
+      deps.push(wsCapCfg);
+    }
   }
   return deps;
 }
@@ -664,7 +727,11 @@ export function compileHullFile(opts: {
   readonly wasmOptions?: CompileWasmOptions;
 }): CompiledHullResult {
   const absEntry = resolve(opts.entryFile);
-  const deps = collectUseDeps(absEntry, opts.root);
+  const absRoot = resolve(opts.root);
+  const deps = collectUseDeps(absEntry, absRoot);
+  const entryCfgPath = loadNearestHullConfig(dirname(absEntry)).configPath;
+  const wsCapCfg = resolveWorkspaceCapacitiesConfig(absEntry, absRoot, entryCfgPath);
+  const capacitiesFromArg = wsCapCfg !== null ? `--capacities-from=${wsCapCfg}` : null;
   const stem = basename(absEntry, extname(absEntry));
   const pathHash = createHash("sha256").update(absEntry).digest("hex").slice(0, 8);
   const buildTarget =
@@ -688,7 +755,9 @@ export function compileHullFile(opts: {
   const cwd = opts.root;
   const checked = join(outDir, ".checked");
   if (opts.check && !existsSync(checked)) {
-    execFileSync(opts.hullBin, ["check", absEntry], {
+    const checkArgs = ["check", absEntry];
+    if (capacitiesFromArg !== null) checkArgs.push(capacitiesFromArg);
+    execFileSync(opts.hullBin, checkArgs, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -702,6 +771,9 @@ export function compileHullFile(opts: {
     const args = ["build", absEntry, `--target=${buildTarget}`];
     if (buildTarget === "wasm" || buildTarget === "canvas") {
       args.push("--format=esm");
+    }
+    if (capacitiesFromArg !== null) {
+      args.push(capacitiesFromArg);
     }
     if (effectiveWasmOpts) {
       if (effectiveWasmOpts.keepExports && effectiveWasmOpts.keepExports.length > 0) {

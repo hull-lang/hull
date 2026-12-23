@@ -153,3 +153,57 @@ test "slab audit fails layout gate on overflowing fixed-width mobile widget" {
     const lay = parsed.value.object.get("gates").?.object.get("layout").?.object;
     try std.testing.expect(!parsed.value.object.get("ok").?.bool and !lay.get("ok").?.bool and lay.get("overflow").?.integer > 0);
 }
+
+test "slab audit passes all 5 gates on tests/fixtures/counter.hull and tests/fixtures/gpu_compute_flow.hull (human + valid JSON)" {
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    for ([_][]const u8{ "tests/fixtures/counter.hull", "tests/fixtures/gpu_compute_flow.hull" }) |target| {
+        var aw_h: Io.Writer.Allocating = .init(gpa);
+        defer aw_h.deinit();
+        try std.testing.expectEqual(@as(u8, 0), try cmd_audit.runAudit(io, gpa, &.{target}, &aw_h.writer, null));
+        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "audit[PASS]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "fmt=PASS verify=PASS(0) budget=PASS(") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw_h.written(), "layout=PASS(375/768/1280)") != null);
+
+        var aw_j: Io.Writer.Allocating = .init(gpa);
+        defer aw_j.deinit();
+        try std.testing.expectEqual(@as(u8, 0), try cmd_audit.runAudit(io, gpa, &.{ "--json", target }, &aw_j.writer, null));
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw_j.written(), .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const gates = root.get("gates").?.object;
+        try std.testing.expect(root.get("ok").?.bool and std.mem.eql(u8, target, root.get("file").?.string));
+        try std.testing.expect(gates.get("fmt").?.object.get("ok").?.bool);
+        try std.testing.expect(gates.get("verify").?.object.get("ok").?.bool and gates.get("verify").?.object.get("error_count").?.integer == 0);
+        try std.testing.expect(gates.get("budget").?.object.get("ok").?.bool and gates.get("layout").?.object.get("ok").?.bool and gates.get("caps").?.object.get("ok").?.bool);
+    }
+}
+
+test "slab audit fails fmt gate on unformatted source with exit 1 and valid JSON" {
+    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-audit-fmt" };
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+    const fpath = dir ++ "/ugly.hull";
+    try sys.writeFile(io, fpath, "hull   Ugly   {   x:i32   }\n");
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_audit.runAudit(io, gpa, &.{ "--json", fpath }, &aw.writer, null));
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    const fmt_gate = parsed.value.object.get("gates").?.object.get("fmt").?.object;
+    try std.testing.expect(!parsed.value.object.get("ok").?.bool and !fmt_gate.get("ok").?.bool and fmt_gate.get("diff_line").?.integer >= 1);
+}
+
+test "slab audit fails caps gate when --seal=pure is violated by @dom or @canvas module" {
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_audit.runAudit(io, gpa, &.{ "--json", "--seal=pure", "tests/fixtures/gpu_compute_flow.hull" }, &aw.writer, null));
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    const caps = parsed.value.object.get("gates").?.object.get("caps").?.object;
+    try std.testing.expect(!parsed.value.object.get("ok").?.bool and !caps.get("ok").?.bool);
+    try std.testing.expectEqualStrings("E_CAP_ESCALATION", caps.get("code").?.string);
+    try std.testing.expect(caps.get("escalated").?.array.items.len >= 2);
+}

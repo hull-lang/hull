@@ -115,6 +115,7 @@ pub fn runBuild(
     var target: BuildTarget = .web;
     var wasm_flags: cmd_targets.WasmBuildFlags = .{};
     var file_path: ?[]const u8 = null;
+    var cap_cfg: ?[]const u8 = null;
 
     for (args) |a| {
         if (cli.isGlobalFlag(a)) continue;
@@ -122,6 +123,12 @@ pub fn runBuild(
             out_dir = a["--out=".len..];
             if (out_dir.len == 0) {
                 try stdout.writeAll("error[E_CLI_ARGS]: `--out=` requires a non-empty output directory path\n");
+                return 1;
+            }
+        } else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
+            cap_cfg = a["--capacities-from=".len..];
+            if (cap_cfg.?.len == 0) {
+                try stdout.writeAll("error[E_CLI_ARGS]: `--capacities-from=` requires a non-empty `.config.hull` path\n");
                 return 1;
             }
         } else if (std.mem.startsWith(u8, a, "--target=")) {
@@ -161,7 +168,7 @@ pub fn runBuild(
     const read_tok = if (tracer) |tr| tr.begin("read_file", "io") else undefined;
     var load_err: module_loader.LoadErrorInfo = .{};
     defer load_err.deinit(gpa);
-    var linked = module_loader.loadLinkedSource(io, gpa, path, &load_err) catch |err| {
+    var linked = module_loader.loadLinkedSourceWithCaps(io, gpa, path, cap_cfg, &load_err) catch |err| {
         const meta = json_out.resolveLoadError(err, &load_err);
         try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ meta.code, meta.file orelse path, meta.line, meta.col, meta.message, meta.tip });
         return 1;
