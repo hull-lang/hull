@@ -117,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
             .guide => exit_code = try cmd_guide.runGuide(gpa, rest, stdout),
         }
     } else if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        try stdout.writeAll("hull 0.8.1\n");
+        try stdout.writeAll("hull 0.9.0\n");
     } else if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
         try printUsage(stdout);
     } else {
@@ -151,7 +151,7 @@ pub fn main(init: std.process.Init) !void {
 
 pub fn printUsage(w: anytype) !void {
     try w.writeAll(
-        \\hull 0.8.1 — deterministic SoA, Wasm 2.0/SIMD128, WebGPU/Metal & simulation engine compiler
+        \\hull 0.9.0 — deterministic SoA, Wasm 2.0/SIMD128, WebGPU/Metal & simulation engine compiler
         \\
         \\Usage:
         \\  hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>

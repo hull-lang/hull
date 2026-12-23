@@ -9,7 +9,7 @@ Wire into `vite.config.ts` with `hull({ check: true })` (plus optional standalon
 | `./chart.hull?canvas` | `--target=canvas` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `structs.wgsl` | Raw WGSL struct source string |
-| `./sim.hull?compute` | `compute.wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES` |
+| `./sim.hull?compute` | `compute.wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES`, `TUNE_SPACES` |
 | `./scene.hull?render` | `render.wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES`, `FRAG_COSTS` |
 | `./shader.wgsl` | `hull check --wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` (`?raw` exports only `default`) |
 
@@ -27,6 +27,7 @@ Wire into `vite.config.ts` with `hull({ check: true })` (plus optional standalon
 - `createShaderBindGroup` / `createRenderBindGroup` — driven by `ENTRY_BINDINGS` for compile-time binding validation.
 - `dispatchChainedCompute` / `dispatchCoalescedCompute` — Metal-safe compute pass barriers & coalesced dispatch.
 - `createIndirectDrawBuffer`, `drawIndexedIndirectBatch`, `createFixedStepLoop`, `createGpuPassTimer`, `installGpuLeakGuard`, `migrateHullSlab`, `createStatefulHmrBridge`.
+- Client autotuning: `tuneWasmProgram`, `tuneComputeKernel`, `specializeComputeWgsl`, `createTuneCache` (`IndexedDB` → `localStorage` → memory).
 - Framework bindings: `@hull-lang/sdk/solid` (`createHullStage` backed by Solid 2 `onSettled`) and `@hull-lang/sdk/react` (`useHullStage`). Always throttle HUD signal updates to `<= 10 Hz` outside the 120 Hz render critical path.
 
 ## Opt-In Game Engine (`@hull-lang/engine`)
