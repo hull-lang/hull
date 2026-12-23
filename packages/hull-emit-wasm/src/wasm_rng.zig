@@ -98,6 +98,7 @@ pub fn emitRandBody(gpa: std.mem.Allocator, hash_idx: u32) ![]u8 {
 }
 
 fn closeCall(fc: *FuncCompiler) CompileError!void {
+    if (fc.peek() == .comma) fc.pos += 1;
     if (fc.peek() != .r_paren) return error.ArityMismatch;
     fc.pos += 1;
 }

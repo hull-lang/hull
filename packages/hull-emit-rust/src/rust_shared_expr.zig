@@ -282,7 +282,10 @@ pub fn parsePrimary(low: *Lowerer, expected: ?ExprType) LowerError!ExprOut {
                 var args: std.ArrayList(ExprOut) = .empty;
                 while (low.peek() != .r_paren and low.peek() != .eof) {
                     try args.append(low.arena, try parseExpr(low, 1, null));
-                    if (low.peek() == .comma) low.pos += 1 else break;
+                    if (low.peek() == .comma) {
+                        low.pos += 1;
+                        if (low.peek() == .r_paren) break;
+                    } else break;
                 }
                 if (low.peek() != .r_paren) return error.UnsupportedSyntax;
                 low.pos += 1;

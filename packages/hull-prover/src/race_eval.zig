@@ -257,10 +257,11 @@ fn evalAtomicAddDep(ctx: anytype, args: aw.TokRange) Dep {
     return Dep.COLLAPSED;
 }
 
-fn evalCallDep(ctx: anytype, fname: []const u8, args: aw.TokRange) Dep {
+fn evalCallDep(ctx: anytype, fname: []const u8, raw_args: aw.TokRange) Dep {
+    const tags = ctx.tokens.items(.tag);
+    const args = rd.trimTrailingComma(tags, raw_args);
     if (std.mem.eql(u8, fname, "atomic_add")) return evalAtomicAddDep(ctx, args);
     if (std.mem.startsWith(u8, fname, "atomic_")) return Dep.COLLAPSED;
-    const tags = ctx.tokens.items(.tag);
     if (rd.isPreservingCast(fname) and ts.findTopLevelTag(tags, args, .comma) == null) {
         return evalDep(ctx, args);
     }

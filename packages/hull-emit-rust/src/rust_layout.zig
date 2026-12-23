@@ -179,8 +179,6 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             \\#[repr(C, align(16))]
             \\#[derive(Clone, Copy)]
             \\pub struct {s}Slab {{
-            \\    pub _len: u32, // relOffset: 0, absOffset: {d}, bytes: 4
-            \\    pub _gen: u32, // relOffset: 4, absOffset: {d}, bytes: 4
             \\
         , .{
             tbl.name,
@@ -189,11 +187,16 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             tbl.base_offset,
             tbl.total_bytes,
             tbl.name,
-            tbl.base_offset,
-            tbl.base_offset + 4,
         });
+        if (!tbl.is_uniform) {
+            try out.print(gpa,
+                \\    pub _len: u32, // relOffset: 0, absOffset: {d}, bytes: 4
+                \\    pub _gen: u32, // relOffset: 4, absOffset: {d}, bytes: 4
+                \\
+            , .{ tbl.base_offset, tbl.base_offset + 4 });
+        }
 
-        var cursor: u32 = 8;
+        var cursor: u32 = if (tbl.is_uniform) 0 else 8;
         var pad_idx: u32 = 0;
 
         for (tbl.columns.items, 0..) |*c, ci| {
@@ -273,8 +276,6 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             \\    }}
             \\}}
             \\const _: () = assert!(core::mem::size_of::<{s}Slab>() == {d});
-            \\const _: () = assert!(core::mem::offset_of!({s}Slab, _len) == 0);
-            \\const _: () = assert!(core::mem::offset_of!({s}Slab, _gen) == 4);
             \\
         , .{
             tbl.name,
@@ -284,9 +285,14 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
             tbl.capacity,
             tbl.name,
             tbl.total_bytes,
-            tbl.name,
-            tbl.name,
         });
+        if (!tbl.is_uniform) {
+            try out.print(gpa,
+                \\const _: () = assert!(core::mem::offset_of!({s}Slab, _len) == 0);
+                \\const _: () = assert!(core::mem::offset_of!({s}Slab, _gen) == 4);
+                \\
+            , .{ tbl.name, tbl.name });
+        }
 
         for (tbl.columns.items) |*c| {
             if (c.byte_size == 0) continue;

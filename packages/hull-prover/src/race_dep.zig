@@ -285,6 +285,12 @@ pub fn sameIdent(source: []const u8, tokens: *const TokenList, a: aw.TokRange, b
         std.mem.eql(u8, lexer.sliceOf(source, tokens, a.start), lexer.sliceOf(source, tokens, b.start));
 }
 
+pub fn trimTrailingComma(tags: []const lexer.Tag, raw: aw.TokRange) aw.TokRange {
+    const r = ts.trimRange(tags, raw);
+    if (r.isEmpty() or tags[r.end - 1] != .comma) return r;
+    return ts.trimRange(tags, .{ .start = r.start, .end = r.end - 1 });
+}
+
 /// Parses an integer constant expression, unwrapping outer parens and integer casts (`u32(1)`, `1u`, `1`).
 pub fn parseConstInt(source: []const u8, tokens: *const TokenList, range: aw.TokRange) ?i128 {
     const tags = tokens.items(.tag);
@@ -295,7 +301,7 @@ pub fn parseConstInt(source: []const u8, tokens: *const TokenList, range: aw.Tok
         if (n1 < r.end and tags[n1] == .l_paren) {
             if (tu.findMatchingParen(tags, n1, r.end)) |rp| {
                 if (ts.skipComments(tags, rp + 1, r.end) == r.end and isPreservingCast(lexer.sliceOf(source, tokens, r.start))) {
-                    return parseConstInt(source, tokens, .{ .start = n1 + 1, .end = rp });
+                    return parseConstInt(source, tokens, trimTrailingComma(tags, .{ .start = n1 + 1, .end = rp }));
                 }
             }
         }

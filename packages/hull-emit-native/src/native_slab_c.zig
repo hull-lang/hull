@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ir_mod = @import("hull_ir");
+const tbl_layout = @import("native_table_layout.zig");
 
 const schema = ir_mod.schema;
 const theme_ir = ir_mod.theme_ir;
@@ -142,7 +143,7 @@ pub fn emitNativeCDefs(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *con
     );
 
     try emitEnums(gpa, out, ir.enums.items);
-    try emitTables(gpa, out, ir.tables.items);
+    try tbl_layout.emitTables(gpa, out, ir.tables.items);
     try emitThemePalettes(gpa, out, ir);
     try emitMachines(gpa, out, ir.machines.items);
 }
@@ -162,37 +163,6 @@ fn emitEnums(gpa: std.mem.Allocator, out: *std.ArrayList(u8), enums: []const sch
         try out.appendSlice(gpa, "} SlabEnum_");
         try appendSanitizedIdent(gpa, out, e.name);
         try out.appendSlice(gpa, ";\n\n");
-    }
-}
-
-fn emitTables(gpa: std.mem.Allocator, out: *std.ArrayList(u8), tables: []const schema.SlabTable) !void {
-    for (tables) |*t| {
-        const total = @max(t.total_bytes, 16);
-        const tn = try sanitizeIdentAlloc(gpa, t.name);
-        defer gpa.free(tn);
-        try appendFmt(gpa, out, "enum {{\n    SLAB_TBL_{s}_CAP = {d},\n    SLAB_TBL_{s}_HEADER_BYTES = {d},\n    SLAB_TBL_{s}_DIRTY_OFFSET = {d},\n    SLAB_TBL_{s}_TOTAL_BYTES = {d},\n", .{
-            tn, t.capacity, tn, t.header_bytes, tn, t.dirty_offset, tn, total,
-        });
-        for (t.columns.items) |*c| {
-            const cn = try sanitizeIdentAlloc(gpa, c.name);
-            defer gpa.free(cn);
-            try appendFmt(gpa, out, "    SLAB_TBL_{s}_COL_{s}_OFFSET = {d},\n    SLAB_TBL_{s}_COL_{s}_LEN = {d},\n    SLAB_TBL_{s}_COL_{s}_BYTES = {d},\n", .{
-                tn, cn, c.byte_offset, tn, cn, c.len, tn, cn, c.byte_size,
-            });
-        }
-        try appendFmt(gpa, out, "}};\n\ntypedef struct __attribute__((aligned(16))) {{\n    uint8_t bytes[SLAB_TBL_{s}_TOTAL_BYTES];\n}} Slab_{s};\n\n", .{ tn, tn });
-        try appendFmt(gpa, out, "SLAB_UNUSED static inline uint32_t* slab_{s}_count_ptr(Slab_{s}* s) {{ return (uint32_t*)(void*)(s->bytes + 0); }}\n", .{ tn, tn });
-        try appendFmt(gpa, out, "SLAB_UNUSED static inline uint32_t* slab_{s}_head_ptr(Slab_{s}* s) {{ return (uint32_t*)(void*)(s->bytes + 4); }}\n", .{ tn, tn });
-        try appendFmt(gpa, out, "SLAB_UNUSED static inline uint32_t* slab_{s}_dirty_ptr(Slab_{s}* s) {{ return (uint32_t*)(void*)(s->bytes + SLAB_TBL_{s}_DIRTY_OFFSET); }}\n", .{ tn, tn, tn });
-        for (t.columns.items) |*c| {
-            const cty = cTypeForScalar(c.elem_type);
-            const cn = try sanitizeIdentAlloc(gpa, c.name);
-            defer gpa.free(cn);
-            try appendFmt(gpa, out, "SLAB_UNUSED static inline {s}* slab_{s}_col_{s}(Slab_{s}* s) {{ return ({s}*)(void*)(s->bytes + SLAB_TBL_{s}_COL_{s}_OFFSET); }}\n", .{
-                cty, tn, cn, tn, cty, tn, cn,
-            });
-        }
-        try out.append(gpa, '\n');
     }
 }
 
@@ -417,7 +387,7 @@ pub fn appendJsonStr(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []const
     try out.append(gpa, '"');
 }
 
-fn cTypeForScalar(st: schema.ScalarType) []const u8 {
+pub fn cTypeForScalar(st: schema.ScalarType) []const u8 {
     return switch (st) {
         .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => "uint8_t",
         .i8_t => "int8_t",

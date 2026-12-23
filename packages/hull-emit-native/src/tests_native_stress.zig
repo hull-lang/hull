@@ -146,19 +146,24 @@ fn verifyParityWithIr(gpa: std.mem.Allocator, cn: *const CompiledNative) !void {
     var nb: [256]u8 = undefined;
     for (ir.tables.items, 0..) |*t, ti| {
         const to = mt[ti].object;
+        const tm = root.native_table_layout.computeMetrics(t);
+        try std.testing.expectEqual(@as(u32, 0), tm.total_bytes % 16);
         try std.testing.expectEqualStrings(t.name, to.get("name").?.string);
-        try std.testing.expect(to.get("capacity").?.integer == t.capacity and to.get("total_bytes").?.integer == t.total_bytes and to.get("dirty_offset").?.integer == t.dirty_offset);
+        try std.testing.expect(to.get("capacity").?.integer == t.capacity and to.get("total_bytes").?.integer == tm.total_bytes and to.get("dirty_offset").?.integer == tm.dirty_offset);
         try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_CAP = {d},", .{ t.name, t.capacity })) != null);
-        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_HEADER_BYTES = {d},", .{ t.name, t.header_bytes })) != null);
-        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_DIRTY_OFFSET = {d},", .{ t.name, t.dirty_offset })) != null);
-        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_TOTAL_BYTES = {d},", .{ t.name, @max(t.total_bytes, 16) })) != null);
-        var prev_end: u32 = t.header_bytes;
+        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_HEADER_BYTES = {d},", .{ t.name, tm.header_bytes })) != null);
+        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_DIRTY_OFFSET = {d},", .{ t.name, tm.dirty_offset })) != null);
+        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_TOTAL_BYTES = {d},", .{ t.name, tm.total_bytes })) != null);
+        try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "_Static_assert(sizeof(Slab_{s}) == (size_t)SLAB_TBL_{s}_TOTAL_BYTES,", .{ t.name, t.name })) != null);
+        var rel: u32 = if (t.is_uniform) 0 else ir_mod.tok_util.alignUp(t.header_bytes, 4);
         for (t.columns.items) |*c| {
-            try std.testing.expect(c.byte_offset >= prev_end and c.byte_offset % c.alignment == 0 and c.byte_offset + c.byte_size <= t.dirty_offset);
-            prev_end = c.byte_offset + c.byte_size;
-            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_OFFSET = {d},", .{ t.name, c.name, c.byte_offset })) != null);
-            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_LEN = {d},", .{ t.name, c.name, c.len })) != null);
-            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_BYTES = {d},", .{ t.name, c.name, c.byte_size })) != null);
+            const st = root.native_table_layout.stepTableCol(t, rel, c);
+            rel = st.next_rel;
+            try std.testing.expect(st.byte_offset % @max(c.alignment, 4) == 0);
+            if (!t.is_uniform) try std.testing.expect(st.byte_offset + st.byte_size <= tm.dirty_offset);
+            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_OFFSET = {d},", .{ t.name, c.name, st.byte_offset })) != null);
+            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_LEN = {d},", .{ t.name, c.name, st.len })) != null);
+            try std.testing.expect(std.mem.indexOf(u8, b.host_objc, try std.fmt.bufPrint(&nb, "SLAB_TBL_{s}_COL_{s}_BYTES = {d},", .{ t.name, c.name, st.byte_size })) != null);
         }
     }
 
@@ -345,4 +350,39 @@ test "M127-4: 10x fresh-allocator 32-byte BLAKE3 byte-for-byte determinism" {
     const hex_comb = std.fmt.bytesToHex(ref_h[4], .lower);
     try std.testing.expectEqual(@as(usize, 64), hex_comb.len);
     try std.testing.expect(!std.mem.eql(u8, &ref_h[4], &([_]u8{0} ** 32)));
+}
+
+test "M127-5: 16-byte GPU-padded TOTAL_BYTES & sizeof(Slab_<T>) parity across ScopeMeta(56->64), BigGrid(371340->371344), uniform & gpu hulls" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\uniform hull Globals[1] { time: f32, dt: f32 }
+        \\hull ScopeMeta[1] { c0: f32, c1: f32, c2: f32, c3: f32, c4: f32, c5: f32, c6: f32, c7: f32, c8: f32, c9: f32 }
+        \\hull BigGrid[23208] { a: [23208]f32, b: [23208]f32, c: [23208]f32 }
+        \\hull Flags[1] { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8, i: u8 }
+        \\gpu hull GpuBuf[16] { x: [16]f32, y: [16]f32 }
+        \\
+    ;
+    var cn = try CompiledNative.init(gpa, src);
+    defer cn.deinit(gpa);
+    try verifyParityWithIr(gpa, &cn);
+
+    // Raw IR total_bytes for ScopeMeta is 56 (4-byte aligned) and BigGrid is 371340 (4-byte aligned).
+    try std.testing.expectEqual(@as(u32, 56), cn.ir.findTable("ScopeMeta").?.total_bytes);
+    try std.testing.expectEqual(@as(u32, 371340), cn.ir.findTable("BigGrid").?.total_bytes);
+    // Native C11 TOTAL_BYTES, sub-32-bit offsets, and manifest JSON match Wasm/WGSL/Rust 1-for-1.
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Globals_TOTAL_BYTES = 16,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_ScopeMeta_TOTAL_BYTES = 64,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_BigGrid_TOTAL_BYTES = 371344,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_TOTAL_BYTES = 64,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_COL_b_OFFSET = 16,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_COL_i_OFFSET = 44,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_DIRTY_OFFSET = 48,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_GpuBuf_TOTAL_BYTES = 208,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"Globals\",\"capacity\":1,\"total_bytes\":16,\"dirty_offset\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"ScopeMeta\",\"capacity\":1,\"total_bytes\":64,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"BigGrid\",\"capacity\":23208,\"total_bytes\":371344,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"Flags\",\"capacity\":1,\"total_bytes\":64,\"dirty_offset\":48") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"GpuBuf\",\"capacity\":16,\"total_bytes\":208,") != null);
+    // Live clang syntax check verifies every `_Static_assert(sizeof(Slab_<T>) == (size_t)SLAB_TBL_<T>_TOTAL_BYTES, ...)`!
+    try checkObjcSyntax(cn.bundle.host_objc);
 }

@@ -199,6 +199,7 @@ test {
     _ = @import("tests_compute_fn_cli.zig");
     _ = @import("tests_compute_grid_cli.zig");
     _ = @import("tests_rust_cli.zig");
+    _ = @import("tests_native_parity.zig");
     _ = @import("tests_run_cli.zig");
     _ = @import("tests_shake_cli.zig");
     _ = @import("tests_guide_cli.zig");
