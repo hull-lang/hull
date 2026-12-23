@@ -11,7 +11,7 @@ Wire into `vite.config.ts` with `hull({ check: true })` (plus optional standalon
 | `./sim.hull?structs` | `structs.wgsl` | Raw WGSL struct source string |
 | `./sim.hull?compute` | `compute.wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES`, `TUNE_SPACES` |
 | `./scene.hull?render` | `render.wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `GPU_TABLES`, `FRAG_COSTS` |
-| `./shader.wgsl` | `hull check --wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS` (`?raw` exports only `default`) |
+| `./shader.wgsl` | `hull check --wgsl` | `default`, `ENTRY_POINTS`, `BINDINGS`, `ENTRY_BINDINGS`, `STRUCT_SIZES`, `FRAG_COSTS`, `TUNE_SPACES` (when `@hull-tune-meta` is present; `?raw` exports only `default`) |
 
 - **`hull-vite` CLI:**
   - `hull-vite init <dir>` — scaffold new app.
