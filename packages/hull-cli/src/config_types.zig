@@ -48,6 +48,14 @@ pub const LintConfig = struct {
     max_file_lines: u32 = verify_mod.lint_file_size.DEFAULT_MAX_FILE_LINES,
 };
 
+pub const DEFAULT_TUNE_BUDGET_MS: u32 = 400;
+pub const MAX_TUNE_BUDGET_MS: u32 = 30_000;
+
+pub const TuneConfig = struct {
+    enabled: bool = true,
+    budget_ms: u32 = DEFAULT_TUNE_BUDGET_MS,
+};
+
 pub const BudgetConfig = struct {
     cold_bytes: ?u64 = null,
     hull_bytes: ?u64 = null,
@@ -89,6 +97,7 @@ pub const SlabConfig = struct {
     motion: MotionConfig = .{},
     budget: BudgetConfig = .{},
     lint: LintConfig = .{},
+    tune: TuneConfig = .{},
     strict: bool = false,
     strict_lint: bool = true,
 

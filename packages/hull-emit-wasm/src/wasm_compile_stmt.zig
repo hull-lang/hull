@@ -16,7 +16,7 @@ const binop_mod = @import("wasm_compile_binop.zig");
 const expr = @import("wasm_compile_expr.zig");
 const handle_mod = @import("wasm_compile_handle.zig");
 const match_mod = @import("wasm_compile_match.zig");
-const simd_emit = @import("wasm_simd_emit.zig");
+const tune_loop = @import("wasm_tune_loop.zig");
 
 const lexer = syntax.lexer;
 const tok_util = ir.tok_util;
@@ -167,7 +167,10 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
     fc.pos += 1;
 
     fc.pushScope();
+    fc.fb.has_last_set = false;
+    const lo_start = fc.fb.code.items.len;
     try expr.compileExprAs(fc, .i32_t);
+    const lo_end = fc.fb.code.items.len;
     const i_slot = try fc.defineLocal(var_name, .i32_t, false);
     try fc.fb.localSet(i_slot);
 
@@ -180,10 +183,14 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
         fc.pos += 1;
     }
 
+    fc.fb.has_last_set = false;
+    const hi_start = fc.fb.code.items.len;
     try expr.compileExprAs(fc, .i32_t);
+    const hi_end = fc.fb.code.items.len;
     const lim_slot = try fc.allocLocal(.i32);
     try fc.fb.localSet(lim_slot);
     const head = fc.fb.code.items.len;
+    const capture_inner = tune_loop.beginForCapture(fc);
 
     try fc.fb.block(.void);
     fc.ctrl_depth += 1;
@@ -215,15 +222,11 @@ fn compileFor(fc: *FuncCompiler) CompileError!void {
     try fc.fb.end();
     try fc.fb.end();
     fc.ctrl_depth -= 2;
-    try simd_emit.vectorize(fc, .{
-        .iv_slot = i_slot,
-        .limit_slot = lim_slot,
-        .inclusive = inclusive,
-        .head = head,
-        .body_start = body_start,
-        .body_end = body_end,
-        .first_tok = first_tok,
-        .last_tok = fc.pos,
+    try tune_loop.finishForLoop(fc, capture_inner, .{
+        .iv_slot = i_slot, .limit_slot = lim_slot, .inclusive = inclusive,
+        .lo_start = lo_start, .lo_end = lo_end, .hi_start = hi_start, .hi_end = hi_end,
+        .head = head, .body_start = body_start, .body_end = body_end,
+        .first_tok = first_tok, .last_tok = fc.pos,
     });
     fc.popScope();
 }

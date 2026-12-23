@@ -9,6 +9,8 @@ const simd = @import("wasm_simd_enc.zig");
 const vec = @import("wasm_simd_vec.zig");
 const unroll = @import("wasm_simd_unroll.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
+const tune_mod = @import("wasm_tune.zig");
+const tune_loop = @import("wasm_tune_loop.zig");
 
 const FuncBuilder = enc.FuncBuilder;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -56,6 +58,11 @@ pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
         error.NotVectorizable => return,
         error.OutOfMemory => |e| return e,
     };
+
+    if (tune_mod.isCpuTuneActive(fc.cur_func) and lifter.epoch > 0 and lifter.reds.items.len == 0 and lifter.shifted_bounds.items.len == 0) {
+        try tune_loop.emitTunedStandaloneLoop(fc, loop, &lifter);
+        return;
+    }
 
     const n = lifter.nodes.items.len;
     const slots = try fc.gpa.alloc(u32, 4 * n);
@@ -252,7 +259,7 @@ pub const Emitter = struct {
     }
 
     /// Operands come before their users, so one reverse pass finds all live nodes.
-    fn countUses(self: *Emitter) void {
+    pub fn countUses(self: *Emitter) void {
         @memset(self.uses, 0);
         for (self.reds) |r| self.uses[r.term] += 1;
         var i = self.nodes.len;
@@ -281,7 +288,7 @@ pub const Emitter = struct {
     }
 
     /// Computes each invariant operand once, before the loop.
-    fn hoistInvariants(self: *Emitter) error{OutOfMemory}!void {
+    pub fn hoistInvariants(self: *Emitter) error{OutOfMemory}!void {
         for (self.nodes, 0..) |n, id| {
             if (!self.isLiveOp(id)) continue;
             if (n.kind == .vec and n.op == @intFromEnum(Simd.v128_load)) {
@@ -338,7 +345,7 @@ pub const Emitter = struct {
         }
     }
 
-    fn computeCrossesStore(self: *const Emitter) error{OutOfMemory}![]bool {
+    pub fn computeCrossesStore(self: *const Emitter) error{OutOfMemory}![]bool {
         const crosses_store = try self.fc.gpa.alloc(bool, self.nodes.len);
         @memset(crosses_store, false);
         for (self.nodes, 0..) |n, id| {

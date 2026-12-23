@@ -163,6 +163,9 @@ pub const ProgFunc = struct {
     is_pub: bool = false,
     is_shared: bool = false,
     is_compute: bool = false,
+    tune_spec: syntax.ast.TuneSpec = .{},
+    /// First of 2 mutable `i32` globals (`base` = tile, `base+1` = unroll) for CPU `@tune` functions.
+    tune_global_base: ?u32 = null,
     /// Table whose `len` bounds a `@compute fn` invocation id (index into `IrModule.tables`).
     guard_table_idx: ?u32 = null,
     has_vec_sig: bool = false,

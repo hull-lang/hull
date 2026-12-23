@@ -22,10 +22,12 @@ pub const wgsl_compute_fn = @import("wgsl_compute_fn.zig");
 pub const wgsl_render_fn = @import("wgsl_render_fn.zig");
 pub const wasm_prog_hash = @import("wasm_prog_hash.zig");
 pub const wasm_prog_prune = @import("wasm_prog_prune.zig");
+pub const wasm_tune = @import("wasm_tune.zig");
 
 pub const CompileDiag = wasm_prog_emit.CompileDiag;
 pub const CompileOptions = wasm_prog_emit.CompileOptions;
 pub const ProgramWasmBundle = wasm_prog_emit.ProgramWasmBundle;
+pub const ResolvedTuneSpace = wasm_tune.ResolvedTuneSpace;
 
 /// Emits strict, zero-`any` TypeScript definitions (`program.d.ts`) from `SlabLayout` and `ProgFunc`.
 pub fn emitProgramDts(
@@ -436,5 +438,6 @@ test {
     _ = @import("wasm_diag_text.zig");
     _ = @import("wgsl_value.zig");
     _ = @import("tests_prog_shake.zig");
+    _ = @import("tests_cpu_tune.zig");
 }
 

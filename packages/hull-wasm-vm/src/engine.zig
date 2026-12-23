@@ -65,6 +65,7 @@ pub const Machine = struct {
     ip: Ip = undefined,
     fp: Fp = undefined,
     indirect_trace: ?ir.IndirectTraceHook = null,
+    global_read_mask: ?[]bool = null,
     frames: [ir.max_call_depth]CallFrame = undefined,
 
     /// Ensures `end` bytes of stack, returning false past the cap. May move the stack.

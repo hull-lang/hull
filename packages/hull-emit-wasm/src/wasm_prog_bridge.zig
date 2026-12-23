@@ -10,12 +10,14 @@ const pir = @import("wasm_prog_ir.zig");
 const soa_kernels = @import("soa_kernels.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
+const tune_mod = @import("wasm_tune.zig");
 
 pub const BridgeOptions = struct {
     include_simd: bool = true,
     include_layout_columns: bool = true,
     use_explicit_dispatch: bool = false,
     state_helpers: prune.StateHelperFlags = .{},
+    tune_spaces: []const tune_mod.ResolvedTuneSpace = &.{},
 };
 
 fn appendFmt(gpa: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) !void {
@@ -141,10 +143,9 @@ pub fn emitProgramBridgeJsWithOptions(
         try out.appendSlice(gpa, "}) })");
     }
 
+    try out.appendSlice(gpa, "\n  }),\n});\n");
+    try tune_mod.emitBridgeTuneSpaces(gpa, &out, opts.tune_spaces);
     try out.appendSlice(gpa,
-        \\
-        \\  }),
-        \\});
         \\
         \\function _bindInstance(instance, mem) {
         \\  let _ex = instance.exports;
@@ -352,10 +353,9 @@ pub fn emitProgramBridgeJsWithOptions(
             \\
         );
     }
+    try out.appendSlice(gpa, "    get exports() { return _ex; },\n    get disposed() { return _disposed; },\n    createFixedLoop,\n");
+    try tune_mod.emitBridgeTuneMethods(gpa, &out);
     try out.appendSlice(gpa,
-        \\    get exports() { return _ex; },
-        \\    get disposed() { return _disposed; },
-        \\    createFixedLoop,
         \\    dispose() {
         \\      if (_disposed) return;
         \\      _disposed = true;

@@ -16,8 +16,8 @@
   Renders declarative UI/canvas views to deterministic SVG and accessibility trees.
 - `hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|arm64|x64|sim|rust] [--keep=<fn1,fn2,...>] [--no-simd] [--strip-columns] [--capacities-from=<.config.hull>]`
   Emits zero-dep Wasm/JS/TS/WGSL, `@canvas` bundles, native ARM64/x64/Rust, or `--target=sim` rollback codecs.
-- `hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--capacities-from=<.config.hull>] [--json]`
-  Built-in zero-dep Wasm 2.0 + SIMD128 register VM (`<10 ms` headless execution, bit-exact V8 parity).
+- `hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--tune] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--capacities-from=<.config.hull>] [--json]`
+  Built-in zero-dep Wasm 2.0 + SIMD128 register VM (`<10 ms` headless execution, bit-exact V8 parity; `--tune` sweeps CPU `@tune` `(tile, unroll)` configs against an untuned baseline with Blake3+FNV-1a bit-exactness verification).
 - `hull shake <in.wasm> --keep=<fn1,fn2,...> --out=<out.wasm> [--dts=<out.d.ts>] [--trace-call=<fn(args)>...] [--strip-custom] [--json]`
   Standalone Wasm 2.0/SIMD128 binary tree-shaker (static + VM trace-guided `call_indirect` stubbing + parity verification + strict `.d.ts`).
 - `hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>`

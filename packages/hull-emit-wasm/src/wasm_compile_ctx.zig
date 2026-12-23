@@ -9,6 +9,7 @@ const enc = @import("wasm_enc.zig");
 const ext = @import("wasm_enc_ext.zig");
 const pir = @import("wasm_prog_ir.zig");
 const diag_text = @import("wasm_diag_text.zig");
+const tune_mod = @import("wasm_tune.zig");
 
 const lexer = syntax.lexer;
 const Tag = lexer.Tag;
@@ -40,26 +41,11 @@ pub const MathHelperIndices = struct {
 };
 
 pub const CompileError = error{
-    OutOfMemory,
-    CompileFailed,
-    UnknownIdentifier,
-    UnknownFunction,
-    UnknownColumn,
-    InvalidAssignTarget,
-    InvalidLiteral,
-    TypeMismatch,
-    ArityMismatch,
-    DuplicateFunction,
-    ReservedFunctionName,
-    BuiltinShadowing,
-    InvalidSyntax,
-    UnsupportedWgsl,
-    GpuOnlyTable,
-    AtomicTarget,
-    UnsupportedEmitDispatch,
-    NonExhaustiveMatch,
-    HandleCapacityExceeded,
-    UnknownKeepExport,
+    OutOfMemory, CompileFailed, UnknownIdentifier, UnknownFunction, UnknownColumn,
+    InvalidAssignTarget, InvalidLiteral, TypeMismatch, ArityMismatch, DuplicateFunction,
+    ReservedFunctionName, BuiltinShadowing, InvalidSyntax, UnsupportedWgsl, GpuOnlyTable,
+    AtomicTarget, UnsupportedEmitDispatch, NonExhaustiveMatch, HandleCapacityExceeded,
+    UnknownKeepExport, TuneIneligible,
 };
 
 pub const CompileDiag = struct {
@@ -108,6 +94,7 @@ pub const FuncCompiler = struct {
     scratch_addr: ?u32 = null,
     scratch_idx: ?u32 = null,
     simd_locals: std.ArrayList(u32) = .empty,
+    tune_state: tune_mod.TuneCompileState = .{},
 
     pos: usize,
     limit: usize,

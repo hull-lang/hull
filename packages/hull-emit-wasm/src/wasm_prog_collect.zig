@@ -43,7 +43,7 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
     var res: FnPrefix = .{};
     var i = pos;
     var steps: usize = 0;
-    while (i > 0 and steps < 2) {
+    while (i > 0 and steps < 4) {
         i -= 1;
         if (tags[i] == .comment) continue;
         if (tags[i] == .kw_pub) {
@@ -56,10 +56,16 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
                 if (tags[i] == .r_paren) depth += 1 else if (tags[i] == .l_paren) depth -= 1;
             }
             while (i > 0 and tags[i - 1] == .comment) : (i -= 1) {}
-            if (i > 0 and tags[i - 1] == .annotation and std.mem.eql(u8, lexer.sliceOf(source, tokens, i - 1), "@compute")) {
-                i -= 1;
-                res.is_compute = true;
-                steps += 1;
+            if (i > 0 and tags[i - 1] == .annotation) {
+                const ann = lexer.sliceOf(source, tokens, i - 1);
+                if (std.mem.eql(u8, ann, "@compute")) {
+                    i -= 1;
+                    res.is_compute = true;
+                    steps += 1;
+                } else if (std.mem.eql(u8, ann, "@tune")) {
+                    i -= 1;
+                    steps += 1;
+                } else break;
             } else break;
         } else if (tags[i] == .annotation) {
             const ann = lexer.sliceOf(source, tokens, i);
@@ -68,6 +74,8 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
                 steps += 1;
             } else if (std.mem.eql(u8, ann, "@compute")) {
                 res.is_compute = true;
+                steps += 1;
+            } else if (std.mem.eql(u8, ann, "@tune")) {
                 steps += 1;
             } else if (std.mem.eql(u8, ann, "@vertex") or std.mem.eql(u8, ann, "@fragment") or std.mem.eql(u8, ann, "@gpu_fn")) {
                 res.is_render = true;
@@ -166,6 +174,7 @@ pub fn collectFunctions(
             .is_pub = prefix.is_pub,
             .is_shared = prefix.is_shared,
             .is_compute = prefix.is_compute,
+            .tune_spec = tuneSpecForNameTok(unit, name_i),
             .guard_table_idx = if (prefix.is_compute) guardTableIdx(source, unit, ir_mod, name_i) else null,
             .has_vec_sig = ret_is_vec,
             .ret_is_handle = ret_is_handle,
@@ -200,6 +209,11 @@ fn guardTableIdx(source: []const u8, unit: *const syntax.ParsedUnit, ir_mod: *co
     const decl_idx = std.mem.indexOfScalar(u32, unit.parse.decls.items(.name_tok), @intCast(name_tok)) orelse return null;
     const table_idx = ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx) orelse return null;
     return @intCast(table_idx);
+}
+
+fn tuneSpecForNameTok(unit: *const syntax.ParsedUnit, name_tok: usize) syntax.ast.TuneSpec {
+    const decl_idx = std.mem.indexOfScalar(u32, unit.parse.decls.items(.name_tok), @intCast(name_tok)) orelse return .{};
+    return unit.parse.decls.items(.tune)[decl_idx];
 }
 
 fn parseFuncParams(

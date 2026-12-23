@@ -22,6 +22,7 @@ const wgsl_render_mod = @import("wgsl_render_fn.zig");
 const compute_dispatch = @import("wasm_compute_dispatch.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
+const tune_mod = @import("wasm_tune.zig");
 
 const lexer = syntax.lexer;
 
@@ -35,6 +36,7 @@ pub const ProgramWasmBundle = struct {
     wgsl_structs: []u8,
     compute_wgsl: ?[]u8 = null,
     render_wgsl: ?[]u8 = null,
+    tune_spaces: []tune_mod.ResolvedTuneSpace = &.{},
     func_count: u32,
     table_count: u32,
     total_hull_bytes: u32,
@@ -47,6 +49,8 @@ pub const ProgramWasmBundle = struct {
         gpa.free(self.wgsl_structs);
         if (self.compute_wgsl) |cw| gpa.free(cw);
         if (self.render_wgsl) |rw| gpa.free(rw);
+        for (self.tune_spaces) |*sp| sp.deinit(gpa);
+        if (self.tune_spaces.len > 0) gpa.free(self.tune_spaces);
     }
 };
 
@@ -225,7 +229,7 @@ pub fn compileProgramWasmWithOptions(
 
     try dropGpuOnlyKernels(gpa, source, unit, ir_mod, &funcs, diag_out);
 
-    const state_helpers = try prune.resolveExports(gpa, source, unit, &layout, &funcs, opts.keep_exports, diag_out);
+    const state_helpers = try prune.resolveExports(gpa, source, unit, &layout, &funcs, opts.keep_exports, opts.tune_enabled, diag_out);
 
     const math_usage = scanMathUsage(source, unit, funcs.items);
     var helper_ids: ctx_mod.MathHelperIndices = .{};
@@ -269,6 +273,21 @@ pub fn compileProgramWasmWithOptions(
     var param_types: std.ArrayList(enc.ValType) = .empty;
     defer param_types.deinit(gpa);
 
+    var tune_spaces_list: std.ArrayList(tune_mod.ResolvedTuneSpace) = .empty;
+    errdefer {
+        for (tune_spaces_list.items) |*sp| sp.deinit(gpa);
+        tune_spaces_list.deinit(gpa);
+    }
+    var next_tune_global: u32 = 0;
+    if (opts.tune_enabled) {
+        for (funcs.items) |*f| {
+            if (tune_mod.isCpuTunableFunc(f)) {
+                f.tune_global_base = next_tune_global;
+                next_tune_global += 2;
+            }
+        }
+    }
+
     for (funcs.items) |*f| {
         param_types.clearRetainingCapacity();
         for (f.params.items) |p| {
@@ -284,22 +303,25 @@ pub fn compileProgramWasmWithOptions(
         const results: []const enc.ValType = if (f.ret_type == .void_t) &.{} else &ret_arr;
         const type_idx = try mod.addType(.{ .params = param_types.items, .results = results });
 
-        var fc = try ctx_mod.FuncCompiler.init(
-            gpa,
-            source,
-            unit,
-            ir_mod,
-            &layout,
-            funcs.items,
-            f,
-            helper_ids,
-        );
+        var fc = try ctx_mod.FuncCompiler.init(gpa, source, unit, ir_mod, &layout, funcs.items, f, helper_ids);
         defer fc.deinit();
 
         const body = stmt.compileFuncBody(&fc) catch |err| {
             if (diag_out) |d| ctx_mod.populateDiag(d, err, source, &unit.tokens, f.name, fc.err_tok orelse fc.pos);
             return err;
         };
+        var body_owned = true;
+        errdefer if (body_owned) gpa.free(body);
+        if (f.tune_global_base) |gbase| {
+            if (fc.tune_state.loops_tuned == 0) {
+                if (diag_out) |d| ctx_mod.populateDiag(d, error.TuneIneligible, source, &unit.tokens, f.name, f.name_tok);
+                return error.TuneIneligible;
+            }
+            var sp = try tune_mod.resolveSpace(gpa, f.name, f.tune_spec, fc.tune_state.max_cap, gbase, gbase + 1);
+            errdefer sp.deinit(gpa);
+            try tune_spaces_list.append(gpa, sp);
+        }
+        body_owned = false;
         const fn_idx = try mod.addFunction(type_idx, body);
         std.debug.assert(fn_idx == f.wasm_func_idx);
         if (f.is_exported) {
@@ -353,6 +375,7 @@ pub fn compileProgramWasmWithOptions(
 
     try compute_dispatch.emitComputeDispatchWrappers(gpa, &mod, &layout, funcs.items);
     try hash_mod.emitStateHelpersFiltered(gpa, &mod, &layout, state_helpers.emit_slab_hash, state_helpers.emit_reset_authoritative);
+    try tune_mod.emitTuneAccessors(gpa, &mod, tune_spaces_list.items);
 
     const wasm_bytes = try mod.finish();
     errdefer gpa.free(wasm_bytes);
@@ -362,6 +385,7 @@ pub fn compileProgramWasmWithOptions(
         .include_layout_columns = opts.include_layout_columns,
         .use_explicit_dispatch = true,
         .state_helpers = state_helpers,
+        .tune_spaces = tune_spaces_list.items,
     });
     errdefer gpa.free(bridge_js);
 
@@ -382,6 +406,13 @@ pub fn compileProgramWasmWithOptions(
     const render_wgsl = try wgsl_render_mod.emitRenderWgsl(gpa, &layout, source, unit, diag_out);
     errdefer if (render_wgsl) |rw| gpa.free(rw);
 
+    const owned_tune_spaces: []tune_mod.ResolvedTuneSpace = if (tune_spaces_list.items.len > 0)
+        try tune_spaces_list.toOwnedSlice(gpa)
+    else blk: {
+        tune_spaces_list.deinit(gpa);
+        break :blk &.{};
+    };
+
     return .{
         .wasm_bytes = wasm_bytes,
         .bridge_js = bridge_js,
@@ -389,6 +420,7 @@ pub fn compileProgramWasmWithOptions(
         .wgsl_structs = wgsl_structs,
         .compute_wgsl = compute_wgsl,
         .render_wgsl = render_wgsl,
+        .tune_spaces = owned_tune_spaces,
         .func_count = @intCast(funcs.items.len),
         .table_count = @intCast(layout.tables.items.len),
         .total_hull_bytes = layout.total_bytes,

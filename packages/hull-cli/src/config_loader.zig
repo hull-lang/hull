@@ -15,6 +15,7 @@ pub const A11yConfig = ct.A11yConfig;
 pub const MotionConfig = ct.MotionConfig;
 pub const BudgetConfig = ct.BudgetConfig;
 pub const LintConfig = ct.LintConfig;
+pub const TuneConfig = ct.TuneConfig;
 pub const SlabConfig = ct.SlabConfig;
 pub const LayerRule = ct.LayerRule;
 
@@ -67,7 +68,7 @@ pub fn parseConfigWithError(
     var p: Parser = .{ .src = src, .gpa = gpa, .path = config_path, .err_info = err_info };
     p.skipWs();
     var has_wrapper = false;
-    if (std.mem.startsWith(u8, p.src[p.pos..], "config") and (p.pos + 6 >= p.src.len or !isIdentChar(p.src[p.pos + 6]))) {
+    if (std.mem.startsWith(u8, p.src[p.pos..], "config") and (p.pos + 6 >= p.src.len or !ct.isIdentChar(p.src[p.pos + 6]))) {
         p.pos += 6;
         p.skipWs();
         if (!p.consume('{')) return p.fail(p.pos, "expected `{{` after `config`", .{});
@@ -221,14 +222,14 @@ const Parser = struct {
             if (std.mem.eql(u8, key, "dir")) {
                 const v = try self.readAtom();
                 if (v.len == 0) return self.fail(val_pos, "layer `{s}` `dir` must not be empty", .{name});
-                try replaceStr(self.gpa, &dir_val, v);
+                try ct.replaceStr(self.gpa, &dir_val, v);
             } else if (std.mem.eql(u8, key, "allow")) {
                 try self.parseStrArray("allow", &allow);
             } else if (std.mem.eql(u8, key, "deny_libs")) {
                 try self.parseStrArray("deny_libs", &deny_libs);
             } else if (std.mem.eql(u8, key, "data_only")) {
                 const v = try self.readAtom();
-                data_only = parseBoolStrict(v) orelse return self.fail(val_pos, "invalid boolean `{s}` for `layer.{s}.data_only`", .{ v, name });
+                data_only = ct.parseBoolStrict(v) orelse return self.fail(val_pos, "invalid boolean `{s}` for `layer.{s}.data_only`", .{ v, name });
             } else return self.fail(key_pos, "unknown key `{s}` in layer `{s}`", .{ key, name });
         }
 
@@ -316,12 +317,12 @@ const Parser = struct {
                 const val_pos = self.pos;
                 const val = try self.readAtom();
                 if (std.mem.eql(u8, key, "strict")) {
-                    cfg.strict = parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict` (expected `true` or `false`)", .{val});
+                    cfg.strict = ct.parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict` (expected `true` or `false`)", .{val});
                 } else if (std.mem.eql(u8, key, "strict_lint")) {
-                    cfg.strict_lint = parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict_lint` (expected `true` or `false`)", .{val});
+                    cfg.strict_lint = ct.parseBoolStrict(val) orelse return self.fail(val_pos, "invalid boolean `{s}` for `strict_lint` (expected `true` or `false`)", .{val});
                 } else return self.fail(key_pos, "unknown config key `{s}`", .{key});
             } else if (self.consume('{')) {
-                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "capacities")) try self.parseCapacities(cfg) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else if (std.mem.eql(u8, key, "lint")) try self.parseLint(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
+                if (std.mem.eql(u8, key, "packages")) try self.parsePackages(cfg, config_dir) else if (std.mem.eql(u8, key, "capacities")) try self.parseCapacities(cfg) else if (std.mem.eql(u8, key, "layers")) try self.parseLayers(cfg) else if (std.mem.eql(u8, key, "a11y")) try self.parseA11y(cfg) else if (std.mem.eql(u8, key, "motion")) try self.parseMotion(cfg) else if (std.mem.eql(u8, key, "budget")) try self.parseBudget(cfg) else if (std.mem.eql(u8, key, "lint")) try self.parseLint(cfg) else if (std.mem.eql(u8, key, "tune")) try self.parseTune(cfg) else return self.fail(key_pos, "unknown config section `{s}`", .{key});
             } else return self.fail(self.pos, "expected `:` or `{{` after config key `{s}`", .{key});
         }
     }
@@ -362,17 +363,17 @@ const Parser = struct {
     fn parseA11y(self: *Parser, cfg: *SlabConfig) !void {
         while (try self.nextEntry("a11y")) |e| {
             if (std.mem.eql(u8, e.key, "contrast")) {
-                if (!isValidContrast(e.val)) return self.fail(e.val_pos, "invalid a11y.contrast `{s}` (expected `off`, `none`, `warn`, `aa`, or `aaa`)", .{e.val});
-                try replaceStr(self.gpa, &cfg.a11y.contrast, e.val);
+                if (!ct.isValidContrast(e.val)) return self.fail(e.val_pos, "invalid a11y.contrast `{s}` (expected `off`, `none`, `warn`, `aa`, or `aaa`)", .{e.val});
+                try ct.replaceStr(self.gpa, &cfg.a11y.contrast, e.val);
             } else if (std.mem.eql(u8, e.key, "focus_ring")) {
-                if (!isValidFocusRing(e.val)) return self.fail(e.val_pos, "invalid a11y.focus_ring `{s}` (expected `off`, `none`, `warn`, or `error`)", .{e.val});
-                try replaceStr(self.gpa, &cfg.a11y.focus_ring, e.val);
+                if (!ct.isValidFocusRing(e.val)) return self.fail(e.val_pos, "invalid a11y.focus_ring `{s}` (expected `off`, `none`, `warn`, or `error`)", .{e.val});
+                try ct.replaceStr(self.gpa, &cfg.a11y.focus_ring, e.val);
             } else if (std.mem.eql(u8, e.key, "min_font_px")) {
-                cfg.a11y.min_font_px = parseU32Suffix(e.val, "px") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `a11y.min_font_px`", .{e.val});
+                cfg.a11y.min_font_px = ct.parseU32Suffix(e.val, "px") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `a11y.min_font_px`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "min_tap_px")) {
-                cfg.a11y.min_tap_px = parseU32Suffix(e.val, "px") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `a11y.min_tap_px`", .{e.val});
+                cfg.a11y.min_tap_px = ct.parseU32Suffix(e.val, "px") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `a11y.min_tap_px`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "heading_order")) {
-                cfg.a11y.heading_order = parseBoolStrict(e.val) orelse return self.fail(e.val_pos, "invalid boolean `{s}` for `a11y.heading_order`", .{e.val});
+                cfg.a11y.heading_order = ct.parseBoolStrict(e.val) orelse return self.fail(e.val_pos, "invalid boolean `{s}` for `a11y.heading_order`", .{e.val});
             } else return self.fail(e.key_pos, "unknown key `{s}` in `a11y` section", .{e.key});
         }
     }
@@ -380,9 +381,9 @@ const Parser = struct {
     fn parseMotion(self: *Parser, cfg: *SlabConfig) !void {
         while (try self.nextEntry("motion")) |e| {
             if (std.mem.eql(u8, e.key, "gpu_only")) {
-                cfg.motion.gpu_only = parseBoolStrict(e.val) orelse return self.fail(e.val_pos, "invalid boolean `{s}` for `motion.gpu_only`", .{e.val});
+                cfg.motion.gpu_only = ct.parseBoolStrict(e.val) orelse return self.fail(e.val_pos, "invalid boolean `{s}` for `motion.gpu_only`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "max_duration_ms")) {
-                cfg.motion.max_duration_ms = parseU32Suffix(e.val, "ms") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `motion.max_duration_ms`", .{e.val});
+                cfg.motion.max_duration_ms = ct.parseU32Suffix(e.val, "ms") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `motion.max_duration_ms`", .{e.val});
             } else return self.fail(e.key_pos, "unknown key `{s}` in `motion` section", .{e.key});
         }
     }
@@ -390,25 +391,25 @@ const Parser = struct {
     fn parseBudget(self: *Parser, cfg: *SlabConfig) !void {
         while (try self.nextEntry("budget")) |e| {
             if (std.mem.eql(u8, e.key, "cold_bytes")) {
-                cfg.budget.cold_bytes = parseBytes(e.val) orelse return self.fail(e.val_pos, "invalid byte size `{s}` for `budget.cold_bytes` (use B, KB, or MB)", .{e.val});
+                cfg.budget.cold_bytes = ct.parseBytes(e.val) orelse return self.fail(e.val_pos, "invalid byte size `{s}` for `budget.cold_bytes` (use B, KB, or MB)", .{e.val});
             } else if (std.mem.eql(u8, e.key, "hull_bytes")) {
-                cfg.budget.hull_bytes = parseBytes(e.val) orelse return self.fail(e.val_pos, "invalid byte size `{s}` for `budget.hull_bytes` (use B, KB, or MB)", .{e.val});
+                cfg.budget.hull_bytes = ct.parseBytes(e.val) orelse return self.fail(e.val_pos, "invalid byte size `{s}` for `budget.hull_bytes` (use B, KB, or MB)", .{e.val});
             } else if (std.mem.eql(u8, e.key, "hull_kb")) {
-                const kb = parseUint(u64, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.hull_kb`", .{e.val});
+                const kb = ct.parseUint(u64, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.hull_kb`", .{e.val});
                 _ = std.math.mul(u64, kb, 1024) catch return self.fail(e.val_pos, "overflow in `budget.hull_kb`: `{s}`", .{e.val});
                 cfg.budget.hull_kb = kb;
             } else if (std.mem.eql(u8, e.key, "tables")) {
-                cfg.budget.tables = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.tables`", .{e.val});
+                cfg.budget.tables = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.tables`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "gpu_canvases")) {
-                cfg.budget.gpu_canvases = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.gpu_canvases`", .{e.val});
+                cfg.budget.gpu_canvases = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.gpu_canvases`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "view_nodes")) {
-                cfg.budget.view_nodes = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.view_nodes`", .{e.val});
+                cfg.budget.view_nodes = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.view_nodes`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "machines")) {
-                cfg.budget.machines = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.machines`", .{e.val});
+                cfg.budget.machines = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.machines`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "max_dom_nodes")) {
-                cfg.budget.max_dom_nodes = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.max_dom_nodes`", .{e.val});
+                cfg.budget.max_dom_nodes = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.max_dom_nodes`", .{e.val});
             } else if (std.mem.eql(u8, e.key, "max_dirty_ops")) {
-                cfg.budget.max_dirty_ops = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.max_dirty_ops`", .{e.val});
+                cfg.budget.max_dirty_ops = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `budget.max_dirty_ops`", .{e.val});
             } else return self.fail(e.key_pos, "unknown key `{s}` in `budget` section", .{e.key});
         }
     }
@@ -416,20 +417,23 @@ const Parser = struct {
     fn parseLint(self: *Parser, cfg: *SlabConfig) !void {
         while (try self.nextEntry("lint")) |e| {
             if (std.mem.eql(u8, e.key, "max_file_lines")) {
-                cfg.lint.max_file_lines = parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `lint.max_file_lines` (use a non-negative integer, or `0` to disable)", .{e.val});
+                cfg.lint.max_file_lines = ct.parseUint(u32, e.val) orelse return self.fail(e.val_pos, "invalid integer `{s}` for `lint.max_file_lines` (use a non-negative integer, or `0` to disable)", .{e.val});
             } else return self.fail(e.key_pos, "unknown key `{s}` in `lint` section", .{e.key});
         }
     }
-};
 
-const isIdentChar = ct.isIdentChar;
-const replaceStr = ct.replaceStr;
-const parseBoolStrict = ct.parseBoolStrict;
-const isValidContrast = ct.isValidContrast;
-const isValidFocusRing = ct.isValidFocusRing;
-const parseUint = ct.parseUint;
-const parseU32Suffix = ct.parseU32Suffix;
-const parseBytes = ct.parseBytes;
+    fn parseTune(self: *Parser, cfg: *SlabConfig) !void {
+        while (try self.nextEntry("tune")) |e| {
+            if (std.mem.eql(u8, e.key, "enabled")) {
+                cfg.tune.enabled = ct.parseBoolStrict(e.val) orelse return self.fail(e.val_pos, "invalid boolean `{s}` for `tune.enabled` (expected `true` or `false`)", .{e.val});
+            } else if (std.mem.eql(u8, e.key, "budget_ms")) {
+                const ms = ct.parseU32Suffix(e.val, "ms") orelse return self.fail(e.val_pos, "invalid integer `{s}` for `tune.budget_ms`", .{e.val});
+                if (ms == 0 or ms > ct.MAX_TUNE_BUDGET_MS) return self.fail(e.val_pos, "`tune.budget_ms` must be between 1 and {d}", .{ct.MAX_TUNE_BUDGET_MS});
+                cfg.tune.budget_ms = ms;
+            } else return self.fail(e.key_pos, "unknown key `{s}` in `tune` section", .{e.key});
+        }
+    }
+};
 
 test {
     _ = @import("tests_config_loader.zig");

@@ -5,6 +5,7 @@
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const ast = @import("ast.zig");
+const parse_tune = @import("parse_tune.zig");
 
 const Tag = lexer.Tag;
 const TokenList = lexer.TokenList;
@@ -28,8 +29,10 @@ pub const DeclPrefix = struct {
     is_fragment: bool = false,
     is_gpu_fn: bool = false,
     workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
+    tune: ast.TuneSpec = .{},
     shared_tok: u32 = 0,
     compute_tok: u32 = 0,
+    tune_tok: u32 = 0,
     gpu_tok: u32 = 0,
     ephemeral_tok: u32 = 0,
     varying_tok: u32 = 0,
@@ -64,6 +67,10 @@ pub fn isFragmentAnnotation(source: []const u8, tokens: *const TokenList, idx: u
 
 pub fn isGpuFnAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return isAnn(source, tokens, idx, "@gpu_fn");
+}
+
+pub fn isTuneAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return parse_tune.isTuneAnnotation(source, tokens, idx);
 }
 
 fn isAnn(source: []const u8, tokens: *const TokenList, idx: usize, name: []const u8) bool {
@@ -235,6 +242,24 @@ pub fn parsePrefix(
                 idx = try parseComputeArgs(gpa, result, source, tokens, idx, &pref.workgroup_size);
                 idx = skipComments(tags, idx);
             }
+        } else if (parse_tune.isTuneAnnotation(source, tokens, idx)) {
+            if (pref.tune.has_tune) {
+                const bs = tokens.items(.start)[idx];
+                try parse_tune.emitTuneDiag(gpa, result, source, bs, bs + 5, "duplicate `@tune` annotation on declaration", "@tune", "Specify `@tune` at most once per declaration.");
+                idx = skipComments(tags, idx + 1);
+                if (idx < tags.len and tags[idx] == .l_paren) {
+                    idx = consumeBalanced(tags, idx, .l_paren, .r_paren) orelse idx + 1;
+                    idx = skipComments(tags, idx);
+                }
+            } else {
+                pref.tune.has_tune = true;
+                pref.tune_tok = @intCast(idx);
+                idx = skipComments(tags, idx + 1);
+                if (idx < tags.len and tags[idx] == .l_paren) {
+                    idx = try parse_tune.parseTuneArgs(gpa, result, source, tokens, idx, &pref.tune);
+                    idx = skipComments(tags, idx);
+                }
+            }
         } else break;
     }
     pref.next_idx = idx;
@@ -266,6 +291,8 @@ pub fn validatePrefixTarget(
             try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "dangling `@varying` annotation with no `struct` declaration", "", "Follow `@varying` with `struct Name { @builtin(position) ... }`.");
         } else if (pref.is_ephemeral) {
             try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "dangling `@ephemeral` annotation with no `hull` declaration", "", "Follow `@ephemeral` with `hull Name[Cap] { ... }`.");
+        } else if (pref.tune.has_tune) {
+            try parse_tune.emitTuneDiag(gpa, result, source, starts[pref.tune_tok], starts[pref.tune_tok] + 5, "dangling `@tune` annotation with no `action` or `fn` declaration", "@tune", "Follow `@tune` with `action`, `fn`, or `@compute fn`.");
         } else {
             try emitDiag(gpa, result, source, starts[start_tok], starts[start_tok] + 3, "E_SYNTAX_PUB", "dangling `pub` modifier with no declaration", "", "Follow `pub` with hull, action, fn, view, route, wire, query, stream, theme, style, enum, machine, hitch, or spec.");
         }
@@ -312,6 +339,22 @@ pub fn validatePrefixTarget(
     if (pref.is_ephemeral and tags[idx] != .kw_hull) {
         try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "`@ephemeral` can only annotate a `hull` declaration", "", "Write `@ephemeral hull Name[Cap] { ... }`.");
         pref.is_ephemeral = false;
+    }
+    if (pref.tune.has_tune) {
+        const ts = starts[pref.tune_tok];
+        const valid_decl = (tags[idx] == .kw_action or is_fn) and
+            !pref.is_shared and !pref.is_vertex and !pref.is_fragment and !pref.is_gpu_fn and
+            !pref.is_varying and !pref.is_ephemeral and !pref.is_gpu_only;
+        if (!valid_decl) {
+            try parse_tune.emitTuneDiag(gpa, result, source, ts, ts + 5, "`@tune` can only annotate `action`, `fn`, or `@compute fn`", lexer.sliceOf(source, tokens, idx), "Place `@tune` before a CPU `action`/`fn` or a GPU `@compute fn`.");
+            pref.tune = .{};
+        } else if (pref.is_compute and pref.tune.hasCpuKeys()) {
+            try parse_tune.emitTuneDiag(gpa, result, source, ts, ts + 5, "CPU tuning keys (`tile`, `unroll`) cannot be used on `@compute fn`", "@tune", "Use GPU keys (`workgroup`, `items`, `vec`) on `@compute fn`, or remove `@compute`.");
+            pref.tune = .{};
+        } else if (!pref.is_compute and pref.tune.hasGpuKeys()) {
+            try parse_tune.emitTuneDiag(gpa, result, source, ts, ts + 5, "GPU tuning keys (`workgroup`, `items`, `vec`) can only be used on `@compute fn`", "@tune", "Use CPU keys (`tile`, `unroll`) on `action`/`fn`, or add `@compute`.");
+            pref.tune = .{};
+        }
     }
     return true;
 }
