@@ -83,7 +83,7 @@ pub fn evalCast(ty: IntType, arg: ExprVal, span: Span) ExprVal {
 
 /// Evaluates `atomic_add` (the old value), `hash_u32`, `rand_f32`, and `wrapping_*`. Returns null for all other names.
 pub fn evalBuiltin(name: []const u8, args: []const ExprVal, span: Span) ?ExprVal {
-    if (std.mem.eql(u8, name, "hash_u32") and args.len == 1) {
+    if ((std.mem.eql(u8, name, "hash_u32") or std.mem.eql(u8, name, "bitcast_u32")) and args.len == 1) {
         return .{ .val = AbsVal.fromInterval(IntType.u32.range()), .span = span, .int_ty = .u32 };
     }
     if (std.mem.eql(u8, name, "rand_f32") and args.len == 1) {
@@ -119,7 +119,7 @@ fn wordType(v: ExprVal) ?IntType {
 /// New abstract value of `cur op= rhs`. The caller checks it against the target type.
 pub fn applyAssign(ctx: anytype, kind: aw.ts.AssignKind, cur: ExprVal, rhs: ExprVal, emit_checks: bool) !AbsVal {
     if (cur.is_float or rhs.is_float) switch (kind) {
-        .add, .div, .eq, .mul, .sub => return AbsVal.TOP,
+        .add, .div, .eq, .mul, .rem, .sub => return AbsVal.TOP,
         else => {},
     };
     return switch (kind) {

@@ -8,6 +8,21 @@ const slab_ir = @import("hull_ir");
 const iv = @import("interval.zig");
 const report_mod = @import("report.zig");
 pub const ts = @import("tok_scan.zig");
+pub const tinfo = @import("type_info.zig");
+
+pub const isFloatTypeName = tinfo.isFloatTypeName;
+pub const colIsFloat = tinfo.colIsFloat;
+pub const tableMetaVal = tinfo.tableMetaVal;
+pub const skipVecField = tinfo.skipVecField;
+pub const isMultiCharVecSwizzle = tinfo.isMultiCharVecSwizzle;
+pub const isFloatBuiltinCall = tinfo.isFloatBuiltinCall;
+pub const lookupActionRetType = tinfo.lookupActionRetType;
+pub const findActionRetType = tinfo.findActionRetType;
+pub const findVaryingStructDecl = tinfo.findVaryingStructDecl;
+pub const findVaryingFieldType = tinfo.findVaryingFieldType;
+pub const scalarToIntType = tinfo.scalarToIntType;
+pub const colIntType = tinfo.colIntType;
+pub const colCapacity = tinfo.colCapacity;
 
 const lexer = syntax.lexer;
 const TokenList = lexer.TokenList;
@@ -23,6 +38,11 @@ pub const TokRange = ts.TokRange;
 pub const TableParam = struct {
     param_name: []const u8,
     table: *const schema.SlabTable,
+};
+
+pub const StructParam = struct {
+    param_name: []const u8,
+    decl_idx: usize,
 };
 
 pub const ExprVal = struct {
@@ -49,6 +69,8 @@ pub const ActionView = struct {
     gid_var_mask: report_mod.FloatMask = report_mod.ZERO_FLOAT_MASK,
     table_params: [16]TableParam = undefined,
     table_param_len: usize = 0,
+    struct_params: [8]StructParam = undefined,
+    struct_param_len: usize = 0,
     ret_type: ?iv.IntType = null,
     requires: [8]TokRange = undefined,
     requires_len: usize = 0,
@@ -164,6 +186,12 @@ pub const ActionView = struct {
         } else if (iv.IntType.fromSlice(tname)) |it| {
             if (self.internVar(pname, it.paramVal())) |vid| self.var_types[vid] = it;
         } else {
+            if (findVaryingStructDecl(self.unit, tname)) |sdi| {
+                if (self.struct_param_len < self.struct_params.len) {
+                    self.struct_params[self.struct_param_len] = .{ .param_name = pname, .decl_idx = sdi };
+                    self.struct_param_len += 1;
+                }
+            }
             if (self.internVar(pname, iv.AbsVal.TOP)) |vid| {
                 if (isFloatTypeName(tname)) self.markParamFloat(vid);
             }
@@ -209,20 +237,7 @@ pub const ActionView = struct {
                     var n = ts.skipComments(tags, i + 1, range.end);
                     if (is_let and n < range.end and tags[n] == .kw_mut) n = ts.skipComments(tags, n + 1, range.end);
                     if (n < range.end and tags[n] == .ident) {
-                        if (self.internVar(lexer.sliceOf(source, tokens, n), iv.AbsVal.BOTTOM)) |vid| {
-                            const col = ts.skipComments(tags, n + 1, range.end);
-                            if (col < range.end and tags[col] == .colon) {
-                                const ty_i = ts.skipComments(tags, col + 1, range.end);
-                                if (ty_i < range.end and tu.isWordTag(tags[ty_i])) {
-                                    const tslice = lexer.sliceOf(source, tokens, ty_i);
-                                    if (iv.IntType.fromSlice(tslice)) |it| {
-                                        self.var_types[vid] = it;
-                                    } else if (isFloatTypeName(tslice)) {
-                                        self.markParamFloat(vid);
-                                    }
-                                }
-                            }
-                        }
+                        _ = self.internVar(lexer.sliceOf(source, tokens, n), iv.AbsVal.BOTTOM);
                         i = n;
                     }
                 },
@@ -274,6 +289,17 @@ pub const ActionView = struct {
         return self.ir_mod.findTable(name);
     }
 
+    pub fn findStructParam(self: *const ActionView, name: []const u8) ?usize {
+        for (self.struct_params[0..self.struct_param_len]) |sp| {
+            if (std.mem.eql(u8, sp.param_name, name)) return sp.decl_idx;
+        }
+        return null;
+    }
+
+    pub inline fn isDeclaredFloat(self: *const ActionView, vid: VarId) bool {
+        return (self.param_float_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
+    }
+
     pub fn findVar(self: *const ActionView, name: []const u8) ?VarId {
         for (0..self.var_count) |i| {
             if (std.mem.eql(u8, self.var_names[i], name)) return @intCast(i);
@@ -295,91 +321,6 @@ pub const ActionView = struct {
         return id;
     }
 };
-
-pub fn isFloatTypeName(name: []const u8) bool {
-    const names = [_][]const u8{ "f32", "f64", "Vec2", "Vec3", "Vec4", "Quat", "Mat4", "Aabb" };
-    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
-    return false;
-}
-
-pub fn colIsFloat(col: ?*const schema.ColumnSpec) bool {
-    const c = col orelse return false;
-    return switch (c.elem_type) {
-        .f32_t, .f64_t, .vec2_t, .vec3_t, .vec4_t, .quat_t, .mat4_t, .aabb_t => true,
-        else => false,
-    };
-}
-
-pub fn tableMetaVal(tbl: *const schema.SlabTable, field: []const u8) ?iv.AbsVal {
-    if (std.mem.eql(u8, field, "len") or std.mem.eql(u8, field, "count")) {
-        return iv.AbsVal.fromInterval(iv.Interval.range(0, @intCast(tbl.capacity)));
-    }
-    if (std.mem.eql(u8, field, "cap")) return iv.AbsVal.constVal(@intCast(tbl.capacity));
-    return null;
-}
-
-pub fn skipVecField(tags: []const lexer.Tag, pos: usize, limit: usize) ?usize {
-    if (pos >= limit or tags[pos] != .dot) return null;
-    const f = ts.skipComments(tags, pos + 1, limit);
-    return if (f < limit and tu.isWordTag(tags[f])) f else null;
-}
-
-pub fn isFloatBuiltinCall(name: []const u8) bool {
-    const fns = [_][]const u8{
-        "f32", "f64", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-        "sqrt", "exp", "ln", "log", "log2", "pow", "floor", "ceil", "round",
-        "fract", "sign", "lerp", "mix", "smoothstep", "fma", "hypot", "rand_f32",
-    };
-    for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
-    return false;
-}
-
-pub fn findActionRetType(source: []const u8, unit: *const syntax.ParsedUnit, name: []const u8) ?[]const u8 {
-    const decls = &unit.parse.decls;
-    const kinds = decls.items(.kind);
-    const name_ids = decls.items(.name_id);
-    const name_toks = decls.items(.name_tok);
-    const body_starts = decls.items(.body_start_tok);
-    const tags = unit.tokens.items(.tag);
-    for (kinds, name_ids, name_toks, body_starts) |k, nid, nt, bs| {
-        if (k != .action or !std.mem.eql(u8, unit.pool.slice(nid), name)) continue;
-        var hi = ts.skipComments(tags, nt + 1, bs);
-        if (hi < bs and tags[hi] == .l_paren) hi = (tu.findMatchingParen(tags, hi, bs) orelse bs) + 1;
-        while (hi < bs) : (hi += 1) {
-            if (tags[hi] == .arrow) {
-                const ti = ts.skipComments(tags, hi + 1, bs);
-                if (ti < bs and tu.isWordTag(tags[ti])) return lexer.sliceOf(source, &unit.tokens, ti);
-                return null;
-            }
-        }
-        return null;
-    }
-    return null;
-}
-
-pub fn scalarToIntType(st: schema.ScalarType) ?iv.IntType {
-    return switch (st) {
-        .u8_t => .u8,
-        .i8_t => .i8,
-        .u16_t => .u16,
-        .i16_t => .i16,
-        .u32_t => .u32,
-        .i32_t => .i32,
-        .u64_t => .u64,
-        .i64_t => .i64,
-        else => null,
-    };
-}
-
-pub fn colIntType(col: ?*const schema.ColumnSpec) ?iv.IntType {
-    return if (col) |c| scalarToIntType(c.elem_type) else null;
-}
-
-pub fn colCapacity(tbl: ?*const schema.SlabTable, col: ?*const schema.ColumnSpec) i64 {
-    if (col) |c| if (c.kind == .array) return @intCast(c.len);
-    if (tbl) |t| return @intCast(t.capacity);
-    return 0;
-}
 
 pub fn resolveVarInRange(source: []const u8, tokens: *const TokenList, act: *const ActionView, range: TokRange) ?VarId {
     const tags = tokens.items(.tag);

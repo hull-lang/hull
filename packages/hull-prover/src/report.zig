@@ -111,6 +111,8 @@ pub const ProofReport = struct {
 pub const Env = struct {
     vars: [MAX_VARS]iv.AbsVal,
     float_mask: FloatMask = ZERO_FLOAT_MASK,
+    decl_float_mask: FloatMask = ZERO_FLOAT_MASK,
+    decl_int_mask: FloatMask = ZERO_FLOAT_MASK,
     int_tys: [MAX_VARS]?iv.IntType,
     len: u16,
     reachable: bool,
@@ -121,6 +123,9 @@ pub const Env = struct {
         @memcpy(self.vars[0..var_count], inits[0..var_count]);
         @memcpy(self.int_tys[0..var_count], int_tys[0..var_count]);
         self.float_mask = float_mask;
+        self.decl_float_mask = float_mask;
+        self.decl_int_mask = ZERO_FLOAT_MASK;
+        for (0..var_count) |vi| if (int_tys[vi] != null) self.setDeclInt(@intCast(vi), true);
         self.len = var_count;
         self.reachable = true;
     }
@@ -129,9 +134,27 @@ pub const Env = struct {
         return (self.float_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
     }
 
+    pub inline fn isDeclFloat(self: *const Env, vid: VarId) bool {
+        return (self.decl_float_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
+    }
+
+    pub inline fn isDeclInt(self: *const Env, vid: VarId) bool {
+        return (self.decl_int_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
+    }
+
     pub inline fn setFloat(self: *Env, vid: VarId, flt: bool) void {
         const bit = @as(u64, 1) << @intCast(vid & 63);
         if (flt) self.float_mask[vid >> 6] |= bit else self.float_mask[vid >> 6] &= ~bit;
+    }
+
+    pub inline fn setDeclFloat(self: *Env, vid: VarId, flt: bool) void {
+        const bit = @as(u64, 1) << @intCast(vid & 63);
+        if (flt) self.decl_float_mask[vid >> 6] |= bit else self.decl_float_mask[vid >> 6] &= ~bit;
+    }
+
+    pub inline fn setDeclInt(self: *Env, vid: VarId, is_decl: bool) void {
+        const bit = @as(u64, 1) << @intCast(vid & 63);
+        if (is_decl) self.decl_int_mask[vid >> 6] |= bit else self.decl_int_mask[vid >> 6] &= ~bit;
     }
 
     pub inline fn setType(self: *Env, vid: VarId, flt: bool, int_ty: ?iv.IntType) void {
@@ -141,6 +164,8 @@ pub const Env = struct {
 
     pub fn resetUnreachable(self: *Env, var_count: u16) void {
         self.float_mask = ZERO_FLOAT_MASK;
+        self.decl_float_mask = ZERO_FLOAT_MASK;
+        self.decl_int_mask = ZERO_FLOAT_MASK;
         self.len = var_count;
         self.reachable = false;
     }
@@ -151,6 +176,8 @@ pub const Env = struct {
             @memcpy(self.int_tys[0..src.len], src.int_tys[0..src.len]);
         }
         self.float_mask = src.float_mask;
+        self.decl_float_mask = src.decl_float_mask;
+        self.decl_int_mask = src.decl_int_mask;
         self.len = src.len;
         self.reachable = src.reachable;
     }
@@ -187,6 +214,16 @@ pub const Env = struct {
             changed = changed or (other_mask & ~mask.*) != 0;
             mask.* |= other_mask;
         }
+        for (&self.decl_float_mask, other.decl_float_mask) |*mask, other_mask| {
+            const next = mask.* & other_mask;
+            changed = changed or next != mask.*;
+            mask.* = next;
+        }
+        for (&self.decl_int_mask, other.decl_int_mask) |*mask, other_mask| {
+            const next = mask.* & other_mask;
+            changed = changed or next != mask.*;
+            mask.* = next;
+        }
         for (self.int_tys[0..self.len], other.int_tys[0..self.len]) |*ty, other_ty| {
             if (ty.* == null or ty.* == other_ty) continue;
             ty.* = null;
@@ -198,5 +235,34 @@ pub const Env = struct {
             v.* = next;
         }
         return changed;
+    }
+};
+
+/// Single saved outer lexical binding pushed onto `Ctx.scope_stack` when shadowed in a nested block.
+pub const ScopeEntry = struct {
+    vid: VarId,
+    val: iv.AbsVal,
+    is_float: bool,
+    decl_float: bool,
+    decl_int: bool,
+    int_ty: ?iv.IntType,
+
+    pub fn capture(env: *const Env, vid: VarId) ScopeEntry {
+        return .{
+            .vid = vid,
+            .val = env.vars[vid],
+            .is_float = env.isFloat(vid),
+            .decl_float = env.isDeclFloat(vid),
+            .decl_int = env.isDeclInt(vid),
+            .int_ty = env.int_tys[vid],
+        };
+    }
+
+    pub fn restore(self: ScopeEntry, env: *Env) void {
+        env.vars[self.vid] = self.val;
+        env.setFloat(self.vid, self.is_float);
+        env.setDeclFloat(self.vid, self.decl_float);
+        env.setDeclInt(self.vid, self.decl_int);
+        env.int_tys[self.vid] = self.int_ty;
     }
 };

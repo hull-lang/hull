@@ -43,4 +43,7 @@ test {
     _ = @import("tests_soundness.zig");
     _ = @import("tests_typed_ops.zig");
     _ = @import("tests_race.zig");
+    _ = @import("tests_race_atomic.zig");
+    _ = @import("tests_race_loops.zig");
+    _ = @import("tests_race_scopes.zig");
 }

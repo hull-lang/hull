@@ -80,15 +80,26 @@ fn parseCallSpec(raw: []const u8) ?CallSpec {
     return .{ .name = base, .raw_args = "", .repeat = repeat };
 }
 
-fn loadWasmBytes(
+const LoadedModule = struct {
+    wasm_bytes: []u8,
+    layout: ?det.MemLayout = null,
+
+    fn deinit(self: *LoadedModule, gpa: std.mem.Allocator) void {
+        gpa.free(self.wasm_bytes);
+        if (self.layout) |*lay| lay.deinit(gpa);
+    }
+};
+
+fn loadWasmModule(
     io: Io,
     gpa: std.mem.Allocator,
     path: []const u8,
     cap_cfg: ?[]const u8,
+    need_layout: bool,
     json_mode: bool,
     stdout: anytype,
     tracer: ?*trace.Tracer,
-) !?[]u8 {
+) !?LoadedModule {
     if (std.mem.endsWith(u8, path, ".wasm")) {
         const tok = if (tracer) |tr| tr.begin("read_wasm", "io") else undefined;
         const bytes = sys.readFileAlloc(io, gpa, path) catch |err| {
@@ -96,7 +107,7 @@ fn loadWasmBytes(
             return null;
         };
         if (tracer) |tr| try tr.end(gpa, tok);
-        return bytes;
+        return .{ .wasm_bytes = bytes };
     }
 
     const read_tok = if (tracer) |tr| tr.begin("read_hull", "io") else undefined;
@@ -163,7 +174,13 @@ fn loadWasmBytes(
     defer prog.deinit(gpa);
     if (tracer) |tr| try tr.end(gpa, emit_tok);
 
-    return try gpa.dupe(u8, prog.wasm_bytes);
+    const wasm_copy = try gpa.dupe(u8, prog.wasm_bytes);
+    errdefer gpa.free(wasm_copy);
+    const layout: ?det.MemLayout = if (need_layout)
+        try det.MemLayout.build(gpa, linked.source, &unit, &ir)
+    else
+        null;
+    return .{ .wasm_bytes = wasm_copy, .layout = layout };
 }
 
 fn failArg(w: anytype, json_mode: bool, code: []const u8, file: []const u8, msg: []const u8, tip: []const u8) !u8 {
@@ -262,11 +279,12 @@ pub fn runWasm(
     const path = opts.file_path orelse return failArg(stdout, opts.json_mode, "E_CLI_ARGS", "", "`hull run` requires a `.hull` or `.wasm` file", "Usage: hull run <file.hull|file.wasm> --call=<fn>");
     if (opts.dump_range != null and opts.out_path == null) return failArg(stdout, opts.json_mode, "E_CLI_ARGS", path, "`--dump=<offset:len>` requires `--out=<file>`", "Pass `--out=<file>` alongside `--dump=`.");
 
-    const wasm_bytes = (try loadWasmBytes(io, gpa, path, opts.cap_cfg, opts.json_mode, stdout, tracer)) orelse return 1;
-    defer gpa.free(wasm_bytes);
+    const need_layout = opts.rollback_spec != null or opts.reset_leak_spec != null;
+    var loaded = (try loadWasmModule(io, gpa, path, opts.cap_cfg, need_layout, opts.json_mode, stdout, tracer)) orelse return 1;
+    defer loaded.deinit(gpa);
 
     const parse_tok = if (tracer) |tr| tr.begin("vm_parse", "vm") else undefined;
-    var mod = vm.Module.parse(gpa, wasm_bytes) catch |err| {
+    var mod = vm.Module.parse(gpa, loaded.wasm_bytes) catch |err| {
         try json_out.writeCliError(stdout, opts.json_mode, "E_WASM_INVALID", path, 1, 1, @errorName(err), "Ensure the input is a valid WebAssembly 2.0 binary.");
         return 1;
     };
@@ -362,13 +380,14 @@ pub fn runWasm(
         sha_hex = inst.sha256Hex(hash_off, hash_len) catch unreachable;
     }
 
+    const layout_ptr: ?*const det.MemLayout = if (loaded.layout) |*lay| lay else null;
     var rollback_rep: ?det.RollbackReport = null;
     if (opts.rollback_spec) |rbs| {
-        rollback_rep = (try det.runRollbackCheck(io, gpa, &mod, &inst, rbs, path, opts.json_mode, stdout)) orelse return 1;
+        rollback_rep = (try det.runRollbackCheck(io, gpa, &mod, &inst, rbs, layout_ptr, path, opts.json_mode, stdout)) orelse return 1;
     }
     var reset_leak_rep: ?det.ResetLeakReport = null;
     if (opts.reset_leak_spec) |rls| {
-        reset_leak_rep = (try det.runResetLeakCheck(io, gpa, &mod, &inst, rls, path, opts.json_mode, stdout)) orelse return 1;
+        reset_leak_rep = (try det.runResetLeakCheck(io, gpa, &mod, &inst, rls, layout_ptr, path, opts.json_mode, stdout)) orelse return 1;
     }
     const rb_ok = if (rollback_rep) |r| r.ok else true;
     const rl_ok = if (reset_leak_rep) |r| r.ok else true;

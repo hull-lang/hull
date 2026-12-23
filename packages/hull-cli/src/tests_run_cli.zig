@@ -233,6 +233,7 @@ test "hull run frees everything on each allocation failure" {
     const cases = [_]Case{
         .{ .exit = 0, .argv = &.{ fpath, "--call=bump(2)*3", "--call=bump(1)", "--bench=2", "--hash", "--dump=0:64", "--out=" ++ dir ++ "/mem.bin", "--json" } },
         .{ .exit = 1, .argv = &.{ fpath, "--call=bump(2)", "--call=no_such_fn" } },
+        .{ .exit = 1, .argv = &.{ fpath, "--reset-leak-check=bump(0):bump(1)", "--json" } },
     };
     for (cases) |case| {
         var fail_index: usize = 0;
@@ -323,6 +324,74 @@ test "hull run --rollback-check and --reset-leak-check pass on deterministic sim
     try std.testing.expect(!rl_bad.get("ok").?.bool);
     try std.testing.expect(rl_bad.get("diff_bytes").?.integer >= 1);
     try std.testing.expect(rl_bad.get("first_diff_offset").? != .null);
+    try std.testing.expectEqualStrings("Sim", rl_bad.get("diff_table").?.string);
+    try std.testing.expectEqualStrings("leaked", rl_bad.get("diff_column").?.string);
+    try std.testing.expectEqual(@as(i64, 0), rl_bad.get("diff_row").?.integer);
+
+    // 2b. Non-zero row leak (`Splatters.x[12]`) + header leak (`Items.header/len`) in human & JSON output
+    const row_leak_path = dir ++ "/row_leak.hull";
+    try sys.writeFile(io, row_leak_path,
+        \\hull Splatters[32] {
+        \\  x: [32]f32
+        \\}
+        \\action reset() {
+        \\  Splatters.x[0] = 0.0
+        \\}
+        \\action step() {
+        \\  Splatters.x[12] = Splatters.x[12] + 1.0
+        \\}
+    );
+    var aw_row_h: Io.Writer.Allocating = .init(gpa);
+    defer aw_row_h.deinit();
+    errdefer std.debug.print("aw_row_h:\n{s}\n", .{aw_row_h.written()});
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        row_leak_path, "--reset-leak-check=reset:step",
+    }, &aw_row_h.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_row_h.written(), "(Splatters.x[12])") != null);
+
+    var aw_row_j: Io.Writer.Allocating = .init(gpa);
+    defer aw_row_j.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        row_leak_path, "--reset-leak-check=reset:step", "--json",
+    }, &aw_row_j.writer, null));
+    var p_row = try std.json.parseFromSlice(std.json.Value, gpa, aw_row_j.written(), .{});
+    defer p_row.deinit();
+    const row_rl = p_row.value.object.get("reset_leak_check").?.object;
+    try std.testing.expectEqualStrings("Splatters", row_rl.get("diff_table").?.string);
+    try std.testing.expectEqualStrings("x", row_rl.get("diff_column").?.string);
+    try std.testing.expectEqual(@as(i64, 12), row_rl.get("diff_row").?.integer);
+
+    const hdr_leak_path = dir ++ "/hdr_leak.hull";
+    try sys.writeFile(io, hdr_leak_path,
+        \\hull Items[16] {
+        \\  val: [16]i32
+        \\}
+        \\action reset() {
+        \\  Items.val[0] = 0
+        \\}
+        \\action step() {
+        \\  let _h = insert(Items)
+        \\}
+    );
+    var aw_hdr_h: Io.Writer.Allocating = .init(gpa);
+    defer aw_hdr_h.deinit();
+    errdefer std.debug.print("aw_hdr_h:\n{s}\n", .{aw_hdr_h.written()});
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        hdr_leak_path, "--reset-leak-check=reset:step",
+    }, &aw_hdr_h.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_hdr_h.written(), "(Items.header/len)") != null);
+
+    var aw_hdr_j: Io.Writer.Allocating = .init(gpa);
+    defer aw_hdr_j.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{
+        hdr_leak_path, "--reset-leak-check=reset:step", "--json",
+    }, &aw_hdr_j.writer, null));
+    var p_hdr = try std.json.parseFromSlice(std.json.Value, gpa, aw_hdr_j.written(), .{});
+    defer p_hdr.deinit();
+    const hdr_rl = p_hdr.value.object.get("reset_leak_check").?.object;
+    try std.testing.expectEqualStrings("Items", hdr_rl.get("diff_table").?.string);
+    try std.testing.expectEqualStrings("header/len", hdr_rl.get("diff_column").?.string);
+    try std.testing.expect(hdr_rl.get("diff_row").? == .null);
 
     // 3. Rollback mismatch: minimal Wasm module with mutable Wasm global `g` outside linear memory
     const drift_wasm = [_]u8{
@@ -357,6 +426,7 @@ test "hull run --rollback-check and --reset-leak-check pass on deterministic sim
     try std.testing.expect(!rb_bad.get("ok").?.bool);
     try std.testing.expectEqual(@as(i64, 0), rb_bad.get("first_diff_offset").?.integer);
     try std.testing.expect(rb_bad.get("diff_bytes").?.integer >= 1);
+    try std.testing.expect(rb_bad.get("diff_table") == null);
 
     // 4. Invalid spec fails closed with E_CLI_ARGS
     var aw_bad_arg: Io.Writer.Allocating = .init(gpa);
