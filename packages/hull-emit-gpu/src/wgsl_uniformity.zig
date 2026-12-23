@@ -97,7 +97,7 @@ const Analyzer = struct {
             }
             if (self.decl_of[i] != 0 and self.varying[self.decl_of[i]]) return true;
             if (!self.isCall(i)) continue;
-            if (isDerivativeCall(t.text)) return true;
+            if (isDerivativeCall(t.text) and self.findFunc(t.text) == null) return true;
             if (self.findFunc(t.text)) |callee| if (callee.returns_varying) return true;
         }
         return false;
@@ -323,7 +323,7 @@ const Analyzer = struct {
                     try addDiag(gpa, r, .barrier_uniformity, .err, t.loc(), "'{s}' called {s} (violates barrier uniformity)", .{ t.text, bwhere });
                     continue;
                 }
-                if (!isDerivativeCall(t.text) or top.diag_off) continue;
+                if (!isDerivativeCall(t.text) or self.findFunc(t.text) != null or top.diag_off) continue;
                 const where = if (top.in_control)
                     "in non-uniform control flow"
                 else if (returned_varying)
@@ -408,4 +408,5 @@ pub fn check(gpa: std.mem.Allocator, toks: []const Token, spans: []const FuncSpa
         for (funcs.items) |*f| try analyzer.walk(f, global_off, gpa, @as(?@TypeOf(rep), null), addDiag);
     }
     for (funcs.items) |*f| try analyzer.walk(f, global_off, gpa, @as(?@TypeOf(rep), rep), addDiag);
+    try pred.checkNonFragmentDerivatives(gpa, toks, spans, rep, addDiag);
 }

@@ -93,7 +93,12 @@ pub fn checkFnName(low: *Lowerer, unit: *const syntax.ParsedUnit, name_tok: usiz
         return low.unsupported(name_tok, "function name hides a WGSL builtin that emitted code calls", "Rename the function.");
     }
     if (std.mem.eql(u8, name, "SlabAabb")) return low.unsupported(name_tok, "function name matches a generated struct", "Rename the function.");
-    const suffix = if (std.mem.endsWith(u8, name, "Slab")) "Slab" else if (std.mem.endsWith(u8, name, "SlabRead")) "SlabRead" else return;
+    for (unit.parse.decls.items(.is_varying), 0..) |is_var, di| {
+        if (is_var and std.mem.eql(u8, declName(unit, di), name)) {
+            return low.fail(name_tok, error.DuplicateFunction, "function name collides with a `@varying struct`");
+        }
+    }
+    const suffix = if (std.mem.endsWith(u8, name, "Slab")) "Slab" else if (std.mem.endsWith(u8, name, "SlabRead")) "SlabRead" else if (std.mem.endsWith(u8, name, "Uniform")) "Uniform" else return;
     const table_name = name[0 .. name.len - suffix.len];
     for (unit.parse.decls.items(.kind), 0..) |kind, di| {
         if (kind == .hull and std.mem.eql(u8, declName(unit, di), table_name)) {
@@ -107,13 +112,13 @@ fn parseSig(low: *Lowerer, unit: *const syntax.ParsedUnit, decl_idx: usize) Comp
     try checkFnName(low, unit, name_tok);
 
     const type_hint = "Use f32, i32, u32, bool, Vec2, Vec3, Vec4, Quat, or Mat4.";
-    var params: std.ArrayList(Ty) = .empty;
+    var params: std.ArrayList(low_mod.FnParam) = .empty;
     var it = ir.compute_sig.params(unit, decl_idx);
     while (it.next()) |p| {
         if (p.is_mut) return low.unsupported(p.name_tok, "`@shared fn` parameter is `mut`", "Copy the parameter into a `let mut` local.");
         const ty = Ty.fromHull(low.sliceAt(p.type_tok)) orelse
             return low.unsupported(p.type_tok, "parameter type does not exist in WGSL", type_hint);
-        try params.append(low.arena, ty);
+        try params.append(low.arena, .{ .ty = ty });
     }
 
     const body_start: usize = unit.parse.decls.items(.body_start_tok)[decl_idx];
@@ -167,10 +172,10 @@ fn emitFn(low: *Lowerer, unit: *const syntax.ParsedUnit, decl_idx: usize, sig: F
     low.ret_ty = sig.ret;
     try low.write("\nfn {s}(", .{sig.name});
     var it = ir.compute_sig.params(unit, decl_idx);
-    for (sig.params, 0..) |ty, i| {
+    for (sig.params, 0..) |param, i| {
         const p = it.next().?;
-        try low.declareLocal(p.name_tok, ty, false);
-        try low.write("{s}{s}: {s}", .{ if (i > 0) ", " else "", low.sliceAt(p.name_tok), ty.wgsl() });
+        try low.declareLocal(p.name_tok, param.ty, false);
+        try low.write("{s}{s}: {s}", .{ if (i > 0) ", " else "", low.sliceAt(p.name_tok), param.ty.wgsl() });
     }
     try low.write(")", .{});
     if (sig.ret != .void_t) try low.write(" -> {s}", .{sig.ret.wgsl()});

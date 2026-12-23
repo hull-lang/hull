@@ -1,8 +1,9 @@
 //! `@compute fn` -> WGSL compute shader emitter. `compute.wgsl` contains:
-//!   1. all `struct <Table>Slab` definitions and `@shared fn` helpers (same text as `structs.wgsl`),
-//!   2. one `@group(0) @binding(k) var<storage, ...> _tbl_<Table>` for each table that a kernel uses,
-//!   3. one `@compute @workgroup_size(x, y, z)` entry point per kernel. A 1D kernel has the same
-//!      `gid >= table._len` guard as the Wasm action (see `hull_ir.compute_sig.guardTable`).
+//!   1. `struct <Table>Slab` / `<Table>Uniform` definitions only for tables referenced by kernels or
+//!      reachable `@gpu_fn` helpers, plus `@shared fn` helpers,
+//!   2. one `@group(0) @binding(k) var<storage/uniform> _tbl_<Table>` per referenced table,
+//!   3. reachable `@gpu_fn` helpers (in callee-first order) and `@compute @workgroup_size(x, y, z)`
+//!      entry points (1D kernels get the `gid >= table._len` guard from `hull_ir.compute_sig.guardTable`).
 //! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
 
 const std = @import("std");
@@ -12,6 +13,7 @@ const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const wgsl_structs = @import("wgsl_structs.zig");
 const shared_fn = @import("wgsl_shared_fn.zig");
+const gpu_fn = @import("wgsl_gpu_fn.zig");
 const low_mod = @import("wgsl_lower.zig");
 const stmt_mod = @import("wgsl_stmt.zig");
 const val = @import("wgsl_value.zig");
@@ -51,16 +53,50 @@ pub fn emitComputeWgsl(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    const sigs = try wgsl_structs.appendStructsWithShared(gpa, arena, &out, layout, source, unit, diag_out);
+    var scratch_out: std.ArrayList(u8) = .empty;
+    const shared_sigs = try shared_fn.collectSigs(arena, source, unit, diag_out);
 
     var kernels: std.ArrayList(Kernel) = .empty;
+    var entry_decls: std.ArrayList(usize) = .empty;
     var bindings: std.ArrayList(Binding) = .empty;
     for (is_compute, 0..) |compute, di| {
         if (!compute) continue;
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, di, sigs);
+        var low = shared_fn.lowererFor(arena, arena, &scratch_out, source, unit, di, shared_sigs);
         const kernel = parseKernel(&low, layout, unit, di, &bindings) catch |err| return low.report(diag_out, err, kernelName(unit, di));
         try kernels.append(arena, kernel);
+        try entry_decls.append(arena, di);
     }
+
+    var gpu_fn_tables: std.ArrayList(*const pir.TableLayout) = .empty;
+    var reachable = try gpu_fn.collectReachable(
+        arena,
+        layout,
+        source,
+        unit,
+        entry_decls.items,
+        entry_decls.items,
+        shared_sigs,
+        &.{},
+        &gpu_fn_tables,
+        diag_out,
+    );
+    for (gpu_fn_tables.items) |tbl| try bind(arena, &bindings, tbl, false);
+
+    const bound_tables = try arena.alloc(*const pir.TableLayout, bindings.items.len);
+    for (bindings.items, 0..) |b, i| bound_tables[i] = b.table;
+    try gpu_fn.checkReferencedTablesReservedCols(source, unit, bound_tables, diag_out);
+
+    const emitted_shared = try wgsl_structs.appendFilteredStructsWithShared(
+        gpa,
+        arena,
+        &out,
+        layout,
+        bound_tables,
+        source,
+        unit,
+        diag_out,
+    );
+    @memcpy(reachable.all_sigs[0..emitted_shared.len], emitted_shared);
 
     try out.append(gpa, '\n');
     for (bindings.items, 0..) |b, i| {
@@ -74,8 +110,11 @@ pub fn emitComputeWgsl(
             });
         }
     }
+
+    try gpu_fn.emitGpuFns(gpa, arena, &out, source, unit, &.{}, &reachable, false, diag_out);
+
     for (kernels.items) |k| {
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, k.decl_idx, sigs);
+        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, k.decl_idx, reachable.all_sigs);
         low.stage = .compute;
         low.tables = k.aliases;
         emitKernel(&low, layout, unit, k) catch |err| return low.report(diag_out, err, kernelName(unit, k.decl_idx));
@@ -100,9 +139,6 @@ fn parseKernel(
     try shared_fn.checkFnName(low, unit, name_tok);
     if (compute_sig.isCalledInGpuCode(low.source, unit, low.sliceAt(name_tok))) {
         return low.unsupported(name_tok, "GPU code calls a function that has the kernel name", "Rename the kernel. A WGSL entry point cannot be called, and it hides a builtin with the same name.");
-    }
-    if (compute_sig.reservedColumnTok(low.source, unit)) |tok| {
-        return low.unsupported(tok, "column name is a WGSL reserved word", "Rename the column. Column names become WGSL struct members.");
     }
     if (shared_fn.returnTypeTok(low.tags, name_tok, body_start)) |tok| {
         const ret = low.sliceAt(tok);

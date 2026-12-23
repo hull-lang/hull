@@ -77,7 +77,7 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         return low.unsupported(field_tok, "`order` is not available in GPU functions", "Copy the order into a u32 column from an `action`.");
     }
     const col = alias.table.findColumn(field) orelse return low.fail(field_tok, error.UnknownColumn, "unknown table column");
-    if (!(low.isRenderStage() and col.elem_type == .mat4_t)) {
+    if (!(low.allowsRichColumns() and col.elem_type == .mat4_t)) {
         if (ir.compute_sig.unsupportedColumn(col.elem_type)) |why| return low.unsupported(field_tok, why.message, why.hint);
     }
 
@@ -110,7 +110,7 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         .place = e.place,
         .atomic_place = place,
     };
-    if (ty.lanes() == 0 or low.isRenderStage()) return e;
+    if (ty.lanes() == 0 or low.allowsRichColumns()) return e;
     if (!low.accept(.dot)) {
         return low.unsupported(field_tok, "vector column is used without a component", "Select one component, for example `.x`.");
     }

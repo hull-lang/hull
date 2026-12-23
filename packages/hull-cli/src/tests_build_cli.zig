@@ -5,6 +5,7 @@ const Io = std.Io;
 const sys = @import("hull_sys");
 const emit_gpu = @import("hull_emit_gpu");
 const cmd_build = @import("cmd_build.zig");
+const cmd_fmt_check = @import("cmd_fmt_check.zig");
 
 test "build --target=wasm writes wgsl_check-clean render.wgsl and deletes stale render.wgsl when absent" {
     const io, const gpa = .{ std.testing.io, std.testing.allocator };
@@ -207,4 +208,121 @@ test "Finding #40: manifest-owned chunk cleanup, atomic budget preflight, and st
     defer aw_bad2.deinit();
     try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{ fpath, "--out=" }, &aw_bad2.writer, null));
     try std.testing.expect(std.mem.indexOf(u8, aw_bad2.written(), "E_CLI_ARGS") != null);
+}
+
+test "CLI end-to-end: @gpu_fn + unused Runners.active stripping pass fmt, check, build --target=wasm, and check --wgsl --json" {
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    const dir = ".hull/test-gpu-fn-cli";
+    const out_dir = dir ++ "/dist";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const src =
+        \\hull Runners[64] {
+        \\  active: [64]u8
+        \\  hp: [64]f32
+        \\}
+        \\
+        \\gpu hull Occ[1024] {
+        \\  mat: [1024]u32
+        \\}
+        \\
+        \\uniform hull FrameU[1] {
+        \\  dir: Vec4
+        \\  time: f32
+        \\}
+        \\
+        \\@shared
+        \\fn clamp01(x: f32) -> f32 {
+        \\  return clamp(x, 0.0, 1.0)
+        \\}
+        \\
+        \\@gpu_fn
+        \\fn march(p: Vec2, dir: Vec2, occ: Occ) -> Vec3 {
+        \\  let idx = u32(max(p.x + dir.x, 0.0)) & u32(1023)
+        \\  let m = occ.mat[idx]
+        \\  return Vec3(clamp01(f32(m)), dir.y, 1.0)
+        \\}
+        \\
+        \\@varying struct VsOut {
+        \\  @builtin(position) clip_pos: Vec4
+        \\  @location(0) wp: Vec4
+        \\}
+        \\
+        \\@vertex fn vs_main(@builtin(vertex_index) vi: u32, u: FrameU) -> VsOut {
+        \\  return VsOut(Vec4(f32(vi), 0.0, 0.0, 1.0), Vec4(f32(vi), u.time, 0.0, 1.0))
+        \\}
+        \\
+        \\@fragment fn fs_main(fin: VsOut, u: FrameU, occ: Occ) -> Vec4 {
+        \\  return Vec4(march(fin.wp.xy, u.dir.xy, occ), 1.0)
+        \\}
+        \\
+        \\@compute(64) fn scan_occ(i: u32, occ: Occ) {
+        \\  let _v = march(Vec2(f32(i), 0.0), Vec2(1.0, 0.0), occ)
+        \\}
+        \\
+        \\pub action tick(r: mut Runners) {
+        \\  r.active[0] = 1
+        \\  r.hp[0] = 100.0
+        \\}
+        \\
+    ;
+    const fpath = dir ++ "/echorun.hull";
+    try sys.writeFile(io, fpath, src);
+
+    // 1. hull fmt --check passes idempotently
+    var aw_fmt: Io.Writer.Allocating = .init(gpa);
+    defer aw_fmt.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runFmt(io, gpa, &.{ "--check", fpath }, &aw_fmt.writer, null));
+
+    // 2. hull check passes cleanly (Runners.active is unused by shaders!)
+    var aw_chk: Io.Writer.Allocating = .init(gpa);
+    defer aw_chk.deinit();
+    const chk_rc = try cmd_fmt_check.runCheck(io, gpa, &.{ fpath }, &aw_chk.writer, null);
+    if (chk_rc != 0) std.debug.print("hull check failed:\n{s}\n", .{aw_chk.written()});
+    try std.testing.expectEqual(@as(u8, 0), chk_rc);
+
+    // 3. hull build --target=wasm emits render.wgsl & compute.wgsl
+    var aw_bld: Io.Writer.Allocating = .init(gpa);
+    defer aw_bld.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ fpath, "--target=wasm", "--out=" ++ out_dir }, &aw_bld.writer, null));
+
+    const rw = try sys.readFileAlloc(io, gpa, out_dir ++ "/render.wgsl");
+    defer gpa.free(rw);
+    try std.testing.expect(std.mem.indexOf(u8, rw, "RunnersSlab") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rw, "fn march(p: vec2<f32>, dir: vec2<f32>) -> vec3<f32>") != null);
+
+    // 4. hull check --wgsl --json passes on BOTH render.wgsl and compute.wgsl with exact entry_point_bindings!
+    var aw_wgsl_r: Io.Writer.Allocating = .init(gpa);
+    defer aw_wgsl_r.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{ "--wgsl", "--json", out_dir ++ "/render.wgsl" }, &aw_wgsl_r.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_wgsl_r.written(), "\"entry_point\":\"fs_main\",\"name\":\"_tbl_Occ\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_wgsl_r.written(), "\"entry_point\":\"fs_main\",\"name\":\"_tbl_FrameU\"") != null);
+
+    var aw_wgsl_c: Io.Writer.Allocating = .init(gpa);
+    defer aw_wgsl_c.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{ "--wgsl", "--json", out_dir ++ "/compute.wgsl" }, &aw_wgsl_c.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_wgsl_c.written(), "\"entry_point\":\"scan_occ\",\"name\":\"_tbl_Occ\"") != null);
+
+    // structs.wgsl is also wgsl_check-clean (Runners.active omitted with explanatory comment!)
+    var aw_wgsl_s: Io.Writer.Allocating = .init(gpa);
+    defer aw_wgsl_s.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_fmt_check.runCheck(io, gpa, &.{ "--wgsl", "--json", out_dir ++ "/structs.wgsl" }, &aw_wgsl_s.writer, null));
+
+    // 5. Negative CLI check: shader-referenced table with `active` column fails closed at hull check!
+    const bad_path = dir ++ "/bad_reserved.hull";
+    try sys.writeFile(io, bad_path,
+        \\hull Runners[16] {
+        \\  active: [16]u32
+        \\}
+        \\@fragment fn fs_bad(r: Runners) -> Vec4 {
+        \\  return Vec4(f32(r.active[0]))
+        \\}
+        \\
+    );
+    var aw_bad: Io.Writer.Allocating = .init(gpa);
+    defer aw_bad.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_fmt_check.runCheck(io, gpa, &.{ bad_path }, &aw_bad.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_bad.written(), "E_WGSL_RESERVED_COLUMN") != null);
 }

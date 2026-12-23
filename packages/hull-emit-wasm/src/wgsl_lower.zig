@@ -18,7 +18,7 @@ const Expr = val.Expr;
 const Ty = val.Ty;
 pub const CompileError = ctx_mod.CompileError;
 
-pub const ShaderStage = enum { shared, compute, vertex, fragment };
+pub const ShaderStage = enum { shared, compute, vertex, fragment, gpu_fn_compute, gpu_fn_vertex, gpu_fn_fragment };
 
 pub const VaryingField = struct {
     name: []const u8,
@@ -39,11 +39,22 @@ pub const TableAlias = struct {
     is_writable: bool,
 };
 
-/// Signature of a `@shared fn` that is emitted in the same module.
+/// One parameter of a `@shared fn` or `@gpu_fn`.
+pub const FnParam = struct {
+    ty: Ty = .void_t,
+    /// Non-null for `@gpu_fn` read-only table parameters (stripped from WGSL signature & calls).
+    table_name: ?[]const u8 = null,
+    /// Non-null when a `@gpu_fn` parameter has a `@varying struct` type.
+    struct_idx: ?u16 = null,
+};
+
+/// Signature of a `@shared fn` or `@gpu_fn` emitted in the same module.
 pub const FnSig = struct {
     name: []const u8,
-    params: []const Ty,
+    params: []const FnParam,
     ret: Ty,
+    ret_struct: ?u16 = null,
+    is_gpu_fn: bool = false,
     /// WGSL text that one call adds after inlining: this function and, for each call, its callees.
     inlined_bytes: u64 = 0,
 };
@@ -206,7 +217,12 @@ pub const Lowerer = struct {
     }
 
     pub fn isRenderStage(self: *const Lowerer) bool {
-        return self.stage == .vertex or self.stage == .fragment;
+        return self.stage == .vertex or self.stage == .fragment or self.stage == .gpu_fn_vertex or self.stage == .gpu_fn_fragment;
+    }
+
+    /// True when whole-vector and `Mat4` table columns can be read directly in WGSL.
+    pub fn allowsRichColumns(self: *const Lowerer) bool {
+        return self.isRenderStage() or self.stage == .gpu_fn_compute;
     }
 
     /// Rejects names that WGSL reserves or that would shadow names in emitted code.

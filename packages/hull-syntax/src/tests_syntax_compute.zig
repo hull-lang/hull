@@ -152,3 +152,37 @@ test "parses uniform hull, @ephemeral hull, @varying struct, @vertex fn, and @fr
         try std.testing.expectEqualStrings(b.code, bu.parse.diagnostics.items[0].code);
     }
 }
+
+test "parses @gpu_fn inline, multiline, and with pub; rejects invalid targets and combinations" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\gpu hull Occ[1024] { mat: [1024]u32 }
+        \\@gpu_fn
+        \\fn march(p: Vec2, dir: Vec2, occ: Occ) -> Vec3 {
+        \\  return Vec3(p.x, dir.y, f32(occ.mat[0]))
+        \\}
+        \\@gpu_fn fn helper(x: f32) -> f32 { return x }
+        \\pub @gpu_fn fn pub_helper(x: f32) -> f32 { return x }
+        \\@gpu_fn pub fn pub_helper2(x: f32) -> f32 { return x }
+    ;
+    var unit = try root.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 5), unit.parse.decls.len);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, true, true }, unit.parse.decls.items(.is_gpu_fn));
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, true, true }, unit.parse.decls.items(.is_pub));
+
+    const bads = [_]struct { src: []const u8, code: []const u8 }{
+        .{ .src = "@gpu_fn", .code = "E_SYNTAX_GPU_FN" },
+        .{ .src = "@gpu_fn hull Foo { x: f32 }", .code = "E_SYNTAX_GPU_FN" },
+        .{ .src = "@gpu_fn @shared fn bad(x: f32) -> f32 { return x }", .code = "E_SYNTAX_GPU_FN" },
+        .{ .src = "@gpu_fn @compute fn bad(i: u32) {}", .code = "E_SYNTAX_GPU_FN" },
+        .{ .src = "@gpu_fn @fragment fn bad() -> Vec4 { return Vec4(1.0) }", .code = "E_SYNTAX_RENDER" },
+    };
+    for (bads) |b| {
+        var bu = try root.parseUnit(gpa, b.src);
+        defer bu.deinit(gpa);
+        try std.testing.expect(bu.parse.diagnostics.items.len > 0);
+        try std.testing.expectEqualStrings(b.code, bu.parse.diagnostics.items[0].code);
+    }
+}

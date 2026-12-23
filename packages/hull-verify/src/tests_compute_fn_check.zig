@@ -69,7 +69,6 @@ test "@compute fn verifier rejects invalid signatures, callees, names, columns, 
         .{ .src = "@compute fn step(i: u32, b: mut Bodies) { let mut _tbl_Bodies = 1.0\n b.x[i] = _tbl_Bodies }", .code = "E_COMPUTE_FN_NAME" },
         .{ .src = "@compute fn step(i: u32, b: mut Bodies) { for loop in 0..4 { b.x[i] += f32(loop) } }", .code = "E_COMPUTE_FN_NAME" },
         .{ .src = "@compute fn step(self: u32, b: mut Bodies) { b.x[self] = 1.0 }", .code = "E_COMPUTE_FN_NAME" },
-        .{ .src = "hull Bad[1] { move: f32 }\n@compute fn step(i: u32, b: mut Bodies) { b.x[i] = 1.0 }", .code = "E_COMPUTE_FN_NAME" },
         .{ .src = "@compute fn step(i: u32, b: mut Bodies) { b.kind[i] = 1 }", .code = "E_COMPUTE_FN_COLUMN_TYPE" },
         .{ .src = "@compute fn step(i: u32, b: mut Bodies) { b.x[i] = f32(b.t[i]) }", .code = "E_COMPUTE_FN_COLUMN_TYPE" },
         .{ .src = "@compute fn step(i: u32, b: mut Bodies) { b.x[i] = f32(b.order[i]) }", .code = "E_COMPUTE_FN_COLUMN_TYPE" },
@@ -154,5 +153,110 @@ test "gpu hull tables reject CPU access and do not count toward the slab budget"
             std.debug.print("source: {s}\n", .{c.src});
             return err;
         };
+    }
+}
+
+test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recursion, and checks shader-referenced WGSL reserved columns" {
+    const gpa = std.testing.allocator;
+    // Valid: @gpu_fn reading gpu hull + uniform hull + regular hull, plus UNUSED CPU table with WGSL reserved column `active`!
+    const ok_src =
+        \\hull Runners[64] {
+        \\  active: [64]u8
+        \\  hp: [64]f32
+        \\}
+        \\gpu hull Occ[1024] {
+        \\  mat: [1024]u32
+        \\}
+        \\uniform hull FrameU[1] {
+        \\  dir: Vec4
+        \\  time: f32
+        \\}
+        \\hull Weights[16] {
+        \\  val: [16]f32
+        \\}
+        \\@shared fn clamp01(x: f32) -> f32 {
+        \\  return clamp(x, 0.0, 1.0)
+        \\}
+        \\@gpu_fn
+        \\fn sample_occ(idx: u32, occ: Occ, w: Weights) -> f32 {
+        \\  return clamp01(f32(occ.mat[idx & u32(1023)]) * w.val[idx & u32(15)])
+        \\}
+        \\@gpu_fn
+        \\fn march(p: Vec2, dir: Vec2, occ: Occ, u: FrameU, w: Weights) -> Vec3 {
+        \\  let s = sample_occ(u32(p.x + dir.x), occ, w)
+        \\  return Vec3(s, u.time, 1.0)
+        \\}
+        \\@varying struct VsOut {
+        \\  @builtin(position) clip_pos: Vec4
+        \\  @location(0) wp: Vec4
+        \\}
+        \\@fragment fn fs_main(fin: VsOut, u: FrameU, occ: Occ, w: Weights) -> Vec4 {
+        \\  return Vec4(march(fin.wp.xy, u.dir.xy, occ, u, w), 1.0)
+        \\}
+        \\// User-defined `@gpu_fn` named `dpdx` called through another `@gpu_fn` from `@vertex` must NOT false-positive.
+        \\@gpu_fn fn dpdx(x: f32) -> f32 {
+        \\  return x * 2.0
+        \\}
+        \\@gpu_fn fn use_user_dpdx(x: f32) -> f32 {
+        \\  return dpdx(x)
+        \\}
+        \\@vertex fn vs_shadow(@builtin(vertex_index) vi: u32) -> Vec4 {
+        \\  return Vec4(use_user_dpdx(f32(vi)))
+        \\}
+        \\pub action tick(r: mut Runners) {
+        \\  r.active[0] = 1
+        \\}
+    ;
+    {
+        var unit = try syntax.parseUnit(gpa, ok_src);
+        defer unit.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+        var rep = try root.verify(gpa, ok_src, &unit);
+        defer rep.deinit(gpa);
+        for (rep.diagnostics.items) |d| std.debug.print("unexpected diag: {s}: {s}\n", .{ d.code, d.message });
+        try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
+    }
+
+    const Case = struct { src: []const u8, code: []const u8 };
+    for ([_]Case{
+        // CPU action calling @gpu_fn fails closed
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { return t.x[0] }\naction a(t: T) { let v = g(t) }", .code = "E_GPU_FN_CPU_CALL" },
+        // @shared fn calling @gpu_fn fails closed
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { return t.x[0] }\n@shared fn s(x: f32) -> f32 { return g(T) + x }", .code = "E_GPU_FN_CPU_CALL" },
+        // CPU action calling a @compute fn that calls @gpu_fn fails closed
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { return t.x[0] }\n@compute fn k(i: u32, t: mut T) { t.x[i] = g(t) }\naction a() { k(0) }", .code = "E_GPU_FN_CPU_CALL" },
+        // @gpu_fn with mut table fails closed
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: mut T) -> f32 { return t.x[0] }", .code = "E_GPU_FN_MUT_TABLE" },
+        // @gpu_fn writing to a table directly fails closed
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { t.x[0] = 1.0\n return t.x[0] }", .code = "E_GPU_FN_MUT_TABLE" },
+        // Direct recursion in @gpu_fn fails closed
+        .{ .src = "@gpu_fn fn rec(x: f32) -> f32 { return rec(x - 1.0) }", .code = "E_GPU_FN_RECURSION" },
+        // Mutual recursion in @gpu_fn fails closed
+        .{ .src = "@gpu_fn fn a(x: f32) -> f32 { return b(x) }\n@gpu_fn fn b(x: f32) -> f32 { return a(x) }", .code = "E_GPU_FN_RECURSION" },
+        // Shader-referenced table with WGSL reserved column `active` fails closed (@fragment, @compute, @gpu_fn)
+        .{ .src = "hull Runners[16] { active: [16]u32 }\n@fragment fn fs(r: Runners) -> Vec4 { return Vec4(f32(r.active[0])) }", .code = "E_WGSL_RESERVED_COLUMN" },
+        .{ .src = "hull Bad[16] { filter: [16]f32 }\n@compute fn k(i: u32, b: mut Bad) { b.filter[i] = 1.0 }", .code = "E_WGSL_RESERVED_COLUMN" },
+        .{ .src = "gpu hull Bad[16] { pass: [16]u32 }\n@gpu_fn fn h(b: Bad) -> u32 { return b.pass[0] }", .code = "E_WGSL_RESERVED_COLUMN" },
+        // @vertex / @compute reaching derivatives via @gpu_fn fails closed (E_GPU_FN_STAGE)
+        .{ .src = "@gpu_fn fn d(x: f32) -> f32 { return dpdx(x) }\n@vertex fn vs(@builtin(vertex_index) vi: u32) -> Vec4 { return Vec4(d(f32(vi))) }", .code = "E_GPU_FN_STAGE" },
+        .{ .src = "gpu hull Out[16] { v: [16]f32 }\n@gpu_fn fn d(x: f32) -> f32 { return fwidth(x) }\n@compute fn cs(i: u32, o: mut Out) { o.v[i] = d(f32(i)) }", .code = "E_GPU_FN_STAGE" },
+        // @compute reaching a @gpu_fn using @varying struct (return OR body constructor) fails closed (E_GPU_FN_STAGE)
+        .{ .src = "@varying struct VsOut { @builtin(position) pos: Vec4 }\ngpu hull Out[16] { v: [16]f32 }\n@gpu_fn fn mk() -> VsOut { return VsOut(Vec4(0.0)) }\n@compute fn cs(i: u32, o: mut Out) { let s = mk()\n o.v[i] = s.pos.x }", .code = "E_GPU_FN_STAGE" },
+        .{ .src = "@varying struct VsOut { @builtin(position) pos: Vec4 }\ngpu hull Out[16] { v: [16]f32 }\n@gpu_fn fn g(x: f32) -> f32 { let v = VsOut(Vec4(x))\n return v.pos.x }\n@compute fn cs(i: u32, o: mut Out) { o.v[i] = g(1.0) }", .code = "E_GPU_FN_STAGE" },
+        // @vertex / @compute reaching `discard` via @gpu_fn fails closed (E_GPU_FN_STAGE)
+        .{ .src = "@gpu_fn fn cut(x: f32) -> f32 { if x < 0.5 { discard }\n return x }\n@vertex fn vs(@builtin(vertex_index) vi: u32) -> Vec4 { return Vec4(cut(f32(vi))) }", .code = "E_GPU_FN_STAGE" },
+        // @gpu_fn colliding with @varying struct name fails closed (E_GPU_FN_NAME)
+        .{ .src = "@varying struct VsOut { @builtin(position) pos: Vec4 }\n@gpu_fn fn VsOut(x: f32) -> f32 { return x }", .code = "E_GPU_FN_NAME" },
+    }) |c| {
+        var unit = try syntax.parseUnit(gpa, c.src);
+        defer unit.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+        var rep = try root.verify(gpa, c.src, &unit);
+        defer rep.deinit(gpa);
+        if (!rep.hasCode(c.code)) {
+            std.debug.print("expected {s} for:\n{s}\ngot:\n", .{ c.code, c.src });
+            for (rep.diagnostics.items) |d| std.debug.print("  {s}: {s}\n", .{ d.code, d.message });
+            return error.MissingDiagnostic;
+        }
     }
 }

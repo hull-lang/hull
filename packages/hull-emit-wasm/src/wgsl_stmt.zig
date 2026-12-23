@@ -89,8 +89,8 @@ fn emitStmt(low: *Lowerer, depth: usize) CompileError!bool {
         }
         if (std.mem.eql(u8, word, "discard")) {
             low.pos += 1;
-            if (low.stage != .fragment) {
-                return low.unsupported(tok, "`discard` is only valid inside a `@fragment fn`", "Remove `discard` or move it into a `@fragment fn`.");
+            if (low.stage != .fragment and low.stage != .gpu_fn_fragment) {
+                return low.unsupported(tok, "`discard` is only valid inside a `@fragment fn` or fragment-only `@gpu_fn`", "Remove `discard` or move it into a `@fragment fn` or fragment-only `@gpu_fn`.");
             }
             try low.writeIndent(depth);
             try low.write("discard;\n", .{});

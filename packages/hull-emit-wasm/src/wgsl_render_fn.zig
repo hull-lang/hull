@@ -13,6 +13,7 @@ const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const wgsl_structs = @import("wgsl_structs.zig");
 const shared_fn = @import("wgsl_shared_fn.zig");
+const gpu_fn = @import("wgsl_gpu_fn.zig");
 const low_mod = @import("wgsl_lower.zig");
 const stmt_mod = @import("wgsl_stmt.zig");
 const val = @import("wgsl_value.zig");
@@ -63,35 +64,64 @@ pub fn emitRenderWgsl(
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
 
-    const base = try wgsl_structs.emitWgslStructsWithShared(gpa, layout, source, unit, diag_out);
-    defer gpa.free(base);
-    const sigs = try shared_fn.collectSigs(arena, source, unit, diag_out);
+    const shared_sigs = try shared_fn.collectSigs(arena, source, unit, diag_out);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, base);
+    var scratch_out: std.ArrayList(u8) = .empty;
 
     const decls = &unit.parse.decls;
     var varyings: std.ArrayList(VaryingStruct) = .empty;
     for (decls.items(.is_varying), 0..) |is_var, di| {
         if (!is_var) continue;
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, di, sigs);
+        var low = shared_fn.lowererFor(arena, arena, &scratch_out, source, unit, di, shared_sigs);
         const v = parseVarying(&low, unit, di) catch |err| return low.report(diag_out, err, declName(unit, di));
         try varyings.append(arena, v);
-        try emitVaryingStruct(gpa, &out, v);
     }
 
     var entries: std.ArrayList(RenderEntry) = .empty;
+    var entry_decls: std.ArrayList(usize) = .empty;
+    var vertex_decls: std.ArrayList(usize) = .empty;
     var bindings: std.ArrayList(*const pir.TableLayout) = .empty;
     for (decls.items(.is_vertex), decls.items(.is_fragment), 0..) |is_v, is_f, di| {
         if (!is_v and !is_f) continue;
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, di, sigs);
+        var low = shared_fn.lowererFor(arena, arena, &scratch_out, source, unit, di, shared_sigs);
         low.varyings = varyings.items;
         low.stage = if (is_v) .vertex else .fragment;
         const entry = parseEntry(&low, layout, unit, di, is_v, &bindings) catch |err|
             return low.report(diag_out, err, declName(unit, di));
         try entries.append(arena, entry);
+        try entry_decls.append(arena, di);
+        if (is_v) try vertex_decls.append(arena, di);
     }
+
+    var reachable = try gpu_fn.collectReachable(
+        arena,
+        layout,
+        source,
+        unit,
+        entry_decls.items,
+        vertex_decls.items,
+        shared_sigs,
+        varyings.items,
+        &bindings,
+        diag_out,
+    );
+    try gpu_fn.checkReferencedTablesReservedCols(source, unit, bindings.items, diag_out);
+
+    const emitted_shared = try wgsl_structs.appendFilteredStructsWithShared(
+        gpa,
+        arena,
+        &out,
+        layout,
+        bindings.items,
+        source,
+        unit,
+        diag_out,
+    );
+    @memcpy(reachable.all_sigs[0..emitted_shared.len], emitted_shared);
+
+    for (varyings.items) |v| try emitVaryingStruct(gpa, &out, v);
 
     if (bindings.items.len > 0) try out.append(gpa, '\n');
     for (bindings.items, 0..) |tbl, i| {
@@ -107,8 +137,10 @@ pub fn emitRenderWgsl(
         }
     }
 
+    try gpu_fn.emitGpuFns(gpa, arena, &out, source, unit, varyings.items, &reachable, true, diag_out);
+
     for (entries.items) |e| {
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, e.decl_idx, sigs);
+        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, e.decl_idx, reachable.all_sigs);
         low.varyings = varyings.items;
         low.tables = e.aliases;
         low.stage = if (e.is_vertex) .vertex else .fragment;

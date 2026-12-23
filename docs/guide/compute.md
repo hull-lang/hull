@@ -50,6 +50,8 @@ fn stamp_volume(i: u32, v: mut Volume) {
 - **Loop unrolling:** constant-bound loops (`<= 32` passes, `<= 8 KB` WGSL) unroll in `compute.wgsl`; prefer `b.cap` over `b.len` for full-table loops.
 - **Atomics:** `atomic_add(Table.col[i], v)` (`u32`/`i32`, `@compute` only) emits `array<atomic<T>, N>`. In render shaders, bind that table as `<Name>SlabRead`.
 - **`gpu hull`:** zero Wasm memory, excluded from `hull_kb`, rejected in CPU code (`E_GPU_ONLY_TABLE`). Kernels touching `gpu hull` emit only into `compute.wgsl`. Read column offsets from `GPU_TABLES.<Name>.columns.<col>.relOffset`.
+- **`@gpu_fn`:** GPU-only read-only WGSL helper callable from `@compute`, `@vertex`, `@fragment`, or another `@gpu_fn` (never CPU `action`/`@shared fn` -> `E_GPU_FN_CPU_CALL`; no `mut` tables -> `E_GPU_FN_MUT_TABLE`; no recursion -> `E_GPU_FN_RECURSION`). A `@compute fn` calling a `@gpu_fn` emits only into `compute.wgsl`.
+- **Unused table stripping & reserved columns:** `compute.wgsl` and `render.wgsl` emit `<Table>Slab`/`<Table>Uniform` structs only for referenced tables; shader-referenced tables with WGSL §15.2/§15.3 reserved column names fail closed at `hull check` (`E_WGSL_RESERVED_COLUMN`).
 
 ## Deterministic Bit-Exact Builtins
 - `hash_u32(x: u32) -> u32`: bit-exact across Wasm, WGSL, and Rust.

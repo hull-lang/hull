@@ -31,6 +31,13 @@ const KERNEL_BUILTINS = [_][]const u8{
 
 const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4" };
 
+const GPU_EXTRA_BUILTINS = [_][]const u8{
+    "tan",       "asin",        "acos",        "atan",    "sinh",      "cosh",       "tanh",
+    "exp2",      "log",         "log2",        "step",    "dot",       "cross",      "length",
+    "distance",  "normalize",   "reflect",     "saturate", "select",   "inverseSqrt", "radians",
+    "degrees",   "bitcast_u32", "bitcast_f32",
+};
+
 fn inList(list: []const []const u8, name: []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, item, name)) return true;
     return false;
@@ -149,15 +156,17 @@ const Checker = struct {
         const callee = self.word(tok);
         if (std.mem.eql(u8, callee, "atomic_add")) return self.checkAtomicTarget(tok);
         const decls = &self.unit.parse.decls;
-        for (decls.items(.name_id), decls.items(.is_shared), 0..) |name_id, is_shared, di| {
-            if (!is_shared or !std.mem.eql(u8, self.unit.pool.slice(name_id), callee)) continue;
-            if (self.hasVectorSignature(di)) {
+        const gpu_only = ir.gpu_only.isGpuOnlyKernel(self.slabs, self.source, self.unit, self.decl_idx);
+        for (decls.items(.name_id), decls.items(.is_shared), decls.items(.is_gpu_fn), 0..) |name_id, is_shared, is_gpu_fn, di| {
+            if ((!is_shared and !is_gpu_fn) or !std.mem.eql(u8, self.unit.pool.slice(name_id), callee)) continue;
+            if (is_shared and !gpu_only and self.hasVectorSignature(di)) {
                 try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` calls a `@shared fn` that has a vector signature", "Pass and return scalars. The Wasm action has no vector parameters.");
             }
             return;
         }
         if (inList(&KERNEL_BUILTINS, callee)) return;
-        try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` can call only `@shared fn`s and scalar math builtins", "Mark the callee with `@shared`, or inline its code.");
+        if (gpu_only and (inList(&VECTOR_TYPES, callee) or inList(&GPU_EXTRA_BUILTINS, callee))) return;
+        try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` can call only `@shared fn`s, `@gpu_fn`s, and scalar math builtins", "Mark the callee with `@shared` or `@gpu_fn`, or inline its code.");
     }
 
     /// Checks that the first argument of `atomic_add` at `tok` is `Table.col[i]` with an integer column.
@@ -254,9 +263,8 @@ pub fn check(
     sink: DiagSink,
 ) !void {
     const decls = &unit.parse.decls;
-    var checked_columns = false;
     for (decls.items(.is_compute), 0..) |is_compute, di| {
-        if (!is_compute and decls.items(.is_shared)[di]) continue;
+        if (!is_compute and (decls.items(.is_shared)[di] or decls.items(.is_gpu_fn)[di])) continue;
         const checker: Checker = .{
             .gpa = gpa,
             .source = source,
@@ -270,12 +278,6 @@ pub fn check(
         if (!is_compute) {
             try checker.checkNoAtomics();
             continue;
-        }
-        if (!checked_columns) {
-            checked_columns = true;
-            if (compute_sig.reservedColumnTok(source, unit)) |tok| {
-                try checker.emit(tok, "E_COMPUTE_FN_NAME", "column name is a WGSL reserved word", "Rename the column. Column names become WGSL struct members.");
-            }
         }
         try checker.checkHeader();
         try checker.checkBody();
