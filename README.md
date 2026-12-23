@@ -31,7 +31,7 @@ Hull collapses that failure surface into four tight layers:
 Adopt only the layer your workload needs:
 
 1. **Verified WebGPU Toolchain (zero `.hull` code required):** Pure shader and visual WebGPU apps get immediate value from **`@hull-lang/sdk`** (zero-dep WebGPU graph, multi-panel viewport host, zero-drift bind groups, timestamp profiler, leak guard, Solid 2 / React hooks), **`@hull-lang/vite`** (Vite 8 plugin, `ENTRY_BINDINGS` reflection, SHA-256-verified `hull` binary auto-fetch, `hull-vite perf`), offline **`<5 ms` `hull check --wgsl`**, and **`hull vqa`**.
-2. **The `.hull` SoA Engine Language:** Simulations, 3D/CAD, physics, charts, and multiplayer apps use `.hull` directly for flat SoA Wasm 2.0 + auto-SIMD128 (`0 B/frame` GC), single-source CPU/GPU structs and `@shared fn` math, and deterministic rollback (`--target=sim`).
+2. **The `.hull` SoA Engine Language:** Simulations, 3D/CAD, physics, charts, and multiplayer apps use `.hull` directly for flat SoA (or opt-in `@layout(aosoa4)`) Wasm 2.0 + auto-SIMD128 (`0 B/frame` GC), `@tune` CPU/GPU autotuning (`tuneWasmProgram` / `tuneComputeKernel`), single-source CPU/GPU structs and `@shared fn` math, and deterministic rollback (`--target=sim`).
 3. **Opt-in Game Engine (`@hull-lang/engine`):** Building a 2D, isometric, 3D, or self-play bot game? Add [`hull-lang/hull-engine`](https://github.com/hull-lang/hull-engine) on top of Hull for a canonical simulation slab, 3D OBB/capsule physics, 5-mode `CameraRig`, 3-pass GPU frustum culling, drop-in sky/ocean/particle presets, rollback netcode, and Wasm SIMD128 micro-NN inference.
 
 ## Start Building With an Agent
@@ -142,7 +142,7 @@ hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.js
 hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
 hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
 hull build <file.hull> [--out=<dir>] [--format=app|esm] [--target=web|canvas|canvas-media|native|wasm|rust|arm64|x64|sim] [--debug] [--trace=f.json]
-hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--json]
+hull run <file.hull|file.wasm> [--call=<fn>[(args)][*N]]... [--repeat=<N>] [--bench=<N>] [--tune] [--no-reset] [--memory-pages=<N>] [--dump=<offset:len> --out=<file>] [--hash[=<offset:len>]] [--rollback-check=<reset:step:ticks:depth>] [--reset-leak-check=<reset:step>] [--json]
 hull lock [--check] [--seal=pure|ui|charts|full] [--pkg=<name>] [--out=hull.lock] <file.hull...>
 hull dev <file.hull> [--port=4173] [--host=127.0.0.1]
 hull verify [--debug] <file.hull...>
