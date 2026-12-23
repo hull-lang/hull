@@ -8,6 +8,8 @@ const cl = @import("config_loader.zig");
 const ml = @import("module_loader.zig");
 const cmd_build = @import("cmd_build.zig");
 const cmd_fmt_check = @import("cmd_fmt_check.zig");
+const cmd_audit = @import("cmd_audit.zig");
+const cmd_test_dev = @import("cmd_test_dev.zig");
 const cmd_run = @import("cmd_run.zig");
 
 test "parseConfig parses capacities section and strictly rejects invalid names, duplicates, zero, negatives, and overflow" {
@@ -234,7 +236,7 @@ test "end-to-end build --target=wasm, hull run, hull check --budget, and --capac
     try std.testing.expect(std.mem.indexOf(u8, aw_miss.written(), "E_CONFIG") != null);
 }
 
-test "hull check --fix does not overwrite source file when capacity overrides are active" {
+test "hull check --fix and hull audit --fix do not overwrite source file when capacity overrides are active" {
     const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-cap-nofix" };
     sys.deleteTreeBestEffort(io, root);
     defer sys.deleteTreeBestEffort(io, root);
@@ -243,6 +245,9 @@ test "hull check --fix does not overwrite source file when capacity overrides ar
     const orig =
         \\hull Items[16] {
         \\  x: [16]f32
+        \\}
+        \\fn   bad_spacing() -> i32 {
+        \\  return 1
         \\}
     ;
     try sys.writeFile(io, root ++ "/.config.hull", "config { capacities { Items: 64 } }\n");
@@ -253,7 +258,76 @@ test "hull check --fix does not overwrite source file when capacity overrides ar
     const rc = try cmd_fmt_check.runCheck(io, gpa, &.{ "--fix", root ++ "/items.hull" }, &aw.writer, null);
     try std.testing.expectEqual(@as(u8, 0), rc);
 
+    var aw_aud: Io.Writer.Allocating = .init(gpa);
+    defer aw_aud.deinit();
+    _ = try cmd_audit.runAudit(io, gpa, &.{ "--fix", root ++ "/items.hull" }, &aw_aud.writer, null);
+
     const after = try sys.readFileAlloc(io, gpa, root ++ "/items.hull");
     defer gpa.free(after);
     try std.testing.expectEqualStrings(orig, after);
+}
+
+test "hull check --json maps byte_span and fix offsets back to original disk source when digit length shifts" {
+    const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-cap-span-map" };
+    sys.deleteTreeBestEffort(io, root);
+    defer sys.deleteTreeBestEffort(io, root);
+    try sys.ensureDir(io, root);
+
+    const orig =
+        \\hull Items[8] {
+        \\  x: [8]f32
+        \\}
+        \\hull Log[100, ring] {
+        \\  y: [100]f32
+        \\}
+    ;
+    try sys.writeFile(io, root ++ "/.config.hull", "config { capacities { Items: 100000 } }\n");
+    try sys.writeFile(io, root ++ "/span.hull", orig);
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const rc = try cmd_fmt_check.runCheck(io, gpa, &.{ "--json", root ++ "/span.hull" }, &aw.writer, null);
+    try std.testing.expectEqual(@as(u8, 1), rc);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+    defer parsed.deinit();
+    const diags = parsed.value.object.get("diagnostics").?.array.items;
+    try std.testing.expect(diags.len >= 1);
+    const fix_obj = diags[0].object.get("fix").?.object;
+    const sb: usize = @intCast(fix_obj.get("start_byte").?.integer);
+    const eb: usize = @intCast(fix_obj.get("end_byte").?.integer);
+    const repl = fix_obj.get("replacement").?.string;
+    // Applying the returned fix to the original disk bytes must replace "100" cleanly with "128"
+    try std.testing.expectEqualStrings("100", orig[sb..eb]);
+    try std.testing.expectEqualStrings("128", repl);
+}
+
+test "capacities rejects non-power-of-2 ring override with E_CONFIG_CAPACITY and hull test --headless honors capacities" {
+    const io, const gpa, const root = .{ std.testing.io, std.testing.allocator, ".hull/test-cap-ring-headless" };
+    sys.deleteTreeBestEffort(io, root);
+    defer sys.deleteTreeBestEffort(io, root);
+    try sys.ensureDir(io, root);
+
+    try sys.writeFile(io, root ++ "/ring.hull",
+        \\hull Log[64, ring] {
+        \\  y: [64]f32
+        \\}
+    );
+    try sys.writeFile(io, root ++ "/.config.hull", "config { capacities { Log: 100 } }\n");
+
+    var ei: ml.LoadErrorInfo = .{};
+    defer ei.deinit(gpa);
+    try std.testing.expectError(error.CapacityOverrideInvalid, ml.loadLinkedSource(io, gpa, root ++ "/ring.hull", &ei));
+    try std.testing.expectEqualStrings("E_CONFIG_CAPACITY", ei.code.?);
+
+    var aw_bad: Io.Writer.Allocating = .init(gpa);
+    defer aw_bad.deinit();
+    const rc_bad = try cmd_test_dev.runTest(io, gpa, &.{ "--headless", root ++ "/ring.hull" }, &aw_bad.writer, null);
+    try std.testing.expectEqual(@as(u8, 1), rc_bad);
+
+    try sys.writeFile(io, root ++ "/.config.hull", "config { capacities { Log: 128 } }\n");
+    var aw_ok: Io.Writer.Allocating = .init(gpa);
+    defer aw_ok.deinit();
+    const rc_ok = try cmd_test_dev.runTest(io, gpa, &.{ "--headless", root ++ "/ring.hull" }, &aw_ok.writer, null);
+    try std.testing.expectEqual(@as(u8, 0), rc_ok);
 }

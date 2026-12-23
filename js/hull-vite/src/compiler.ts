@@ -539,9 +539,31 @@ export function resolveBarePackageFile(spec: string, fromDir: string): string | 
   return null;
 }
 
+function isPathWithin(child: string, parent: string): boolean {
+  const c = resolve(child);
+  const p = resolve(parent);
+  if (c === p) return true;
+  const prefix = p.endsWith("/") ? p : `${p}/`;
+  return c.startsWith(prefix);
+}
+
+function isPackageOwnedEntry(
+  absEntry: string,
+  absRoot: string,
+  rootPackages: ReadonlyMap<string, string>,
+): boolean {
+  if (!isPathWithin(absEntry, absRoot)) return true;
+  const rel = absEntry.slice(absRoot.length).replace(/^\/+/, "");
+  if (rel.split("/").includes("node_modules")) return true;
+  for (const pkgRoot of rootPackages.values()) {
+    if (isPathWithin(absEntry, pkgRoot)) return true;
+  }
+  return false;
+}
+
 export function collectUseDeps(entryFile: string, root?: string): readonly string[] {
   const absEntry = resolve(entryFile);
-  const { configPath, packages } = loadNearestHullConfig(dirname(absEntry), root);
+  const { configPath, packages } = loadNearestHullConfig(dirname(absEntry));
   const visited = new Set<string>();
   const stack: string[] = [absEntry];
 
@@ -586,9 +608,13 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
     deps.push(configPath);
   }
   if (root !== undefined) {
-    const rootCfg = join(resolve(root), ".config.hull");
-    if (existsSync(rootCfg) && rootCfg !== configPath && !visited.has(rootCfg)) {
-      deps.push(rootCfg);
+    const absRoot = resolve(root);
+    const rootCfgPath = join(absRoot, ".config.hull");
+    if (existsSync(rootCfgPath) && rootCfgPath !== configPath && !visited.has(rootCfgPath)) {
+      const rootCfg = loadNearestHullConfig(absRoot, absRoot);
+      if (isPackageOwnedEntry(absEntry, absRoot, rootCfg.packages)) {
+        deps.push(rootCfgPath);
+      }
     }
   }
   return deps;
@@ -618,11 +644,15 @@ export function compileHullFile(opts: {
   readonly cacheRoot?: string;
 }): CompiledHullResult {
   const absEntry = resolve(opts.entryFile);
-  const deps = collectUseDeps(absEntry, opts.root);
-  const rootCfgPath = join(resolve(opts.root), ".config.hull");
-  const entryCfgPath = loadNearestHullConfig(dirname(absEntry), opts.root).configPath;
+  const absRoot = resolve(opts.root);
+  const deps = collectUseDeps(absEntry, absRoot);
+  const rootCfgPath = join(absRoot, ".config.hull");
+  const entryCfgPath = loadNearestHullConfig(dirname(absEntry)).configPath;
+  const rootCfg = existsSync(rootCfgPath) ? loadNearestHullConfig(absRoot, absRoot) : null;
   const capacitiesFromArg =
-    existsSync(rootCfgPath) && entryCfgPath !== rootCfgPath
+    rootCfg !== null &&
+    entryCfgPath !== rootCfgPath &&
+    isPackageOwnedEntry(absEntry, absRoot, rootCfg.packages)
       ? `--capacities-from=${rootCfgPath}`
       : null;
   const stem = basename(absEntry, extname(absEntry));

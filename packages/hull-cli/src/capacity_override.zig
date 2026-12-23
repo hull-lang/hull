@@ -19,6 +19,7 @@ const TokenList = lexer.TokenList;
 pub const ApplyResult = struct {
     source: ?[]u8 = null,
     applied_count: u32 = 0,
+    capacity_spans: []mt.CapacitySpan = &.{},
 };
 
 const Edit = struct {
@@ -52,6 +53,7 @@ pub fn applyOverrides(
     const body_starts = decls.items(.body_start_tok);
     const end_toks = decls.items(.end_tok);
     const caps = decls.items(.capacity);
+    const policies = decls.items(.policy);
     const uniforms = decls.items(.is_uniform);
 
     var edits: std.ArrayList(Edit) = .empty;
@@ -78,6 +80,27 @@ pub fn applyOverrides(
                     gpa,
                     "Remove `{s}` from `capacities` in `.config.hull` or set it to `1`.",
                     .{name},
+                );
+                defer gpa.free(tip);
+                info.setFull(gpa, "E_CONFIG_CAPACITY", loc.file, loc.line, pos.col, msg, tip);
+            }
+            return error.CapacityOverrideInvalid;
+        }
+        if (policies[di] == .ring and !std.math.isPowerOfTwo(new_cap)) {
+            if (err_info) |info| {
+                const pos = lineColAt(source, starts[name_toks[di]]);
+                const loc = mapSpanLine(spans, default_path, pos.line);
+                const next_p2 = nextPowerOfTwoU64(new_cap);
+                const msg = try std.fmt.allocPrint(
+                    gpa,
+                    "cannot override `ring` table `{s}` capacity to {d} (ring tables require a power-of-2 capacity)",
+                    .{ name, new_cap },
+                );
+                defer gpa.free(msg);
+                const tip = try std.fmt.allocPrint(
+                    gpa,
+                    "Set `capacities.{s}` in `.config.hull` to a power of 2 such as `{d}`.",
+                    .{ name, next_p2 },
                 );
                 defer gpa.free(tip);
                 info.setFull(gpa, "E_CONFIG_CAPACITY", loc.file, loc.line, pos.col, msg, tip);
@@ -138,20 +161,35 @@ pub fn applyOverrides(
     errdefer out.deinit(gpa);
     try out.ensureTotalCapacity(gpa, source.len + edits.items.len * 16);
 
+    var cap_spans = try gpa.alloc(mt.CapacitySpan, edits.items.len);
+    errdefer gpa.free(cap_spans);
+
     var cursor: usize = 0;
     var num_buf: [24]u8 = undefined;
-    for (edits.items) |ed| {
+    for (edits.items, 0..) |ed, ei| {
         std.debug.assert(ed.start >= cursor and ed.end >= ed.start and ed.end <= source.len);
         try out.appendSlice(gpa, source[cursor..ed.start]);
+        const new_start: u32 = @intCast(out.items.len);
         const repl = if (ed.wrap_brackets)
             std.fmt.bufPrint(&num_buf, "[{d}]", .{ed.new_cap}) catch unreachable
         else
             std.fmt.bufPrint(&num_buf, "{d}", .{ed.new_cap}) catch unreachable;
         try out.appendSlice(gpa, repl);
+        const new_end: u32 = @intCast(out.items.len);
+        cap_spans[ei] = .{
+            .orig_start = ed.start,
+            .orig_end = ed.end,
+            .new_start = new_start,
+            .new_end = new_end,
+        };
         cursor = ed.end;
     }
     try out.appendSlice(gpa, source[cursor..]);
-    return .{ .source = try out.toOwnedSlice(gpa), .applied_count = applied_count };
+    return .{
+        .source = try out.toOwnedSlice(gpa),
+        .applied_count = applied_count,
+        .capacity_spans = cap_spans,
+    };
 }
 
 /// Reads an explicit `.config.hull` file and merges its `capacities` entries into `cfg`
@@ -322,6 +360,12 @@ fn lineColAt(source: []const u8, byte_offset: u32) struct { line: u32, col: u32 
         }
     }
     return .{ .line = line, .col = col };
+}
+
+fn nextPowerOfTwoU64(n: u32) u64 {
+    var p: u64 = 1;
+    while (p < n) p <<= 1;
+    return p;
 }
 
 fn mapSpanLine(spans: []const mt.ModuleSpan, default_path: []const u8, linked_line: u32) mt.SourceLoc {

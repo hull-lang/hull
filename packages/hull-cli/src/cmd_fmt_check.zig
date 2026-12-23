@@ -133,7 +133,13 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
 
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
-        if (std.mem.eql(u8, a, "--fix")) apply_fix = true else if (std.mem.eql(u8, a, "--layout")) layout_mode = true else if (std.mem.eql(u8, a, "--budget")) budget_mode = true else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
+        if (std.mem.eql(u8, a, "--fix")) {
+            apply_fix = true;
+        } else if (std.mem.eql(u8, a, "--layout")) {
+            layout_mode = true;
+        } else if (std.mem.eql(u8, a, "--budget")) {
+            budget_mode = true;
+        } else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
             cap_cfg = a["--capacities-from=".len..];
             if (cap_cfg.?.len == 0) {
                 try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--capacities-from=` requires a non-empty `.config.hull` path", "Pass `--capacities-from=/path/to/.config.hull`.");
@@ -142,7 +148,9 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
         } else if (std.mem.startsWith(u8, a, "-")) {
             try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "unknown flag for `hull check`", "Use `--json`, `--fix`, `--layout`, `--budget`, `--wgsl`, `--capacities-from=<path>`, or `--debug`.");
             return 1;
-        } else try files.append(gpa, a);
+        } else {
+            try files.append(gpa, a);
+        }
     }
     if (files.items.len == 0) {
         try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`hull check` requires at least one `.hull` file", "Pass one or more `.hull` paths: `hull check --json app.hull`.");
@@ -188,7 +196,7 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
         var src = linked.source;
         defer gpa.free(src);
         defer linked.deinitMeta(gpa);
-        const can_fix_in_place = linked.module_count == 1 and linked.embedded_files.len == 0 and linked.capacity_overrides_applied == 0;
+        const can_fix_in_place = linked.canFixInPlace();
         if (tracer) |tr| try tr.end(gpa, read_tok);
 
         var cfg_err: config_loader.ConfigErrorInfo = .{};
@@ -287,7 +295,8 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
             for (all_diags.items, 0..) |d, di| {
                 if (di > 0) try stdout.writeAll(",");
                 const loc = linked.mapLine(path, d.line);
-                try json_out.writeDiagJsonAt(stdout, d, if (linked.module_count > 1) loc.file else null, loc.line);
+                const mapped_d = linked.mapDiagToOriginal(d);
+                try json_out.writeDiagJsonAt(stdout, mapped_d, if (linked.module_count > 1) loc.file else null, loc.line);
             }
             try stdout.writeByte(']');
             if (apply_fix) {
@@ -373,76 +382,6 @@ pub fn runTrace(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
     return if (regressed) 1 else 0;
 }
 
-test "runCheck --json escapes strings, emits fix, honors .config.hull, and --fix repairs contrast" {
-    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-check-json" };
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, dir);
-    const fpath = dir ++ "/bad.hull";
-    try sys.writeFile(io, fpath, "theme Bad {\n  bg: #ffffff\n  fg: #a1a1aa\n}\n");
-
-    var aw1: Io.Writer.Allocating = .init(gpa);
-    defer aw1.deinit();
-    const rc1 = try runCheck(io, gpa, &.{ "--json", fpath }, &aw1.writer, null);
-    try std.testing.expectEqual(@as(u8, 1), rc1);
-    const j1 = aw1.written();
-    try std.testing.expect(std.mem.indexOf(u8, j1, "\"ok\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, j1, "\"code\":\"E_A11Y_CONTRAST\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, j1, "\"replacement\":\"#000000\"") != null);
-
-    // .config.hull contrast: "off" disables contrast check
-    try sys.writeFile(io, dir ++ "/.config.hull", "config {\n  a11y { contrast: \"off\" }\n}\n");
-    var aw2: Io.Writer.Allocating = .init(gpa);
-    defer aw2.deinit();
-    const rc2 = try runCheck(io, gpa, &.{ "--json", fpath }, &aw2.writer, null);
-    try std.testing.expectEqual(@as(u8, 0), rc2);
-    try std.testing.expect(std.mem.indexOf(u8, aw2.written(), "\"ok\":true") != null);
-
-    // Re-enable AA and verify --fix repairs the file cleanly
-    try sys.writeFile(io, dir ++ "/.config.hull", "config {\n  a11y { contrast: \"aa\" }\n}\n");
-    var aw3: Io.Writer.Allocating = .init(gpa);
-    defer aw3.deinit();
-    const rc3 = try runCheck(io, gpa, &.{ "--json", "--fix", fpath }, &aw3.writer, null);
-    try std.testing.expectEqual(@as(u8, 0), rc3);
-    try std.testing.expect(std.mem.indexOf(u8, aw3.written(), "\"ok\":true") != null);
-}
-
-test "runCheck --layout proves 375/768/1280 geometry and returns exit 1 on layout violations" {
-    const io, const gpa, const dir = .{ std.testing.io, std.testing.allocator, ".hull/test-check-layout" };
-    sys.deleteTreeBestEffort(io, dir);
-    defer sys.deleteTreeBestEffort(io, dir);
-    try sys.ensureDir(io, dir);
-
-    const good_path = dir ++ "/good.hull";
-    try sys.writeFile(io, good_path,
-        \\view GoodApp() {
-        \\  @dom Stack(dir: Col, pad: 16px, gap: 8px, role: Main) {
-        \\    Button(id: "ok", label: "Continue", type: Submit)
-        \\  }
-        \\}
-    );
-    var aw_ok: Io.Writer.Allocating = .init(gpa);
-    defer aw_ok.deinit();
-    const rc_ok = try runCheck(io, gpa, &.{ "--layout", good_path }, &aw_ok.writer, null);
-    try std.testing.expectEqual(@as(u8, 0), rc_ok);
-    try std.testing.expect(std.mem.indexOf(u8, aw_ok.written(), "layout[PASS]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, aw_ok.written(), "mobile") != null);
-
-    const bad_path = dir ++ "/bad.hull";
-    try sys.writeFile(io, bad_path,
-        \\view BadApp() {
-        \\  @dom Stack(dir: Col, pad: 16px, gap: 8px, role: Main) {
-        \\    Button(id: "wide", label: "Wide", w: 600px)
-        \\    Button(id: "tiny", label: "x", w: 12px, h: 12px)
-        \\  }
-        \\}
-    );
-    var aw_bad: Io.Writer.Allocating = .init(gpa);
-    defer aw_bad.deinit();
-    const rc_bad = try runCheck(io, gpa, &.{ "--layout", "--json", bad_path }, &aw_bad.writer, null);
-    try std.testing.expectEqual(@as(u8, 1), rc_bad);
-    const out = aw_bad.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"ok\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "E_LAYOUT_OVERFLOW") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "E_LAYOUT_TAP_TARGET") != null);
+test {
+    _ = @import("tests_cmd_check.zig");
 }

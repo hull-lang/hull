@@ -1626,6 +1626,41 @@ fn step(i: u32, p: mut Particles) {
     expect(readFileSync(appRes2.jsPath, "utf8")).toContain("capacity: 256");
     expect(readFileSync(pkgRes2.jsPath, "utf8")).toContain("capacity: 256");
 
+    // 4. App-owned nested .config.hull retains precedence over root .config.hull (matches CLI)
+    mkdirSync(join(tmp, "src", "nested"), { recursive: true });
+    writeFileSync(
+      join(tmp, "src", "nested", ".config.hull"),
+      "config {\n  capacities { LocalTbl: 64 }\n}\n",
+      "utf8",
+    );
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine" }\n  capacities { SurfaceMaterials: 256, LocalTbl: 128 }\n}\n',
+      "utf8",
+    );
+    const nestedFile = join(tmp, "src", "nested", "local.hull");
+    writeFileSync(nestedFile, "hull LocalTbl[16] {\n  v: [16]f32\n}\nfn cap_v() -> i32 {\n  return i32(LocalTbl.cap)\n}\n", "utf8");
+    const nestedRes = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: nestedFile, target: "wasm", check: true });
+    expect(readFileSync(nestedRes.jsPath, "utf8")).toContain("capacity: 64");
+    expect(nestedRes.deps).not.toContain(cfgPath);
+
+    // 5. Monorepo-level .config.hull above Vite root is tracked in deps and invalidates cache on edit
+    const monoRoot = "/tmp/hull-vite-monorepo-cap-test";
+    rmSync(monoRoot, { recursive: true, force: true });
+    mkdirSync(join(monoRoot, "apps", "g", "src"), { recursive: true });
+    const monoCfg = join(monoRoot, ".config.hull");
+    const monoEntry = join(monoRoot, "apps", "g", "src", "t.hull");
+    writeFileSync(monoCfg, "config { capacities { MonoTbl: 64 } }\n", "utf8");
+    writeFileSync(monoEntry, "hull MonoTbl[16] { v: [16]f32 }\nfn m() -> i32 { return i32(MonoTbl.cap) }\n", "utf8");
+    const monoRes1 = compileHullFile({ hullBin: HULL_BIN, root: join(monoRoot, "apps", "g"), entryFile: monoEntry, target: "wasm", check: true });
+    expect(monoRes1.deps).toContain(monoCfg);
+    expect(readFileSync(monoRes1.jsPath, "utf8")).toContain("capacity: 64");
+    writeFileSync(monoCfg, "config { capacities { MonoTbl: 128 } }\n", "utf8");
+    const monoRes2 = compileHullFile({ hullBin: HULL_BIN, root: join(monoRoot, "apps", "g"), entryFile: monoEntry, target: "wasm", check: true });
+    expect(monoRes2.outDir).not.toBe(monoRes1.outDir);
+    expect(readFileSync(monoRes2.jsPath, "utf8")).toContain("capacity: 128");
+
+    rmSync(monoRoot, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });
   });
 });

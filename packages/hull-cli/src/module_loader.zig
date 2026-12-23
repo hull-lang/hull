@@ -12,6 +12,7 @@ const config_loader = @import("config_loader.zig");
 const capacity_override = @import("capacity_override.zig");
 const embed_loader = @import("embed_loader.zig");
 const layer_check = @import("layer_check.zig");
+const module_resolve = @import("module_resolve.zig");
 const mt = @import("module_types.zig");
 
 pub const EmbeddedFile = mt.EmbeddedFile;
@@ -20,7 +21,8 @@ pub const SourceLoc = mt.SourceLoc;
 pub const LinkedSource = mt.LinkedSource;
 pub const LoadErrorInfo = mt.LoadErrorInfo;
 
-const VisitState = enum { visiting, visited };
+const STATE_VISITING: u8 = 1;
+const STATE_VISITED: u8 = 2;
 const ImportRef = struct { spec: []const u8, line: u32, col: u32 };
 
 const Loader = struct {
@@ -32,7 +34,7 @@ const Loader = struct {
     cwd_canon: ?[]u8,
     pkg_roots: std.StringHashMapUnmanaged([]u8) = .empty,
     err_info: ?*LoadErrorInfo,
-    states: std.StringHashMapUnmanaged(VisitState) = .empty,
+    states: std.StringHashMapUnmanaged(u8) = .empty,
     canon_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     stack: std.ArrayList([]const u8) = .empty,
     out: std.ArrayList(u8) = .empty,
@@ -47,13 +49,19 @@ const Loader = struct {
         self.gpa.free(self.ws_root_canon);
         if (self.cwd_canon) |c| self.gpa.free(c);
         var pit = self.pkg_roots.iterator();
-        while (pit.next()) |e| { self.gpa.free(e.key_ptr.*); self.gpa.free(e.value_ptr.*); }
+        while (pit.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            self.gpa.free(e.value_ptr.*);
+        }
         self.pkg_roots.deinit(self.gpa);
         var it = self.states.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.states.deinit(self.gpa);
         var cit = self.canon_cache.iterator();
-        while (cit.next()) |e| { self.gpa.free(e.key_ptr.*); self.gpa.free(e.value_ptr.*); }
+        while (cit.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            self.gpa.free(e.value_ptr.*);
+        }
         self.canon_cache.deinit(self.gpa);
         self.stack.deinit(self.gpa);
         self.out.deinit(self.gpa);
@@ -79,17 +87,7 @@ const Loader = struct {
     }
 
     fn allowedRootForCanon(self: *const Loader, importer_canon: []const u8) []const u8 {
-        if (embed_loader.isPathWithinRoot(importer_canon, self.ws_root_canon)) return self.ws_root_canon;
-        var it = self.pkg_roots.valueIterator();
-        while (it.next()) |pr| if (embed_loader.isPathWithinRoot(importer_canon, pr.*)) return pr.*;
-        return self.ws_root_canon;
-    }
-
-    fn isAllowedAnyRoot(self: *const Loader, path: []const u8) bool {
-        if (embed_loader.isPathWithinRoot(path, self.ws_root_canon)) return true;
-        var it = self.pkg_roots.valueIterator();
-        while (it.next()) |pr| if (embed_loader.isPathWithinRoot(path, pr.*)) return true;
-        return false;
+        return module_resolve.allowedRootForCanon(self.ws_root_canon, &self.pkg_roots, importer_canon);
     }
 
     fn displayPathFor(self: *const Loader, canon: []const u8) ![]u8 {
@@ -126,16 +124,14 @@ const Loader = struct {
     }
 
     fn visit(self: *Loader, canonical_path: []const u8, display_path: []const u8, is_entry: bool, import_line: u32) anyerror!void {
-        if (self.states.get(canonical_path)) |st| switch (st) {
-            .visited => return,
-            .visiting => {
-                try self.recordCycle(canonical_path, display_path, import_line);
-                return error.ImportCycle;
-            },
-        };
+        if (self.states.get(canonical_path)) |st| {
+            if (st == STATE_VISITED) return;
+            try self.recordCycle(canonical_path, display_path, import_line);
+            return error.ImportCycle;
+        }
 
         const key = try self.gpa.dupe(u8, canonical_path);
-        self.states.put(self.gpa, key, .visiting) catch |err| {
+        self.states.put(self.gpa, key, STATE_VISITING) catch |err| {
             self.gpa.free(key);
             return err;
         };
@@ -239,13 +235,25 @@ const Loader = struct {
             self.single_raw = raw;
             moved_raw = true;
             self.module_count = 1;
-            try self.states.put(self.gpa, key, .visited);
+            try self.states.put(self.gpa, key, STATE_VISITED);
             return;
         }
         if (self.out.capacity == 0) try self.out.ensureTotalCapacity(self.gpa, 65536);
 
         for (imports.items) |imp| {
-            const dep = self.resolveImportPath(key, imp.spec, display_path, imp.line) catch |err| {
+            const dep = module_resolve.resolveImportPath(
+                self.io,
+                self.gpa,
+                self.ws_root_canon,
+                &self.pkg_roots,
+                &self.states,
+                &self.canon_cache,
+                self.err_info,
+                key,
+                imp.spec,
+                display_path,
+                imp.line,
+            ) catch |err| {
                 if (err == error.ModuleNotFound) if (self.err_info) |info| {
                     info.set(self.gpa, try std.fmt.allocPrint(self.gpa, "module `{s}` imported by `{s}` not found", .{ imp.spec, display_path }));
                     info.setFile(self.gpa, display_path);
@@ -285,89 +293,7 @@ const Loader = struct {
             .linked_end_line = mod_end_line,
         });
         self.module_count += 1;
-        try self.states.put(self.gpa, key, .visited);
-    }
-
-    const ResolvedPath = struct { path: []const u8, owned: bool };
-
-    fn resolveCandidate(self: *Loader, cand: []const u8) !?ResolvedPath {
-        if (self.states.getKey(cand)) |canon| return .{ .path = canon, .owned = false };
-        if (self.canon_cache.get(cand)) |canon| return .{ .path = canon, .owned = false };
-        const canon = sys.realPathAlloc(self.io, self.gpa, cand) catch return null;
-        if (std.mem.eql(u8, cand, canon)) return .{ .path = canon, .owned = true };
-        errdefer self.gpa.free(canon);
-        const k = try self.gpa.dupe(u8, cand);
-        errdefer self.gpa.free(k);
-        try self.canon_cache.put(self.gpa, k, canon);
-        return .{ .path = canon, .owned = false };
-    }
-
-    fn rejectPath(self: *Loader, display_path: []const u8, line: u32, comptime fmt: []const u8, args: anytype) error{ ModulePathInvalid, OutOfMemory } {
-        if (self.err_info) |info| {
-            const msg = try std.fmt.allocPrint(self.gpa, fmt, args);
-            defer self.gpa.free(msg);
-            info.setFull(self.gpa, "E_USE_PATH", display_path, line, 1, msg, "Keep `use` imports inside the workspace root or configured `.config.hull` package directories.");
-        }
-        return error.ModulePathInvalid;
-    }
-
-    fn resolveImportPath(self: *Loader, importer_canon: []const u8, spec: []const u8, display_path: []const u8, line: u32) !ResolvedPath {
-        if (std.mem.indexOfScalar(u8, spec, 0) != null or std.mem.indexOfScalar(u8, spec, '\\') != null) {
-            return self.rejectPath(display_path, line, "invalid `use` path `{s}` (NUL or backslash forbidden)", .{spec});
-        }
-        var ext_buf: [512]u8 = undefined;
-        const with_ext = try mt.appendExtBuf(&ext_buf, self.gpa, spec);
-        defer if (with_ext.owned) self.gpa.free(with_ext.slice);
-
-        if (std.fs.path.isAbsolute(with_ext.slice)) {
-            if (!self.isAllowedAnyRoot(with_ext.slice)) {
-                return self.rejectPath(display_path, line, "absolute `use` path `{s}` escapes workspace root", .{spec});
-            }
-            const res = (try self.resolveCandidate(with_ext.slice)) orelse return error.ModuleNotFound;
-            if (!self.isAllowedAnyRoot(res.path)) {
-                if (res.owned) self.gpa.free(res.path);
-                return self.rejectPath(display_path, line, "`use` target `{s}` symlink escapes workspace root", .{spec});
-            }
-            return res;
-        }
-
-        const is_rel = std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../");
-        if (!is_rel) {
-            const sp = mt.splitPackageSpec(spec);
-            const pkg_name = sp.pkg;
-            if (self.pkg_roots.get(pkg_name)) |pkg_root| {
-                const sub = sp.sub orelse "index";
-                if (sub.len == 0) return error.ModuleNotFound;
-                var sub_buf: [512]u8 = undefined;
-                const sub_ext = try mt.appendExtBuf(&sub_buf, self.gpa, sub);
-                defer if (sub_ext.owned) self.gpa.free(sub_ext.slice);
-                const cand_pkg = try std.fs.path.resolve(self.gpa, &.{ pkg_root, sub_ext.slice });
-                defer self.gpa.free(cand_pkg);
-                if (!embed_loader.isPathWithinRoot(cand_pkg, pkg_root)) {
-                    return self.rejectPath(display_path, line, "`use` import `{s}` escapes package `{s}` root", .{ spec, pkg_name });
-                }
-                const res = (try self.resolveCandidate(cand_pkg)) orelse return error.ModuleNotFound;
-                if (!embed_loader.isPathWithinRoot(res.path, pkg_root)) {
-                    if (res.owned) self.gpa.free(res.path);
-                    return self.rejectPath(display_path, line, "`use` import `{s}` symlink escapes package `{s}` root", .{ spec, pkg_name });
-                }
-                return res;
-            }
-        }
-
-        const importer_root = self.allowedRootForCanon(importer_canon);
-        const importer_dir = std.fs.path.dirname(importer_canon) orelse ".";
-        const cand_local = try std.fs.path.resolve(self.gpa, &.{ importer_dir, with_ext.slice });
-        defer self.gpa.free(cand_local);
-        if (!embed_loader.isPathWithinRoot(cand_local, importer_root)) {
-            return self.rejectPath(display_path, line, "`use` import `{s}` escapes workspace root", .{spec});
-        }
-        const res = (try self.resolveCandidate(cand_local)) orelse return error.ModuleNotFound;
-        if (!embed_loader.isPathWithinRoot(res.path, importer_root)) {
-            if (res.owned) self.gpa.free(res.path);
-            return self.rejectPath(display_path, line, "`use` import `{s}` symlink target escapes workspace root", .{spec});
-        }
-        return res;
+        try self.states.put(self.gpa, key, STATE_VISITED);
     }
 };
 
@@ -408,15 +334,29 @@ pub fn loadLinkedSourceWithCaps(
     const ws_root_canon = sys.realPathAlloc(io, gpa, raw_root) catch try gpa.dupe(u8, raw_root);
     const cwd_canon = sys.realPathAlloc(io, gpa, ".") catch null;
 
-    var loader: Loader = .{ .io = io, .gpa = gpa, .config = &cfg, .entry_canon = entry_canon, .ws_root_canon = ws_root_canon, .cwd_canon = cwd_canon, .err_info = err_info };
+    var loader: Loader = .{
+        .io = io,
+        .gpa = gpa,
+        .config = &cfg,
+        .entry_canon = entry_canon,
+        .ws_root_canon = ws_root_canon,
+        .cwd_canon = cwd_canon,
+        .err_info = err_info,
+    };
     defer loader.deinit();
     try loader.initRoots();
 
     try loader.visit(entry_canon, entry_path, true, 1);
     const embedded_files: []EmbeddedFile = if (loader.embeds.items.len > 0) try loader.embeds.toOwnedSlice(gpa) else &.{};
-    errdefer { for (embedded_files) |ef| ef.deinit(gpa); if (embedded_files.len > 0) gpa.free(embedded_files); }
+    errdefer {
+        for (embedded_files) |ef| ef.deinit(gpa);
+        if (embedded_files.len > 0) gpa.free(embedded_files);
+    }
     const spans: []ModuleSpan = if (loader.spans.items.len > 0) try loader.spans.toOwnedSlice(gpa) else &.{};
-    errdefer { for (spans) |sp| gpa.free(sp.path); if (spans.len > 0) gpa.free(spans); }
+    errdefer {
+        for (spans) |sp| gpa.free(sp.path);
+        if (spans.len > 0) gpa.free(spans);
+    }
     var final_src: []u8 = if (loader.single_raw) |raw| blk: {
         loader.single_raw = null;
         break :blk raw;
@@ -424,15 +364,24 @@ pub fn loadLinkedSourceWithCaps(
     errdefer gpa.free(final_src);
 
     var applied_caps: u32 = 0;
+    var capacity_spans: []mt.CapacitySpan = &.{};
     if (cfg.capacities.count() > 0) {
         const res = try capacity_override.applyOverrides(gpa, final_src, &cfg.capacities, spans, entry_path, err_info);
         applied_caps = res.applied_count;
+        capacity_spans = res.capacity_spans;
         if (res.source) |rewritten| {
             gpa.free(final_src);
             final_src = rewritten;
         }
     }
-    return .{ .source = final_src, .module_count = loader.module_count, .embedded_files = embedded_files, .spans = spans, .capacity_overrides_applied = applied_caps };
+    return .{
+        .source = final_src,
+        .module_count = loader.module_count,
+        .embedded_files = embedded_files,
+        .spans = spans,
+        .capacity_overrides_applied = applied_caps,
+        .capacity_spans = capacity_spans,
+    };
 }
 
 test {

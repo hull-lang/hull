@@ -65,6 +65,7 @@ pub fn runTest(
         const tok = if (tracer) |tr| tr.begin("headless_suite", "headless") else undefined;
         var rep = try headless.parallel_runner.runSuite(gpa, io, files.items, .{
             .parallel = parallel_mode,
+            .load_source = &loadDevSource,
         });
         defer rep.deinit(gpa);
         if (tracer) |tr| try tr.end(gpa, tok);

@@ -114,10 +114,11 @@ config {
 }
 ```
 
-- Rewrites matching `hull Name[Cap]` headers and matching `[Cap]` column lengths at link time with exact line preservation across Wasm, WGSL, `structs.wgsl`, `HULL_LAYOUT`, `hull-prover`, and `@budget` proofs.
+- Rewrites matching `hull Name[Cap]` headers and matching `[Cap]` column lengths at link time with exact line preservation across `hull check`, `hull build`, `hull run`, `hull audit`, `hull test` (including `--headless`), `hull render`, and `hull dev` (Wasm, WGSL, `structs.wgsl`, `HULL_LAYOUT`, `hull-prover`, and `@budget` proofs).
 - Library/engine `.hull` code should loop and bounds-check against `Table.cap` rather than hardcoded capacity literals.
-- Tables not declared in a given compilation unit are ignored cleanly; overriding a `uniform hull` to a capacity other than `1` fails closed (`E_CONFIG_CAPACITY`).
-- `@hull-lang/vite` automatically forwards the workspace root `.config.hull` via `--capacities-from=<path>` when compiling package-owned `.hull` shaders (`?compute`/`?render`/`?wasm`) and invalidates the cache on edit.
+- Tables not declared in a given compilation unit are ignored cleanly; overriding a `uniform hull` to a capacity other than `1`, or overriding a `ring` table to a non-power-of-2 capacity, fails closed (`E_CONFIG_CAPACITY`).
+- **Precedence:** each compilation loads the nearest ancestor `.config.hull`. Passing `--capacities-from=<path>` merges only `capacities` from `<path>` on top of the nearest config (higher precedence) while preserving the nearest config's `layers` and `packages`.
+- `@hull-lang/vite` automatically forwards the workspace root `.config.hull` via `--capacities-from=<path>` **only** for package-owned entries (inside `node_modules/`, configured `packages`, or outside the Vite root), so app-owned nested `.config.hull` files keep exact CLI parity while package shaders (`?compute`/`?render`/`?wasm`) inherit workspace capacities and invalidate cache on edit.
 
 ## State Safety, Handles & Rollback Proofs
 

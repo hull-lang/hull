@@ -113,7 +113,7 @@ fn auditEntry(io: Io, gpa: std.mem.Allocator, path: []const u8, opts: AuditOpts,
     defer gpa.free(src);
     defer linked.deinitMeta(gpa);
     const module_count = linked.module_count;
-    const can_fix_in_place = module_count == 1 and linked.embedded_files.len == 0;
+    const can_fix_in_place = linked.canFixInPlace();
     if (tracer) |tr| try tr.end(gpa, load_tok);
 
     var cfg_err: config_loader.ConfigErrorInfo = .{};
@@ -356,7 +356,8 @@ fn writeAuditJson(w: anytype, r: *const AuditResult) !void {
     for (r.diags, 0..) |d, i| {
         if (i > 0) try w.writeByte(',');
         const loc = r.linked.mapLine(r.path, d.line);
-        try json_out.writeDiagJsonAt(w, d, if (r.module_count > 1) loc.file else null, loc.line);
+        const mapped_d = r.linked.mapDiagToOriginal(d);
+        try json_out.writeDiagJsonAt(w, mapped_d, if (r.module_count > 1) loc.file else null, loc.line);
     }
     try w.writeAll("]},");
     if (r.budget) |br| try cmd_budget.writeJsonField(&br, w) else try w.writeAll("\"budget\":{\"ok\":false,\"skipped\":true}");
