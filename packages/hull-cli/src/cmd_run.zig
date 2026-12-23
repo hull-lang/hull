@@ -155,7 +155,7 @@ fn loadWasmModule(io: Io, gpa: std.mem.Allocator, path: []const u8, cap_cfg: ?[]
         error.OutOfMemory => return err,
         else => {
             const loc = linked.mapLine(path, diag.line);
-            const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else "E_WASM_COMPILE";
+            const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else if (err == error.InvalidLayout) "E_LAYOUT_INVALID" else "E_WASM_COMPILE";
             try json_out.writeCliError(stdout, json_mode, code, loc.file, loc.line, diag.col, diag.message, diag.hint);
             return null;
         },

@@ -45,7 +45,7 @@ pub const CompileError = error{
     InvalidAssignTarget, InvalidLiteral, TypeMismatch, ArityMismatch, DuplicateFunction,
     ReservedFunctionName, BuiltinShadowing, InvalidSyntax, UnsupportedWgsl, GpuOnlyTable,
     AtomicTarget, UnsupportedEmitDispatch, NonExhaustiveMatch, HandleCapacityExceeded,
-    UnknownKeepExport, TuneIneligible,
+    UnknownKeepExport, TuneIneligible, InvalidLayout,
 };
 
 pub const CompileDiag = struct {

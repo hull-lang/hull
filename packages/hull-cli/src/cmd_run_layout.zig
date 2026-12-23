@@ -34,6 +34,9 @@ const MemTable = struct {
     order_offset: u32,
     gens_offset: u32,
     total_bytes: u32,
+    layout_kind: syntax.ast.LayoutKind = .soa,
+    data_offset: u32 = 0,
+    block_stride: u32 = 0,
     cols: std.ArrayList(MemCol) = .empty,
 
     fn deinit(self: *MemTable, gpa: std.mem.Allocator) void {
@@ -94,6 +97,9 @@ pub const MemLayout = struct {
                 .order_offset = t.order_offset,
                 .gens_offset = t.gens_offset,
                 .total_bytes = t.total_bytes,
+                .layout_kind = t.layout_kind,
+                .data_offset = t.data_offset,
+                .block_stride = t.block_stride,
             };
             errdefer mt.deinit(gpa);
             for (t.columns.items) |*c| {
@@ -118,15 +124,30 @@ pub const MemLayout = struct {
             const end: usize = base + t.total_bytes;
             if (offset < base or offset >= end) continue;
 
-            for (t.cols.items) |*c| {
-                const cs: usize = c.abs_offset;
-                const ce: usize = cs + c.byte_size;
-                if (offset >= cs and offset < ce) {
-                    const row: ?u32 = if (c.is_array and c.elem_size > 0)
-                        @intCast((offset - cs) / c.elem_size)
-                    else
-                        null;
-                    return .{ .table = t.name, .column = c.name, .row = row };
+            if (t.layout_kind == .aosoa4) {
+                const ds: usize = base + t.data_offset;
+                const de: usize = ds + (@as(usize, t.capacity / 4) * t.block_stride);
+                if (offset >= ds and offset < de and t.block_stride >= 16) {
+                    const rel_d = offset - ds;
+                    const blk = rel_d / t.block_stride;
+                    const in_blk = rel_d % t.block_stride;
+                    const col_k = in_blk / 16;
+                    const lane = (in_blk % 16) / 4;
+                    if (col_k < t.cols.items.len) {
+                        return .{ .table = t.name, .column = t.cols.items[col_k].name, .row = @intCast(blk * 4 + lane) };
+                    }
+                }
+            } else {
+                for (t.cols.items) |*c| {
+                    const cs: usize = c.abs_offset;
+                    const ce: usize = cs + c.byte_size;
+                    if (offset >= cs and offset < ce) {
+                        const row: ?u32 = if (c.is_array and c.elem_size > 0)
+                            @intCast((offset - cs) / c.elem_size)
+                        else
+                            null;
+                        return .{ .table = t.name, .column = c.name, .row = row };
+                    }
                 }
             }
 

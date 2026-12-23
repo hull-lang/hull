@@ -12,6 +12,7 @@ const unroll = @import("wasm_simd_unroll.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const tune_mod = @import("wasm_tune.zig");
 const temporal = @import("wasm_tune_temporal.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const FuncBuilder = enc.FuncBuilder;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -131,7 +132,7 @@ pub fn emitUnrollDispatch(
     try fb.loop(.void);
     try em.emitSubIter(crosses_store, 0, null);
     try fb.localGet(em.ptr);
-    try fb.i32Const(16);
+    try fb.i32Const(@bitCast(em.step_bytes));
     try fb.i32Add();
     try fb.localSet(em.ptr);
     try fb.localGet(em.ptr);
@@ -215,6 +216,7 @@ pub fn emitTunedStandaloneLoop(
     defer fc.gpa.free(slots);
     @memset(slots, none);
 
+    const aosoa_stride = lifter.aosoaStride();
     var em: Emitter = .{
         .fc = fc,
         .fb = FuncBuilder.init(fc.gpa),
@@ -225,6 +227,8 @@ pub fn emitTunedStandaloneLoop(
         .lanes = slots[n .. 2 * n],
         .counts = slots[2 * n .. 3 * n],
         .base_ptrs = slots[3 * n ..],
+        .is_aosoa = aosoa_stride > 0,
+        .step_bytes = if (aosoa_stride > 0) aosoa_stride else 16,
     };
     defer em.fb.deinit();
 
@@ -274,7 +278,11 @@ pub fn emitTunedStandaloneLoop(
     try fb.localSet(base);
 
     try fb.loop(.void);
-    try emitTileChunkEnd(fb, tile_global, base, end, rem, t_loc, chunk_end);
+    if (em.is_aosoa) {
+        try aosoa.emitTileChunkEndAosoa(fb, tile_global, base, end, rem, t_loc, chunk_end);
+    } else {
+        try emitTileChunkEnd(fb, tile_global, base, end, rem, t_loc, chunk_end);
+    }
 
     try fb.localGet(chunk_end);
     try fb.localGet(base);
@@ -282,16 +290,13 @@ pub fn emitTunedStandaloneLoop(
     try fb.i32Const(-4);
     try fb.i32And();
     try fb.localSet(vec_rows);
-    try fb.localGet(base);
-    try fb.i32Const(2);
-    try fb.i32Shl();
+    try aosoa.emitRowToPtr(fb, base, em.is_aosoa, em.step_bytes);
     try fb.localSet(em.ptr);
     try fb.localGet(base);
     try fb.localGet(vec_rows);
     try fb.i32Add();
-    try fb.localTee(tail_start);
-    try fb.i32Const(2);
-    try fb.i32Shl();
+    try fb.localSet(tail_start);
+    try aosoa.emitRowToPtr(fb, tail_start, em.is_aosoa, em.step_bytes);
     try fb.localSet(vec_end);
 
     try fb.localGet(em.ptr);

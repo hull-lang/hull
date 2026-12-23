@@ -228,6 +228,11 @@ pub fn runBuild(
         try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
         return 1;
     };
+    if (target != .wasm) if (gpu_only.aosoaTargetDiag(src, &unit)) |d| {
+        const loc = linked.mapLine(path, d.line);
+        try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+        return 1;
+    };
 
     wasm_flags.tune_enabled = cfg.tune.enabled;
     switch (target) {

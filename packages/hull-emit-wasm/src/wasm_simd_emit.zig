@@ -11,6 +11,7 @@ const unroll = @import("wasm_simd_unroll.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const tune_mod = @import("wasm_tune.zig");
 const tune_loop = @import("wasm_tune_loop.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const FuncBuilder = enc.FuncBuilder;
 const FuncCompiler = ctx_mod.FuncCompiler;
@@ -68,6 +69,7 @@ pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
     const slots = try fc.gpa.alloc(u32, 4 * n);
     defer fc.gpa.free(slots);
     @memset(slots, none);
+    const aosoa_stride = lifter.aosoaStride();
     var em: Emitter = .{
         .fc = fc,
         .fb = FuncBuilder.init(fc.gpa),
@@ -78,6 +80,8 @@ pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
         .lanes = slots[n .. 2 * n],
         .counts = slots[2 * n .. 3 * n],
         .base_ptrs = slots[3 * n ..],
+        .is_aosoa = aosoa_stride > 0,
+        .step_bytes = if (aosoa_stride > 0) aosoa_stride else 16,
     };
     defer em.fb.deinit();
     try em.emitMainLoop(loop, lifter.min_cap);
@@ -102,6 +106,8 @@ pub const Emitter = struct {
     /// `v128` accumulator locals for each `f32` sum reduction.
     red_vecs: [4]u32 = @splat(none),
     ptr: u32 = none,
+    is_aosoa: bool = false,
+    step_bytes: u32 = 16,
     v128_used: usize = 0,
     /// First `v128` pool slot available for per-sub-iteration temporary locals.
     temp_v128_base: usize = 0,
@@ -165,12 +171,14 @@ pub const Emitter = struct {
         try fb.i32And();
         try fb.ifBlock(.void);
 
-        if (min_cap >= unroll.min_peel_rows and self.reds.len == 0 and self.shifted_bounds.len == 0) try unroll.peelToAlignment(self, loop, end);
+        if (self.is_aosoa) {
+            try aosoa.emitAlignPeel(fb, iv, end, self.fc.fb.code.items[loop.body_start..loop.body_end]);
+        } else if (min_cap >= unroll.min_peel_rows and self.reds.len == 0 and self.shifted_bounds.len == 0) {
+            try unroll.peelToAlignment(self, loop, end);
+        }
 
-        // ptr = iv * 4; iv += (end - iv) & -4; end = iv * 4
-        try fb.localGet(iv);
-        try fb.i32Const(2);
-        try fb.i32Shl();
+        // ptr = rowToPtr(iv); iv += (end - iv) & -4; end = rowToPtr(iv)
+        try aosoa.emitRowToPtr(fb, iv, self.is_aosoa, self.step_bytes);
         try fb.localSet(self.ptr);
         try fb.localGet(iv);
         try fb.localGet(end);
@@ -180,9 +188,7 @@ pub const Emitter = struct {
         try fb.i32And();
         try fb.i32Add();
         try fb.localSet(iv);
-        try fb.localGet(iv);
-        try fb.i32Const(2);
-        try fb.i32Shl();
+        try aosoa.emitRowToPtr(fb, iv, self.is_aosoa, self.step_bytes);
         try fb.localSet(end);
 
         try fb.localGet(self.ptr);
@@ -228,7 +234,7 @@ pub const Emitter = struct {
         try fb.loop(.void);
         try self.emitSubIter(crosses_store, 0, null);
         try fb.localGet(self.ptr);
-        try fb.i32Const(16);
+        try fb.i32Const(@bitCast(self.step_bytes));
         try fb.i32Add();
         try fb.localSet(self.ptr);
         try fb.localGet(self.ptr);
@@ -374,11 +380,12 @@ pub const Emitter = struct {
         for (self.nodes, 0..) |n, id| {
             if (n.kind != .inv) self.lanes[id] = none;
         }
+        const align_log2: u32 = if (self.is_aosoa) 4 else 2;
         for (self.nodes, 0..) |n, id| {
             if (n.kind == .store) {
                 try self.fb.localGet(self.ptr);
                 try self.emitLanesDelta(n.a, byte_delta);
-                try self.fb.v128Store(2, n.imm + byte_delta);
+                try self.fb.v128Store(align_log2, n.imm + byte_delta);
             } else if (self.isLiveOp(id) and (self.uses[id] > 1 or crosses_store[id])) {
                 try self.emitLanesDelta(@intCast(id), byte_delta);
                 self.lanes[id] = try self.takeV128();
@@ -404,7 +411,7 @@ pub const Emitter = struct {
                 try self.fb.localGet(self.base_ptrs[n.a]);
                 try self.fb.i32Add();
             }
-            return self.fb.v128Load(2, n.imm + byte_delta);
+            return self.fb.v128Load(if (self.is_aosoa) 4 else 2, n.imm + byte_delta);
         }
         try self.emitLanesDelta(n.a, byte_delta);
         if (op.isShift()) {

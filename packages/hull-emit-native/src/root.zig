@@ -54,6 +54,9 @@ pub fn emitNativeBundleWithCompute(
     ir: *const ir_mod.IrModule,
     cpasses: *const msl_compute.ComputePassSet,
 ) !NativeBundle {
+    for (ir.tables.items) |*tbl| {
+        if (tbl.layout_kind == .aosoa4) return error.UnsupportedLayout;
+    }
     const base_msl = try msl_marks.emitMsl(gpa, ir.gpu_features);
     const metal_src = blk: {
         if (!cpasses.hasAny()) break :blk base_msl;

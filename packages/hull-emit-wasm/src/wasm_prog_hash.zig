@@ -102,9 +102,15 @@ fn emitSlabHash(gpa: std.mem.Allocator, mod: *enc.ModuleBuilder, layout: *const 
         // Live header: len (4B) + allocator word at base+4 (4B) + order (2*cap) + gens (2*cap).
         const hdr_end = t.base_offset +| 8 +| (4 *| t.capacity);
         try ranges.append(gpa, .{ .start = t.base_offset, .end = hdr_end });
-        for (t.columns.items) |*c| {
-            if (c.byte_size == 0) continue;
-            try ranges.append(gpa, .{ .start = c.abs_offset, .end = c.abs_offset +| c.byte_size });
+        if (t.layout_kind == .aosoa4) {
+            const data_start = t.base_offset +| t.data_offset;
+            const data_bytes = (t.capacity / 4) *| t.block_stride;
+            if (data_bytes > 0) try ranges.append(gpa, .{ .start = data_start, .end = data_start +| data_bytes });
+        } else {
+            for (t.columns.items) |*c| {
+                if (c.byte_size == 0) continue;
+                try ranges.append(gpa, .{ .start = c.abs_offset, .end = c.abs_offset +| c.byte_size });
+            }
         }
     }
     mergeRanges(&ranges);

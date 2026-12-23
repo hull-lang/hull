@@ -7,6 +7,7 @@
 const std = @import("std");
 const enc = @import("wasm_enc.zig");
 const simd = @import("wasm_simd_enc.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const Simd = simd.Simd;
 pub const LiftError = error{ NotVectorizable, OutOfMemory };
@@ -16,29 +17,12 @@ pub const none: u32 = std.math.maxInt(u32);
 const max_nodes = 2048;
 const max_cap: u32 = 1 << 29;
 
-const NodeKey = struct {
-    kind: Kind,
-    op: u8,
-    ty: enc.ValType,
-    a: u32,
-    b: u32,
-    c: u32,
-    imm: u32,
-};
+const NodeKey = struct { kind: Kind, op: u8, ty: enc.ValType, a: u32, b: u32, c: u32, imm: u32 };
 
 pub const Kind = enum {
-    /// Same scalar in each iteration. `op` is a scalar opcode.
-    inv,
-    /// The induction variable.
-    iv,
-    /// `iv << 2` after a bounds check against `imm` rows.
-    addr,
-    /// Four lanes. `op` is a `Simd` opcode.
-    vec,
-    /// Comparison with a lane operand or `iv`. `op` is a scalar opcode.
-    cond,
-    /// `v128.store` of `a` at column offset `imm`.
-    store,
+    /// `inv`=loop-invariant scalar, `iv`=induction var, `addr`=bounds-checked address,
+    /// `vec`=4-lane SIMD, `cond`=comparison, `store`=`v128.store`, `aosoa_*`=AoSoA-4 addr intermediates.
+    inv, iv, addr, vec, cond, store, aosoa_blk, aosoa_blk_off, aosoa_lane, aosoa_lane_off,
 };
 
 pub const Node = struct {
@@ -70,7 +54,7 @@ pub const LoopBody = struct {
 };
 
 /// Bytes that a memory access can touch over the whole loop.
-const Region = struct { off: u64, len: u64, by_iv: bool, written: bool };
+const Region = aosoa.MemRegion;
 
 pub const Reduction = struct { slot: u32, term: u32 };
 pub const ShiftedBound = struct { base: u32, cap: u32 };
@@ -97,6 +81,10 @@ pub const Lifter = struct {
     last_iv: u32 = none,
     /// Each access traps unless `iv < min_cap`.
     min_cap: u32 = max_cap,
+    /// `0` = none, `1` = SoA, `>= 16` = AoSoA-4 `block_stride` (rejects mixed layouts/strides).
+    vec_stride: u32 = 0,
+
+    pub fn aosoaStride(self: *const Lifter) u32 { return if (self.vec_stride >= 16) self.vec_stride else 0; }
 
     pub fn init(gpa: std.mem.Allocator, body: LoopBody) !Lifter {
         const current = try gpa.alloc(u32, body.local_types.len);
@@ -181,7 +169,7 @@ pub const Lifter = struct {
         return @as(i32, @bitCast(raw << unused)) >> unused;
     }
 
-    fn push(self: *Lifter, id: u32) LiftError!void {
+    pub fn push(self: *Lifter, id: u32) LiftError!void {
         try self.stack.append(self.gpa, id);
     }
 
@@ -194,7 +182,7 @@ pub const Lifter = struct {
     }
 
     /// Returns the node that already holds this value, or appends it.
-    fn add(self: *Lifter, new: Node) LiftError!u32 {
+    pub fn add(self: *Lifter, new: Node) LiftError!u32 {
         const k = new.key();
         if (self.value_map.get(k)) |id| return id;
         const id = try self.append(new);
@@ -210,7 +198,7 @@ pub const Lifter = struct {
         return @intCast(self.nodes.items.len - 1);
     }
 
-    fn isConst(self: *const Lifter, id: u32, val: u32) bool {
+    pub fn isConst(self: *const Lifter, id: u32, val: u32) bool {
         const n = self.node(id);
         return n.kind == .inv and n.op == 0x41 and n.imm == val;
     }
@@ -328,7 +316,7 @@ pub const Lifter = struct {
         const off = try self.memOffset();
         switch (addr.kind) {
             .addr => {
-                try self.touch(off, addr.imm, false, addr.a == none);
+                try self.recordAddrAccess(off, addr, false);
                 var version: u32 = 0;
                 for (self.nodes.items) |n| version += @intFromBool(n.kind == .store and n.imm == off);
                 try self.push(try self.add(.{ .kind = .vec, .op = @intFromEnum(Simd.v128_load), .ty = ty, .a = addr.a, .c = version, .imm = off }));
@@ -347,23 +335,28 @@ pub const Lifter = struct {
         const addr = self.node(try self.pop());
         const off = try self.memOffset();
         if (addr.kind != .addr or addr.a != none or !self.isLaneValue(val)) return error.NotVectorizable;
-        try self.touch(off, addr.imm, true, true);
+        try self.recordAddrAccess(off, addr, true);
         _ = try self.append(.{ .kind = .store, .a = val, .imm = off });
         self.epoch += 1;
     }
 
-    fn touch(self: *Lifter, off: u32, rows: u32, written: bool, by_iv: bool) LiftError!void {
-        try self.regions.append(self.gpa, .{ .off = off, .len = @as(u64, rows) * 4, .by_iv = by_iv, .written = written });
+    fn recordAddrAccess(self: *Lifter, off: u32, addr: Node, written: bool) LiftError!void {
+        const stride: u32 = if (addr.b == none) 0 else addr.b;
+        const req: u32 = if (stride >= 16) stride else 1;
+        if (self.vec_stride == 0) self.vec_stride = req else if (self.vec_stride != req) return error.NotVectorizable;
+        if (stride >= 16) {
+            if (addr.a != none or addr.imm < 4 or (addr.imm % 4) != 0) return error.NotVectorizable;
+            try self.regions.append(self.gpa, .{ .off = off, .len = (@as(u64, addr.imm) / 4) * stride, .stride = stride, .by_iv = true, .written = written });
+        } else {
+            try self.regions.append(self.gpa, .{ .off = off, .len = @as(u64, addr.imm) * 4, .by_iv = addr.a == none, .written = written });
+        }
     }
 
-    /// Two accesses at the same `iv` offset meet only within one iteration. All other pairs
-    /// that include a write must be disjoint for the whole loop.
     fn checkAliases(self: *const Lifter) LiftError!void {
         for (self.regions.items) |w| {
             if (!w.written) continue;
             for (self.regions.items) |r| {
-                if (r.by_iv and r.off == w.off) continue;
-                if (r.off < w.off + w.len and w.off < r.off + r.len) return error.NotVectorizable;
+                if (aosoa.regionsMayAlias(w, r)) return error.NotVectorizable;
             }
         }
     }
@@ -389,13 +382,10 @@ pub const Lifter = struct {
         if ((op >= 0x46 and op <= 0x4F) or (op >= 0x5B and op <= 0x60)) {
             return self.push(try self.add(.{ .kind = .cond, .op = op, .a = a, .b = b }));
         }
+        if (try aosoa.tryLiftAosoaNumeric(self, op, a, b)) return;
         if (op == 0x6A) {
-            if (a_kind == .iv and self.node(a).a == none and b_kind == .inv and self.node(b).ty == .i32) {
-                return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = b }));
-            }
-            if (b_kind == .iv and self.node(b).a == none and a_kind == .inv and self.node(a).ty == .i32) {
-                return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = a }));
-            }
+            if (a_kind == .iv and self.node(a).a == none and b_kind == .inv and self.node(b).ty == .i32) return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = b }));
+            if (b_kind == .iv and self.node(b).a == none and a_kind == .inv and self.node(a).ty == .i32) return self.push(try self.add(.{ .kind = .iv, .ty = .i32, .a = a }));
         }
         if (op == 0x74 and a_kind == .iv and a == self.last_iv and self.isConst(b, 2) and self.last_cap != 0) {
             return self.push(try self.add(.{ .kind = .addr, .a = self.node(a).a, .imm = self.last_cap }));

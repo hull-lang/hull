@@ -23,6 +23,7 @@ const compute_dispatch = @import("wasm_compute_dispatch.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
 const tune_mod = @import("wasm_tune.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 const lexer = syntax.lexer;
 
@@ -200,6 +201,8 @@ pub fn compileProgramWasmWithOptions(
     opts: CompileOptions,
     diag_out: ?*CompileDiag,
 ) !ProgramWasmBundle {
+    try aosoa.validateTables(source, unit, ir_mod, diag_out);
+
     var funcs = try pir.collectFunctions(gpa, source, unit, ir_mod);
     defer {
         for (funcs.items) |*f| f.deinit(gpa);

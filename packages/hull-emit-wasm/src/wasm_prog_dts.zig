@@ -10,6 +10,7 @@ const pir = @import("wasm_prog_ir.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
 const tune_mod = @import("wasm_tune.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 pub const DtsOptions = struct {
     include_simd: bool = true,
@@ -101,6 +102,13 @@ pub fn emitProgramDtsWithOptions(
         \\  readonly enumName?: string;
         \\}
         \\
+        \\export interface HullBlockColumnLayout {
+        \\  readonly blockOffset: number;
+        \\  readonly elemSize: number;
+        \\  readonly len: number;
+        \\  readonly elemType: string;
+        \\}
+        \\
     );
 
     for (layout.tables.items) |*tbl| {
@@ -118,6 +126,16 @@ pub fn emitProgramDtsWithOptions(
         if (tbl.is_gpu_only) try out.appendSlice(gpa, "  readonly gpuOnly: true;\n  readonly byteLength: number;\n");
         if (tbl.is_uniform) try out.appendSlice(gpa, "  readonly uniform: true;\n");
         if (tbl.is_ephemeral) try out.appendSlice(gpa, "  readonly ephemeral: true;\n");
+        if (tbl.layout_kind == .aosoa4) {
+            try out.appendSlice(gpa, "  readonly layout: \"aosoa4\";\n  readonly blockStride: number;\n  readonly dataOffset: number;\n  readonly columns: Readonly<Record<string, never>>;\n  readonly blockColumns: {\n");
+            if (opts.include_layout_columns) {
+                for (tbl.columns.items) |*c| {
+                    try appendFmt(gpa, &out, "    readonly {s}: HullBlockColumnLayout;\n", .{c.name});
+                }
+            }
+            try out.appendSlice(gpa, "  };\n}\n");
+            continue;
+        }
         try out.appendSlice(gpa, "  readonly columns: {\n");
         if (opts.include_layout_columns) {
             for (tbl.columns.items) |*c| {
@@ -153,6 +171,10 @@ pub fn emitProgramDtsWithOptions(
 
     for (layout.tables.items) |*tbl| {
         if (tbl.is_gpu_only) continue;
+        if (tbl.layout_kind == .aosoa4) {
+            try aosoa.emitDtsTableView(gpa, &out, tbl);
+            continue;
+        }
         try appendFmt(gpa, &out, "\nexport interface {s}TableView {{\n", .{tbl.name});
         try out.appendSlice(gpa,
             \\  readonly cap: number;

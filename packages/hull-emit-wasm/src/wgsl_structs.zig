@@ -157,6 +157,7 @@ fn appendWgslStructsFiltered(
     var uses_aabb = false;
     for (layout.tables.items) |*tbl| {
         if (!isTableIncluded(included, tbl)) continue;
+        if (tbl.layout_kind == .aosoa4) continue;
         if (included == null and firstReservedColumnName(tbl) != null) continue;
         for (tbl.columns.items) |*c| {
             if (c.elem_type == .aabb_t) uses_aabb = true;
@@ -176,6 +177,10 @@ fn appendWgslStructsFiltered(
 
     for (layout.tables.items) |*tbl| {
         if (!isTableIncluded(included, tbl)) continue;
+        if (tbl.layout_kind == .aosoa4) {
+            try out.print(gpa, "\n// Table {s} omitted: CPU-only @layout(aosoa4)\n", .{tbl.name});
+            continue;
+        }
         if (included == null) {
             if (firstReservedColumnName(tbl)) |col_name| {
                 try out.print(gpa, "\n// Table `{s}` omitted from WGSL structs: column `{s}` is a WGSL reserved word (CPU-only table).\n", .{ tbl.name, col_name });

@@ -105,3 +105,23 @@ test "formatter preserves @tune bare and parameterized CPU/GPU forms idempotentl
     ;
     try expectFormat(source, source);
 }
+
+test "formatter preserves @layout(aosoa4) and @layout(soa) inline and multiline forms idempotently" {
+    const source =
+        \\@layout(aosoa4)
+        \\hull Particles[1024] {
+        \\  x: [1024]f32
+        \\  vx: [1024]f32
+        \\}
+        \\
+        \\@layout(soa) hull Flat[64] {
+        \\  x: [64]f32
+        \\}
+        \\
+        \\pub @layout(aosoa4) @ephemeral hull Scratch[32] {
+        \\  a: [32]i32
+        \\}
+        \\
+    ;
+    try expectFormat(source, source);
+}

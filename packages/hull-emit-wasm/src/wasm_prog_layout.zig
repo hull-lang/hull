@@ -43,10 +43,36 @@ pub fn buildSlabLayout(
             .is_gpu_only = tbl.is_gpu_only or tbl.is_uniform,
             .is_uniform = tbl.is_uniform,
             .is_ephemeral = tbl.is_ephemeral,
+            .layout_kind = tbl.layout_kind,
         };
         errdefer tlay.deinit(gpa);
 
-        if (tbl.is_uniform) {
+        if (tbl.layout_kind == .aosoa4) {
+            const data_off = pir.alignUp(@max(tbl.header_bytes, 16), 16);
+            const stride: u32 = @as(u32, @intCast(tbl.columns.items.len)) *| 16;
+            tlay.data_offset = data_off;
+            tlay.block_stride = stride;
+            for (tbl.columns.items, 0..) |*c, k| {
+                const block_off: u32 = @as(u32, @intCast(k)) *| 16;
+                const rel_off: u32 = data_off +| block_off;
+                try tlay.columns.append(gpa, .{
+                    .name = c.name,
+                    .elem_type = c.elem_type,
+                    .elem_size = 4,
+                    .alignment = 16,
+                    .len = cap,
+                    .rel_offset = rel_off,
+                    .abs_offset = base +| rel_off,
+                    .block_offset = block_off,
+                    .byte_size = cap *| 4,
+                    .is_array = true,
+                    .handle_target = null,
+                    .enum_name = null,
+                });
+            }
+            const data_bytes: u32 = (cap / 4) *| stride;
+            tlay.total_bytes = pir.alignUp(@max(tbl.total_bytes, data_off +| data_bytes +| 4), 16);
+        } else if (tbl.is_uniform) {
             var rel: u32 = 0;
             for (tbl.columns.items) |*c| {
                 const is_arr = c.kind == .array;
@@ -198,12 +224,18 @@ pub fn computeLayoutHash(layout: *const pir.SlabLayout) [16]u8 {
         fnvMixByte(&h, @intFromBool(t.is_gpu_only));
         fnvMixByte(&h, @intFromBool(t.is_uniform));
         fnvMixByte(&h, @intFromBool(t.is_ephemeral));
+        if (t.layout_kind != .soa) {
+            fnvMixByte(&h, @intFromEnum(t.layout_kind));
+            fnvMixU32(&h, t.data_offset);
+            fnvMixU32(&h, t.block_stride);
+        }
         fnvMixU32(&h, @intCast(t.columns.items.len));
         for (t.columns.items) |*c| {
             fnvMixStr(&h, c.name);
             fnvMixStr(&h, pir.scalarTypeName(c.elem_type));
             fnvMixU32(&h, c.abs_offset);
             fnvMixU32(&h, c.rel_offset);
+            if (t.layout_kind != .soa) fnvMixU32(&h, c.block_offset);
             fnvMixU32(&h, c.byte_size);
             fnvMixU32(&h, c.elem_size);
             fnvMixU32(&h, c.len);

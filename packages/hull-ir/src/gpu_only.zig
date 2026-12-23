@@ -31,6 +31,24 @@ pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.as
     };
 }
 
+/// Diagnostic at the first `@layout(aosoa4)` table declaration, for targets that only support flat SoA.
+pub fn aosoaTargetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.ast.Diagnostic {
+    const decls = &unit.parse.decls;
+    const di = std.mem.indexOfScalar(syntax.ast.LayoutKind, decls.items(.layout_kind), .aosoa4) orelse return null;
+    const tok = decls.items(.name_tok)[di];
+    const start = unit.tokens.items(.start)[tok];
+    const lc = lexer.lineCol(source, start);
+    return .{
+        .code = "E_LAYOUT_INVALID",
+        .byte_start = start,
+        .byte_end = start + @as(u32, @intCast(lexer.sliceOf(source, &unit.tokens, tok).len)),
+        .line = lc.line,
+        .col = lc.col,
+        .message = "this target does not support `@layout(aosoa4)` tables",
+        .tip = "Build with `--target=wasm` (or run with `hull run`), or remove `@layout(aosoa4)` to use default SoA.",
+    };
+}
+
 /// `tables` is a slice of structs that have `name` and `is_gpu_only`.
 pub fn hasTables(tables: anytype) bool {
     for (tables) |*t| if (t.is_gpu_only) return true;

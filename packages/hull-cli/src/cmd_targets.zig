@@ -185,7 +185,7 @@ pub fn runExtraTarget(
                         return 1;
                     },
                     else => {
-                        const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else "E_WASM_COMPILE";
+                        const code = if (err == error.GpuOnlyTable) "E_GPU_ONLY_TABLE" else if (err == error.TuneIneligible) "E_TUNE_INELIGIBLE" else if (err == error.InvalidLayout) "E_LAYOUT_INVALID" else "E_WASM_COMPILE";
                         try printCompileDiag(stdout, code, path, linked, diag);
                         return 1;
                     },

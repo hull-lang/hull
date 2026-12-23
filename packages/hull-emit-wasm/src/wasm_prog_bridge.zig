@@ -11,6 +11,7 @@ const soa_kernels = @import("soa_kernels.zig");
 const hash_mod = @import("wasm_prog_hash.zig");
 const prune = @import("wasm_prog_prune.zig");
 const tune_mod = @import("wasm_tune.zig");
+const aosoa = @import("wasm_aosoa.zig");
 
 pub const BridgeOptions = struct {
     include_simd: bool = true,
@@ -124,17 +125,18 @@ pub fn emitProgramBridgeJsWithOptions(
         if (tbl.is_gpu_only) try appendFmt(gpa, &out, "gpuOnly: true, byteLength: {d}, ", .{tbl.total_bytes});
         if (tbl.is_uniform) try out.appendSlice(gpa, "uniform: true, ");
         if (tbl.is_ephemeral) try out.appendSlice(gpa, "ephemeral: true, ");
+        if (tbl.layout_kind == .aosoa4) {
+            try appendFmt(gpa, &out, "layout: \"aosoa4\", blockStride: {d}, dataOffset: {d}, ", .{ tbl.block_stride, tbl.data_offset });
+            try aosoa.emitBridgeBlockColumns(gpa, &out, tbl, opts.include_layout_columns);
+            try out.appendSlice(gpa, " })");
+            continue;
+        }
         try out.appendSlice(gpa, "columns: Object.freeze({");
         if (opts.include_layout_columns) {
             for (tbl.columns.items, 0..) |*c, ci| {
                 if (ci > 0) try out.appendSlice(gpa, ", ");
                 const ta = pir.colTypedArray(c);
-                try appendFmt(
-                    gpa,
-                    &out,
-                    "{s}: Object.freeze({{ offset: {d}, relOffset: {d}, bytes: {d}, elemSize: {d}, len: {d}, lanes: {d}, elemType: \"{s}\"",
-                    .{ c.name, c.abs_offset, c.rel_offset, c.byte_size, c.elem_size, c.len, ta.lanes, pir.scalarTypeName(c.elem_type) },
-                );
+                try appendFmt(gpa, &out, "{s}: Object.freeze({{ offset: {d}, relOffset: {d}, bytes: {d}, elemSize: {d}, len: {d}, lanes: {d}, elemType: \"{s}\"", .{ c.name, c.abs_offset, c.rel_offset, c.byte_size, c.elem_size, c.len, ta.lanes, pir.scalarTypeName(c.elem_type) });
                 if (c.handle_target) |ht| try appendFmt(gpa, &out, ", handleTarget: \"{s}\"", .{ht});
                 if (c.enum_name) |en| try appendFmt(gpa, &out, ", enumName: \"{s}\"", .{en});
                 try out.appendSlice(gpa, " })");
@@ -163,22 +165,15 @@ pub fn emitProgramBridgeJsWithOptions(
         if (tbl.is_gpu_only) continue;
         if (!is_first_view) try out.appendSlice(gpa, ",\n");
         is_first_view = false;
-        try appendFmt(
-            gpa,
-            &out,
-            "    {s}: (() => {{\n      let _len = new Uint32Array(buf, {d}, 1);\n      _cleanups.add(() => {{ _len = null; }});\n      return {{\n        cap: {d},\n        baseOffset: {d},\n        order: new Uint16Array(buf, {d}, {d}),\n        get len() {{ return _disposed ? 0 : _len[0]; }},\n        set len(v) {{ if (!_disposed) _len[0] = v >>> 0; }},\n",
-            .{ tbl.name, tbl.base_offset, tbl.capacity, tbl.base_offset, tbl.order_offset, tbl.capacity },
-        );
+        if (tbl.layout_kind == .aosoa4) {
+            try aosoa.emitBridgeTableView(gpa, &out, tbl);
+            continue;
+        }
+        try appendFmt(gpa, &out, "    {s}: (() => {{\n      let _len = new Uint32Array(buf, {d}, 1);\n      _cleanups.add(() => {{ _len = null; }});\n      return {{\n        cap: {d},\n        baseOffset: {d},\n        order: new Uint16Array(buf, {d}, {d}),\n        get len() {{ return _disposed ? 0 : _len[0]; }},\n        set len(v) {{ if (!_disposed) _len[0] = v >>> 0; }},\n", .{ tbl.name, tbl.base_offset, tbl.capacity, tbl.base_offset, tbl.order_offset, tbl.capacity });
         for (tbl.columns.items) |*c| {
             if (c.byte_size == 0) continue;
             const ta = pir.colTypedArray(c);
-            const count = c.len *| ta.lanes;
-            try appendFmt(gpa, &out, "        {s}: new {s}(buf, {d}, {d}),\n", .{
-                c.name,
-                ta.ctor,
-                c.abs_offset,
-                count,
-            });
+            try appendFmt(gpa, &out, "        {s}: new {s}(buf, {d}, {d}),\n", .{ c.name, ta.ctor, c.abs_offset, c.len *| ta.lanes });
         }
         try out.appendSlice(gpa, "      };\n    })()");
     }

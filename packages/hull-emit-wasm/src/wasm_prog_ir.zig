@@ -57,6 +57,8 @@ pub const ColLayout = struct {
     len: u32,
     rel_offset: u32,
     abs_offset: u32,
+    /// Offset of this column's 4-lane SIMD block inside an AoSoA-4 block (`col_k * 16`).
+    block_offset: u32 = 0,
     byte_size: u32,
     is_array: bool,
     /// A kernel calls `atomic_add` on this column, so WGSL declares it as `atomic<T>`.
@@ -85,6 +87,9 @@ pub const TableLayout = struct {
     is_uniform: bool = false,
     /// `@ephemeral hull`: transient CPU table excluded from `hull_slab_hash` and `hull_reset_authoritative`.
     is_ephemeral: bool = false,
+    layout_kind: syntax.ast.LayoutKind = .soa,
+    data_offset: u32 = 0,
+    block_stride: u32 = 0,
     columns: std.ArrayList(ColLayout) = .empty,
 
     pub fn deinit(self: *TableLayout, gpa: std.mem.Allocator) void {

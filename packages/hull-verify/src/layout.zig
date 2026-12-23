@@ -95,6 +95,7 @@ pub const SlabLayout = struct {
     policy: ast.OverflowPolicy,
     /// `gpu hull`: `hull_bytes` is GPU buffer memory and does not count toward `total_hull_bytes`.
     is_gpu_only: bool = false,
+    layout_kind: ast.LayoutKind = .soa,
     header: HeaderLayout,
     fields: std.ArrayList(FieldLayout) = .empty,
     dirty_words: u32 = 1,

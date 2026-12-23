@@ -81,6 +81,7 @@ test {
     _ = @import("tests_syntax_hints.zig");
     _ = @import("tests_syntax_compute.zig");
     _ = @import("tests_syntax_tune.zig");
+    _ = @import("tests_syntax_layout.zig");
 }
 
 test "applyFixes removes forbidden semicolons cleanly" {
