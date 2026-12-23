@@ -12,13 +12,13 @@
     "perf": "hull-vite perf"
   },
   "dependencies": {
-    "@hull-lang/sdk": "^0.6.0",
+    "@hull-lang/sdk": "^0.7.0",
     "@solidjs/web": "^2.0.5",
     "solid-js": "^2.0.5"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260101.0",
-    "@hull-lang/vite": "^0.6.0",
+    "@hull-lang/vite": "^0.7.0",
     "@solidjs/vite-plugin": "^3.0.1",
     "@webgpu/types": "^0.1.60",
     "typescript": "^5.8.0",
