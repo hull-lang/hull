@@ -180,3 +180,59 @@ export {
   type StatefulHmrBridgeOptions,
   type StatefulHmrSwapResult,
 } from "./slab_hmr";
+
+export {
+  detectTimerResolutionUs,
+  fitRidge,
+  measureAdaptiveMs,
+} from "./autotune_math";
+
+export {
+  searchOnlineFactored,
+  type FactoredEvaluator,
+  type FactoredSearchOptions,
+  type FactoredSearchResult,
+  type TuneAxis,
+} from "./autotune_ridge";
+
+export {
+  buildTuneCacheKey,
+  createTuneCache,
+  detectEnvSignature,
+  type GpuAdapterInfoLike,
+  type TuneCacheBackend,
+  type TuneCacheHandle,
+  type TuneCacheKeyParts,
+  type TuneCacheOptions,
+  type TuneCacheRecord,
+} from "./autotune_cache";
+
+export {
+  tuneWasmProgram,
+  type CpuTuneConfig,
+  type HullCpuTuneSpace,
+  type HullTunableWasmProgramLike,
+  type HullWasmLayoutHintLike,
+  type TuneWasmKernelResult,
+  type TuneWasmProgramOptions,
+  type TuneWasmResult,
+} from "./autotune";
+
+export { specializeComputeWgsl } from "./autotune_wgsl";
+
+export { tuneComputeKernel } from "./autotune_gpu";
+
+export type {
+  AutotuneCommandEncoderLike,
+  AutotuneComputePassLike,
+  AutotuneGpuDeviceLike,
+  AutotuneQuerySetLike,
+  AutotuneQueueLike,
+  AutotuneReadBufferLike,
+  GpuTuneConfig,
+  HullGpuTuneSpace,
+  SpecializedComputeWgsl,
+  TuneComputeKernelOptions,
+  TuneComputeKernelResult,
+  TuneComputeStats,
+} from "./autotune_gpu_types";

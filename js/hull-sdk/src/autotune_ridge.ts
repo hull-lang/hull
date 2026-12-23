@@ -1,0 +1,345 @@
+// OnlineFactored autotune search engine backed by closed-form Ridge regression.
+
+import {
+  buildFeaturePlan,
+  decodeCoords,
+  encodeFeatures,
+  predictIndex,
+  sampleBalancedLhs,
+} from "./autotune_features";
+import {
+  createRng,
+  defaultNow,
+  fitRidge,
+  robustMedian,
+  yieldToMainThread,
+} from "./autotune_math";
+
+export { detectTimerResolutionUs, fitRidge, measureAdaptiveMs } from "./autotune_math";
+
+export interface TuneAxis {
+  readonly name: string;
+  readonly values: readonly number[];
+}
+
+export interface FactoredSearchOptions {
+  readonly budgetMs?: number;
+  readonly seedCount?: number;
+  readonly playoffCount?: number;
+  readonly minSampleMs?: number;
+  readonly minImprovementRatio?: number;
+  readonly shouldAbort?: () => boolean;
+  readonly seed?: number;
+  readonly baselineIndex?: number;
+  readonly yieldIntervalMs?: number;
+  readonly prepareBatch?: (
+    indices: readonly number[],
+    configs: readonly (readonly number[])[],
+  ) => void | Promise<void>;
+  readonly now?: () => number;
+}
+
+export interface FactoredSearchResult {
+  readonly bestIndex: number;
+  readonly bestConfig: readonly number[];
+  readonly bestMs: number;
+  readonly baselineMs: number;
+  readonly speedup: number;
+  readonly evaluations: number;
+  readonly elapsedMs: number;
+  readonly aborted: boolean;
+  readonly completed: boolean;
+}
+
+export type FactoredEvaluator = (
+  config: readonly number[],
+  index: number,
+  sampleMs: number,
+) => number | Promise<number>;
+
+const DEFAULT_SEED = 0x9e3779b9;
+
+/**
+ * OnlineFactored autotune search over 1..6 discrete axes:
+ * balanced LHS seeds -> 2 rounds of Ridge ranking on `log(ms)` -> 1-hop coordinate polish ->
+ * interleaved top-K high-precision playoff (up to `minSampleMs * 2.5`, dynamically sized to
+ * remaining budget and observed per-evaluation wall cost) with baseline-first replay and `> 3x` outlier rejection.
+ */
+export async function searchOnlineFactored(
+  axes: readonly TuneAxis[],
+  evaluate: FactoredEvaluator,
+  opts?: FactoredSearchOptions,
+): Promise<FactoredSearchResult> {
+  if (axes.length < 1 || axes.length > 6) {
+    throw new RangeError(`searchOnlineFactored: expected 1..6 axes, got ${axes.length}`);
+  }
+  let totalConfigs = 1;
+  let maxAxisLen = 0;
+  let sumAxisLens = 0;
+  for (const axis of axes) {
+    if (axis.values.length < 1) {
+      throw new RangeError(`searchOnlineFactored: axis "${axis.name}" has no values`);
+    }
+    totalConfigs *= axis.values.length;
+    if (axis.values.length > maxAxisLen) maxAxisLen = axis.values.length;
+    sumAxisLens += axis.values.length;
+  }
+
+  const plan = buildFeaturePlan(axes);
+  const baselineIndex = opts?.baselineIndex ?? 0;
+  if (!Number.isInteger(baselineIndex) || baselineIndex < 0 || baselineIndex >= totalConfigs) {
+    throw new RangeError(`searchOnlineFactored: invalid baselineIndex ${baselineIndex}`);
+  }
+
+  const now = opts?.now ?? defaultNow;
+  const startMs = now();
+  const budgetMs = opts?.budgetMs ?? 350;
+  const minSampleMs = Math.max(0.1, opts?.minSampleMs ?? 2);
+  const minImprovementRatio = Math.max(0, Math.min(0.5, opts?.minImprovementRatio ?? 0));
+  const playoffCount = Math.max(1, opts?.playoffCount ?? 4);
+  const shouldAbort = opts?.shouldAbort ?? (() => false);
+  const yieldIntervalMs = opts?.yieldIntervalMs ?? 0;
+  const rng = createRng(opts?.seed ?? DEFAULT_SEED);
+  const configOf = (idx: number): number[] =>
+    decodeCoords(idx, plan).map((c, a) => axes[a]?.values[c] ?? 0);
+
+  if (shouldAbort()) {
+    return {
+      bestIndex: baselineIndex, bestConfig: configOf(baselineIndex), bestMs: 0, baselineMs: 0,
+      speedup: 1, evaluations: 0, elapsedMs: Math.max(0, now() - startMs), aborted: true, completed: false,
+    };
+  }
+
+  const measured = new Map<number, number>();
+  const evalWallByIdx = new Map<number, number>();
+  const attempted = new Set<number>();
+  let evaluations = 0;
+  let totalEvalWallMs = 0;
+  let aborted = false;
+  let lastYieldMs = startMs;
+
+  const avgEvalWallMs = (): number => (evaluations > 0 ? totalEvalWallMs / evaluations : minSampleMs * 1.5);
+  const minPlayoffReserveMs = (): number => (totalConfigs > 1 ? 4 * Math.max(avgEvalWallMs(), minSampleMs * 1.5) : 0);
+
+  const maybeYield = async (): Promise<void> => {
+    if (yieldIntervalMs > 0 && now() - lastYieldMs >= yieldIntervalMs) {
+      await yieldToMainThread();
+      lastYieldMs = now();
+    }
+  };
+
+  const canAffordExplore = (ratio: number): boolean => {
+    if (evaluations === 0) return true;
+    const elapsed = now() - startMs;
+    if (elapsed >= budgetMs * ratio) return false;
+    const estNext = avgEvalWallMs();
+    if (measured.size >= 2 && budgetMs - elapsed - estNext < minPlayoffReserveMs()) return false;
+    return true;
+  };
+
+  const evalBatch = async (indices: readonly number[], sampleMs: number, ratio: number): Promise<void> => {
+    const pending = indices.filter((i) => !attempted.has(i));
+    if (pending.length === 0 || aborted) return;
+    if (shouldAbort()) { aborted = true; return; }
+    if (!canAffordExplore(ratio)) return;
+    if (opts?.prepareBatch) await opts.prepareBatch(pending, pending.map(configOf));
+    for (const idx of pending) {
+      if (shouldAbort()) { aborted = true; return; }
+      if (!canAffordExplore(ratio)) return;
+      attempted.add(idx);
+      const t0 = now();
+      const ms = await evaluate(configOf(idx), idx, sampleMs);
+      const wall = Math.max(0, now() - t0);
+      evaluations += 1;
+      totalEvalWallMs += wall;
+      if (wall > 0) evalWallByIdx.set(idx, wall);
+      if (Number.isFinite(ms) && ms > 0) measured.set(idx, ms);
+      await maybeYield();
+    }
+  };
+
+  await evalBatch([baselineIndex], minSampleMs, 1.0);
+  let baselineMs = measured.get(baselineIndex) ?? 0;
+
+  if (!aborted && totalConfigs === 1) {
+    return {
+      bestIndex: baselineIndex, bestConfig: configOf(baselineIndex), bestMs: baselineMs, baselineMs,
+      speedup: 1, evaluations, elapsedMs: Math.max(0, now() - startMs), aborted: false, completed: baselineMs > 0,
+    };
+  }
+
+  const defaultSeeds = Math.min(totalConfigs - 1, Math.max(maxAxisLen * 2, sumAxisLens + 2, 12));
+  const seedCount = Math.min(totalConfigs - 1, Math.max(0, opts?.seedCount ?? defaultSeeds));
+  if (!aborted && seedCount > 0) {
+    await evalBatch(
+      sampleBalancedLhs(plan.dims, plan.strides, seedCount, totalConfigs, new Set([baselineIndex]), rng),
+      minSampleMs,
+      0.38,
+    );
+  }
+
+  let lastWeights: Float64Array | null = null;
+  const fitAndRank = (lambda: number, limit: number): number[] => {
+    if (measured.size < 2) return [];
+    const X: number[][] = [];
+    const logs: number[] = [];
+    let meanLog = 0;
+    for (const [idx, ms] of measured) {
+      X.push(encodeFeatures(decodeCoords(idx, plan), plan));
+      const lv = Math.log(Math.max(ms, 1e-6));
+      logs.push(lv);
+      meanLog += lv;
+    }
+    meanLog /= logs.length;
+    const weights = fitRidge(X, logs.map((v) => v - meanLog), lambda);
+    lastWeights = weights;
+    if (limit <= 0) return [];
+    const scored: { idx: number; score: number }[] = [];
+    for (let idx = 0; idx < totalConfigs; idx++) {
+      if (!attempted.has(idx)) scored.push({ idx, score: predictIndex(idx, weights, plan) });
+    }
+    scored.sort((a, b) => a.score - b.score);
+    return scored.slice(0, limit).map((s) => s.idx);
+  };
+
+  if (!aborted && attempted.size < totalConfigs) {
+    await evalBatch(fitAndRank(0.5, Math.max(6, Math.ceil(Math.max(seedCount, 8) * 0.45))), minSampleMs, 0.5);
+  }
+  if (!aborted && attempted.size < totalConfigs) {
+    await evalBatch(fitAndRank(0.35, Math.max(4, Math.ceil(Math.max(seedCount, 8) * 0.25))), minSampleMs, 0.56);
+  }
+
+  if (!aborted && attempted.size < totalConfigs && now() - startMs < budgetMs * 0.62) {
+    fitAndRank(0.25, 0);
+    let center = baselineIndex;
+    let centerVal = measured.get(baselineIndex) ?? Infinity;
+    for (const [idx, ms] of measured) {
+      if (ms < centerVal) {
+        centerVal = ms;
+        center = idx;
+      }
+    }
+    const coords = decodeCoords(center, plan);
+    const neighbors: number[] = [];
+    for (let a = 0; a < plan.numAxes; a++) {
+      const k = plan.dims[a] ?? 1;
+      const cur = coords[a] ?? 0;
+      const stride = plan.strides[a] ?? 1;
+      for (let v = 0; v < k; v++) {
+        const nIdx = center + (v - cur) * stride;
+        if (v !== cur && !attempted.has(nIdx)) neighbors.push(nIdx);
+      }
+    }
+    if (lastWeights) {
+      const w = lastWeights;
+      neighbors.sort((a, b) => predictIndex(a, w, plan) - predictIndex(b, w, plan));
+    }
+    await evalBatch(neighbors, minSampleMs, 0.62);
+  }
+
+  const playoffTrials = new Map<number, number[]>();
+  const playoffConfirmed = new Map<number, number>();
+  let completed = false;
+
+  if (!aborted && measured.size > 1) {
+    const remainingPlayoffMs = Math.max(0, budgetMs - (now() - startMs));
+    const maxOthers = Math.min(playoffCount, measured.size - 1);
+    const targetPlayoffSampleMs = minSampleMs * 2.5;
+    const sortedOthers = Array.from(measured.entries())
+      .filter(([idx]) => idx !== baselineIndex)
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, maxOthers)
+      .map(([idx]) => idx);
+
+    const estEvalCost = (id: number, sampleMs: number): number => {
+      const perCall = measured.get(id) ?? 0;
+      const obs = evalWallByIdx.get(id) ?? avgEvalWallMs();
+      const scaled =
+        perCall > 0
+          ? perCall >= sampleMs * 0.85
+            ? perCall * 2
+            : perCall * 2 + sampleMs * 1.25
+          : sampleMs * 1.7;
+      return Math.max(obs, scaled);
+    };
+    const estOneRoundCost = (countOthers: number, sampleMs: number): number => {
+      let sum = estEvalCost(baselineIndex, sampleMs);
+      for (let i = 0; i < countOthers; i++) {
+        const id = sortedOthers[i];
+        if (id !== undefined) sum += estEvalCost(id, sampleMs);
+      }
+      return sum;
+    };
+
+    let chosenOthers = sortedOthers.length;
+    while (chosenOthers > 1 && estOneRoundCost(chosenOthers, targetPlayoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+      chosenOthers -= 1;
+    }
+    const finalists = [baselineIndex, ...sortedOthers.slice(0, chosenOthers)];
+    let playoffSampleMs = targetPlayoffSampleMs;
+    if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+      const perTrialCap = (remainingPlayoffMs * 0.55) / (finalists.length * 2);
+      playoffSampleMs = Math.max(minSampleMs * 0.75, Math.min(targetPlayoffSampleMs, perTrialCap));
+      if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+        playoffSampleMs = minSampleMs;
+      }
+    }
+    const bonusRoundCost = estOneRoundCost(chosenOthers, playoffSampleMs);
+    let completedRounds = 0;
+
+    for (let round = 0; round < 3 && !aborted; round++) {
+      if (round >= 2 && now() - startMs + bonusRoundCost > budgetMs) break;
+      let roundFinished = true;
+      for (const idx of finalists) {
+        if (shouldAbort()) { aborted = true; roundFinished = false; break; }
+        if ((round > 0 || idx !== baselineIndex) && now() - startMs >= budgetMs) {
+          roundFinished = false;
+          break;
+        }
+        const ms = await evaluate(configOf(idx), idx, playoffSampleMs);
+        evaluations += 1;
+        if (Number.isFinite(ms) && ms > 0) {
+          const list = playoffTrials.get(idx) ?? [];
+          list.push(ms);
+          playoffTrials.set(idx, list);
+        }
+        await maybeYield();
+      }
+      if (roundFinished) completedRounds += 1;
+      if (now() - startMs >= budgetMs) break;
+    }
+
+    for (const [idx, trials] of playoffTrials) {
+      if (trials.length >= 2) playoffConfirmed.set(idx, robustMedian(trials));
+    }
+    const basePlayoff = playoffConfirmed.get(baselineIndex);
+    if (basePlayoff !== undefined && completedRounds >= 2) {
+      baselineMs = basePlayoff;
+      completed = !aborted && playoffConfirmed.size >= Math.min(2, finalists.length);
+    }
+  }
+
+  let bestIndex = baselineIndex;
+  let bestMs = baselineMs;
+  if (!aborted && playoffConfirmed.has(baselineIndex)) {
+    const winThreshold = baselineMs * (1 - minImprovementRatio);
+    for (const [idx, ms] of playoffConfirmed) {
+      if (idx !== baselineIndex && ms < winThreshold && ms < bestMs) {
+        bestMs = ms;
+        bestIndex = idx;
+      }
+    }
+  }
+
+  return {
+    bestIndex,
+    bestConfig: configOf(bestIndex),
+    bestMs,
+    baselineMs,
+    speedup: bestMs > 0 && baselineMs > 0 ? baselineMs / bestMs : 1,
+    evaluations,
+    elapsedMs: Math.max(0, now() - startMs),
+    aborted,
+    completed,
+  };
+}
