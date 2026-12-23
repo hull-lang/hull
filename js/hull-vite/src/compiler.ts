@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -539,6 +540,14 @@ export function resolveBarePackageFile(spec: string, fromDir: string): string | 
   return null;
 }
 
+function tryRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 function isPathWithin(child: string, parent: string): boolean {
   const c = resolve(child);
   const p = resolve(parent);
@@ -547,18 +556,44 @@ function isPathWithin(child: string, parent: string): boolean {
   return c.startsWith(prefix);
 }
 
+function hasNodeModulesSegment(absChild: string, absParent: string): boolean {
+  if (!isPathWithin(absChild, absParent)) return false;
+  const rel = absChild.slice(absParent.length).replace(/^\/+/, "");
+  return rel.split("/").includes("node_modules");
+}
+
 function isPackageOwnedEntry(
   absEntry: string,
   absRoot: string,
-  rootPackages: ReadonlyMap<string, string>,
+  wsPackages: ReadonlyMap<string, string>,
 ): boolean {
-  if (!isPathWithin(absEntry, absRoot)) return true;
-  const rel = absEntry.slice(absRoot.length).replace(/^\/+/, "");
-  if (rel.split("/").includes("node_modules")) return true;
-  for (const pkgRoot of rootPackages.values()) {
-    if (isPathWithin(absEntry, pkgRoot)) return true;
+  const realEntry = tryRealpath(absEntry);
+  const realRoot = tryRealpath(absRoot);
+  if (!isPathWithin(realEntry, realRoot)) return true;
+  if (hasNodeModulesSegment(absEntry, absRoot) || hasNodeModulesSegment(realEntry, realRoot)) {
+    return true;
+  }
+  for (const pkgRoot of wsPackages.values()) {
+    if (isPathWithin(absEntry, pkgRoot) || isPathWithin(realEntry, tryRealpath(pkgRoot))) {
+      return true;
+    }
   }
   return false;
+}
+
+function resolveWorkspaceCapacitiesConfig(
+  absEntry: string,
+  absRoot: string,
+  entryCfgPath: string | null,
+): string | null {
+  const wsCfg = loadNearestHullConfig(absRoot);
+  const wsCfgPath = wsCfg.configPath;
+  if (wsCfgPath === null) return null;
+  if (entryCfgPath !== null && tryRealpath(entryCfgPath) === tryRealpath(wsCfgPath)) {
+    return null;
+  }
+  if (!isPackageOwnedEntry(absEntry, absRoot, wsCfg.packages)) return null;
+  return wsCfgPath;
 }
 
 export function collectUseDeps(entryFile: string, root?: string): readonly string[] {
@@ -608,13 +643,9 @@ export function collectUseDeps(entryFile: string, root?: string): readonly strin
     deps.push(configPath);
   }
   if (root !== undefined) {
-    const absRoot = resolve(root);
-    const rootCfgPath = join(absRoot, ".config.hull");
-    if (existsSync(rootCfgPath) && rootCfgPath !== configPath && !visited.has(rootCfgPath)) {
-      const rootCfg = loadNearestHullConfig(absRoot, absRoot);
-      if (isPackageOwnedEntry(absEntry, absRoot, rootCfg.packages)) {
-        deps.push(rootCfgPath);
-      }
+    const wsCapCfg = resolveWorkspaceCapacitiesConfig(absEntry, resolve(root), configPath);
+    if (wsCapCfg !== null && !visited.has(wsCapCfg) && !deps.includes(wsCapCfg)) {
+      deps.push(wsCapCfg);
     }
   }
   return deps;
@@ -646,15 +677,9 @@ export function compileHullFile(opts: {
   const absEntry = resolve(opts.entryFile);
   const absRoot = resolve(opts.root);
   const deps = collectUseDeps(absEntry, absRoot);
-  const rootCfgPath = join(absRoot, ".config.hull");
   const entryCfgPath = loadNearestHullConfig(dirname(absEntry)).configPath;
-  const rootCfg = existsSync(rootCfgPath) ? loadNearestHullConfig(absRoot, absRoot) : null;
-  const capacitiesFromArg =
-    rootCfg !== null &&
-    entryCfgPath !== rootCfgPath &&
-    isPackageOwnedEntry(absEntry, absRoot, rootCfg.packages)
-      ? `--capacities-from=${rootCfgPath}`
-      : null;
+  const wsCapCfg = resolveWorkspaceCapacitiesConfig(absEntry, absRoot, entryCfgPath);
+  const capacitiesFromArg = wsCapCfg !== null ? `--capacities-from=${wsCapCfg}` : null;
   const stem = basename(absEntry, extname(absEntry));
   const pathHash = createHash("sha256").update(absEntry).digest("hex").slice(0, 8);
   const buildTarget =

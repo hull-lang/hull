@@ -6,6 +6,8 @@ const embed_loader = @import("embed_loader.zig");
 
 pub const EmbeddedFile = embed_loader.EmbeddedFile;
 
+pub const VisitState = enum { visiting, visited };
+
 pub const CapacitySpan = struct {
     orig_start: u32,
     orig_end: u32,
@@ -60,6 +62,13 @@ pub const LinkedSource = struct {
         var out = d;
         out.byte_start = mapByteToOriginal(self.capacity_spans, d.byte_start);
         out.byte_end = mapByteToOriginal(self.capacity_spans, d.byte_end);
+        const clamped_start = @min(@as(usize, d.byte_start), self.source.len);
+        const line_start_new: u32 = if (std.mem.lastIndexOfScalar(u8, self.source[0..clamped_start], '\n')) |nl|
+            @intCast(nl + 1)
+        else
+            0;
+        const line_start_orig = mapByteToOriginal(self.capacity_spans, line_start_new);
+        out.col = if (out.byte_start >= line_start_orig) (out.byte_start - line_start_orig) + 1 else d.col;
         if (d.fix) |f| {
             if (fixOverlapsCapacitySpan(self.capacity_spans, f.start_byte, f.end_byte)) {
                 out.fix = null;

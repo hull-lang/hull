@@ -21,8 +21,7 @@ pub const SourceLoc = mt.SourceLoc;
 pub const LinkedSource = mt.LinkedSource;
 pub const LoadErrorInfo = mt.LoadErrorInfo;
 
-const STATE_VISITING: u8 = 1;
-const STATE_VISITED: u8 = 2;
+const VisitState = mt.VisitState;
 const ImportRef = struct { spec: []const u8, line: u32, col: u32 };
 
 const Loader = struct {
@@ -34,7 +33,7 @@ const Loader = struct {
     cwd_canon: ?[]u8,
     pkg_roots: std.StringHashMapUnmanaged([]u8) = .empty,
     err_info: ?*LoadErrorInfo,
-    states: std.StringHashMapUnmanaged(u8) = .empty,
+    states: std.StringHashMapUnmanaged(VisitState) = .empty,
     canon_cache: std.StringHashMapUnmanaged([]u8) = .empty,
     stack: std.ArrayList([]const u8) = .empty,
     out: std.ArrayList(u8) = .empty,
@@ -124,14 +123,16 @@ const Loader = struct {
     }
 
     fn visit(self: *Loader, canonical_path: []const u8, display_path: []const u8, is_entry: bool, import_line: u32) anyerror!void {
-        if (self.states.get(canonical_path)) |st| {
-            if (st == STATE_VISITED) return;
-            try self.recordCycle(canonical_path, display_path, import_line);
-            return error.ImportCycle;
-        }
+        if (self.states.get(canonical_path)) |st| switch (st) {
+            .visited => return,
+            .visiting => {
+                try self.recordCycle(canonical_path, display_path, import_line);
+                return error.ImportCycle;
+            },
+        };
 
         const key = try self.gpa.dupe(u8, canonical_path);
-        self.states.put(self.gpa, key, STATE_VISITING) catch |err| {
+        self.states.put(self.gpa, key, .visiting) catch |err| {
             self.gpa.free(key);
             return err;
         };
@@ -235,7 +236,7 @@ const Loader = struct {
             self.single_raw = raw;
             moved_raw = true;
             self.module_count = 1;
-            try self.states.put(self.gpa, key, STATE_VISITED);
+            try self.states.put(self.gpa, key, .visited);
             return;
         }
         if (self.out.capacity == 0) try self.out.ensureTotalCapacity(self.gpa, 65536);
@@ -293,7 +294,7 @@ const Loader = struct {
             .linked_end_line = mod_end_line,
         });
         self.module_count += 1;
-        try self.states.put(self.gpa, key, STATE_VISITED);
+        try self.states.put(self.gpa, key, .visited);
     }
 };
 

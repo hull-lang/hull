@@ -300,6 +300,28 @@ test "hull check --json maps byte_span and fix offsets back to original disk sou
     // Applying the returned fix to the original disk bytes must replace "100" cleanly with "128"
     try std.testing.expectEqualStrings("100", orig[sb..eb]);
     try std.testing.expectEqualStrings("128", repl);
+
+    // Same-line col mapping: override earlier on the same line must still report original column 38
+    const one_line = "hull Items[8] { x: [8]f32 } hull Log[100, ring] { y: [100]f32 }\n";
+    try sys.writeFile(io, root ++ "/one.hull", one_line);
+    var aw_one: Io.Writer.Allocating = .init(gpa);
+    defer aw_one.deinit();
+    const rc_one = try cmd_fmt_check.runCheck(io, gpa, &.{ "--json", root ++ "/one.hull" }, &aw_one.writer, null);
+    try std.testing.expectEqual(@as(u8, 1), rc_one);
+    var p_one = try std.json.parseFromSlice(std.json.Value, gpa, aw_one.written(), .{});
+    defer p_one.deinit();
+    try std.testing.expectEqual(@as(i64, 38), p_one.value.object.get("diagnostics").?.array.items[0].object.get("col").?.integer);
+
+    // Audit fmt diff_byte matches raw disk bytes (not rewritten capacity bytes)
+    const unfmt = "hull Items[8] {\n  x: [8]f32\n}\nfn   bad() -> i32 {\n  return 1\n}\n";
+    try sys.writeFile(io, root ++ "/unfmt.hull", unfmt);
+    var aw_aud: Io.Writer.Allocating = .init(gpa);
+    defer aw_aud.deinit();
+    _ = try cmd_audit.runAudit(io, gpa, &.{ "--json", root ++ "/unfmt.hull" }, &aw_aud.writer, null);
+    var p_aud = try std.json.parseFromSlice(std.json.Value, gpa, aw_aud.written(), .{});
+    defer p_aud.deinit();
+    const diff_with_override = p_aud.value.object.get("gates").?.object.get("fmt").?.object.get("diff_byte").?.integer;
+    try std.testing.expectEqual(@as(i64, @intCast(std.mem.indexOf(u8, unfmt, "   ").? + 1)), diff_with_override);
 }
 
 test "capacities rejects non-power-of-2 ring override with E_CONFIG_CAPACITY and hull test --headless honors capacities" {

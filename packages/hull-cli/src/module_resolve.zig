@@ -16,7 +16,7 @@ pub fn resolveImportPath(
     gpa: std.mem.Allocator,
     ws_root_canon: []const u8,
     pkg_roots: *const std.StringHashMapUnmanaged([]u8),
-    states: *const std.StringHashMapUnmanaged(u8),
+    states: *const std.StringHashMapUnmanaged(mt.VisitState),
     canon_cache: *std.StringHashMapUnmanaged([]u8),
     err_info: ?*mt.LoadErrorInfo,
     importer_canon: []const u8,
@@ -107,7 +107,7 @@ pub fn isAllowedAnyRoot(
 fn resolveCandidate(
     io: Io,
     gpa: std.mem.Allocator,
-    states: *const std.StringHashMapUnmanaged(u8),
+    states: *const std.StringHashMapUnmanaged(mt.VisitState),
     canon_cache: *std.StringHashMapUnmanaged([]u8),
     cand: []const u8,
 ) !?ResolvedPath {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
 import { createServer as createViteServer, resolveConfig } from "vite";
@@ -1659,6 +1659,44 @@ fn step(i: u32, p: mut Particles) {
     const monoRes2 = compileHullFile({ hullBin: HULL_BIN, root: join(monoRoot, "apps", "g"), entryFile: monoEntry, target: "wasm", check: true });
     expect(monoRes2.outDir).not.toBe(monoRes1.outDir);
     expect(readFileSync(monoRes2.jsPath, "utf8")).toContain("capacity: 128");
+
+    // 6. Monorepo config above Vite root is also forwarded to package entries with their own .config.hull
+    mkdirSync(join(monoRoot, "node_modules", "@test", "mono-pkg", "core"), { recursive: true });
+    writeFileSync(
+      join(monoRoot, "node_modules", "@test", "mono-pkg", ".config.hull"),
+      'config { layers { layer core { dir: "core", allow: ["core"] } } }\n',
+      "utf8",
+    );
+    const monoPkgEntry = join(monoRoot, "node_modules", "@test", "mono-pkg", "core", "mat.hull");
+    writeFileSync(monoPkgEntry, "hull MonoTbl[16] { v: [16]f32 }\nfn p() -> i32 { return i32(MonoTbl.cap) }\n", "utf8");
+    const monoPkgRes = compileHullFile({
+      hullBin: HULL_BIN,
+      root: join(monoRoot, "apps", "g"),
+      entryFile: monoPkgEntry,
+      target: "wasm",
+      check: true,
+    });
+    expect(monoPkgRes.deps).toContain(monoCfg);
+    expect(readFileSync(monoPkgRes.jsPath, "utf8")).toContain("capacity: 128");
+
+    // 7. Symlinked workspace package (resolved to realpath packages/e inside Vite root) inherits workspace capacities
+    mkdirSync(join(tmp, "packages", "sym-eng", "core"), { recursive: true });
+    writeFileSync(
+      join(tmp, "packages", "sym-eng", ".config.hull"),
+      'config { layers { layer core { dir: "core", allow: ["core"] } } }\n',
+      "utf8",
+    );
+    const symRealEntry = join(tmp, "packages", "sym-eng", "core", "mat.hull");
+    writeFileSync(symRealEntry, "hull SurfaceMaterials[16] { v: [16]f32 }\nfn s() -> i32 { return i32(SurfaceMaterials.cap) }\n", "utf8");
+    symlinkSync(join(tmp, "packages", "sym-eng"), join(tmp, "node_modules", "@test", "sym-eng"), "dir");
+    writeFileSync(
+      cfgPath,
+      'config {\n  packages { "@test/engine": "./node_modules/@test/engine", "@test/sym-eng": "./node_modules/@test/sym-eng" }\n  capacities { SurfaceMaterials: 256 }\n}\n',
+      "utf8",
+    );
+    const symRes = compileHullFile({ hullBin: HULL_BIN, root: tmp, entryFile: symRealEntry, target: "wasm", check: true });
+    expect(symRes.deps).toContain(cfgPath);
+    expect(readFileSync(symRes.jsPath, "utf8")).toContain("capacity: 256");
 
     rmSync(monoRoot, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });

@@ -325,9 +325,10 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
             }
             for (all_diags.items) |d| {
                 const loc = linked.mapLine(path, d.line);
-                const sev: []const u8 = if (d.isWarning()) "warning" else "error";
-                try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ sev, d.code, loc.file, loc.line, d.col, d.message, d.tip });
-                if (d.counterexample.len > 0) try stdout.print("  counterexample: {s}\n", .{d.counterexample});
+                const md = linked.mapDiagToOriginal(d);
+                const sev: []const u8 = if (md.isWarning()) "warning" else "error";
+                try stdout.print("{s}[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ sev, md.code, loc.file, loc.line, md.col, md.message, md.tip });
+                if (md.counterexample.len > 0) try stdout.print("  counterexample: {s}\n", .{md.counterexample});
             }
             if (budget_mode) if (budget_rep) |*br| try cmd_budget.writeHuman(br, path, stdout);
             if (layout_rep) |*lr| try headless.responsive_proof.writeHuman(lr, path, stdout);
