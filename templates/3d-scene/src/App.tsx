@@ -266,7 +266,7 @@ export function App() {
               view: currentDepth,
               depthClearValue: 1.0,
               depthLoadOp: "clear",
-              depthStoreOp: "store",
+              depthStoreOp: "discard",
             },
           });
           pass.setPipeline(renderPipeline);

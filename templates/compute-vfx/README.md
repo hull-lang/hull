@@ -1,8 +1,10 @@
 # hull-compute-vfx
 
-GPU Compute VFX starter built on Hull's single-source CPU ↔ GPU workflow: `@compute(64)` kernel + `@shared fn` curl/vortex math + `// @hull-structs` zero-drift WGSL structs + typed `ENTRY_BINDINGS` bind groups.
+GPU Compute VFX starter built on Hull's single-source CPU ↔ GPU workflow: `gpu hull` + `@compute(64)` kernels + GPU `@tune` (`TUNE_SPACES`) + `@shared fn` curl/vortex math + `// @hull-structs` zero-drift WGSL structs + typed `ENTRY_BINDINGS` bind groups.
 
 ## Quickstart
+
+`@hull-lang/vite` auto-fetches a verified `hull` binary during Vite runs; install `hull` on `PATH` for direct CLI checks (`curl -fsSL https://hull-lang.org/install.sh | sh`):
 
 ```sh
 bun install
@@ -15,13 +17,13 @@ bun run perf
 
 - **Vortex / Damping / Palette sliders** — update `prog.tables.Params` zero-copy in linear memory
 - **`Space`** — pause or resume simulation
-- **`R`** — re-seed all 8,192 particles from deterministic Wasm `init_particles()`
+- **`R`** — re-seed all 8,192 particles on the GPU via `@compute(64) fn init_particles`
 
 ## Files
 
 - `.config.hull` — workspace layer DAG and `lint.max_file_lines` guardrails
 - `AGENTS.md` — coding-agent instructions and verification commands
-- `src/field.hull` — `Params[1]`, `Particles[8192]`, `@shared fn` curl field, `init_particles()`, and `@compute(64) fn step_particles(...)`
+- `src/field.hull` — `Params[1]`, `gpu hull Particles[8192]`, `@shared fn` curl field, `@compute(64) fn init_particles(...)`, and `@tune(...) @compute(64) fn step_particles(...)` (emitting `TUNE_SPACES`)
 - `src/render.wgsl` — `// @hull-structs "./field.hull"` instanced glowing particle quads with linear → sRGB output
 - `src/App.tsx` — Solid 2 + `@hull-lang/sdk` (`createGpuContext`, `compileShaders`, `createTableBuffers`, `createShaderBindGroup`, `createRenderBindGroup`, `dispatchChainedCompute`, `createFixedStepLoop`)
 - `worker/index.ts` — Optional Cloudflare Worker with `/api/health` and static asset fallback

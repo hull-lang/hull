@@ -19,6 +19,7 @@ Solid 2 + Vite 8 + Hull instanced 3D WebGPU starter with pure `.hull` Wasm camer
 
 - Keep `.hull` modules focused and modular: split shared tables and enums into `src/core/schema.hull` and import them via `use "./core/schema.hull"`.
 - Respect `.config.hull` `layers` (`core` under `src/core`, `app` under `src`) and `lint.max_file_lines` (`500` by default; `W_FILE_TOO_LARGE` warns per module).
+- For hot CPU SIMD loops (`hull >= 0.9.1`), opt in with `@tune` (verified via `hull run --tune`, runtime-tuned with `tuneWasmProgram` + `HULL_TUNE_SPACES`). Keep GPU-uploaded tables (`Camera`, `Instances`) in standard SoA — `@layout(aosoa4)` is CPU-only and rejected by `createTableBuffers`.
 - Never use `as any`, `as unknown`, `as never`, `!`, or `@ts-ignore` in TypeScript.
 
 ## Verification

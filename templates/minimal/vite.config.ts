@@ -5,7 +5,7 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [
     solid(),
-    hull(),
+    hull({ check: true }),
     hullCf({
       name: "hull-minimal",
       worker: "worker/index.ts",

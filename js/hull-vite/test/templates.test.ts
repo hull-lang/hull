@@ -26,7 +26,14 @@ const HULL_BIN = resolveHullBin(PLUGIN_DIR);
 function walkFiles(dir: string, out: string[] = []): string[] {
   if (!existsSync(dir)) return out;
   for (const name of readdirSync(dir)) {
-    if (name === "node_modules" || name === "dist" || name.startsWith(".")) continue;
+    if (
+      name === "node_modules" ||
+      name === "dist" ||
+      name === ".cloudflare" ||
+      name.startsWith(".hull")
+    ) {
+      continue;
+    }
     const full = join(dir, name);
     const st = statSync(full);
     if (st.isDirectory()) {
@@ -86,12 +93,16 @@ describe("@hull-lang/vite starter templates", () => {
         expect(devDeps["@hull-lang/vite"]).toBe(expectedRange);
       }
 
+      const viteCfg = readFileSync(join(tmplDir, "vite.config.ts"), "utf8");
+      expect(viteCfg).toContain("hull({ check: true })");
+
       for (const file of walkFiles(tmplDir)) {
         const text = readFileSync(file, "utf8");
         expect(text).not.toContain("/Users/");
         if (file.endsWith(".ts") || file.endsWith(".tsx")) {
           expect(text).not.toMatch(/\bas\s+(?:any|unknown|never)\b/);
           expect(text).not.toContain("@ts-ignore");
+          expect(text).not.toMatch(/\w+![.[\]),;]/);
         }
       }
     }
@@ -225,6 +236,15 @@ describe("@hull-lang/vite starter templates", () => {
               if (isRecord(parsed)) {
                 expect(parsed.ok).toBe(true);
                 expect(Array.isArray(parsed.diagnostics) ? parsed.diagnostics : []).toEqual([]);
+                const spaces = Array.isArray(parsed.tune_spaces) ? parsed.tune_spaces : [];
+                const stepSpace = spaces.find(
+                  (s) => isRecord(s) && s.entryPoint === "step_particles",
+                );
+                expect(isRecord(stepSpace)).toBe(true);
+                if (isRecord(stepSpace)) {
+                  expect(stepSpace.bitExact).toBe(true);
+                  expect(stepSpace.vec4EntryPoint).toBe("step_particles_vec4");
+                }
               }
             }
           }
@@ -251,9 +271,14 @@ describe("@hull-lang/vite starter templates", () => {
             );
           }
 
-          // 6. Run `tsc --noEmit` and `vite build`
+          // 6. Run `tsc --noEmit --skipLibCheck false` and `vite build`
           const env = { ...process.env, HULL_BIN, HULL_NO_DOWNLOAD: "1" };
-          runChecked(join(targetDir, "node_modules", ".bin", "tsc"), ["--noEmit"], targetDir, env);
+          runChecked(
+            join(targetDir, "node_modules", ".bin", "tsc"),
+            ["--noEmit", "--skipLibCheck", "false"],
+            targetDir,
+            env,
+          );
           runChecked(join(targetDir, "node_modules", ".bin", "vite"), ["build"], targetDir, env);
 
           // 7. Verify production output contains `dist/public/index.html` and hashed `.wasm` asset

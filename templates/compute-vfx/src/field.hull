@@ -58,7 +58,7 @@ pub @compute(64) fn init_particles(gid: u32, p: mut Particles) {
   p.energy[gid] = 0.45
 }
 
-pub @compute(64) fn step_particles(gid: u32, p: mut Particles, cfg: Params) {
+pub @tune(workgroup: [32, 64, 128, 256], items: [1, 2, 4], vec: [1, 4]) @compute(64) fn step_particles(gid: u32, p: mut Particles, cfg: Params) {
   let dt = cfg.dt
   let t = cfg.time
   let mut x = p.px[gid]

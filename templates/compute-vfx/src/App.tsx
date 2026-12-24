@@ -13,6 +13,7 @@ import { createSignal } from "solid-js";
 import computeWgsl, {
   ENTRY_BINDINGS as COMPUTE_BINDINGS,
   ENTRY_POINTS as COMPUTE_ENTRIES,
+  TUNE_SPACES as COMPUTE_TUNE_SPACES,
 } from "./field.hull?compute";
 import { createProgramStreaming, HULL_LAYOUT } from "./field.hull?wasm";
 import renderWgsl, {
@@ -21,8 +22,11 @@ import renderWgsl, {
 } from "./render.wgsl";
 
 const PARTICLE_COUNT = HULL_LAYOUT.tables.Particles.capacity;
-const WORKGROUP_SIZE = 64;
-const WORKGROUPS = Math.ceil(PARTICLE_COUNT / WORKGROUP_SIZE);
+const INIT_WORKGROUPS = Math.ceil(PARTICLE_COUNT / 64);
+const STEP_TUNE = COMPUTE_TUNE_SPACES.step_particles;
+const STEP_WORKGROUPS = Math.ceil(
+  PARTICLE_COUNT / (STEP_TUNE.defaultWorkgroup * STEP_TUNE.defaultItems * STEP_TUNE.defaultVec),
+);
 
 export function App() {
   let canvasEl: HTMLCanvasElement | undefined;
@@ -189,7 +193,7 @@ export function App() {
           label: "init-particles",
           pipeline: initPipeline,
           bindGroups: [initBindGroup],
-          workgroups: [WORKGROUPS],
+          workgroups: [INIT_WORKGROUPS],
         },
       ];
 
@@ -198,7 +202,7 @@ export function App() {
           label: "step-particles",
           pipeline: computePipeline,
           bindGroups: [computeBindGroup],
-          workgroups: [WORKGROUPS],
+          workgroups: [STEP_WORKGROUPS],
         },
       ];
 
@@ -329,8 +333,9 @@ export function App() {
         <div>
           <h1>hull-compute-vfx</h1>
           <p class="sub">
-            Single-source <code>gpu hull</code> + <code>@compute(64)</code> + <code>rand_f32</code>{" "}
-            + <code>@shared fn</code> ({PARTICLE_COUNT.toLocaleString()} GPU particles, 0 B Wasm RAM)
+            Single-source <code>gpu hull</code> + <code>@tune</code> <code>@compute(64)</code> +{" "}
+            <code>rand_f32</code> + <code>@shared fn</code> ({PARTICLE_COUNT.toLocaleString()} GPU
+            particles, 0 B Wasm RAM)
           </p>
         </div>
         <span class="pill">

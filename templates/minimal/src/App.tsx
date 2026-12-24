@@ -37,6 +37,7 @@ export function App() {
 
       // Fixed-timestep loop invariant across 30/60/120 Hz displays;
       // automatically stops when teardown runs on unmount or route change.
+      let lastHudMs = 0;
       const loop = prog.createFixedLoop({
         hz: 60,
         maxSubsteps: 4,
@@ -45,7 +46,11 @@ export function App() {
         render: ({ stepsRan }) => {
           if (signal.aborted || handle.disposed || stepsRan === 0) return;
           handle.setSeries(prog.tables.Samples.values);
-          setTick(prog.tables.SimState.tick[0] ?? 0);
+          const now = performance.now();
+          if (lastHudMs === 0 || now - lastHudMs >= 150) {
+            lastHudMs = now;
+            setTick(prog.tables.SimState.tick[0] ?? 0);
+          }
         },
       });
       loop.start();
