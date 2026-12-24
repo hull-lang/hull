@@ -81,10 +81,11 @@ export async function tuneComputeKernel<
   if (validWorkgroups.length === 0 || validItems.length === 0 || validVecs.length === 0) {
     throw new Error(`tuneComputeKernel: empty valid search space for "${space.entryPoint}"`);
   }
+  if (space.defaultItems === 1 && validItems.some((i) => i > 1) && !space.itemsEntryPoint) {
+    throw new Error(`tuneComputeKernel: "${space.entryPoint}" requires itemsEntryPoint for items>1 with defaultItems=1`);
+  }
   if (!validWorkgroups.includes(space.defaultWorkgroup)) {
-    throw new RangeError(
-      `tuneComputeKernel: defaultWorkgroup (${space.defaultWorkgroup}) is invalid or exceeds limit (${maxWg})`,
-    );
+    throw new RangeError(`tuneComputeKernel: defaultWorkgroup (${space.defaultWorkgroup}) is invalid or exceeds limit (${maxWg})`);
   }
   if (!validItems.includes(space.defaultItems)) {
     throw new RangeError(`tuneComputeKernel: defaultItems (${space.defaultItems}) not in space.items`);

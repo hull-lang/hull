@@ -45,7 +45,7 @@ Scale `hull`, `gpu hull`, and `@ephemeral hull` capacities per workspace without
 - Set `max_file_lines: 0` to disable `W_FILE_TOO_LARGE` independently; top-level `strict_lint: false` disables all Pass 17 lints including `W_FILE_TOO_LARGE`.
 
 ## `tune`
-- `enabled`: default `true` — set `false` to disable CPU `@tune` runtime globals/dispatch, GPU `@tune @compute` WGSL specialization (`_hull_items_*`, `<fn>_vec4`, `@hull-tune-meta`, `@hull-lang/vite` `TUNE_SPACES`), and `hull run --tune`.
+- `enabled`: default `true` — set `false` to disable CPU `@tune` runtime globals/dispatch, GPU `@tune @compute` WGSL specialization (`_hull_items_*`, `_hull_body_*`, `<fn>_items`, `<fn>_vec4`, `@hull-tune-meta`, `@hull-lang/vite` `TUNE_SPACES`), and `hull run --tune`.
 - `budget_ms`: default `400` (`1..30000`) — time budget in milliseconds for `hull run --tune`. `capacities` overrides run before `@tune` tile clamping and GPU `vec: 4` eligibility checks.
 
 ## Lockfiles (`hull lock`)

@@ -4,6 +4,7 @@ import type { GpuAdapterInfoLike, TuneCacheHandle } from "./autotune_cache";
 
 export interface HullGpuTuneSpace {
   readonly entryPoint: string;
+  readonly itemsEntryPoint?: string | undefined;
   readonly vec4EntryPoint?: string | undefined;
   readonly workgroups: readonly number[];
   readonly items: readonly number[];

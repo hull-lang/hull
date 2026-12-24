@@ -1,7 +1,7 @@
 {
   "name": "@hull-lang/vite",
-  "version": "0.9.1",
-  "hullVersion": "0.9.1",
+  "version": "0.9.2",
+  "hullVersion": "0.9.2",
   "description": "Vite plugin, Solid 2 scaffolder, WGSL validator/reflection emitter, Retina 120 Hz perf gate, and Cloudflare prebuilt deployer for Hull (.hull?wasm, .hull?canvas, .hull?sim, .hull?compute, .hull?render)",
   "type": "module",
   "license": "MIT",

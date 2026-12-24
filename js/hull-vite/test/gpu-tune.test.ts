@@ -8,6 +8,7 @@ import { loadHullComputeJs } from "../src/plugin.ts";
 import {
   buildWgslModuleDtsBody,
   buildWgslModuleJs,
+  minifyWgsl,
   parseWgslCheckJson,
   processWgslFile,
 } from "../src/wgsl.ts";
@@ -39,6 +40,14 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
 
     const compiled = compileHullFile({ hullBin: HULL_BIN, root, entryFile, target: "compute", check: false });
     expect(compiled.wgslComputePath).not.toBeNull();
+    const jsUnminified = loadHullComputeJs({
+      hullBin: HULL_BIN,
+      root,
+      entryFile,
+      check: false,
+      wgslComputePath: compiled.wgslComputePath,
+      minify: false,
+    });
     const jsMinified = loadHullComputeJs({
       hullBin: HULL_BIN,
       root,
@@ -47,6 +56,7 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
       wgslComputePath: compiled.wgslComputePath,
       minify: true,
     });
+    expect(jsMinified.length).toBeLessThan(jsUnminified.length * 0.85);
     const modPath = join(root, "sim-compute.mjs");
     writeFileSync(modPath, jsMinified, "utf8");
     const mod: {
@@ -60,6 +70,7 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
 
     const sp: HullGpuTuneSpace = mod.TUNE_SPACES.integrate;
     expect(sp.entryPoint).toBe("integrate");
+    expect(sp.itemsEntryPoint).toBe("integrate_items");
     expect(sp.vec4EntryPoint).toBe("integrate_vec4");
     expect(sp.workgroups).toEqual([32, 64, 128]);
     expect(sp.items).toEqual([1, 2, 4]);
@@ -69,13 +80,57 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
     expect(sp.defaultVec).toBe(1);
     expect(sp.bitExact).toBe(true);
 
-    // Minified build MUST preserve markers so specializeComputeWgsl works cleanly.
+    // Minified build MUST preserve markers, strip regular comments, and specialize all 3 entry points cleanly.
+    expect(mod.default).not.toContain("// @hull-tune-meta");
+    expect(mod.default).toContain("/* @hull-tune:integrate */");
+    const spec1 = specializeComputeWgsl(mod.default, sp, { workgroup: 64, items: 1, vec: 1 });
+    expect(spec1.entryPoint).toBe("integrate");
+    const spec2 = specializeComputeWgsl(mod.default, sp, { workgroup: 64, items: 2, vec: 1 });
+    expect(spec2.entryPoint).toBe("integrate_items");
     const spec128 = specializeComputeWgsl(mod.default, sp, { workgroup: 128, items: 4, vec: 4 });
     expect(spec128.entryPoint).toBe("integrate_vec4");
     expect(spec128.workgroupSize).toBe(128);
     expect(spec128.elementsPerInvocation).toBe(16);
-    expect(spec128.code).toContain("@workgroup_size(128) /* @hull-tune:integrate */");
-    expect(spec128.code).toContain("const _hull_items_integrate: u32 = 4u;");
+    expect(spec128.code).toContain("@workgroup_size(128)/* @hull-tune:integrate */");
+    expect(spec128.code).toContain("const _hull_items_integrate:u32 = 4u;");
+
+    // Direct minifyWgsl preserveTuneMarkers unit check (strips regular + nested block comments)
+    const minSample = minifyWgsl(
+      "// strip me\n/* outer /* @hull-tune:nested */ outer */\n@compute @workgroup_size(64) /* @hull-tune:ok */\nfn ok() {}\n",
+      { preserveTuneMarkers: true },
+    );
+    expect(minSample).toBe("@compute @workgroup_size(64)/* @hull-tune:ok */ fn ok(){}");
+
+    // Fail-closed fallback: if markers are missing/corrupted, buildWgslModuleJs warns and keeps unminified source & markers intact.
+    const warnings: string[] = [];
+    const corruptedJs = buildWgslModuleJs(
+      {
+        code: "// unminified fallback\n@compute @workgroup_size(64) fn ok() {}",
+        entryPoints: [{ name: "ok", stage: "compute" }],
+        bindings: [],
+        entryPointBindings: [],
+        structs: [],
+        tuneSpaces: [
+          {
+            entryPoint: "ok",
+            workgroups: [64],
+            items: [1],
+            vecs: [1],
+            defaultWorkgroup: 64,
+            defaultItems: 1,
+            defaultVec: 1,
+            wgMarker: "@workgroup_size(64) /* @hull-tune:ok */",
+            itemsMarker: "const _hull_items_ok: u32 = 1u;",
+            bitExact: true,
+          },
+        ],
+        hullDeps: [],
+      },
+      { minify: true, warn: (m) => warnings.push(m) },
+    );
+    expect(corruptedJs).toContain("// unminified fallback");
+    expect(corruptedJs).toContain("@workgroup_size(64) /* @hull-tune:ok */");
+    expect(warnings.some((w) => w.includes("Skipped WGSL minification"))).toBe(true);
 
     // Untuned .hull?compute still exports empty frozen TUNE_SPACES: {}
     const plainCompiled = compileHullFile({ hullBin: HULL_BIN, root, entryFile: plainFile, target: "compute", check: false });
@@ -92,16 +147,19 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
     const { outFile } = generateHullTypes({ root, hullBin: HULL_BIN });
     const dtsText = readFileSync(outFile, "utf8");
     expect(dtsText).toContain('readonly "integrate": {');
+    expect(dtsText).toContain('readonly itemsEntryPoint: "integrate_items";');
     expect(dtsText).toContain('readonly vec4EntryPoint: "integrate_vec4";');
     expect(dtsText).toContain("readonly workgroups: readonly [32, 64, 128];");
     expect(dtsText).toContain("readonly items: readonly [1, 2, 4];");
     expect(dtsText).toContain("readonly vecs: readonly [1, 4];");
+    expect(dtsText).toContain("readonly wgMarker: string;");
+    expect(dtsText).toContain("readonly itemsMarker: string;");
     expect(dtsText).toContain("readonly bitExact: true;");
     expect(dtsText).toContain("export const TUNE_SPACES: {};");
 
     // Plain .wgsl file containing @hull-tune-meta also reflects TUNE_SPACES
     const rawWgslPath = join(root, "src", "manual.wgsl");
-    writeFileSync(rawWgslPath, mod.default, "utf8");
+    writeFileSync(rawWgslPath, readFileSync(compiled.wgslComputePath ?? "", "utf8"), "utf8");
     const processed = processWgslFile({ hullBin: HULL_BIN, root, wgslFile: rawWgslPath });
     expect(processed.tuneSpaces?.length).toBe(2);
     expect(buildWgslModuleJs(processed)).toContain("export const TUNE_SPACES = Object.freeze(");
@@ -135,6 +193,12 @@ describe("@hull-lang/vite Track 9B: GPU @tune TUNE_SPACES export, .d.ts & valida
         "bad-items.wgsl",
       ),
     ).toThrow(/invalid itemsMarker/);
+    expect(() =>
+      parseWgslCheckJson(
+        { ok: true, entry_point_bindings: [], tune_spaces: [{ ...validSpace, items: [1, 2, 4] }] },
+        "missing-items-ep.wgsl",
+      ),
+    ).toThrow(/without itemsEntryPoint/);
 
     rmSync(root, { recursive: true, force: true });
   });

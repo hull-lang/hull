@@ -15,6 +15,7 @@ const WGSL_A = `const _hull_items_a: u32 = 1u; @compute @workgroup_size(64) fn m
 const WGSL_B = `const _hull_items_a: u32 = 1u; @compute @workgroup_size(64) fn main() { let x = 1u; }`;
 const GPU_SPACE: HullGpuTuneSpace = {
   entryPoint: "main",
+  itemsEntryPoint: "main_items",
   workgroups: [32, 64, 128],
   items: [1, 2],
   vecs: [1],

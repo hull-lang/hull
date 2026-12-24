@@ -96,7 +96,7 @@ export function processWgslFile(opts: {
     .update(combined)
     .digest("hex")
     .slice(0, 16);
-  const cacheJsonPath = join(cacheBase, `wgsl-v3-${hash}.json`);
+  const cacheJsonPath = join(cacheBase, `wgsl-v4-${hash}.json`);
 
   let parsed: unknown = null;
   let exitStatus: number | null = 0;
@@ -119,7 +119,7 @@ export function processWgslFile(opts: {
   }
 
   if (!fromCache) {
-    const checkPath = combined === rawSrc ? absWgsl : join(cacheBase, `wgsl-v3-${hash}.wgsl`);
+    const checkPath = combined === rawSrc ? absWgsl : join(cacheBase, `wgsl-v4-${hash}.wgsl`);
     if (checkPath !== absWgsl && !existsSync(checkPath)) {
       writeFileSync(checkPath, combined, "utf8");
     }

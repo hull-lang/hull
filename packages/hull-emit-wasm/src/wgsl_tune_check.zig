@@ -1,5 +1,5 @@
-//! Eligibility checks, row-independence proof, return-statement classification, and
-//! search-space resolution for GPU `@tune` `@compute fn` kernels (`E_TUNE_INELIGIBLE`).
+//! Eligibility checks, row-independence proof, and search-space resolution
+//! for GPU `@tune` `@compute fn` kernels (`E_TUNE_INELIGIBLE`).
 //! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
 
 const std = @import("std");
@@ -29,6 +29,7 @@ pub const ResolvedGpuTune = struct {
     default_wg: u32 = 64,
     default_items: u8 = 1,
     default_vec: u8 = 1,
+    has_items_companion: bool = false,
     has_vec4: bool = false,
 
     pub fn wgSlice(self: *const ResolvedGpuTune) []const u32 {
@@ -48,28 +49,15 @@ const WrittenCol = struct {
     is_atomic_write: bool,
 };
 
-fn appendU32s(dst: []u32, len: *u8, src: []const u32) void {
+fn appendSorted(comptime T: type, dst: []T, len: *u8, src: []const T) void {
     for (src) |v| {
         dst[len.*] = v;
         len.* += 1;
     }
-    std.mem.sort(u32, dst[0..len.*], {}, std.sort.asc(u32));
+    std.mem.sort(T, dst[0..len.*], {}, std.sort.asc(T));
 }
 
-fn appendU8s(dst: []u8, len: *u8, src: []const u8) void {
-    for (src) |v| {
-        dst[len.*] = v;
-        len.* += 1;
-    }
-    std.mem.sort(u8, dst[0..len.*], {}, std.sort.asc(u8));
-}
-
-fn containsU32(slice: []const u32, needle: u32) bool {
-    for (slice) |v| if (v == needle) return true;
-    return false;
-}
-
-fn containsU8(slice: []const u8, needle: u8) bool {
+fn containsVal(comptime T: type, slice: []const T, needle: T) bool {
     for (slice) |v| if (v == needle) return true;
     return false;
 }
@@ -90,8 +78,8 @@ fn findGpuFnDecl(unit: *const syntax.ParsedUnit, name: []const u8) ?usize {
 
 fn hasDeclNamed(unit: *const syntax.ParsedUnit, name: []const u8) bool {
     const decls = &unit.parse.decls;
-    for (decls.items(.kind), decls.items(.is_varying), decls.items(.name_id)) |kind, is_var, nid| {
-        if ((kind == .action or is_var) and std.mem.eql(u8, unit.pool.slice(nid), name)) return true;
+    for (decls.items(.kind), decls.items(.is_varying), decls.items(.is_gpu_fn), decls.items(.name_id)) |kind, is_var, is_gf, nid| {
+        if ((kind == .action or is_var or is_gf) and std.mem.eql(u8, unit.pool.slice(nid), name)) return true;
     }
     return false;
 }
@@ -177,6 +165,11 @@ fn isAtomicResultDiscarded(
 fn findWrittenCol(written: []const WrittenCol, table: *const pir.TableLayout, col_name: []const u8) ?WrittenCol {
     for (written) |w| if (w.table == table and std.mem.eql(u8, w.col_name, col_name)) return w;
     return null;
+}
+
+fn isTableWritten(written: []const WrittenCol, table: *const pir.TableLayout) bool {
+    for (written) |w| if (w.table == table) return true;
+    return false;
 }
 
 fn recordWrittenCol(
@@ -361,7 +354,7 @@ fn checkKernelEligibility(
         }
 
         const strict_gid = isStrictGidIndex(low.source, tokens, after_field, limit, gid_name);
-        if (!strict_gid or alias.table.capacity < 4) vec4_ok = false;
+        if (isTableWritten(written.items, alias.table) and (!strict_gid or alias.table.capacity < 4)) vec4_ok = false;
 
         if (is_write and !strict_gid) {
             return low.failWith(field_tok, error.TuneIneligible, "GPU `@tune` kernel writes a storage array column at an index other than `[gid]`", "Write strictly to `table.col[gid]` so all `(workgroup, items, vec)` schedules stay bit-exact, or remove `@tune`.");
@@ -408,34 +401,38 @@ pub fn resolveGpuTune(
 
     var res: ResolvedGpuTune = .{ .name = name, .guard_table = guard_tbl, .default_wg = size[0] };
     if (spec.workgroups_len == 0) {
-        appendU32s(&res.workgroups, &res.workgroups_len, &DEFAULT_WORKGROUPS);
-        if (!containsU32(res.wgSlice(), size[0])) appendU32s(&res.workgroups, &res.workgroups_len, &.{size[0]});
+        appendSorted(u32, &res.workgroups, &res.workgroups_len, &DEFAULT_WORKGROUPS);
+        if (!containsVal(u32, res.wgSlice(), size[0])) appendSorted(u32, &res.workgroups, &res.workgroups_len, &.{size[0]});
     } else {
-        if (!containsU32(spec.workgroupSlice(), size[0])) {
+        if (!containsVal(u32, spec.workgroupSlice(), size[0])) {
             return low.failWith(name_tok, error.TuneIneligible, "default `@compute` workgroup size is not included in `@tune(workgroup: [...])`", "Include the `@compute(...)` workgroup size in `workgroup: [...]` or update `@compute(...)` to match.");
         }
-        appendU32s(&res.workgroups, &res.workgroups_len, spec.workgroupSlice());
+        appendSorted(u32, &res.workgroups, &res.workgroups_len, spec.workgroupSlice());
     }
 
-    appendU8s(&res.items, &res.items_len, if (spec.items_len == 0) &DEFAULT_ITEMS else spec.itemSlice());
-    res.default_items = if (containsU8(res.itemSlice(), 1)) 1 else res.items[0];
+    appendSorted(u8, &res.items, &res.items_len, if (spec.items_len == 0) &DEFAULT_ITEMS else spec.itemSlice());
+    res.default_items = if (containsVal(u8, res.itemSlice(), 1)) 1 else res.items[0];
+    res.has_items_companion = res.default_items == 1 and res.items_len > 1;
 
     if (spec.vecs_len == 0) {
-        appendU8s(&res.vecs, &res.vecs_len, if (elig.vec4_eligible) &.{ 1, 4 } else &.{1});
+        appendSorted(u8, &res.vecs, &res.vecs_len, if (elig.vec4_eligible) &.{ 1, 4 } else &.{1});
     } else {
-        if (containsU8(spec.vecSlice(), 4) and !elig.vec4_eligible) {
-            return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` requested `vec: 4` on a kernel that is not eligible for 4-wide chunking", "Ensure guard table capacity >= 4, avoid `atomic_add`/`@gpu_fn`, and index all storage array columns strictly by `[gid]`, or set `vec: [1]`.");
+        if (containsVal(u8, spec.vecSlice(), 4) and !elig.vec4_eligible) {
+            return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` requested `vec: 4` on a kernel that is not eligible for 4-wide chunking", "Ensure guard table capacity >= 4, avoid `atomic_add`/`@gpu_fn`, and index written storage tables strictly by `[gid]`, or set `vec: [1]`.");
         }
-        appendU8s(&res.vecs, &res.vecs_len, spec.vecSlice());
+        appendSorted(u8, &res.vecs, &res.vecs_len, spec.vecSlice());
     }
-    res.has_vec4 = containsU8(res.vecSlice(), 4);
-    res.default_vec = if (containsU8(res.vecSlice(), 1)) 1 else res.vecs[0];
+    res.has_vec4 = containsVal(u8, res.vecSlice(), 4);
+    res.default_vec = if (containsVal(u8, res.vecSlice(), 1)) 1 else res.vecs[0];
 
-    if (res.has_vec4) {
-        const vec4_name = try low.text("{s}_vec4", .{name});
-        if (hasDeclNamed(unit, vec4_name)) {
-            return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` companion entry point `<name>_vec4` collides with an existing declaration", "Rename the conflicting `<name>_vec4` function or set `vec: [1]`.");
-        }
+    if (hasDeclNamed(unit, try low.text("_hull_body_{s}", .{name}))) {
+        return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` helper `_hull_body_<name>` collides with an existing declaration", "Rename the conflicting `_hull_body_<name>` function.");
+    }
+    if (res.has_items_companion and hasDeclNamed(unit, try low.text("{s}_items", .{name}))) {
+        return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` companion entry point `<name>_items` collides with an existing declaration", "Rename the conflicting `<name>_items` function or set `items: [1]`.");
+    }
+    if (res.has_vec4 and hasDeclNamed(unit, try low.text("{s}_vec4", .{name}))) {
+        return low.failWith(name_tok, error.TuneIneligible, "GPU `@tune` companion entry point `<name>_vec4` collides with an existing declaration", "Rename the conflicting `<name>_vec4` function or set `vec: [1]`.");
     }
     return res;
 }

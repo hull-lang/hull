@@ -16,12 +16,14 @@ const _hull_items_step2: u32 = 1u;
 
 @compute @workgroup_size(64)
 fn step_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x < arrayLength(&data)) { data[gid.x] = data[gid.x] * 1.0001 + 0.0001; }
+}
+@compute @workgroup_size(64)
+fn step_main_items(@builtin(global_invocation_id) gid: vec3<u32>) {
   let base = gid.x * _hull_items_step2;
   for (var k: u32 = 0u; k < _hull_items_step2; k = k + 1u) {
     let idx = base + k;
-    if (idx < arrayLength(&data)) {
-      data[idx] = data[idx] * 1.0001 + 0.0001;
-    }
+    if (idx < arrayLength(&data)) { data[idx] = data[idx] * 1.0001 + 0.0001; }
   }
 }
 
@@ -38,7 +40,7 @@ fn step_main_vec4(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 const BASE_SPACE: HullGpuTuneSpace = {
-  entryPoint: "step_main", vec4EntryPoint: "step_main_vec4",
+  entryPoint: "step_main", itemsEntryPoint: "step_main_items", vec4EntryPoint: "step_main_vec4",
   workgroups: [32, 64, 128, 256], items: [1, 2, 4], vecs: [1, 4],
   defaultWorkgroup: 64, defaultItems: 1, defaultVec: 1,
   wgMarker: "@workgroup_size(64)", itemsMarker: "const _hull_items_step2: u32 = 1u;", bitExact: true,
@@ -176,7 +178,7 @@ function createMockGpuDevice(opts: {
 describe("specializeComputeWgsl", () => {
   test("specializes vec=1 and vec=4 cleanly without clobbering digits in identifier names", () => {
     const s1 = specializeComputeWgsl(SAMPLE_WGSL, BASE_SPACE, { workgroup: 128, items: 4, vec: 1 });
-    expect(s1.entryPoint).toBe("step_main");
+    expect(s1.entryPoint).toBe("step_main_items");
     expect(s1.workgroupSize).toBe(128);
     expect(s1.elementsPerInvocation).toBe(4);
     expect(s1.code).toContain("@workgroup_size(128)");
