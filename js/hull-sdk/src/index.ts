@@ -209,6 +209,16 @@ export {
 } from "./autotune_cache";
 
 export {
+  getBuiltinCpuPriors,
+  getBuiltinGpuPriors,
+  selectPortableSeeds,
+  type PortableDeviceObservation,
+  type PortableSeedSelection,
+  type PortableSeedTiming,
+  type SelectPortableSeedsOptions,
+} from "./autotune_priors";
+
+export {
   tuneWasmProgram,
   type CpuTuneConfig,
   type HullCpuTuneSpace,

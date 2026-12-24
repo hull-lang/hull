@@ -8,6 +8,7 @@ import {
   type TuneCacheHandle,
 } from "./autotune_cache";
 import { defaultNow, detectTimerResolutionUs, measureAdaptiveMs } from "./autotune_math";
+import { getBuiltinCpuPriors } from "./autotune_priors";
 import { searchOnlineFactored, type TuneAxis } from "./autotune_ridge";
 
 export interface HullCpuTuneSpace {
@@ -54,6 +55,8 @@ export interface TuneWasmProgramOptions {
   readonly cache?: TuneCacheHandle;
   readonly hullVersion?: string;
   readonly envSignature?: string;
+  readonly warmStart?: Readonly<Record<string, readonly CpuTuneConfig[]>>;
+  readonly useBuiltinPriors?: boolean;
   readonly yieldIntervalMs?: number;
   readonly now?: () => number;
 }
@@ -250,6 +253,20 @@ export async function tuneWasmProgram(
       { name: "tile", values: space.tiles },
       { name: "unroll", values: space.unrolls },
     ];
+    const customWarm = opts?.warmStart?.[space.fnName] ?? [];
+    const builtinWarm = opts?.useBuiltinPriors !== false ? getBuiltinCpuPriors(space) : [];
+    const warmStartIndices: number[] = [];
+    const seenWarm = new Set<number>([baselineIndex]);
+    for (const cfg of [...customWarm, ...builtinWarm]) {
+      const ti = space.tiles.indexOf(cfg.tile);
+      const ui = space.unrolls.indexOf(cfg.unroll);
+      if (ti < 0 || ui < 0) continue;
+      const idx = ti * space.unrolls.length + ui;
+      if (!seenWarm.has(idx)) {
+        seenWarm.add(idx);
+        warmStartIndices.push(idx);
+      }
+    }
 
     const search = await searchOnlineFactored(
       axes,
@@ -277,6 +294,7 @@ export async function tuneWasmProgram(
         ...(opts?.seedCount !== undefined ? { seedCount: opts.seedCount } : {}),
         ...(opts?.playoffCount !== undefined ? { playoffCount: opts.playoffCount } : {}),
         ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+        ...(warmStartIndices.length > 0 ? { warmStartIndices } : {}),
         baselineIndex,
         shouldAbort,
         now,

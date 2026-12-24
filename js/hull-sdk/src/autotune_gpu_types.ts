@@ -150,6 +150,8 @@ export interface TuneComputeKernelOptions<
   readonly layoutHash?: string | number;
   readonly envSignature?: string;
   readonly adapterInfo?: GpuAdapterInfoLike;
+  readonly warmStart?: readonly GpuTuneConfig[];
+  readonly useBuiltinPriors?: boolean;
   readonly dispatch?: (
     pass: AutotuneComputePassLike<TPipeline, TBindGroup>,
     specialized: SpecializedComputeWgsl,
@@ -164,6 +166,7 @@ export interface TuneComputeStats {
   readonly speedup: number;
   readonly evaluations: number;
   readonly elapsedMs: number;
+  readonly compileMs: number;
   readonly aborted: boolean;
   readonly completed: boolean;
   readonly timingMode: "cached" | "timestamp-query" | "work-done";
