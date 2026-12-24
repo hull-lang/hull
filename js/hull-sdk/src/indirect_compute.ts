@@ -11,6 +11,7 @@ import { BUFFER_INDIRECT } from "./indirect";
 export const INDIRECT_DISPATCH_STRIDE_BYTES = 12;
 
 const WORDS_PER_DISPATCH = 3;
+const MAX_U32 = 0xffffffff;
 
 export interface IndirectDispatchArgs {
   readonly x: number;
@@ -69,15 +70,29 @@ export interface IndirectDispatchBufferHandle<TBuffer extends TableBufferLike = 
   dispose(): void;
 }
 
+function validateDispatchCount(axis: "x" | "y" | "z", value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_U32) {
+    throw new RangeError(
+      `indirect dispatch ${axis} must be a u32 integer in [0, ${MAX_U32}] (got ${value})`,
+    );
+  }
+}
+
+function validateDispatchArgs(args: IndirectDispatchArgs): void {
+  validateDispatchCount("x", args.x);
+  if (args.y !== undefined) validateDispatchCount("y", args.y);
+  if (args.z !== undefined) validateDispatchCount("z", args.z);
+}
+
 function packDispatchRecord(
   u32: Uint32Array,
   index: number,
   args: IndirectDispatchArgs,
 ): void {
   const base = index * WORDS_PER_DISPATCH;
-  u32[base] = args.x >>> 0;
-  u32[base + 1] = (args.y ?? 1) >>> 0;
-  u32[base + 2] = (args.z ?? 1) >>> 0;
+  u32[base] = args.x;
+  u32[base + 1] = args.y ?? 1;
+  u32[base + 2] = args.z ?? 1;
 }
 
 /**
@@ -98,15 +113,18 @@ export function createIndirectDispatchBuffer<TBuffer extends TableBufferLike = G
 
   const byteLength = maxDispatches * INDIRECT_DISPATCH_STRIDE_BYTES;
   const usage = opts.usage ?? (BUFFER_INDIRECT | BUFFER_STORAGE | BUFFER_COPY_DST);
+
+  // Allocate reusable CPU shadow staging buffer BEFORE GPU buffer so host OOM
+  // or out-of-range ArrayBuffer allocation never leaks an allocated GPU buffer.
+  const stagingBuffer = new ArrayBuffer(byteLength);
+  const stagingU32 = new Uint32Array(stagingBuffer);
+
   const buffer = device.createBuffer({
     label: opts.label ?? "hull-indirect-dispatches",
     size: byteLength,
     usage,
   });
 
-  // Reusable CPU shadow staging buffer (zero per-frame heap allocations).
-  const stagingBuffer = new ArrayBuffer(byteLength);
-  const stagingU32 = new Uint32Array(stagingBuffer);
   let disposed = false;
 
   const byteOffsetOf = (index: number): number => {
@@ -124,6 +142,7 @@ export function createIndirectDispatchBuffer<TBuffer extends TableBufferLike = G
     args: IndirectDispatchArgs,
   ): void => {
     const byteOffset = byteOffsetOf(index);
+    validateDispatchArgs(args);
     if (disposed) return;
     packDispatchRecord(stagingU32, index, args);
     queue.writeBuffer(buffer, byteOffset, stagingBuffer, byteOffset, INDIRECT_DISPATCH_STRIDE_BYTES);
@@ -141,6 +160,10 @@ export function createIndirectDispatchBuffer<TBuffer extends TableBufferLike = G
       throw new RangeError(
         `writeDispatches range [${firstIndex}, ${firstIndex + dispatches.length}) exceeds maxDispatches=${maxDispatches}`,
       );
+    }
+    for (let i = 0; i < dispatches.length; i++) {
+      const dispatch = dispatches[i];
+      if (dispatch !== undefined) validateDispatchArgs(dispatch);
     }
     if (disposed || dispatches.length === 0) return;
     for (let i = 0; i < dispatches.length; i++) {

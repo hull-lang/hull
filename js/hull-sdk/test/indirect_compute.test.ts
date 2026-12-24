@@ -79,6 +79,7 @@ interface RecordedPass {
 function createRecordingComputeEncoder(opts: {
   readonly supportIndirect?: boolean;
   readonly throwOnDispatchCall?: number;
+  readonly throwOnSetBindGroup?: (index: number, bindGroup: string | null) => boolean;
 } = {}) {
   const supportIndirect = opts.supportIndirect ?? true;
   const passes: RecordedPass[] = [];
@@ -93,6 +94,9 @@ function createRecordingComputeEncoder(opts: {
           record.ops.push(`pipeline:${pipeline}`);
         },
         setBindGroup(index: number, bindGroup: string | null, dynamicOffsets?: readonly number[]) {
+          if (opts.throwOnSetBindGroup?.(index, bindGroup)) {
+            throw new Error(`simulated setBindGroup failure at slot ${index}`);
+          }
           if (dynamicOffsets !== undefined) {
             record.ops.push(`bg:${index}:${bindGroup}:[${dynamicOffsets.join(",")}]`);
           } else {
@@ -237,8 +241,36 @@ describe("createIndirectDispatchBuffer", () => {
     for (const badCount of [-1, 4, 1.5, Number.NaN]) {
       expect(() => handle.resetDispatches(mock.queue, badCount)).toThrow(RangeError);
     }
-    expect(mock.writeBufferCalls.length).toBe(0);
+
+    // Invalid u32 dispatch counts reject before mutating stagingU32
+    handle.writeDispatch(mock.queue, 0, { x: 11, y: 22, z: 33 });
+    expect(mock.writeBufferCalls.length).toBe(1);
+    for (const badVal of [-1, Number.NaN, 1.9, 2 ** 32, Number.POSITIVE_INFINITY]) {
+      expect(() => handle.writeDispatch(mock.queue, 0, { x: badVal })).toThrow(RangeError);
+      expect(() => handle.writeDispatch(mock.queue, 0, { x: 1, y: badVal })).toThrow(RangeError);
+      expect(() => handle.writeDispatch(mock.queue, 0, { x: 1, y: 1, z: badVal })).toThrow(
+        RangeError,
+      );
+    }
+    // Batch validation rejects atomically BEFORE mutating slot 0 in stagingU32
+    expect(() =>
+      handle.writeDispatches(mock.queue, [{ x: 99, y: 99, z: 99 }, { x: 1, y: -1 }], 0),
+    ).toThrow(RangeError);
+    expect(mock.writeBufferCalls.length).toBe(1);
+    // Re-uploading slot 1 via resetDispatches(0) didn't change slot 0; check shadow buffer intact
+    const shadow = mock.writeBufferCalls[0]?.data;
+    expect(shadow ? Array.from(new Uint32Array(shadow, 0, 3)) : []).toEqual([11, 22, 33]);
+
     handle.dispose();
+  });
+
+  it("allocates CPU staging buffer before GPU buffer so staging OOM leaks zero GPU buffers", () => {
+    const mock = createMockIndirectDevice();
+    // Requesting a byteLength beyond ArrayBuffer max throws RangeError before device.createBuffer
+    expect(() => createIndirectDispatchBuffer(mock.device, Number.MAX_SAFE_INTEGER)).toThrow(
+      RangeError,
+    );
+    expect(mock.createdBuffers.length).toBe(0);
   });
 });
 
@@ -293,13 +325,45 @@ describe("indirect dispatch in dispatchChainedCompute & dispatchCoalescedCompute
       expect(rec.passes.length).toBe(0);
     }
 
-    // Missing dispatchWorkgroupsIndirect throws a descriptive Error
+    // Missing dispatchWorkgroupsIndirect throws a descriptive Error AND still ends the opened pass
     const noInd = createRecordingComputeEncoder({ supportIndirect: false });
     expect(() =>
       dispatchChainedCompute(noInd.encoder, [
         { pipeline: "p", bindGroups: [], indirect: { buffer: indBuf.buffer, offset: 0 } },
       ]),
     ).toThrow("dispatchWorkgroupsIndirect");
+    expect(noInd.passes.length).toBe(1);
+    expect(noInd.passes[0]?.ops.filter((op) => op === "end").length).toBe(1);
+
+    // Offset + 12 exceeding buffer.size or missing BUFFER_INDIRECT usage fails fast BEFORE opening a pass
+    const smallBuf = mock.device.createBuffer({
+      label: "small",
+      size: 24,
+      usage: BUFFER_INDIRECT | 0x0080,
+    });
+    const noUsageBuf = mock.device.createBuffer({
+      label: "no-indirect-usage",
+      size: 48,
+      usage: 0x0080 | 0x0008,
+    });
+    const sizeErrRec = createRecordingComputeEncoder();
+    expect(() =>
+      dispatchChainedCompute(sizeErrRec.encoder, [
+        { pipeline: "p", bindGroups: [], indirect: { buffer: smallBuf, offset: 16 } },
+      ]),
+    ).toThrow(RangeError);
+    expect(() =>
+      dispatchChainedCompute(sizeErrRec.encoder, [
+        { pipeline: "p", bindGroups: [], indirect: { buffer: noUsageBuf, offset: 0 } },
+      ]),
+    ).toThrow(RangeError);
+    expect(sizeErrRec.passes.length).toBe(0);
+
+    // Exact boundary offset (12 + 12 === 24) succeeds
+    dispatchChainedCompute(sizeErrRec.encoder, [
+      { pipeline: "p", bindGroups: [], indirect: { buffer: smallBuf, offset: 12 } },
+    ]);
+    expect(sizeErrRec.passes[0]?.ops).toEqual(["pipeline:p", "indirect:small@12", "end"]);
 
     indBuf.dispose();
   });
@@ -348,32 +412,77 @@ describe("indirect dispatch in dispatchChainedCompute & dispatchCoalescedCompute
     expect(passes[1]?.ops).toEqual(["pipeline:p_sim", "bg:0:bg_state", "indirect:ind@24", "end"]);
     expect(passes[2]?.ops).toEqual(["pipeline:p_sim", "bg:0:bg_state", "dispatch:2,2,1", "end"]);
 
-    // Bad offset on later spec fails fast BEFORE opening any pass
+    // Bad offset, out-of-bounds offset + 12 > buffer.size, or missing BUFFER_INDIRECT fails BEFORE opening any pass
     const badRec = createRecordingComputeEncoder();
+    const noUsageBuf = mock.device.createBuffer({
+      label: "no-indirect-usage",
+      size: 48,
+      usage: 0x0080 | 0x0008,
+    });
     expect(() =>
       dispatchCoalescedCompute(badRec.encoder, [
         { pipeline: "p", bindGroups: ["bg0"], workgroups: [1] },
         { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: indBuf.buffer, offset: 6 } },
       ]),
     ).toThrow(RangeError);
+    expect(() =>
+      dispatchCoalescedCompute(badRec.encoder, [
+        { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: indBuf.buffer, offset: 28 } },
+      ]),
+    ).toThrow(RangeError);
+    expect(() =>
+      dispatchCoalescedCompute(badRec.encoder, [
+        { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: noUsageBuf, offset: 0 } },
+      ]),
+    ).toThrow(RangeError);
     expect(badRec.passes.length).toBe(0);
 
-    // Missing dispatchWorkgroupsIndirect fails fast AND clears cachedBindGroups in finally
+    // Missing dispatchWorkgroupsIndirect ends both coalesced and timed passes cleanly
     const noInd = createRecordingComputeEncoder({ supportIndirect: false });
     expect(() =>
       dispatchCoalescedCompute(noInd.encoder, [
-        { pipeline: "p", bindGroups: ["bg_leaked"], indirect: { buffer: indBuf.buffer } },
+        { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: indBuf.buffer } },
       ]),
     ).toThrow("dispatchWorkgroupsIndirect");
+    expect(noInd.passes[0]?.ops.filter((op) => op === "end").length).toBe(1);
 
-    // Subsequent call with the same bind group MUST bind it (proving no stale cache survived)
+    const noIndTimed = createRecordingComputeEncoder({ supportIndirect: false });
+    expect(() =>
+      dispatchCoalescedCompute(noIndTimed.encoder, [
+        {
+          pipeline: "p",
+          bindGroups: ["bg0"],
+          indirect: { buffer: indBuf.buffer },
+          timestampWrites: "ts",
+        },
+      ]),
+    ).toThrow("dispatchWorkgroupsIndirect");
+    expect(noIndTimed.passes[0]?.ops.filter((op) => op === "end").length).toBe(1);
+
+    // Real P1 regression: throw on setBindGroup(1, "B") after binding slot 0 ("A") must clear
+    // cachedBindGroups via fill(undefined) AND end() the pass once so [null, "B"] -> ["A", "B"]
+    // on the next call still binds slot 0 ("A")!
+    const throwBg = createRecordingComputeEncoder({
+      throwOnSetBindGroup: (slot) => slot === 1,
+    });
+    expect(() =>
+      dispatchCoalescedCompute(throwBg.encoder, [
+        { pipeline: "p", bindGroups: ["A", "B"], workgroups: [1] },
+      ]),
+    ).toThrow("simulated setBindGroup failure at slot 1");
+    expect(throwBg.passes.length).toBe(1);
+    expect(throwBg.passes[0]?.ops.filter((op) => op === "end").length).toBe(1);
+
     const afterRec = createRecordingComputeEncoder();
     dispatchCoalescedCompute(afterRec.encoder, [
-      { pipeline: "p", bindGroups: ["bg_leaked"], workgroups: [1] },
+      { pipeline: "p", bindGroups: [null, "B"], workgroups: [1] },
+      { pipeline: "p", bindGroups: ["A", "B"], workgroups: [1] },
     ]);
     expect(afterRec.passes[0]?.ops).toEqual([
       "pipeline:p",
-      "bg:0:bg_leaked",
+      "bg:1:B",
+      "dispatch:1,1,1",
+      "bg:0:A",
       "dispatch:1,1,1",
       "end",
     ]);
@@ -533,7 +642,12 @@ describe("dispatchResidentLoop", () => {
       ).toThrow(RangeError);
     }
 
-    // Invalid indirect offset fails before opening pass
+    // Invalid indirect offset, offset + 12 > buffer.size, or missing BUFFER_INDIRECT fails before opening pass
+    const noUsageBuf = mock.device.createBuffer({
+      label: "no-indirect-usage",
+      size: 24,
+      usage: 0x0080,
+    });
     expect(() =>
       dispatchResidentLoop(encoder, {
         steps: 4,
@@ -542,25 +656,52 @@ describe("dispatchResidentLoop", () => {
         ],
       }),
     ).toThrow(RangeError);
+    expect(() =>
+      dispatchResidentLoop(encoder, {
+        steps: 4,
+        stages: [
+          { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: indBuf.buffer, offset: 4 } },
+        ],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      dispatchResidentLoop(encoder, {
+        steps: 4,
+        stages: [
+          { pipeline: "p", bindGroups: ["bg0"], indirect: { buffer: noUsageBuf, offset: 0 } },
+        ],
+      }),
+    ).toThrow(RangeError);
     expect(passes.length).toBe(0);
 
-    // Mid-loop throw still cleans module-level cachedBindGroups
-    const failing = createRecordingComputeEncoder({ throwOnDispatchCall: 2 });
+    // Real P1 regression: throw on setBindGroup(1, "B") after binding slot 0 ("A") must clear
+    // cachedBindGroups via fill(undefined) AND end() the pass once so [null, "B"] -> ["A", "B"]
+    // on the next call still binds slot 0 ("A")!
+    const failingBg = createRecordingComputeEncoder({
+      throwOnSetBindGroup: (slot) => slot === 1,
+    });
     expect(() =>
-      dispatchResidentLoop(failing.encoder, {
-        steps: 3,
-        stages: [{ pipeline: "p", bindGroups: ["bg_clean_test"], workgroups: [1] }],
+      dispatchResidentLoop(failingBg.encoder, {
+        steps: 2,
+        stages: [{ pipeline: "p", bindGroups: ["A", "B"], workgroups: [1] }],
       }),
-    ).toThrow("simulated dispatch failure");
+    ).toThrow("simulated setBindGroup failure at slot 1");
+    expect(failingBg.passes.length).toBe(1);
+    expect(failingBg.passes[0]?.ops.filter((op) => op === "end").length).toBe(1);
 
     const after = createRecordingComputeEncoder();
     dispatchResidentLoop(after.encoder, {
       steps: 1,
-      stages: [{ pipeline: "p", bindGroups: ["bg_clean_test"], workgroups: [1] }],
+      stages: [
+        { pipeline: "p", bindGroups: [null, "B"], workgroups: [1] },
+        { pipeline: "p", bindGroups: ["A", "B"], workgroups: [1] },
+      ],
     });
     expect(after.passes[0]?.ops).toEqual([
       "pipeline:p",
-      "bg:0:bg_clean_test",
+      "bg:1:B",
+      "dispatch:1,1,1",
+      "bg:0:A",
       "dispatch:1,1,1",
       "end",
     ]);

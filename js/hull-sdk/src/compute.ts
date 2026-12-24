@@ -1,6 +1,9 @@
 // Per-pass, single-pass coalesced, and GPU-resident multi-step compute dispatch
 // with native `timestampWrites`, indirect dispatch, and dynamic uniform offset support.
 
+import { BUFFER_INDIRECT } from "./indirect";
+import { INDIRECT_DISPATCH_STRIDE_BYTES } from "./indirect_compute";
+
 export interface ComputePassDescriptorLike<
   TTimestampWrites = GPUComputePassTimestampWrites,
 > {
@@ -125,7 +128,8 @@ const DYNAMIC_BOUND = Symbol("dynamic-bind-group");
 
 // Reusable scratch array for bind-group deduplication inside `dispatchCoalescedCompute`
 // and `dispatchResidentLoop`. Pre-sized to 8 slots (covering standard WebGPU maxBindGroups
-// with zero allocation) and cleared in `finally` so GPU handles are never retained past the call.
+// with zero allocation) and cleared via `.fill(undefined)` in `finally` so GPU handles
+// are never retained past the call even if `setBindGroup` throws mid-loop.
 const cachedBindGroups: unknown[] = [
   undefined,
   undefined,
@@ -137,12 +141,29 @@ const cachedBindGroups: unknown[] = [
   undefined,
 ];
 
-function validateIndirectOffset(offset: number | undefined): number {
-  const byteOffset = offset ?? 0;
+function validateIndirectDispatch(indirect: ComputeIndirectDispatch<unknown>): number {
+  const byteOffset = indirect.offset ?? 0;
   if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % 4 !== 0) {
     throw new RangeError(
       `indirect dispatch offset must be a non-negative multiple of 4 (got ${byteOffset})`,
     );
+  }
+  const buf = indirect.buffer;
+  if (typeof buf === "object" && buf !== null) {
+    if ("size" in buf && typeof buf.size === "number") {
+      if (byteOffset + INDIRECT_DISPATCH_STRIDE_BYTES > buf.size) {
+        throw new RangeError(
+          `indirect dispatch range [${byteOffset}, ${byteOffset + INDIRECT_DISPATCH_STRIDE_BYTES}) exceeds buffer size ${buf.size}`,
+        );
+      }
+    }
+    if ("usage" in buf && typeof buf.usage === "number") {
+      if ((buf.usage & BUFFER_INDIRECT) === 0) {
+        throw new RangeError(
+          `indirect dispatch buffer missing BUFFER_INDIRECT (0x${BUFFER_INDIRECT.toString(16)}) usage (got 0x${buf.usage.toString(16)})`,
+        );
+      }
+    }
   }
   return byteOffset;
 }
@@ -152,7 +173,7 @@ function emitDispatch<TPipeline, TBindGroup, TBuffer>(
   target: ComputeDispatchTarget<TBuffer>,
 ): void {
   if (target.indirect !== undefined) {
-    const offset = validateIndirectOffset(target.indirect.offset);
+    const offset = validateIndirectDispatch(target.indirect);
     if (typeof pass.dispatchWorkgroupsIndirect !== "function") {
       throw new Error("Compute pass encoder does not support dispatchWorkgroupsIndirect");
     }
@@ -228,7 +249,7 @@ export function dispatchChainedCompute<
   for (let i = 0; i < passes.length; i++) {
     const spec = passes[i];
     if (spec?.indirect !== undefined) {
-      validateIndirectOffset(spec.indirect.offset);
+      validateIndirectDispatch(spec.indirect);
     }
   }
   for (let i = 0; i < passes.length; i++) {
@@ -236,21 +257,24 @@ export function dispatchChainedCompute<
     if (!spec) continue;
     // The spec is itself a valid pass descriptor, so no per-pass object is allocated.
     const pass = encoder.beginComputePass(spec);
-    pass.setPipeline(spec.pipeline);
-    const bindGroups = spec.bindGroups;
-    const dynamicOffsets = spec.dynamicOffsets;
-    for (let group = 0; group < bindGroups.length; group++) {
-      const bg = bindGroups[group] ?? null;
-      if (bg === null) continue;
-      const offsets = dynamicOffsets?.[group];
-      if (offsets !== undefined) {
-        pass.setBindGroup(group, bg, offsets);
-      } else {
-        pass.setBindGroup(group, bg);
+    try {
+      pass.setPipeline(spec.pipeline);
+      const bindGroups = spec.bindGroups;
+      const dynamicOffsets = spec.dynamicOffsets;
+      for (let group = 0; group < bindGroups.length; group++) {
+        const bg = bindGroups[group] ?? null;
+        if (bg === null) continue;
+        const offsets = dynamicOffsets?.[group];
+        if (offsets !== undefined) {
+          pass.setBindGroup(group, bg, offsets);
+        } else {
+          pass.setBindGroup(group, bg);
+        }
       }
+      emitDispatch(pass, spec);
+    } finally {
+      pass.end();
     }
-    emitDispatch(pass, spec);
-    pass.end();
   }
 }
 
@@ -288,7 +312,7 @@ export function dispatchCoalescedCompute<
       );
     }
     if (spec.indirect !== undefined) {
-      validateIndirectOffset(spec.indirect.offset);
+      validateIndirectDispatch(spec.indirect);
     }
   }
 
@@ -304,30 +328,34 @@ export function dispatchCoalescedCompute<
 
       if (spec.timestampWrites !== undefined) {
         if (activePass !== undefined) {
-          activePass.end();
+          const passToEnd = activePass;
           activePass = undefined;
           hasLastPipeline = false;
           lastPipeline = undefined;
-          for (let k = 0; k < boundSlotCount; k++) cachedBindGroups[k] = undefined;
+          cachedBindGroups.fill(undefined);
           boundSlotCount = 0;
+          passToEnd.end();
         }
 
         const timedPass = encoder.beginComputePass(spec);
-        timedPass.setPipeline(spec.pipeline);
-        const bindGroups = spec.bindGroups;
-        const dynamicOffsets = spec.dynamicOffsets;
-        for (let group = 0; group < bindGroups.length; group++) {
-          const bg = bindGroups[group] ?? null;
-          if (bg === null) continue;
-          const offsets = dynamicOffsets?.[group];
-          if (offsets !== undefined) {
-            timedPass.setBindGroup(group, bg, offsets);
-          } else {
-            timedPass.setBindGroup(group, bg);
+        try {
+          timedPass.setPipeline(spec.pipeline);
+          const bindGroups = spec.bindGroups;
+          const dynamicOffsets = spec.dynamicOffsets;
+          for (let group = 0; group < bindGroups.length; group++) {
+            const bg = bindGroups[group] ?? null;
+            if (bg === null) continue;
+            const offsets = dynamicOffsets?.[group];
+            if (offsets !== undefined) {
+              timedPass.setBindGroup(group, bg, offsets);
+            } else {
+              timedPass.setBindGroup(group, bg);
+            }
           }
+          emitDispatch(timedPass, spec);
+        } finally {
+          timedPass.end();
         }
-        emitDispatch(timedPass, spec);
-        timedPass.end();
         continue;
       }
 
@@ -347,12 +375,13 @@ export function dispatchCoalescedCompute<
       boundSlotCount = applyBindGroups(activePass, spec.bindGroups, spec.dynamicOffsets, boundSlotCount);
       emitDispatch(activePass, spec);
     }
-
-    if (activePass !== undefined) {
-      activePass.end();
-    }
   } finally {
-    for (let k = 0; k < boundSlotCount; k++) cachedBindGroups[k] = undefined;
+    cachedBindGroups.fill(undefined);
+    if (activePass !== undefined) {
+      const passToEnd = activePass;
+      activePass = undefined;
+      passToEnd.end();
+    }
   }
 }
 
@@ -364,7 +393,21 @@ export function dispatchCoalescedCompute<
  * Alternates ping-pong parity `(initialParity + step) & 1` on each step, deduplicating
  * `setPipeline` and static `setBindGroup` calls across all steps and stages. Returns the
  * ending parity `((initialParity + steps) & 1)` so callers using `createPingPongBuffers`,
- * `createTexturePair`, or `createVolumePair` remain synchronized.
+ * `createTexturePair`, or `createVolumePair` can synchronize host-side parity in O(1):
+ *
+ * ```ts
+ * const endParity = dispatchResidentLoop(encoder, {
+ *   steps,
+ *   initialParity: pair.index,
+ *   stages,
+ * });
+ * if (endParity !== pair.index) pair.swap();
+ * ```
+ *
+ * **WebGPU usage-scope rule:** Each dispatch is its own usage scope, so a stage cannot bind
+ * its own indirect dispatch buffer as writable `storage` (`read_write`) in the same dispatch
+ * that consumes it via `dispatchWorkgroupsIndirect`. Write the indirect arguments in an
+ * earlier stage (or earlier step) and read them via `indirect` in a subsequent dispatch.
  */
 export function dispatchResidentLoop<
   TPipeline = GPUComputePipeline,
@@ -393,7 +436,7 @@ export function dispatchResidentLoop<
   for (let j = 0; j < stages.length; j++) {
     const stage = stages[j];
     if (stage?.indirect !== undefined) {
-      validateIndirectOffset(stage.indirect.offset);
+      validateIndirectDispatch(stage.indirect);
     }
   }
 
@@ -428,10 +471,9 @@ export function dispatchResidentLoop<
       }
       parity = parity === 0 ? 1 : 0;
     }
-
-    pass.end();
   } finally {
-    for (let k = 0; k < boundSlotCount; k++) cachedBindGroups[k] = undefined;
+    cachedBindGroups.fill(undefined);
+    pass.end();
   }
 
   return endParity;
