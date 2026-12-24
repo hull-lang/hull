@@ -316,3 +316,74 @@ test "wgsl_spinwait: P2 #7 bounded inner inside unbounded outer, P2 #8 switch br
         \\}
     , 0);
 }
+
+test "wgsl_spinwait: round-2 fixes (#1 nested for header, #2 dynamic step, #4 malformed WGSL, #5 Or/Xor/Max, #6 continue-in-exit, #7 bitwise &)" {
+    const gpa = std.testing.allocator;
+
+    // #1: Nested `for` update clause does NOT count as an unconditional outer counter update
+    try expectSpinCount(
+        \\@group(0) @binding(0) var<storage, read_write> avail: atomic<u32>;
+        \\@compute @workgroup_size(64) fn cs() {
+        \\  var t: u32 = 0u;
+        \\  while (t < 32u) { for (; t < atomicLoad(&avail); t += 1u) {} }
+        \\}
+    , 1);
+
+    // #2: Dynamic/zero-able step (`atomicLoad(&f)` / `select(0u, 1u, ...)`) is NOT monotonic
+    try expectSpinCount(
+        \\@group(0) @binding(0) var<storage, read_write> f: atomic<u32>;
+        \\@compute @workgroup_size(64) fn cs() {
+        \\  var t: u32 = 0u;
+        \\  while (t < 32u) { t += atomicLoad(&f); }
+        \\  var t2: u32 = 0u;
+        \\  while (t2 < 32u) { t2 += select(0u, 1u, atomicLoad(&f) != 0u); }
+        \\}
+    , 2);
+
+    // #4: Malformed WGSL with mismatched parens across functions never panics or slices OOB
+    const malformed =
+        \\@compute @workgroup_size(1) fn main() { for (var i = 0u; i < 4u; i++ { } }
+        \\fn g() ) {}
+    ;
+    {
+        var rep = try wchk.check(gpa, malformed);
+        defer rep.deinit(gpa);
+        try std.testing.expect(!rep.isOk());
+        try std.testing.expect(rep.hasCode(.unbalanced_delimiter));
+    }
+
+    // #5: `atomicOr(&lock, 1u)`, `atomicXor(&x, 0u)`, `atomicMax(&x, 0u)` are atomic polls
+    try expectSpinCount(
+        \\@group(0) @binding(0) var<storage, read_write> lock: atomic<u32>;
+        \\@compute @workgroup_size(64) fn cs() {
+        \\  while (atomicOr(&lock, 1u) != 0u) {}
+        \\  while (atomicXor(&lock, 0u) == 0u) {}
+        \\  while (atomicMax(&lock, 0u) == 0u) {}
+        \\}
+    , 3);
+
+    // #6: `continue;` before `break;` inside an exit `if` block invalidates the exit guard
+    try expectSpinCount(
+        \\@group(0) @binding(0) var<storage, read_write> f: atomic<u32>;
+        \\@compute @workgroup_size(64) fn cs() {
+        \\  var t: u32 = 0u;
+        \\  loop {
+        \\    if (t >= 32u) { if (atomicLoad(&f) == 0u) { continue; } break; }
+        \\    t += 1u;
+        \\  }
+        \\}
+    , 1);
+
+    // #7: Binary bitwise `mask & t` does NOT falsely disqualify counter `t` (while unary `&t` still does)
+    try expectSpinCount(
+        \\@group(0) @binding(0) var<storage, read_write> flags: array<atomic<u32>>;
+        \\@compute @workgroup_size(64) fn cs() {
+        \\  var t: u32 = 0u;
+        \\  let mask: u32 = 7u;
+        \\  while (t < 32u) {
+        \\    if (atomicLoad(&flags[mask & t]) == 1u) { break; }
+        \\    t += 1u;
+        \\  }
+        \\}
+    , 0);
+}

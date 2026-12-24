@@ -32,8 +32,12 @@ fn isDirectAtomicPollCall(toks: []const Token, k: usize, end: usize) bool {
     if (eql(name, "atomicLoad") or eql(name, "atomicCompareExchangeWeak") or eql(name, "atomicExchange")) {
         return true;
     }
-    // Read-only RMW idioms: `atomicOr(&x, 0u)`, `atomicAdd(&x, 0u)`, `atomicSub(&x, 0u)`.
-    if (eql(name, "atomicOr") or eql(name, "atomicAdd") or eql(name, "atomicSub")) {
+    // Lock-bit / read-only RMW idioms: `atomicOr(&x, 0u|1u)` (constant bit) and
+    // zero-arg `atomicAdd`/`atomicSub`/`atomicXor`/`atomicMax(&x, 0u)`.
+    const is_or = eql(name, "atomicOr");
+    const is_zero_rmw = eql(name, "atomicAdd") or eql(name, "atomicSub") or
+        eql(name, "atomicXor") or eql(name, "atomicMax");
+    if (is_or or is_zero_rmw) {
         const rp = layout.findClose(toks, k + 1, .l_paren, .r_paren) orelse return false;
         if (rp >= end) return false;
         var depth: usize = 0;
@@ -45,9 +49,11 @@ fn isDirectAtomicPollCall(toks: []const Token, k: usize, end: usize) bool {
             else => {},
         };
         const c = comma orelse return false;
+        if (c + 1 >= rp) return false;
         var arg2_e = rp;
         if (arg2_e > c + 1 and toks[arg2_e - 1].kind == .comma) arg2_e -= 1;
-        return (bound.parseIntLit(toks, c + 1, arg2_e) orelse 1) == 0;
+        const lit = bound.parseIntLit(toks, c + 1, arg2_e) orelse return false;
+        return if (is_or) true else lit == 0;
     }
     return false;
 }
@@ -60,6 +66,7 @@ fn sliceHasAtomicPoll(
     fn_polls: []const bool,
     flagged_spans: []const bound.Span,
 ) bool {
+    if (start >= end) return false;
     var k = start;
     while (k < end) : (k += 1) {
         // Skip bodies of nested loops that were ALREADY flagged (avoid duplicate attribution),
@@ -101,6 +108,7 @@ fn checkFuncSpinWaits(
         if (eql(t.text, "while")) {
             const body_l = bound.findBrace(toks, i + 1, f.body_r) orelse continue;
             const body_r = layout.findClose(toks, body_l, .l_brace, .r_brace) orelse break;
+            if (body_r >= f.body_r) continue;
             try loops.append(gpa, .{
                 .kw = i, .cond_s = i + 1, .cond_e = body_l, .upd_s = 0, .upd_e = 0,
                 .body_l = body_l, .body_r = body_r,
@@ -108,6 +116,7 @@ fn checkFuncSpinWaits(
         } else if (eql(t.text, "loop")) {
             const body_l = bound.findBrace(toks, i + 1, f.body_r) orelse continue;
             const body_r = layout.findClose(toks, body_l, .l_brace, .r_brace) orelse break;
+            if (body_r >= f.body_r) continue;
             try loops.append(gpa, .{
                 .kw = i, .cond_s = 0, .cond_e = 0, .upd_s = 0, .upd_e = 0,
                 .body_l = body_l, .body_r = body_r,
@@ -115,9 +124,11 @@ fn checkFuncSpinWaits(
         } else if (eql(t.text, "for")) {
             if (i + 1 >= f.body_r or toks[i + 1].kind != .l_paren) continue;
             const rp = layout.findClose(toks, i + 1, .l_paren, .r_paren) orelse continue;
+            if (rp >= f.body_r) continue;
             const hdr = bound.splitForHeader(toks, i + 1, rp) orelse continue;
             const body_l = bound.findBrace(toks, rp + 1, f.body_r) orelse continue;
             const body_r = layout.findClose(toks, body_l, .l_brace, .r_brace) orelse break;
+            if (body_r >= f.body_r) continue;
             try loops.append(gpa, .{
                 .kw = i, .cond_s = hdr.cond_s, .cond_e = hdr.cond_e, .upd_s = hdr.upd_s, .upd_e = hdr.upd_e,
                 .body_l = body_l, .body_r = body_r,

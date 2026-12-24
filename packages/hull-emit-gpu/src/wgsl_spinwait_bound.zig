@@ -3,6 +3,8 @@
 //! Verifies boolean structure (`&&` for continue conditions, `||` for exit guards),
 //! direction-matched monotonic counter updates, `continue` dominance, `continuing` /
 //! `for`-update clauses, and `switch` scoping.
+//! Note: struct-member counters (`st.t`) and `else { break; }` exit forms are
+//! conservatively flagged (false-positive-safe side).
 
 const std = @import("std");
 const layout = @import("wgsl_layout.zig");
@@ -22,6 +24,7 @@ pub fn isDot(t: Token) bool { return t.kind == .punct and eql(t.text, "."); }
 pub fn isPunct(t: Token, ch: []const u8) bool { return t.kind == .punct and eql(t.text, ch); }
 
 pub fn findBrace(toks: []const Token, start: usize, limit: usize) ?usize {
+    if (start >= limit) return null;
     var pdepth: usize = 0;
     for (start..limit) |k| switch (toks[k].kind) {
         .l_paren, .l_bracket => pdepth += 1,
@@ -53,6 +56,7 @@ pub fn parseIntLit(toks: []const Token, raw_s: usize, raw_e: usize) ?u64 {
 }
 
 pub fn splitForHeader(toks: []const Token, lp: usize, rp: usize) ?ForHeader {
+    if (lp + 1 >= rp) return null;
     var depth: usize = 0;
     var s1: ?usize = null;
     var s2: ?usize = null;
@@ -70,6 +74,7 @@ pub fn splitForHeader(toks: []const Token, lp: usize, rp: usize) ?ForHeader {
 }
 
 fn stmtEnd(toks: []const Token, start: usize, end: usize) usize {
+    if (start >= end) return end;
     var depth: usize = 0;
     for (start..end) |k| switch (toks[k].kind) {
         .l_paren, .l_bracket => depth += 1,
@@ -86,15 +91,25 @@ fn stmtEnd(toks: []const Token, start: usize, end: usize) usize {
 fn stepMut(toks: []const Token, ds: usize, de: usize, is_inc: bool) MutKind {
     const sp = stripOuterParens(toks, ds, de);
     if (sp.s >= sp.e or isPunct(toks[sp.s], "-")) return .bad;
-    if (parseIntLit(toks, sp.s, sp.e)) |v| {
-        if (v == 0) return .bad;
-        if (v == 1) return if (is_inc) .inc_unit else .dec_unit;
-    }
+    const v = parseIntLit(toks, sp.s, sp.e) orelse return .bad;
+    if (v == 0) return .bad;
+    if (v == 1) return if (is_inc) .inc_unit else .dec_unit;
     return if (is_inc) .inc_step else .dec_step;
 }
 
+fn isUnaryAddrOf(toks: []const Token, k: usize, start: usize) bool {
+    if (k <= start or !isPunct(toks[k - 1], "&")) return false;
+    if (k == start + 1) return true;
+    const prev = toks[k - 2];
+    if (isPunct(prev, "&")) return false;
+    return switch (prev.kind) {
+        .ident, .number, .r_paren, .r_bracket => false,
+        else => true,
+    };
+}
+
 fn classifyMutation(toks: []const Token, k: usize, start: usize, end: usize, name: []const u8) MutKind {
-    if (k > start and isPunct(toks[k - 1], "&") and (k < start + 2 or !isPunct(toks[k - 2], "&"))) return .bad;
+    if (isUnaryAddrOf(toks, k, start)) return .bad;
     if (k + 2 < end) {
         const p1 = toks[k + 1];
         const p2 = toks[k + 2];
@@ -188,7 +203,8 @@ const LoopWalker = struct {
     }
 
     fn isUncond(self: LoopWalker) bool {
-        return (self.in_cont and self.cont_depth == 0) or (!self.in_cont and self.brace_depth == 0 and !self.saw_continue);
+        return (self.in_cont and self.cont_depth == 0) or
+            (!self.in_cont and self.brace_depth == 0 and !self.saw_continue and !self.pending_nested_loop);
     }
 };
 
@@ -228,14 +244,14 @@ fn checkCounterUpdate(
     want: WantDir,
 ) bool {
     var st: UpdateState = .{ .want = want };
-    for (upd_s..upd_e) |k| {
+    if (upd_s < upd_e) for (upd_s..upd_e) |k| {
         const t = toks[k];
         if (t.kind != .ident or (k > 0 and isDot(toks[k - 1])) or !eql(t.text, name)) continue;
         if (!st.apply(classifyMutation(toks, k, upd_s, upd_e, name), true)) return false;
-    }
+    };
 
     var w: LoopWalker = .{};
-    for (body_s..body_e) |k| {
+    if (body_s < body_e) for (body_s..body_e) |k| {
         const t = toks[k];
         if (w.step(t, k > 0 and isDot(toks[k - 1]))) continue;
         if (!eql(t.text, name) or w.shadow_depth != null) continue;
@@ -245,7 +261,7 @@ fn checkCounterUpdate(
             continue;
         }
         if (!st.apply(classifyMutation(toks, k, body_s, body_e, name), w.isUncond())) return false;
-    }
+    };
     return st.has_uncond and (want != .either_unit or st.uncond_unit);
 }
 
@@ -358,13 +374,29 @@ pub fn condHasBound(
 }
 
 fn blockHasDirectLoopExit(toks: []const Token, start: usize, end: usize) bool {
+    if (start >= end) return false;
     var depth: usize = 0;
+    var pending_loop = false;
+    var loop_depth: ?usize = null;
     for (start..end) |k| {
         const t = toks[k];
-        if (t.kind == .l_brace) { depth += 1; continue; }
-        if (t.kind == .r_brace) { depth -|= 1; continue; }
-        if (depth != 0 or t.kind != .ident or (k > 0 and isDot(toks[k - 1]))) continue;
-        if (eql(t.text, "break") or eql(t.text, "return")) return true;
+        if (t.kind == .l_brace) {
+            depth += 1;
+            if (pending_loop) {
+                if (loop_depth == null) loop_depth = depth;
+                pending_loop = false;
+            }
+            continue;
+        }
+        if (t.kind == .r_brace) {
+            if (loop_depth) |ld| if (depth == ld) { loop_depth = null; };
+            depth -|= 1;
+            continue;
+        }
+        if (t.kind != .ident or (k > 0 and isDot(toks[k - 1]))) continue;
+        if (eql(t.text, "for") or eql(t.text, "while") or eql(t.text, "loop")) { pending_loop = true; continue; }
+        if (loop_depth == null and eql(t.text, "continue")) return false;
+        if (depth == 0 and (eql(t.text, "break") or eql(t.text, "return"))) return true;
     }
     return false;
 }
