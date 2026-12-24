@@ -9,6 +9,7 @@ const Token = layout.Token;
 
 pub const TuneSpaceMeta = struct {
     entry_point: []const u8,
+    items_entry_point: ?[]const u8 = null,
     vec4_entry_point: ?[]const u8 = null,
     workgroups: [8]u32 = @splat(0),
     workgroups_len: u8 = 0,
@@ -52,12 +53,7 @@ fn jsonStr(v: std.json.Value) ?[]const u8 {
     return switch (v) { .string => |s| s, else => null };
 }
 
-fn containsU32(slice: []const u32, v: u32) bool {
-    for (slice) |x| if (x == v) return true;
-    return false;
-}
-
-fn containsU8(slice: []const u8, v: u8) bool {
+fn containsVal(comptime T: type, slice: []const T, v: T) bool {
     for (slice) |x| if (x == v) return true;
     return false;
 }
@@ -90,8 +86,7 @@ fn hasRealItemsConst(wgsl: []const u8, toks: []const Token, ep: []const u8, def_
     while (i < toks.len) : (i += 1) {
         if (toks[i].kind == .l_brace) { depth += 1; continue; }
         if (toks[i].kind == .r_brace) { depth -|= 1; continue; }
-        if (depth != 0) continue;
-        if (i + 6 >= toks.len) continue;
+        if (depth != 0 or i + 6 >= toks.len) continue;
         if (toks[i].kind == .ident and std.mem.eql(u8, toks[i].text, "const") and
             toks[i + 1].kind == .ident and std.mem.eql(u8, toks[i + 1].text, want_name) and
             toks[i + 2].kind == .colon and
@@ -131,6 +126,93 @@ fn hasAttachedWgMarker(wgsl: []const u8, toks: []const Token, fn_span: bnd_chk.F
     }
     return false;
 }
+
+const CompanionMatch = struct {
+    name: ?[]const u8 = null,
+    span: ?bnd_chk.FuncSpan = null,
+};
+
+fn parseOptionalCompanion(
+    gpa: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    field: []const u8,
+    ep_name: []const u8,
+    other_name: ?[]const u8,
+    fn_spans: []const bnd_chk.FuncSpan,
+    loc: layout.Loc,
+    rep: anytype,
+    addDiagFn: anytype,
+) !?CompanionMatch {
+    const val = obj.get(field) orelse return .{};
+    switch (val) {
+        .null => return .{},
+        .string => |s| {
+            const distinct = s.len > 0 and !std.mem.eql(u8, s, ep_name) and
+                (other_name == null or !std.mem.eql(u8, s, other_name.?));
+            const sp = if (distinct) findComputeFunc(fn_spans, s) else null;
+            if (sp == null) {
+                try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta {s} '{s}' does not match a distinct @compute entry point", .{ field, s });
+                return null;
+            }
+            return .{ .name = s, .span = sp };
+        },
+        else => {
+            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta '{s}' must be a string or null", .{field});
+            return null;
+        },
+    }
+}
+
+fn parseIntArray(
+    comptime T: type,
+    gpa: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    field: []const u8,
+    dst: []T,
+    comptime validFn: fn (i64) bool,
+    valid_msg: []const u8,
+    loc: layout.Loc,
+    rep: anytype,
+    addDiagFn: anytype,
+) !?u8 {
+    const arr = switch (obj.get(field) orelse {
+        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta missing '{s}' array", .{field});
+        return null;
+    }) {
+        .array => |a| a.items,
+        else => {
+            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta '{s}' must be an array", .{field});
+            return null;
+        },
+    };
+    if (arr.len == 0 or arr.len > dst.len) {
+        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta '{s}' must have 1..{d} entries", .{ field, dst.len });
+        return null;
+    }
+    var len: u8 = 0;
+    for (arr) |el| {
+        const n = jsonInt(el) orelse {
+            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta '{s}' elements must be integers", .{field});
+            return null;
+        };
+        if (!validFn(n)) {
+            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "{s}", .{valid_msg});
+            return null;
+        }
+        const v: T = @intCast(n);
+        if (containsVal(T, dst[0..len], v)) {
+            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta '{s}' contains duplicate value {d}", .{ field, v });
+            return null;
+        }
+        dst[len] = v;
+        len += 1;
+    }
+    return len;
+}
+
+fn isValidWg(n: i64) bool { return n >= 1 and n <= 256; }
+fn isValidItems(n: i64) bool { return n == 1 or n == 2 or n == 4 or n == 8; }
+fn isValidVec(n: i64) bool { return n == 1 or n == 4; }
 
 fn parseMetaLine(
     gpa: std.mem.Allocator,
@@ -176,129 +258,19 @@ fn parseMetaLine(
         return;
     }
 
-    var vec4_raw: ?[]const u8 = null;
-    var vec4_span: ?bnd_chk.FuncSpan = null;
-    if (obj.get("vec4EntryPoint")) |v4v| {
-        switch (v4v) {
-            .null => {},
-            .string => |s| {
-                const sp = if (s.len > 0 and !std.mem.eql(u8, s, ep_raw.?)) findComputeFunc(fn_spans, s) else null;
-                if (sp == null) {
-                    try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta vec4EntryPoint '{s}' does not match a distinct @compute entry point", .{s});
-                    return;
-                }
-                vec4_raw = s;
-                vec4_span = sp;
-            },
-            else => {
-                try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vec4EntryPoint' must be a string or null", .{});
-                return;
-            },
-        }
-    }
+    const items_comp = try parseOptionalCompanion(gpa, obj, "itemsEntryPoint", ep_raw.?, null, fn_spans, loc, rep, addDiagFn) orelse return;
+    const vec4_comp = try parseOptionalCompanion(gpa, obj, "vec4EntryPoint", ep_raw.?, items_comp.name, fn_spans, loc, rep, addDiagFn) orelse return;
 
     var wgs: [8]u32 = @splat(0);
-    var wgs_len: u8 = 0;
-    const wg_arr = switch (obj.get("workgroups") orelse {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta missing 'workgroups' array", .{});
-        return;
-    }) {
-        .array => |a| a.items,
-        else => {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'workgroups' must be an array", .{});
-            return;
-        },
-    };
-    if (wg_arr.len == 0 or wg_arr.len > wgs.len) {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'workgroups' must have 1..8 entries", .{});
-        return;
-    }
-    for (wg_arr) |el| {
-        const n = jsonInt(el) orelse {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'workgroups' elements must be integers", .{});
-            return;
-        };
-        if (n < 1 or n > 256) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta workgroup value must be in 1..256", .{});
-            return;
-        }
-        const v: u32 = @intCast(n);
-        if (containsU32(wgs[0..wgs_len], v)) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'workgroups' contains duplicate value {d}", .{v});
-            return;
-        }
-        wgs[wgs_len] = v;
-        wgs_len += 1;
-    }
+    const wgs_len = try parseIntArray(u32, gpa, obj, "workgroups", &wgs, isValidWg, "@hull-tune-meta workgroup value must be in 1..256", loc, rep, addDiagFn) orelse return;
 
     var items_buf: [4]u8 = @splat(0);
-    var items_len: u8 = 0;
-    const it_arr = switch (obj.get("items") orelse {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta missing 'items' array", .{});
-        return;
-    }) {
-        .array => |a| a.items,
-        else => {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'items' must be an array", .{});
-            return;
-        },
-    };
-    if (it_arr.len == 0 or it_arr.len > items_buf.len) {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'items' must have 1..4 entries", .{});
-        return;
-    }
-    for (it_arr) |el| {
-        const n = jsonInt(el) orelse {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'items' elements must be integers", .{});
-            return;
-        };
-        if (n != 1 and n != 2 and n != 4 and n != 8) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'items' elements must be 1, 2, 4, or 8", .{});
-            return;
-        }
-        const v: u8 = @intCast(n);
-        if (containsU8(items_buf[0..items_len], v)) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'items' contains duplicate value {d}", .{v});
-            return;
-        }
-        items_buf[items_len] = v;
-        items_len += 1;
-    }
+    const items_len = try parseIntArray(u8, gpa, obj, "items", &items_buf, isValidItems, "@hull-tune-meta 'items' elements must be 1, 2, 4, or 8", loc, rep, addDiagFn) orelse return;
 
     var vecs_buf: [2]u8 = @splat(0);
-    var vecs_len: u8 = 0;
-    const vec_arr = switch (obj.get("vecs") orelse {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta missing 'vecs' array", .{});
-        return;
-    }) {
-        .array => |a| a.items,
-        else => {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vecs' must be an array", .{});
-            return;
-        },
-    };
-    if (vec_arr.len == 0 or vec_arr.len > vecs_buf.len) {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vecs' must have 1..2 entries", .{});
-        return;
-    }
-    for (vec_arr) |el| {
-        const n = jsonInt(el) orelse {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vecs' elements must be integers", .{});
-            return;
-        };
-        if (n != 1 and n != 4) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vecs' elements must be 1 or 4", .{});
-            return;
-        }
-        const v: u8 = @intCast(n);
-        if (containsU8(vecs_buf[0..vecs_len], v)) {
-            try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'vecs' contains duplicate value {d}", .{v});
-            return;
-        }
-        vecs_buf[vecs_len] = v;
-        vecs_len += 1;
-    }
-    if (containsU8(vecs_buf[0..vecs_len], 4) and vec4_raw == null) {
+    const vecs_len = try parseIntArray(u8, gpa, obj, "vecs", &vecs_buf, isValidVec, "@hull-tune-meta 'vecs' elements must be 1 or 4", loc, rep, addDiagFn) orelse return;
+
+    if (containsVal(u8, vecs_buf[0..vecs_len], 4) and vec4_comp.name == null) {
         try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta includes vec=4 without a valid 'vec4EntryPoint'", .{});
         return;
     }
@@ -306,20 +278,26 @@ fn parseMetaLine(
     const def_wg_i = if (obj.get("defaultWorkgroup")) |v| jsonInt(v) else null;
     const def_it_i = if (obj.get("defaultItems")) |v| jsonInt(v) else null;
     const def_vec_i = if (obj.get("defaultVec")) |v| jsonInt(v) else null;
-    if (def_wg_i == null or def_wg_i.? < 1 or def_wg_i.? > 256 or !containsU32(wgs[0..wgs_len], @intCast(def_wg_i.?))) {
+    if (def_wg_i == null or !isValidWg(def_wg_i.?) or !containsVal(u32, wgs[0..wgs_len], @intCast(def_wg_i.?))) {
         try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'defaultWorkgroup' must be present in 'workgroups'", .{});
         return;
     }
-    if (def_it_i == null or def_it_i.? < 1 or def_it_i.? > 8 or !containsU8(items_buf[0..items_len], @intCast(def_it_i.?))) {
+    if (def_it_i == null or !isValidItems(def_it_i.?) or !containsVal(u8, items_buf[0..items_len], @intCast(def_it_i.?))) {
         try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'defaultItems' must be present in 'items'", .{});
         return;
     }
-    if (def_vec_i == null or (def_vec_i.? != 1 and def_vec_i.? != 4) or !containsU8(vecs_buf[0..vecs_len], @intCast(def_vec_i.?))) {
+    if (def_vec_i == null or !isValidVec(def_vec_i.?) or !containsVal(u8, vecs_buf[0..vecs_len], @intCast(def_vec_i.?))) {
         try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'defaultVec' must be present in 'vecs'", .{});
         return;
     }
     const def_wg: u32 = @intCast(def_wg_i.?);
     const def_it: u8 = @intCast(def_it_i.?);
+    var has_items_gt1 = false;
+    for (items_buf[0..items_len]) |it| if (it > 1) { has_items_gt1 = true; break; };
+    if (def_it == 1 and has_items_gt1 and items_comp.name == null) {
+        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta includes items>1 with defaultItems=1 without a valid 'itemsEntryPoint'", .{});
+        return;
+    }
 
     const wg_marker = if (obj.get("wgMarker")) |v| jsonStr(v) else null;
     const items_marker = if (obj.get("itemsMarker")) |v| jsonStr(v) else null;
@@ -337,12 +315,15 @@ fn parseMetaLine(
         return;
     }
 
-    const expected_wg_sites: usize = if (vec4_span != null) 2 else 1;
+    const expected_wg_sites: usize = 1 +
+        @as(usize, if (items_comp.span != null) 1 else 0) +
+        @as(usize, if (vec4_comp.span != null) 1 else 0);
     if (!hasAttachedWgMarker(wgsl, toks, ep_span, def_wg, wg_marker.?) or
-        (vec4_span != null and !hasAttachedWgMarker(wgsl, toks, vec4_span.?, def_wg, wg_marker.?)) or
+        (items_comp.span != null and !hasAttachedWgMarker(wgsl, toks, items_comp.span.?, def_wg, wg_marker.?)) or
+        (vec4_comp.span != null and !hasAttachedWgMarker(wgsl, toks, vec4_comp.span.?, def_wg, wg_marker.?)) or
         countOutsideLine(wgsl, line_start, line_end, wg_marker.?) != expected_wg_sites)
     {
-        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'wgMarker' must be uniquely attached to '{s}' (and its vec4 companion)", .{ep_raw.?});
+        try addDiagFn(gpa, rep, .invalid_tune_meta, .err, loc, "@hull-tune-meta 'wgMarker' must be uniquely attached to '{s}' and its companion entry points", .{ep_raw.?});
         return;
     }
     if (!hasRealItemsConst(wgsl, toks, ep_raw.?, def_it, items_marker.?) or
@@ -363,7 +344,8 @@ fn parseMetaLine(
 
     try rep.tune_spaces.append(gpa, .{
         .entry_point = try rep.dupeOwned(gpa, ep_raw.?),
-        .vec4_entry_point = if (vec4_raw) |s| try rep.dupeOwned(gpa, s) else null,
+        .items_entry_point = if (items_comp.name) |s| try rep.dupeOwned(gpa, s) else null,
+        .vec4_entry_point = if (vec4_comp.name) |s| try rep.dupeOwned(gpa, s) else null,
         .workgroups = wgs,
         .workgroups_len = wgs_len,
         .items = items_buf,

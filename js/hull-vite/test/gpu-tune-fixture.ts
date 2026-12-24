@@ -1,10 +1,11 @@
 export const TUNED_HULL_SRC = `hull Params[1] { dt: f32, damping: f32 }
+hull Constants[16] { scale: [16]f32 }
 hull Bodies[256] { alive: [256]u32, x: [256]f32, vx: [256]f32 }
 @tune(workgroup: [32, 64, 128], items: [1, 2, 4], vec: [1, 4])
 @compute(64)
-fn integrate(i: u32, b: mut Bodies, p: Params) {
+fn integrate(i: u32, b: mut Bodies, p: Params, c: Constants) {
   if b.alive[i] == 0 { return }
-  let v = b.vx[i] * p.damping
+  let v = b.vx[i] * p.damping * c.scale[3]
   b.vx[i] = v
   b.x[i] += v * p.dt
 }

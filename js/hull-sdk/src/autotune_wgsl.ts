@@ -57,6 +57,16 @@ export function specializeComputeWgsl(
       `specializeComputeWgsl: vec=4 requested for "${space.entryPoint}" but space.vec4EntryPoint is missing`,
     );
   }
+  if (
+    cfg.vec === 1 &&
+    cfg.items > 1 &&
+    space.defaultItems === 1 &&
+    (!space.itemsEntryPoint || space.itemsEntryPoint.length === 0)
+  ) {
+    throw new Error(
+      `specializeComputeWgsl: items=${cfg.items} requested for "${space.entryPoint}" (defaultItems=1) but space.itemsEntryPoint is missing`,
+    );
+  }
   if (!space.wgMarker || !wgsl.includes(space.wgMarker)) {
     throw new Error(`specializeComputeWgsl: missing wgMarker "${space.wgMarker}" in WGSL source`);
   }
@@ -76,7 +86,11 @@ export function specializeComputeWgsl(
   const nextItems = space.itemsMarker.replace(ITEMS_MARKER_RE, `$1${cfg.items}$2`);
   const code = wgsl.replaceAll(space.wgMarker, nextWg).replaceAll(space.itemsMarker, nextItems);
   const entryPoint =
-    cfg.vec === 4 && space.vec4EntryPoint ? space.vec4EntryPoint : space.entryPoint;
+    cfg.vec === 4 && space.vec4EntryPoint
+      ? space.vec4EntryPoint
+      : cfg.items > 1 && space.itemsEntryPoint
+        ? space.itemsEntryPoint
+        : space.entryPoint;
 
   return { code, entryPoint, workgroupSize: cfg.workgroup, elementsPerInvocation: cfg.items * cfg.vec };
 }
@@ -89,6 +103,7 @@ export function buildGpuFingerprint(
 ): string {
   const spaceSig = [
     space.entryPoint,
+    space.itemsEntryPoint ?? "",
     space.vec4EntryPoint ?? "",
     space.workgroups.join(","),
     space.items.join(","),

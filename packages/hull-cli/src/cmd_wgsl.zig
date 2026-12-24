@@ -50,6 +50,7 @@ fn writeTuneSpacesJson(stdout: anytype, spaces: []const wgsl_check.TuneSpaceMeta
     for (spaces, 0..) |*ts, tsi| {
         if (tsi > 0) try stdout.writeByte(',');
         try json_out.writeJsonKv(stdout, "{\"entryPoint\":", ts.entry_point);
+        if (ts.items_entry_point) |iep| try json_out.writeJsonKv(stdout, ",\"itemsEntryPoint\":", iep);
         if (ts.vec4_entry_point) |v4| try json_out.writeJsonKv(stdout, ",\"vec4EntryPoint\":", v4);
         try stdout.writeAll(",\"workgroups\":[");
         for (ts.wgSlice(), 0..) |w, wi| {

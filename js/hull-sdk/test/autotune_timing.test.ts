@@ -14,6 +14,7 @@ const WGSL = `const _hull_items_t: u32 = 1u;
 
 const GPU_SPACE_24: HullGpuTuneSpace = {
   entryPoint: "main",
+  itemsEntryPoint: "main_items",
   vec4EntryPoint: "main_vec4",
   workgroups: [32, 64, 128, 256],
   items: [1, 2, 4],

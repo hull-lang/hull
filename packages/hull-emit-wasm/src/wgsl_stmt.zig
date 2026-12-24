@@ -258,10 +258,7 @@ fn emitReturn(low: *Lowerer, depth: usize) CompileError!void {
     }
     if (!has_value) {
         try low.writeIndent(depth);
-        return switch (low.return_mode) {
-            .normal => low.write("return;\n", .{}),
-            .continue_loop => low.write("continue;\n", .{}),
-        };
+        return low.write("return;\n", .{});
     }
     const e = try expr_mod.parseExprAs(low, low.ret_ty);
     if (low.ret_ty == .struct_t and e.struct_idx != low.ret_struct) {

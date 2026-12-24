@@ -115,8 +115,11 @@ export function loadHullComputeJs(opts: {
     ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
   });
   return (
-    buildWgslModuleJs(processed, { minify: opts.minify === true, alwaysEmitTuneSpaces: true }) +
-    gpuTablesJs(processed.code)
+    buildWgslModuleJs(processed, {
+      minify: opts.minify === true,
+      alwaysEmitTuneSpaces: true,
+      ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
+    }) + gpuTablesJs(processed.code)
   );
 }
 
@@ -149,7 +152,12 @@ export function loadHullRenderJs(opts: {
       `${opts.entryFile}: ?render import requires at least one \`@vertex\` or \`@fragment\` entry point in render.wgsl`,
     );
   }
-  return buildWgslModuleJs(processed, { minify: opts.minify === true }) + gpuTablesJs(processed.code);
+  return (
+    buildWgslModuleJs(processed, {
+      minify: opts.minify === true,
+      ...(opts.warn !== undefined ? { warn: opts.warn } : {}),
+    }) + gpuTablesJs(processed.code)
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -534,12 +542,13 @@ export function hull(options: HullPluginOptions = {}): Plugin {
         const wgslParsed = parseWgslImportId(rawId);
         if (!wgslParsed) return null;
         const root = config?.root ?? process.cwd();
+        const warn = (msg: string) => (config ? config.logger.warn(msg) : console.warn(msg));
         const processed = processWgslFile({
           hullBin: hullBin || resolveHullBin(root, options.hullBin),
           root,
           wgslFile: wgslParsed.filePath,
           checkHull: options.check ?? false,
-          warn: (msg) => (config ? config.logger.warn(msg) : console.warn(msg)),
+          warn,
         });
         const watchDeps = [resolve(wgslParsed.filePath), ...processed.hullDeps];
         for (const dep of watchDeps) {
@@ -554,7 +563,7 @@ export function hull(options: HullPluginOptions = {}): Plugin {
         const canMinifyRaw = shouldMinifyWgsl && (processed.tuneSpaces?.length ?? 0) === 0;
         return wgslParsed.isRaw
           ? `export default ${JSON.stringify(canMinifyRaw ? minifyWgsl(processed.code) : processed.code)};\n`
-          : buildWgslModuleJs(processed, { minify: shouldMinifyWgsl }) + gpuTablesJs(processed.code);
+          : buildWgslModuleJs(processed, { minify: shouldMinifyWgsl, warn }) + gpuTablesJs(processed.code);
       }
 
       if (!id.startsWith(VIRTUAL_PREFIX)) return null;

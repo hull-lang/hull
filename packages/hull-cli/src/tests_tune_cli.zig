@@ -349,6 +349,7 @@ test "GPU @tune build + hull check --wgsl --json emits validated tune_spaces and
     try std.testing.expectEqual(@as(usize, 1), spaces.len);
     const sp = spaces[0].object;
     try std.testing.expectEqualStrings("step", sp.get("entryPoint").?.string);
+    try std.testing.expectEqualStrings("step_items", sp.get("itemsEntryPoint").?.string);
     try std.testing.expectEqualStrings("step_vec4", sp.get("vec4EntryPoint").?.string);
     try std.testing.expectEqual(@as(i64, 64), sp.get("defaultWorkgroup").?.integer);
     try std.testing.expectEqual(@as(i64, 1), sp.get("defaultItems").?.integer);

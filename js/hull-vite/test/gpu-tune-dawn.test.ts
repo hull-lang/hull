@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { compileHullFile, resolveHullBin } from "../src/compiler.ts";
+import { loadHullComputeJs } from "../src/plugin.ts";
 import { processWgslFile } from "../src/wgsl.ts";
 import { TUNED_HULL_SRC } from "./gpu-tune-fixture.ts";
 
@@ -33,6 +34,27 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
       const clampSpace = processed.tuneSpaces?.find((s) => s.entryPoint === "clamp_hp");
       expect(intSpace).toBeDefined();
       expect(clampSpace).toBeDefined();
+      expect(intSpace?.itemsEntryPoint).toBe("integrate_items");
+      expect(intSpace?.vec4EntryPoint).toBe("integrate_vec4");
+
+      const minModPath = join(root, "sim-min.mjs");
+      writeFileSync(
+        minModPath,
+        loadHullComputeJs({
+          hullBin: HULL_BIN,
+          root,
+          entryFile,
+          check: false,
+          wgslComputePath: compiled.wgslComputePath,
+          minify: true,
+        }),
+        "utf8",
+      );
+      const minMod: {
+        default: string;
+        TUNE_SPACES: { readonly integrate: typeof intSpace };
+      } = await import(`${minModPath}?t=${Date.now()}`);
+      expect(minMod.default.length).toBeLessThan(wgsl.length * 0.85);
 
       const sdkBuilt = await Bun.build({
         entrypoints: [resolve(import.meta.dir, "../../hull-sdk/src/index.ts")],
@@ -60,10 +82,13 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
         const guard = installGpuLeakGuard(device);
 
         const wgsl = ${JSON.stringify(wgsl)};
+        const minWgsl = ${JSON.stringify(minMod.default)};
         const intSpace = ${JSON.stringify(intSpace)};
+        const minIntSpace = ${JSON.stringify(minMod.TUNE_SPACES.integrate)};
         const clampSpace = ${JSON.stringify(clampSpace)};
         const bLayout = HULL_LAYOUT.tables.Bodies;
         const pLayout = HULL_LAYOUT.tables.Params;
+        const cLayout = HULL_LAYOUT.tables.Constants;
         const LEN = 131; // non-multiple-of-4 tail!
         const dt = Math.fround(0.016);
         const damping = Math.fround(0.95);
@@ -86,13 +111,18 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
           const pF32 = new Float32Array(paramsBuf);
           pF32[pLayout.columns.dt.relOffset >>> 2] = dt;
           pF32[pLayout.columns.damping.relOffset >>> 2] = damping;
-          return { bodiesBuf, paramsBuf };
+          const constBuf = new ArrayBuffer(cLayout.totalBytes);
+          new Uint32Array(constBuf)[0] = 16;
+          const cF32 = new Float32Array(constBuf);
+          const scaleOff = cLayout.columns.scale.relOffset >>> 2;
+          for (let i = 0; i < 16; i++) cF32[scaleOff + i] = Math.fround(0.5 + i * 0.25);
+          return { bodiesBuf, paramsBuf, constBuf };
         }
 
-        async function runOnce(space, cfg) {
-          const { bodiesBuf, paramsBuf } = buildSlabs();
+        async function runOnce(srcWgsl, space, cfg) {
+          const { bodiesBuf, paramsBuf, constBuf } = buildSlabs();
           device.pushErrorScope("validation");
-          const spec = specializeComputeWgsl(wgsl, space, cfg);
+          const spec = specializeComputeWgsl(srcWgsl, space, cfg);
           const mod = device.createShaderModule({ code: spec.code });
           const info = await mod.getCompilationInfo();
           const errs = info.messages.filter((m) => m.type === "error");
@@ -103,11 +133,16 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
           });
           const gBodies = device.createBuffer({ size: bodiesBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
           const gParams = device.createBuffer({ size: paramsBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+          const gConst = device.createBuffer({ size: constBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
           const readBuf = device.createBuffer({ size: bodiesBuf.byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
           device.queue.writeBuffer(gBodies, 0, bodiesBuf);
           device.queue.writeBuffer(gParams, 0, paramsBuf);
+          device.queue.writeBuffer(gConst, 0, constBuf);
           const entries = [{ binding: 0, resource: { buffer: gBodies } }];
-          if (space.entryPoint === "integrate") entries.push({ binding: 1, resource: { buffer: gParams } });
+          if (space.entryPoint === "integrate") {
+            entries.push({ binding: 1, resource: { buffer: gParams } });
+            entries.push({ binding: 2, resource: { buffer: gConst } });
+          }
           const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
           const enc = device.createCommandEncoder();
           const pass = enc.beginComputePass();
@@ -123,20 +158,30 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
           await readBuf.mapAsync(GPUMapMode.READ);
           const out = new Uint8Array(readBuf.getMappedRange()).slice();
           readBuf.unmap();
-          gBodies.destroy(); gParams.destroy(); readBuf.destroy();
+          gBodies.destroy(); gParams.destroy(); gConst.destroy(); readBuf.destroy();
           return out;
         }
 
-        const refBytes = await runOnce(intSpace, { workgroup: 64, items: 1, vec: 1 });
+        const refBytes = await runOnce(wgsl, intSpace, { workgroup: 64, items: 1, vec: 1 });
         let checked = 0;
         for (const workgroup of [32, 64, 128]) {
           for (const items of [1, 2, 4]) {
             for (const vec of [1, 4]) {
-              const got = await runOnce(intSpace, { workgroup, items, vec });
+              const got = await runOnce(wgsl, intSpace, { workgroup, items, vec });
               assert.deepEqual(got, refBytes, \`integrate mismatch at wg=\${workgroup} items=\${items} vec=\${vec}\`);
               checked += 1;
             }
           }
+        }
+        // Verify minified tuned WGSL matches refBytes with 0-byte diff across items=1, items=2, vec=4!
+        for (const cfg of [
+          { workgroup: 64, items: 1, vec: 1 },
+          { workgroup: 64, items: 2, vec: 1 },
+          { workgroup: 128, items: 2, vec: 4 },
+        ]) {
+          const gotMin = await runOnce(minWgsl, minIntSpace, cfg);
+          assert.deepEqual(gotMin, refBytes, \`minified integrate mismatch at \${JSON.stringify(cfg)}\`);
+          checked += 1;
         }
         const refF32 = new Float32Array(refBytes.buffer);
         const xOff = bLayout.columns.x.relOffset >>> 2;
@@ -146,40 +191,43 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
         assert.notEqual(refF32[xOff + 130], initF32[xOff + 130], "live tail row 130 must be updated");
         assert.equal(refF32[xOff + 131], initF32[xOff + 131], "OOB row 131 must stay untouched");
 
-        const clampRef = await runOnce(clampSpace, { workgroup: 64, items: 1, vec: 1 });
+        const clampRef = await runOnce(wgsl, clampSpace, { workgroup: 64, items: 1, vec: 1 });
         for (const workgroup of [32, 64]) {
           for (const items of [1, 2]) {
             for (const vec of [1, 4]) {
-              const got = await runOnce(clampSpace, { workgroup, items, vec });
+              const got = await runOnce(wgsl, clampSpace, { workgroup, items, vec });
               assert.deepEqual(got, clampRef, \`clamp_hp mismatch at wg=\${workgroup} items=\${items} vec=\${vec}\`);
               checked += 1;
             }
           }
         }
 
-        const { bodiesBuf, paramsBuf } = buildSlabs();
+        const { bodiesBuf, paramsBuf, constBuf } = buildSlabs();
         const gBodies = device.createBuffer({ size: bodiesBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         const gParams = device.createBuffer({ size: paramsBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const gConst = device.createBuffer({ size: constBuf.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(gBodies, 0, bodiesBuf);
         device.queue.writeBuffer(gParams, 0, paramsBuf);
+        device.queue.writeBuffer(gConst, 0, constBuf);
         guard.resetFrameBaseline();
         const cache = createTuneCache({ indexedDB: null, localStorage: null });
         const tuned = await tuneComputeKernel(
           device,
-          wgsl,
-          intSpace,
+          minWgsl,
+          minIntSpace,
           (p) => device.createBindGroup({
             layout: p.getBindGroupLayout(0),
             entries: [
               { binding: 0, resource: { buffer: gBodies } },
               { binding: 1, resource: { buffer: gParams } },
+              { binding: 2, resource: { buffer: gConst } },
             ],
           }),
           LEN,
           { cache, budgetMs: 300, minSampleMs: 1 },
         );
         const delta = guard.getDeltaSinceBaseline();
-        gBodies.destroy(); gParams.destroy(); guard.dispose(); device.destroy();
+        gBodies.destroy(); gParams.destroy(); gConst.destroy(); guard.dispose(); device.destroy();
         console.log(JSON.stringify({ skipped: false, checked, config: tuned.config, delta }));
       `;
 
@@ -194,7 +242,7 @@ describe("@hull-lang/vite Track 9B: Dawn Metal GPU @tune bit-exact parity", () =
         delta?: { liveBuffersDelta: number; liveTexturesDelta: number };
       };
       if (!out.skipped) {
-        expect(out.checked).toBe(26);
+        expect(out.checked).toBe(29);
         expect(out.delta?.liveBuffersDelta).toBe(0);
         expect(out.delta?.liveTexturesDelta).toBe(0);
         expect([32, 64, 128]).toContain(out.config?.workgroup ?? 0);

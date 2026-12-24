@@ -3,6 +3,7 @@
 
 export interface WgslTuneSpaceMeta {
   readonly entryPoint: string;
+  readonly itemsEntryPoint?: string | undefined;
   readonly vec4EntryPoint?: string | undefined;
   readonly workgroups: readonly number[];
   readonly items: readonly number[];
@@ -60,9 +61,25 @@ function parseOneTuneSpace(v: unknown, absWgsl: string): WgslTuneSpaceMeta {
   if (typeof v.entryPoint !== "string" || v.entryPoint.length === 0) {
     throw new Error(`${absWgsl}: tune_spaces entry missing non-empty string entryPoint`);
   }
+  let itemsEntryPoint: string | undefined;
+  if (v.itemsEntryPoint !== undefined && v.itemsEntryPoint !== null) {
+    if (
+      typeof v.itemsEntryPoint !== "string" ||
+      v.itemsEntryPoint.length === 0 ||
+      v.itemsEntryPoint === v.entryPoint
+    ) {
+      throw new Error(`${absWgsl}: tune_spaces.${v.entryPoint} has invalid itemsEntryPoint`);
+    }
+    itemsEntryPoint = v.itemsEntryPoint;
+  }
   let vec4EntryPoint: string | undefined;
   if (v.vec4EntryPoint !== undefined && v.vec4EntryPoint !== null) {
-    if (typeof v.vec4EntryPoint !== "string" || v.vec4EntryPoint.length === 0) {
+    if (
+      typeof v.vec4EntryPoint !== "string" ||
+      v.vec4EntryPoint.length === 0 ||
+      v.vec4EntryPoint === v.entryPoint ||
+      v.vec4EntryPoint === itemsEntryPoint
+    ) {
       throw new Error(`${absWgsl}: tune_spaces.${v.entryPoint} has invalid vec4EntryPoint`);
     }
     vec4EntryPoint = v.vec4EntryPoint;
@@ -79,6 +96,11 @@ function parseOneTuneSpace(v: unknown, absWgsl: string): WgslTuneSpaceMeta {
   if (typeof v.defaultItems !== "number" || !items.includes(v.defaultItems)) {
     throw new Error(`${absWgsl}: tune_spaces.${v.entryPoint} defaultItems not in items`);
   }
+  if (v.defaultItems === 1 && items.some((n) => n > 1) && itemsEntryPoint === undefined) {
+    throw new Error(
+      `${absWgsl}: tune_spaces.${v.entryPoint} includes items>1 with defaultItems=1 without itemsEntryPoint`,
+    );
+  }
   if ((v.defaultVec !== 1 && v.defaultVec !== 4) || !vecs.includes(v.defaultVec)) {
     throw new Error(`${absWgsl}: tune_spaces.${v.entryPoint} defaultVec not in vecs`);
   }
@@ -94,6 +116,7 @@ function parseOneTuneSpace(v: unknown, absWgsl: string): WgslTuneSpaceMeta {
 
   return {
     entryPoint: v.entryPoint,
+    ...(itemsEntryPoint !== undefined ? { itemsEntryPoint } : {}),
     ...(vec4EntryPoint !== undefined ? { vec4EntryPoint } : {}),
     workgroups,
     items,
@@ -136,6 +159,9 @@ export function emitTuneSpacesJs(
   }
   const entries = list.map((sp) => {
     const fields: string[] = [`entryPoint:${JSON.stringify(sp.entryPoint)}`];
+    if (sp.itemsEntryPoint !== undefined) {
+      fields.push(`itemsEntryPoint:${JSON.stringify(sp.itemsEntryPoint)}`);
+    }
     if (sp.vec4EntryPoint !== undefined) {
       fields.push(`vec4EntryPoint:${JSON.stringify(sp.vec4EntryPoint)}`);
     }
@@ -164,21 +190,25 @@ export function emitTuneSpacesDts(
     return alwaysEmit ? "\nexport const TUNE_SPACES: {};" : "";
   }
   const lines = list.map((sp) => {
+    const itemsLine =
+      sp.itemsEntryPoint !== undefined
+        ? `\n    readonly itemsEntryPoint: ${JSON.stringify(sp.itemsEntryPoint)};`
+        : "";
     const vec4Line =
       sp.vec4EntryPoint !== undefined
         ? `\n    readonly vec4EntryPoint: ${JSON.stringify(sp.vec4EntryPoint)};`
         : "";
     return (
       `  readonly ${JSON.stringify(sp.entryPoint)}: {\n` +
-      `    readonly entryPoint: ${JSON.stringify(sp.entryPoint)};${vec4Line}\n` +
+      `    readonly entryPoint: ${JSON.stringify(sp.entryPoint)};${itemsLine}${vec4Line}\n` +
       `    readonly workgroups: readonly [${sp.workgroups.join(", ")}];\n` +
       `    readonly items: readonly [${sp.items.join(", ")}];\n` +
       `    readonly vecs: readonly [${sp.vecs.join(", ")}];\n` +
       `    readonly defaultWorkgroup: ${sp.defaultWorkgroup};\n` +
       `    readonly defaultItems: ${sp.defaultItems};\n` +
       `    readonly defaultVec: ${sp.defaultVec};\n` +
-      `    readonly wgMarker: ${JSON.stringify(sp.wgMarker)};\n` +
-      `    readonly itemsMarker: ${JSON.stringify(sp.itemsMarker)};\n` +
+      `    readonly wgMarker: string;\n` +
+      `    readonly itemsMarker: string;\n` +
       `    readonly bitExact: true;\n` +
       `  };`
     );
