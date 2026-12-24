@@ -272,9 +272,13 @@ export {
   classifyMemoryTier,
   createMemoryBudgetSentinel,
   type GuardAllocationOptions,
+  type LockInfoLike,
+  type LockManagerLike,
+  type LockManagerSnapshotLike,
   type MemoryBudgetSentinelHandle,
   type MemoryBudgetSentinelOptions,
   type MemoryTier,
+  type SentinelWindowLike,
 } from "./memory_sentinel";
 
 export {

@@ -28,6 +28,7 @@ export type ComputeBackendDecision =
       readonly wasmStepMs: number | null;
       readonly wasmThreads: number;
       readonly cached: boolean;
+      readonly wasmError?: unknown;
     }
   | {
       readonly backend: "wasm";
@@ -42,11 +43,12 @@ export type ComputeBackendDecision =
       readonly wasmStepMs: number;
       readonly wasmThreads: number;
       readonly cached: boolean;
+      readonly gpuError?: unknown;
     };
 
 export interface SelectComputeBackendOptions {
   readonly hasWebGpu: boolean;
-  readonly probeGpu?: () => Promise<BackendProbeResult> | BackendProbeResult;
+  readonly probeGpu?: (signal?: AbortSignal) => Promise<BackendProbeResult> | BackendProbeResult;
   readonly probeWasm?: () => Promise<BackendProbeResult> | BackendProbeResult;
   readonly maxGpuCompileMs?: number;
   readonly gpuSpeedupMargin?: number;
@@ -54,6 +56,7 @@ export interface SelectComputeBackendOptions {
   readonly cacheKey?: string;
   readonly cacheTtlMs?: number;
   readonly adapterInfo?: GpuAdapterInfoLike | null;
+  readonly envSignature?: string;
   readonly isMobile?: boolean;
   readonly hardwareConcurrency?: number;
   readonly crossOriginIsolated?: boolean;
@@ -61,12 +64,12 @@ export interface SelectComputeBackendOptions {
 }
 
 interface CachedBackendPayload {
-  readonly version: 1;
-  readonly backend: "webgpu" | "wasm";
-  readonly gpuStepMs: number | null;
-  readonly gpuCompileMs: number | null;
+  readonly version: 2;
+  readonly wasmThreads: number;
+  readonly gpuStepMs: number;
+  readonly gpuCompileMs: number;
   readonly wasmStepMs: number | null;
-  readonly hadWebGpu: boolean;
+  readonly gpuProbed: boolean;
   readonly envSignature: string;
 }
 
@@ -75,6 +78,11 @@ const DEFAULT_MOBILE_MAX_GPU_COMPILE_MS = 1200;
 const DEFAULT_GPU_SPEEDUP_MARGIN = 1.05;
 const DEFAULT_MOBILE_MAX_THREADS = 6;
 const DEFAULT_DESKTOP_MAX_THREADS = 16;
+
+const inFlightSelections = new WeakMap<
+  TuneCacheHandle,
+  Map<string, Promise<ComputeBackendDecision>>
+>();
 
 function readCrossOriginIsolated(): boolean {
   if (typeof crossOriginIsolated !== "undefined") {
@@ -133,56 +141,298 @@ function isNonNegativeFinite(v: unknown): v is number {
 
 function parseCachedPayload(raw: unknown): CachedBackendPayload | null {
   if (typeof raw !== "object" || raw === null) return null;
-  if (!("version" in raw) || raw.version !== 1) return null;
-  if (!("backend" in raw) || (raw.backend !== "webgpu" && raw.backend !== "wasm")) return null;
-  if (!("hadWebGpu" in raw) || typeof raw.hadWebGpu !== "boolean") return null;
+  if (!("version" in raw) || raw.version !== 2) return null;
+  if (!("wasmThreads" in raw) || !isPositiveFinite(raw.wasmThreads)) return null;
+  if (!("gpuProbed" in raw) || typeof raw.gpuProbed !== "boolean") return null;
   if (!("envSignature" in raw) || typeof raw.envSignature !== "string") return null;
+  if (!("gpuStepMs" in raw) || !isPositiveFinite(raw.gpuStepMs)) return null;
+  if (!("gpuCompileMs" in raw) || !isNonNegativeFinite(raw.gpuCompileMs)) return null;
 
-  const gpuStepMs: unknown = "gpuStepMs" in raw ? raw.gpuStepMs : null;
-  const gpuCompileMs: unknown = "gpuCompileMs" in raw ? raw.gpuCompileMs : null;
   const wasmStepMs: unknown = "wasmStepMs" in raw ? raw.wasmStepMs : null;
-
-  const validGpuStep = gpuStepMs === null || isPositiveFinite(gpuStepMs);
-  const validGpuCompile = gpuCompileMs === null || isNonNegativeFinite(gpuCompileMs);
-  const validWasmStep = wasmStepMs === null || isPositiveFinite(wasmStepMs);
-  if (!validGpuStep || !validGpuCompile || !validWasmStep) return null;
-
-  if (raw.backend === "webgpu") {
-    if (!isPositiveFinite(gpuStepMs) || !isNonNegativeFinite(gpuCompileMs)) return null;
-  } else if (!isPositiveFinite(wasmStepMs)) {
-    return null;
-  }
+  if (wasmStepMs !== null && !isPositiveFinite(wasmStepMs)) return null;
 
   return {
-    version: 1,
-    backend: raw.backend,
-    gpuStepMs: isPositiveFinite(gpuStepMs) ? gpuStepMs : null,
-    gpuCompileMs: isNonNegativeFinite(gpuCompileMs) ? gpuCompileMs : null,
-    wasmStepMs: isPositiveFinite(wasmStepMs) ? wasmStepMs : null,
-    hadWebGpu: raw.hadWebGpu,
+    version: 2,
+    wasmThreads: Math.floor(raw.wasmThreads),
+    gpuStepMs: raw.gpuStepMs,
+    gpuCompileMs: raw.gpuCompileMs,
+    wasmStepMs,
+    gpuProbed: raw.gpuProbed,
     envSignature: raw.envSignature,
   };
 }
 
-function toCachedPayload(
-  decision: ComputeBackendDecision,
-  hadWebGpu: boolean,
+type GpuProbeOutcome =
+  | { readonly kind: "ok"; readonly stepMs: number; readonly compileMs: number }
+  | { readonly kind: "timeout" }
+  | { readonly kind: "error"; readonly error: unknown };
+
+async function runGpuProbeWithOptionalTimeout(
+  probeGpu: (signal?: AbortSignal) => Promise<BackendProbeResult> | BackendProbeResult,
+  timeoutMs: number | null,
+): Promise<GpuProbeOutcome> {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const gpuPromise = Promise.resolve().then(() => probeGpu(controller?.signal));
+  gpuPromise.catch(() => {});
+
+  const wrapped = gpuPromise.then(
+    (res): GpuProbeOutcome => {
+      const compileMs = res.compileMs ?? 0;
+      if (isPositiveFinite(res.stepMs) && isNonNegativeFinite(compileMs)) {
+        return { kind: "ok", stepMs: res.stepMs, compileMs };
+      }
+      return {
+        kind: "error",
+        error: new RangeError(
+          `Invalid GPU probe metrics (stepMs=${res.stepMs}, compileMs=${compileMs})`,
+        ),
+      };
+    },
+    (error: unknown): GpuProbeOutcome => ({ kind: "error", error }),
+  );
+
+  if (timeoutMs === null) {
+    return wrapped;
+  }
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<GpuProbeOutcome>((resolve) => {
+    timerId = setTimeout(() => {
+      controller?.abort();
+      resolve({ kind: "timeout" });
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([wrapped, timeoutPromise]);
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
+}
+
+async function runSelectComputeBackend(
+  opts: SelectComputeBackendOptions,
+  wasmThreads: number,
+  maxGpuCompileMs: number,
+  gpuSpeedupMargin: number,
   envSignature: string,
-): CachedBackendPayload {
+  canUseGpuCache: boolean,
+): Promise<ComputeBackendDecision> {
+  const persistMeasurement = async (
+    gpuStepMs: number,
+    gpuCompileMs: number,
+    wasmStepMs: number | null,
+  ): Promise<void> => {
+    if (!canUseGpuCache || !opts.cache || !opts.cacheKey) return;
+    const payload: CachedBackendPayload = {
+      version: 2,
+      wasmThreads,
+      gpuStepMs,
+      gpuCompileMs,
+      wasmStepMs,
+      gpuProbed: true,
+      envSignature,
+    };
+    await opts.cache.set(opts.cacheKey, payload, opts.cacheTtlMs);
+  };
+
+  // Validate cached measurements live against every deciding input.
+  if (canUseGpuCache && opts.cache && opts.cacheKey) {
+    const cachedRaw = await opts.cache.get<unknown>(opts.cacheKey);
+    const cached = parseCachedPayload(cachedRaw);
+    if (
+      cached &&
+      cached.envSignature === envSignature &&
+      cached.wasmThreads === wasmThreads
+    ) {
+      if (!opts.hasWebGpu) {
+        await opts.cache.delete(opts.cacheKey);
+      } else if (
+        !(opts.hasWebGpu && !cached.gpuProbed && opts.probeGpu !== undefined) &&
+        !(opts.probeWasm !== undefined && cached.wasmStepMs === null)
+      ) {
+        if (cached.wasmStepMs === null) {
+          // GPU-only caller: never demote cached GPU-only measurements when no Wasm fallback exists.
+          return {
+            backend: "webgpu",
+            reason: "cached",
+            gpuStepMs: cached.gpuStepMs,
+            gpuCompileMs: cached.gpuCompileMs,
+            wasmStepMs: null,
+            wasmThreads,
+            cached: true,
+          };
+        }
+        const pickWebGpu =
+          cached.gpuCompileMs <= maxGpuCompileMs &&
+          cached.gpuStepMs * gpuSpeedupMargin < cached.wasmStepMs;
+        if (pickWebGpu) {
+          return {
+            backend: "webgpu",
+            reason: "cached",
+            gpuStepMs: cached.gpuStepMs,
+            gpuCompileMs: cached.gpuCompileMs,
+            wasmStepMs: cached.wasmStepMs,
+            wasmThreads,
+            cached: true,
+          };
+        }
+        return {
+          backend: "wasm",
+          reason: "cached",
+          gpuStepMs: cached.gpuStepMs,
+          gpuCompileMs: cached.gpuCompileMs,
+          wasmStepMs: cached.wasmStepMs,
+          wasmThreads,
+          cached: true,
+        };
+      }
+    }
+  }
+
+  // Never cache unprobed / unavailable GPU fallbacks.
+  if (!opts.hasWebGpu || !opts.probeGpu) {
+    if (!opts.probeWasm) {
+      throw new Error("selectComputeBackend: WebGPU is unavailable and no probeWasm was provided");
+    }
+    const wasmRes = await opts.probeWasm();
+    if (!isPositiveFinite(wasmRes.stepMs)) {
+      throw new RangeError(`selectComputeBackend: invalid Wasm stepMs (${wasmRes.stepMs})`);
+    }
+    return {
+      backend: "wasm",
+      reason: "gpu-unavailable",
+      gpuStepMs: null,
+      gpuCompileMs: null,
+      wasmStepMs: wasmRes.stepMs,
+      wasmThreads,
+      cached: false,
+    };
+  }
+
+  let wasmStepMs: number | null = null;
+  let wasmErr: unknown = null;
+  let hasWasmError = false;
+  if (opts.probeWasm) {
+    try {
+      const wasmRes = await opts.probeWasm();
+      if (isPositiveFinite(wasmRes.stepMs)) {
+        wasmStepMs = wasmRes.stepMs;
+      } else {
+        hasWasmError = true;
+        wasmErr = new RangeError(`Invalid Wasm stepMs (${wasmRes.stepMs})`);
+      }
+    } catch (err: unknown) {
+      hasWasmError = true;
+      wasmErr = err;
+    }
+  }
+
+  // Enforce real wall-clock compile timeout race whenever a Wasm fallback succeeded.
+  const gpuOutcome = await runGpuProbeWithOptionalTimeout(
+    opts.probeGpu,
+    wasmStepMs !== null ? maxGpuCompileMs : null,
+  );
+
+  if (gpuOutcome.kind === "timeout") {
+    if (wasmStepMs === null) {
+      throw new Error("selectComputeBackend: WebGPU probe timed out with no Wasm fallback");
+    }
+    // Incomplete timed-out probe is not persisted.
+    return {
+      backend: "wasm",
+      reason: "gpu-compile-timeout",
+      gpuStepMs: null,
+      gpuCompileMs: maxGpuCompileMs,
+      wasmStepMs,
+      wasmThreads,
+      cached: false,
+    };
+  }
+
+  if (gpuOutcome.kind === "error") {
+    if (wasmStepMs === null) {
+      const errors: unknown[] = [gpuOutcome.error];
+      if (hasWasmError) errors.push(wasmErr);
+      throw new AggregateError(
+        errors,
+        "selectComputeBackend: both WebGPU and Wasm probes failed",
+      );
+    }
+    // Temporary GPU failure is never persisted.
+    return {
+      backend: "wasm",
+      reason: "gpu-failed",
+      gpuStepMs: null,
+      gpuCompileMs: null,
+      wasmStepMs,
+      wasmThreads,
+      cached: false,
+      gpuError: gpuOutcome.error,
+    };
+  }
+
+  const { stepMs: gpuStepMs, compileMs: gpuCompileMs } = gpuOutcome;
+
+  if (wasmStepMs === null) {
+    // Only cache GPU-only result when Wasm was intentionally omitted (not when Wasm transiently threw).
+    if (!hasWasmError) {
+      await persistMeasurement(gpuStepMs, gpuCompileMs, null);
+    }
+    return {
+      backend: "webgpu",
+      reason: "wasm-unavailable",
+      gpuStepMs,
+      gpuCompileMs,
+      wasmStepMs: null,
+      wasmThreads,
+      cached: false,
+      ...(hasWasmError ? { wasmError: wasmErr } : {}),
+    };
+  }
+
+  // Both GPU and Wasm succeeded with real measurements: persist measurements cleanly.
+  await persistMeasurement(gpuStepMs, gpuCompileMs, wasmStepMs);
+
+  if (gpuCompileMs > maxGpuCompileMs) {
+    return {
+      backend: "wasm",
+      reason: "gpu-compile-timeout",
+      gpuStepMs,
+      gpuCompileMs,
+      wasmStepMs,
+      wasmThreads,
+      cached: false,
+    };
+  }
+
+  if (gpuStepMs * gpuSpeedupMargin < wasmStepMs) {
+    return {
+      backend: "webgpu",
+      reason: "faster",
+      gpuStepMs,
+      gpuCompileMs,
+      wasmStepMs,
+      wasmThreads,
+      cached: false,
+    };
+  }
+
   return {
-    version: 1,
-    backend: decision.backend,
-    gpuStepMs: decision.gpuStepMs,
-    gpuCompileMs: decision.gpuCompileMs,
-    wasmStepMs: decision.wasmStepMs,
-    hadWebGpu,
-    envSignature,
+    backend: "wasm",
+    reason: "faster",
+    gpuStepMs,
+    gpuCompileMs,
+    wasmStepMs,
+    wasmThreads,
+    cached: false,
   };
 }
 
 /**
  * Selects between WebGPU and Wasm SIMD execution based on live capability, shader compile
- * latency budget, step-time speedup margin, and optional persistent cache.
+ * latency budget (with real timeout race + `AbortSignal`), step-time speedup margin, and
+ * optional persistent cache with concurrent in-flight deduplication.
  */
 export async function selectComputeBackend(
   opts: SelectComputeBackendOptions,
@@ -215,170 +465,50 @@ export async function selectComputeBackend(
     threadOpts.maxThreads = opts.maxThreads;
   }
   const wasmThreads = recommendedWasmThreads(threadOpts);
-  const envSignature = detectEnvSignature(opts.adapterInfo);
 
-  const persistDecision = async (decision: ComputeBackendDecision): Promise<ComputeBackendDecision> => {
-    if (opts.cache && opts.cacheKey) {
-      await opts.cache.set(
-        opts.cacheKey,
-        toCachedPayload(decision, opts.hasWebGpu, envSignature),
-        opts.cacheTtlMs,
-      );
-    }
-    return decision;
-  };
+  const hasExplicitIdentity = opts.envSignature !== undefined || opts.adapterInfo != null;
+  const envSignature = opts.envSignature ?? detectEnvSignature(opts.adapterInfo);
 
   if (opts.cache && opts.cacheKey) {
-    const cachedRaw = await opts.cache.get<unknown>(opts.cacheKey);
-    const cached = parseCachedPayload(cachedRaw);
-    if (cached && cached.envSignature === envSignature) {
-      if (cached.backend === "webgpu") {
-        if (
-          opts.hasWebGpu &&
-          cached.gpuStepMs !== null &&
-          cached.gpuCompileMs !== null &&
-          cached.gpuCompileMs <= maxGpuCompileMs
-        ) {
-          return {
-            backend: "webgpu",
-            reason: "cached",
-            gpuStepMs: cached.gpuStepMs,
-            gpuCompileMs: cached.gpuCompileMs,
-            wasmStepMs: cached.wasmStepMs,
-            wasmThreads,
-            cached: true,
-          };
-        }
-        await opts.cache.delete(opts.cacheKey);
-      } else if (cached.wasmStepMs !== null) {
-        const gpuNewlyAvailable = !cached.hadWebGpu && opts.hasWebGpu && opts.probeGpu !== undefined;
-        if (!gpuNewlyAvailable) {
-          return {
-            backend: "wasm",
-            reason: "cached",
-            gpuStepMs: cached.gpuStepMs,
-            gpuCompileMs: cached.gpuCompileMs,
-            wasmStepMs: cached.wasmStepMs,
-            wasmThreads,
-            cached: true,
-          };
-        }
-      }
+    let byKey = inFlightSelections.get(opts.cache);
+    if (!byKey) {
+      byKey = new Map<string, Promise<ComputeBackendDecision>>();
+      inFlightSelections.set(opts.cache, byKey);
     }
-  }
+    const inFlightKey = [
+      opts.cacheKey,
+      envSignature,
+      String(hasExplicitIdentity),
+      String(opts.hasWebGpu),
+      String(wasmThreads),
+      String(maxGpuCompileMs),
+      String(gpuSpeedupMargin),
+      String(opts.probeGpu !== undefined),
+      String(opts.probeWasm !== undefined),
+    ].join("|");
+    const existing = byKey.get(inFlightKey);
+    if (existing) return existing;
 
-  if (!opts.hasWebGpu || !opts.probeGpu) {
-    if (!opts.probeWasm) {
-      throw new Error("selectComputeBackend: WebGPU is unavailable and no probeWasm was provided");
-    }
-    const wasmRes = await opts.probeWasm();
-    if (!isPositiveFinite(wasmRes.stepMs)) {
-      throw new RangeError(`selectComputeBackend: invalid Wasm stepMs (${wasmRes.stepMs})`);
-    }
-    return persistDecision({
-      backend: "wasm",
-      reason: "gpu-unavailable",
-      gpuStepMs: null,
-      gpuCompileMs: null,
-      wasmStepMs: wasmRes.stepMs,
+    const promise = runSelectComputeBackend(
+      opts,
       wasmThreads,
-      cached: false,
+      maxGpuCompileMs,
+      gpuSpeedupMargin,
+      envSignature,
+      hasExplicitIdentity,
+    ).finally(() => {
+      byKey.delete(inFlightKey);
     });
+    byKey.set(inFlightKey, promise);
+    return promise;
   }
 
-  let wasmStepMs: number | null = null;
-  let wasmErr: unknown = null;
-  if (opts.probeWasm) {
-    try {
-      const wasmRes = await opts.probeWasm();
-      if (isPositiveFinite(wasmRes.stepMs)) {
-        wasmStepMs = wasmRes.stepMs;
-      } else {
-        wasmErr = new RangeError(`Invalid Wasm stepMs (${wasmRes.stepMs})`);
-      }
-    } catch (err: unknown) {
-      wasmErr = err;
-    }
-  }
-
-  let gpuStepMs: number | null = null;
-  let gpuCompileMs: number | null = null;
-  let gpuErr: unknown = null;
-  try {
-    const gpuRes = await opts.probeGpu();
-    const compileMs = gpuRes.compileMs ?? 0;
-    if (isPositiveFinite(gpuRes.stepMs) && isNonNegativeFinite(compileMs)) {
-      gpuStepMs = gpuRes.stepMs;
-      gpuCompileMs = compileMs;
-    } else {
-      gpuErr = new RangeError(
-        `Invalid GPU probe metrics (stepMs=${gpuRes.stepMs}, compileMs=${compileMs})`,
-      );
-    }
-  } catch (err: unknown) {
-    gpuErr = err;
-  }
-
-  if (gpuStepMs === null || gpuCompileMs === null) {
-    if (wasmStepMs === null) {
-      if (gpuErr instanceof Error) throw gpuErr;
-      if (wasmErr instanceof Error) throw wasmErr;
-      throw new Error("selectComputeBackend: both WebGPU and Wasm probes failed");
-    }
-    return persistDecision({
-      backend: "wasm",
-      reason: "gpu-failed",
-      gpuStepMs: null,
-      gpuCompileMs: null,
-      wasmStepMs,
-      wasmThreads,
-      cached: false,
-    });
-  }
-
-  if (wasmStepMs === null) {
-    return persistDecision({
-      backend: "webgpu",
-      reason: "wasm-unavailable",
-      gpuStepMs,
-      gpuCompileMs,
-      wasmStepMs: null,
-      wasmThreads,
-      cached: false,
-    });
-  }
-
-  if (gpuCompileMs > maxGpuCompileMs) {
-    return persistDecision({
-      backend: "wasm",
-      reason: "gpu-compile-timeout",
-      gpuStepMs,
-      gpuCompileMs,
-      wasmStepMs,
-      wasmThreads,
-      cached: false,
-    });
-  }
-
-  if (gpuStepMs * gpuSpeedupMargin < wasmStepMs) {
-    return persistDecision({
-      backend: "webgpu",
-      reason: "faster",
-      gpuStepMs,
-      gpuCompileMs,
-      wasmStepMs,
-      wasmThreads,
-      cached: false,
-    });
-  }
-
-  return persistDecision({
-    backend: "wasm",
-    reason: "faster",
-    gpuStepMs,
-    gpuCompileMs,
-    wasmStepMs,
+  return runSelectComputeBackend(
+    opts,
     wasmThreads,
-    cached: false,
-  });
+    maxGpuCompileMs,
+    gpuSpeedupMargin,
+    envSignature,
+    hasExplicitIdentity,
+  );
 }

@@ -1,8 +1,31 @@
-// OOM crash-sentinel VRAM budgeter with tier classification and crash-ratchet persistence.
+// OOM crash-sentinel VRAM budgeter with tier classification, cross-tab lock hygiene,
+// and crash-ratchet persistence.
 
 import type { GpuAdapterInfoLike } from "./autotune_cache";
 
 export type MemoryTier = "discrete" | "uma" | "mobile";
+
+export interface LockInfoLike {
+  readonly name?: string;
+}
+
+export interface LockManagerSnapshotLike {
+  readonly held?: readonly LockInfoLike[];
+}
+
+export interface LockManagerLike {
+  request<T>(
+    name: string,
+    options: { readonly ifAvailable?: boolean },
+    callback: (lock: object | null) => Promise<T> | T,
+  ): Promise<T>;
+  query?(): Promise<LockManagerSnapshotLike>;
+}
+
+export interface SentinelWindowLike {
+  addEventListener(type: "pagehide", listener: () => void): void;
+  removeEventListener(type: "pagehide", listener: () => void): void;
+}
 
 export interface MemoryBudgetSentinelOptions {
   readonly storageKey?: string;
@@ -16,6 +39,9 @@ export interface MemoryBudgetSentinelOptions {
   readonly crashRatchetRatio?: number;
   readonly ratchetOnError?: boolean;
   readonly storage?: Storage | null;
+  readonly locks?: LockManagerLike | null;
+  readonly window?: SentinelWindowLike | null;
+  readonly instanceId?: string;
   readonly now?: () => number;
 }
 
@@ -26,9 +52,16 @@ export interface GuardAllocationOptions {
 export interface MemoryBudgetSentinelHandle {
   readonly tier: MemoryTier;
   readonly budgetBytes: number;
+  readonly activePendingBytes: number;
   readonly recoveredFromOomCrash: boolean;
   readonly lastCrashBytes: number | null;
+  readonly ready: Promise<void>;
   canFit(bytes: number): boolean;
+  /**
+   * Guards an in-flight allocation during `allocate()` + optional `confirm()` (e.g.
+   * `device.queue.onSubmittedWorkDone()`). Counts in-flight bytes against `budgetBytes`
+   * until settlement and persists a crash-sentinel marker while the allocation is active.
+   */
   guardAllocation<T>(
     bytes: number,
     allocate: () => T | Promise<T>,
@@ -37,13 +70,21 @@ export interface MemoryBudgetSentinelHandle {
   ): Promise<T>;
   setBudgetBytes(bytes: number): void;
   resetBudget(): void;
+  dispose(): void;
 }
 
-interface PersistedSentinelRecord {
-  readonly budgetBytes: number | null;
-  readonly pendingBytes: number | null;
-  readonly startedAt: number | null;
+interface PendingInstanceEntry {
+  readonly bytes: number;
+  readonly startedAt: number;
+}
+
+interface ParsedPersistedState {
+  readonly ratchetedBudgetBytes: number | null;
+  readonly manualBudgetBytes: number | null;
+  readonly legacyBudgetBytes: number | null;
+  readonly legacyPendingBytes: number | null;
   readonly lastCrashBytes: number | null;
+  readonly pending: Record<string, PendingInstanceEntry>;
 }
 
 const BYTES_PER_MB = 1024 * 1024;
@@ -55,35 +96,64 @@ const DEFAULT_MIN_BUDGET_MB = 128;
 const DEFAULT_CRASH_RATCHET_RATIO = 0.75;
 
 const MOBILE_UA_RE = /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini/i;
+const TRADEMARK_RE = /\((?:tm|r)\)|[™®]/gi;
 const DISCRETE_INTEL_RE = /\barc\b.*\b(a[357]\d0|b[57]\d0|pro\s+a)/i;
 const INTEGRATED_AMD_RE =
-  /\b(apu|integrated|vega\s*[3-9]|vega\s*1[01]|radeon\s*[678]\d0m|radeon\s*graphics|van\s*gogh|rembrandt|phoenix|hawk\s*point|strix|mendocino|cezanne|renoir|lucienne|picasso|raven)\b/i;
+  /\b(apu|integrated|vega(?!\s*(?:56|64|frontier))|radeon\s*[678]\d0m|radeon\s*graphics|gcn-?5|van\s*gogh|rembrandt|phoenix|hawk\s*point|strix|mendocino|cezanne|renoir|lucienne|picasso|raven)\b/i;
 const MOBILE_OR_SOC_GPU_RE = /\b(qualcomm|adreno|mali|immortalis|powervr|imgtec)\b/i;
 const OOM_ERROR_RE =
-  /out[-_\s]?of[-_\s]?memory|\boom\b|allocation failed|could not allocate|failed to allocate|insufficient memory|memory limit|exceeds.*memory/i;
+  /out[ _-]?of[ _-]?(?:device|host|gpu)?[ _-]?memory|\boom\b|allocation failed|could not allocate|failed to allocate|insufficient memory/i;
 
-/** Conservatively detects mobile devices from UA-CH or `navigator.userAgent`. */
+let nextInstanceSeq = 1;
+
+function createInstanceId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const seq = nextInstanceSeq++;
+  return `inst-${Date.now().toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Conservatively detects mobile devices from UA-CH, `navigator.userAgent`, and iPadOS touch hints. */
 export function detectIsMobile(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav: object = navigator;
   if ("userAgentData" in nav) {
     const uad: unknown = nav.userAgentData;
-    if (typeof uad === "object" && uad !== null && "mobile" in uad && typeof uad.mobile === "boolean") {
+    if (
+      typeof uad === "object" &&
+      uad !== null &&
+      "mobile" in uad &&
+      typeof uad.mobile === "boolean"
+    ) {
       return uad.mobile;
     }
   }
-  return typeof navigator.userAgent === "string" ? MOBILE_UA_RE.test(navigator.userAgent) : false;
+  const ua = typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+  if (MOBILE_UA_RE.test(ua)) return true;
+  if (
+    /macintosh/i.test(ua) &&
+    "maxTouchPoints" in nav &&
+    typeof nav.maxTouchPoints === "number" &&
+    nav.maxTouchPoints > 1
+  ) {
+    return true;
+  }
+  return false;
 }
 
-/** Classifies GPU memory architecture into `"mobile"`, `"uma"`, or `"discrete"`. */
+/**
+ * Classifies GPU memory architecture into `"mobile"`, `"uma"`, or `"discrete"`.
+ * Defaults conservatively to `"uma"` when desktop adapter info is missing or unrecognized.
+ */
 export function classifyMemoryTier(
   adapterInfo?: GpuAdapterInfoLike | null,
   isMobile?: boolean,
 ): MemoryTier {
   if (isMobile ?? detectIsMobile()) return "mobile";
-  if (!adapterInfo) return "discrete";
+  if (!adapterInfo) return "uma";
 
-  const vendor = (adapterInfo.vendor ?? "").toLowerCase();
+  const vendor = (adapterInfo.vendor ?? "").replace(TRADEMARK_RE, "").toLowerCase();
   const combined = [
     vendor,
     adapterInfo.architecture ?? "",
@@ -91,9 +161,12 @@ export function classifyMemoryTier(
     adapterInfo.description ?? "",
   ]
     .join(" ")
+    .replace(TRADEMARK_RE, "")
+    .replace(/\s+/g, " ")
+    .trim()
     .toLowerCase();
 
-  if (combined.trim().length === 0) return "discrete";
+  if (combined.length === 0) return "uma";
   if (vendor.includes("apple") || combined.includes("apple")) return "uma";
   if (
     vendor.includes("nvidia") ||
@@ -112,7 +185,7 @@ export function classifyMemoryTier(
     return INTEGRATED_AMD_RE.test(combined) ? "uma" : "discrete";
   }
   if (MOBILE_OR_SOC_GPU_RE.test(combined)) return "uma";
-  return "discrete";
+  return "uma";
 }
 
 function assertPositiveFinite(name: string, value: number): number {
@@ -137,23 +210,99 @@ function resolveDefaultStorage(): Storage | null {
   }
 }
 
-function parseNonNegativeFinite(v: unknown): number | null {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
-}
-
-function parsePersistedRecord(raw: unknown): PersistedSentinelRecord | null {
-  if (typeof raw !== "object" || raw === null) return null;
-  const budgetBytes = parseNonNegativeFinite("budgetBytes" in raw ? raw.budgetBytes : null);
-  const pendingBytes = parseNonNegativeFinite("pendingBytes" in raw ? raw.pendingBytes : null);
-  const startedAt = parseNonNegativeFinite("startedAt" in raw ? raw.startedAt : null);
-  const lastCrashBytes = parseNonNegativeFinite("lastCrashBytes" in raw ? raw.lastCrashBytes : null);
-  if (budgetBytes === null && pendingBytes === null && lastCrashBytes === null) {
+function resolveDefaultLocks(): LockManagerLike | null {
+  try {
+    if (typeof navigator === "undefined") return null;
+    const nav: object = navigator;
+    if ("locks" in nav && typeof nav.locks === "object" && nav.locks !== null) {
+      const candidate: object = nav.locks;
+      if ("request" in candidate && typeof candidate.request === "function") {
+        return navigator.locks;
+      }
+    }
+    return null;
+  } catch {
     return null;
   }
-  return { budgetBytes, pendingBytes, startedAt, lastCrashBytes };
+}
+
+function resolveDefaultWindow(): SentinelWindowLike | null {
+  try {
+    if (typeof globalThis === "undefined" || typeof globalThis.window === "undefined") {
+      return null;
+    }
+    const win = globalThis.window;
+    if (typeof win.addEventListener === "function" && typeof win.removeEventListener === "function") {
+      return win;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSafePositiveBytes(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 && v <= Number.MAX_SAFE_INTEGER
+    ? Math.floor(v)
+    : null;
+}
+
+function parseSafeNonNegative(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER
+    ? Math.floor(v)
+    : null;
+}
+
+function parsePendingMap(raw: unknown): Record<string, PendingInstanceEntry> {
+  const out: Record<string, PendingInstanceEntry> = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  for (const [id, entry] of Object.entries(raw)) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const bytes = parseSafePositiveBytes("bytes" in entry ? entry.bytes : null);
+    const startedAt = parseSafeNonNegative("startedAt" in entry ? entry.startedAt : null) ?? 0;
+    if (bytes !== null) {
+      out[id] = { bytes, startedAt };
+    }
+  }
+  return out;
+}
+
+function parsePersistedState(raw: unknown): ParsedPersistedState | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const ratchetedBudgetBytes = parseSafePositiveBytes(
+    "ratchetedBudgetBytes" in raw ? raw.ratchetedBudgetBytes : null,
+  );
+  const manualBudgetBytes = parseSafePositiveBytes(
+    "manualBudgetBytes" in raw ? raw.manualBudgetBytes : null,
+  );
+  const legacyBudgetBytes = parseSafePositiveBytes("budgetBytes" in raw ? raw.budgetBytes : null);
+  const legacyPendingBytes = parseSafePositiveBytes("pendingBytes" in raw ? raw.pendingBytes : null);
+  const lastCrashBytes = parseSafePositiveBytes("lastCrashBytes" in raw ? raw.lastCrashBytes : null);
+  const hasPendingField = "pending" in raw;
+  const pending = hasPendingField ? parsePendingMap(raw.pending) : {};
+  const hasAnyValidField =
+    ratchetedBudgetBytes !== null ||
+    manualBudgetBytes !== null ||
+    legacyBudgetBytes !== null ||
+    legacyPendingBytes !== null ||
+    lastCrashBytes !== null ||
+    Object.keys(pending).length > 0 ||
+    ("pendingBytes" in raw && raw.pendingBytes === null);
+  if (!hasAnyValidField) return null;
+  return {
+    ratchetedBudgetBytes,
+    manualBudgetBytes,
+    legacyBudgetBytes,
+    legacyPendingBytes: Object.keys(pending).length === 0 ? legacyPendingBytes : null,
+    lastCrashBytes,
+    pending,
+  };
 }
 
 function isOutOfMemoryError(err: unknown): boolean {
+  if (typeof GPUOutOfMemoryError !== "undefined" && err instanceof GPUOutOfMemoryError) {
+    return true;
+  }
   if (typeof err === "string") return OOM_ERROR_RE.test(err);
   if (typeof err !== "object" || err === null) return false;
   if ("name" in err && typeof err.name === "string" && /outofmemory/i.test(err.name)) {
@@ -166,8 +315,8 @@ function isOutOfMemoryError(err: unknown): boolean {
 }
 
 /**
- * Creates an OOM crash-sentinel VRAM budgeter that writes a pending-allocation marker
- * before allocation and ratchets the persisted budget if a previous tab was silently killed.
+ * Creates an OOM crash-sentinel VRAM budgeter that writes a per-instance pending-allocation
+ * marker before allocation and ratchets the persisted budget if a previous tab was silently killed.
  */
 export function createMemoryBudgetSentinel(
   opts?: MemoryBudgetSentinelOptions,
@@ -189,15 +338,17 @@ export function createMemoryBudgetSentinel(
       `crashRatchetRatio must be in (0.1, 0.95] (got ${crashRatchetRatio})`,
     );
   }
-  if (opts?.maxBufferSize !== undefined) {
-    assertPositiveFinite("maxBufferSize", opts.maxBufferSize);
-  }
+  const maxBufferSize =
+    opts?.maxBufferSize !== undefined
+      ? Math.floor(assertPositiveFinite("maxBufferSize", opts.maxBufferSize))
+      : undefined;
 
   const defaultRatchetOnError = opts?.ratchetOnError ?? false;
   const now = opts?.now ?? (() => Date.now());
   const tier = classifyMemoryTier(opts?.adapterInfo, opts?.isMobile);
+  const instanceId = opts?.instanceId ?? createInstanceId();
 
-  const minBudgetBytes = Math.floor(minBudgetMb * BYTES_PER_MB);
+  const rawMinBudgetBytes = Math.floor(minBudgetMb * BYTES_PER_MB);
   const rawTierDefaultBytes = Math.floor(
     (tier === "mobile"
       ? defaultMobileMb
@@ -205,85 +356,299 @@ export function createMemoryBudgetSentinel(
         ? defaultUmaMb
         : defaultDiscreteMb) * BYTES_PER_MB,
   );
-  const cappedTierDefaultBytes =
-    opts?.maxBufferSize !== undefined
-      ? Math.min(rawTierDefaultBytes, Math.floor(opts.maxBufferSize * 4))
-      : rawTierDefaultBytes;
-  const defaultBudgetBytes = Math.max(minBudgetBytes, cappedTierDefaultBytes);
+  const defaultBudgetBytes =
+    maxBufferSize !== undefined
+      ? Math.max(1, Math.min(rawTierDefaultBytes, Math.floor(maxBufferSize * 4)))
+      : Math.max(1, rawTierDefaultBytes);
+  const effectiveMinBytes = Math.max(1, Math.min(rawMinBudgetBytes, defaultBudgetBytes));
 
   let storage: Storage | null =
     opts?.storage !== undefined ? opts.storage : resolveDefaultStorage();
-  let budgetBytes = defaultBudgetBytes;
+  const locks: LockManagerLike | null =
+    opts?.locks !== undefined ? opts.locks : resolveDefaultLocks();
+  const win: SentinelWindowLike | null =
+    opts?.window !== undefined ? opts.window : resolveDefaultWindow();
+
+  let ratchetedBudgetBytes: number | null = null;
+  let manualBudgetBytes: number | null = null;
   let recoveredFromOomCrash = false;
   let lastCrashBytes: number | null = null;
+  let disposed = false;
 
   let nextAllocToken = 1;
   const activeAllocations = new Map<number, number>();
+  let pageHideAttached = false;
+  let releaseInstanceLock: (() => void) | null = null;
+  let acquiringLockPromise: Promise<void> | null = null;
 
-  const persist = (pendingBytes: number | null, startedAt: number | null): void => {
-    if (!storage) return;
-    try {
-      storage.setItem(
-        storageKey,
-        JSON.stringify({
-          pendingBytes,
-          startedAt,
-          budgetBytes,
-          lastCrashBytes,
-        }),
-      );
-    } catch {
-      storage = null;
-    }
+  const currentBudgetBytes = (): number => {
+    if (manualBudgetBytes !== null) return manualBudgetBytes;
+    if (ratchetedBudgetBytes !== null) return ratchetedBudgetBytes;
+    return defaultBudgetBytes;
   };
 
-  const sumActivePendingBytes = (): number | null => {
-    if (activeAllocations.size === 0) return null;
+  const sumActivePending = (): number => {
     let total = 0;
     for (const b of activeAllocations.values()) total += b;
     return total;
   };
 
-  const ratchetBudgetForCrash = (crashBytes: number): void => {
-    const safeCrashBytes = Math.floor(crashBytes);
-    lastCrashBytes = safeCrashBytes;
-    const ratcheted = Math.floor(safeCrashBytes * crashRatchetRatio);
-    budgetBytes = Math.max(minBudgetBytes, Math.min(budgetBytes, ratcheted));
-  };
+  const clampRatcheted = (raw: number): number =>
+    Math.max(effectiveMinBytes, Math.min(defaultBudgetBytes, Math.floor(raw)));
 
-  // Recover persisted budget and detect silent OOM tab kills from leftover pending markers.
-  if (storage) {
+  const readParsedFromStorage = (): ParsedPersistedState | null => {
+    if (!storage) return null;
     let rawText: string | null = null;
     try {
       rawText = storage.getItem(storageKey);
     } catch {
       storage = null;
+      return null;
     }
-    if (rawText !== null) {
-      let parsed: PersistedSentinelRecord | null = null;
-      try {
-        parsed = parsePersistedRecord(JSON.parse(rawText));
-      } catch {
-        parsed = null;
-      }
+    if (rawText === null) return null;
+    try {
+      const parsed = parsePersistedState(JSON.parse(rawText));
       if (!parsed) {
         try {
-          storage?.removeItem(storageKey);
+          storage.removeItem(storageKey);
         } catch {
           storage = null;
         }
-      } else {
-        if (parsed.budgetBytes !== null && parsed.budgetBytes > 0) {
-          budgetBytes = Math.max(minBudgetBytes, Math.floor(parsed.budgetBytes));
+        return null;
+      }
+      return parsed;
+    } catch {
+      try {
+        storage.removeItem(storageKey);
+      } catch {
+        storage = null;
+      }
+      return null;
+    }
+  };
+
+  const mergeStoredBudgets = (
+    stored: ParsedPersistedState | null,
+    preserveOwnManual = false,
+  ): void => {
+    if (!stored) return;
+    if (!preserveOwnManual && stored.manualBudgetBytes !== null) {
+      const clampedManual = Math.max(effectiveMinBytes, stored.manualBudgetBytes);
+      manualBudgetBytes =
+        manualBudgetBytes === null ? clampedManual : Math.min(manualBudgetBytes, clampedManual);
+    }
+    const storedRatchet = stored.ratchetedBudgetBytes ?? stored.legacyBudgetBytes;
+    if (storedRatchet !== null) {
+      const clamped = clampRatcheted(storedRatchet);
+      ratchetedBudgetBytes =
+        ratchetedBudgetBytes === null ? clamped : Math.min(ratchetedBudgetBytes, clamped);
+    }
+    if (stored.lastCrashBytes !== null && lastCrashBytes === null) {
+      lastCrashBytes = stored.lastCrashBytes;
+    }
+  };
+
+  const writeState = (
+    ownPendingBytes: number | null,
+    startedAt: number | null,
+    optsWrite?: {
+      readonly dropPendingIds?: readonly string[];
+      readonly clearBudgets?: boolean;
+      readonly preserveOwnManual?: boolean;
+    },
+  ): void => {
+    if (!storage) return;
+    const stored = readParsedFromStorage();
+    if (!optsWrite?.clearBudgets) {
+      mergeStoredBudgets(stored, optsWrite?.preserveOwnManual === true);
+    }
+
+    const pending: Record<string, PendingInstanceEntry> = {};
+    if (stored) {
+      for (const [id, entry] of Object.entries(stored.pending)) {
+        if (id === instanceId) continue;
+        if (optsWrite?.dropPendingIds?.includes(id)) continue;
+        pending[id] = entry;
+      }
+    }
+    if (ownPendingBytes !== null && ownPendingBytes > 0) {
+      pending[instanceId] = { bytes: ownPendingBytes, startedAt: startedAt ?? now() };
+    }
+
+    let totalPending = 0;
+    let latestStartedAt: number | null = null;
+    for (const entry of Object.values(pending)) {
+      totalPending += entry.bytes;
+      if (latestStartedAt === null || entry.startedAt > latestStartedAt) {
+        latestStartedAt = entry.startedAt;
+      }
+    }
+
+    const hasBudgetState =
+      ratchetedBudgetBytes !== null || manualBudgetBytes !== null || lastCrashBytes !== null;
+    if (optsWrite?.clearBudgets && totalPending === 0 && !hasBudgetState) {
+      try {
+        storage.removeItem(storageKey);
+      } catch {
+        storage = null;
+      }
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      pending,
+      pendingBytes: totalPending > 0 ? totalPending : null,
+      startedAt: totalPending > 0 ? latestStartedAt : null,
+    };
+    if (ratchetedBudgetBytes !== null) {
+      payload.ratchetedBudgetBytes = ratchetedBudgetBytes;
+    }
+    if (manualBudgetBytes !== null) {
+      payload.manualBudgetBytes = manualBudgetBytes;
+    }
+    if (lastCrashBytes !== null) {
+      payload.lastCrashBytes = lastCrashBytes;
+    }
+
+    try {
+      storage.setItem(storageKey, JSON.stringify(payload));
+    } catch {
+      storage = null;
+    }
+  };
+
+  const applyCrashRatchet = (crashBytes: number): void => {
+    const safeCrashBytes = Math.floor(crashBytes);
+    lastCrashBytes = safeCrashBytes;
+    const current = currentBudgetBytes();
+    const basis = Math.min(current, safeCrashBytes);
+    const ratcheted = Math.floor(basis * crashRatchetRatio);
+    const nextBudget = Math.max(effectiveMinBytes, Math.min(current, ratcheted));
+    ratchetedBudgetBytes = clampRatcheted(nextBudget);
+    if (manualBudgetBytes !== null) {
+      manualBudgetBytes = Math.min(manualBudgetBytes, nextBudget);
+    }
+  };
+
+  const lockNameFor = (id: string): string => `hull-vram-lock:${storageKey}:${id}`;
+
+  const releaseLockIfHeld = (): void => {
+    const release = releaseInstanceLock;
+    releaseInstanceLock = null;
+    acquiringLockPromise = null;
+    if (release) release();
+  };
+
+  const ensureInstanceLock = async (): Promise<void> => {
+    if (!locks || releaseInstanceLock !== null) return;
+    if (acquiringLockPromise) {
+      await acquiringLockPromise;
+      return;
+    }
+    acquiringLockPromise = new Promise<void>((resolveAcquired) => {
+      let settled = false;
+      const done = (): void => {
+        if (!settled) {
+          settled = true;
+          resolveAcquired();
         }
-        if (parsed.lastCrashBytes !== null && parsed.lastCrashBytes > 0) {
-          lastCrashBytes = Math.floor(parsed.lastCrashBytes);
+      };
+      try {
+        const req = locks.request(lockNameFor(instanceId), { ifAvailable: true }, (lock) => {
+          if (!lock) {
+            done();
+            return;
+          }
+          return new Promise<void>((release) => {
+            releaseInstanceLock = release;
+            done();
+          });
+        });
+        req.catch(() => {
+          done();
+        });
+      } catch {
+        done();
+      }
+    });
+    await acquiringLockPromise;
+    acquiringLockPromise = null;
+  };
+
+  const onPageHide = (): void => {
+    writeState(null, null);
+    releaseLockIfHeld();
+  };
+
+  const syncPageHideListener = (): void => {
+    if (!win) return;
+    const shouldAttach = !disposed && activeAllocations.size > 0;
+    if (shouldAttach && !pageHideAttached) {
+      win.addEventListener("pagehide", onPageHide);
+      pageHideAttached = true;
+    } else if (!shouldAttach && pageHideAttached) {
+      win.removeEventListener("pagehide", onPageHide);
+      pageHideAttached = false;
+    }
+  };
+
+  // Startup recovery: merge persisted ratchets and detect silent OOM tab kills.
+  let startupProbePending = false;
+  let readyPromise: Promise<void> = Promise.resolve();
+
+  const initialStored = readParsedFromStorage();
+  if (initialStored) {
+    mergeStoredBudgets(initialStored);
+    const pendingEntries = Object.entries(initialStored.pending);
+
+    if (initialStored.legacyPendingBytes !== null && initialStored.legacyPendingBytes > 0) {
+      recoveredFromOomCrash = true;
+      applyCrashRatchet(initialStored.legacyPendingBytes);
+      writeState(null, null);
+    } else if (pendingEntries.length > 0) {
+      if (!locks) {
+        const deadIds: string[] = [];
+        let deadBytes = 0;
+        for (const [id, entry] of pendingEntries) {
+          deadIds.push(id);
+          deadBytes += entry.bytes;
         }
-        if (parsed.pendingBytes !== null && parsed.pendingBytes > 0) {
+        if (deadBytes > 0) {
           recoveredFromOomCrash = true;
-          ratchetBudgetForCrash(parsed.pendingBytes);
-          persist(null, null);
+          applyCrashRatchet(deadBytes);
+          writeState(null, null, { dropPendingIds: deadIds });
         }
+      } else {
+        startupProbePending = true;
+        readyPromise = (async () => {
+          const deadIds: string[] = [];
+          let deadBytes = 0;
+          for (const [id, entry] of pendingEntries) {
+            let heldByLiveTab = false;
+            try {
+              heldByLiveTab = await locks.request(
+                lockNameFor(id),
+                { ifAvailable: true },
+                (lock) => lock === null,
+              );
+            } catch {
+              heldByLiveTab = false;
+            }
+            if (!heldByLiveTab) {
+              deadIds.push(id);
+              deadBytes += entry.bytes;
+            }
+          }
+          if (deadBytes > 0) {
+            recoveredFromOomCrash = true;
+            applyCrashRatchet(deadBytes);
+            writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
+              dropPendingIds: deadIds,
+            });
+          }
+        })().finally(() => {
+          startupProbePending = false;
+        });
       }
     }
   }
@@ -293,7 +658,10 @@ export function createMemoryBudgetSentinel(
       return tier;
     },
     get budgetBytes(): number {
-      return budgetBytes;
+      return currentBudgetBytes();
+    },
+    get activePendingBytes(): number {
+      return sumActivePending();
     },
     get recoveredFromOomCrash(): boolean {
       return recoveredFromOomCrash;
@@ -301,8 +669,13 @@ export function createMemoryBudgetSentinel(
     get lastCrashBytes(): number | null {
       return lastCrashBytes;
     },
+    get ready(): Promise<void> {
+      return readyPromise;
+    },
     canFit(bytes: number): boolean {
-      return Number.isFinite(bytes) && bytes >= 0 && bytes <= budgetBytes;
+      if (!Number.isFinite(bytes) || bytes < 0) return false;
+      if (maxBufferSize !== undefined && bytes > maxBufferSize) return false;
+      return sumActivePending() + bytes <= currentBudgetBytes();
     },
     async guardAllocation<T>(
       bytes: number,
@@ -313,51 +686,87 @@ export function createMemoryBudgetSentinel(
       if (!Number.isFinite(bytes) || bytes < 0) {
         throw new RangeError(`guardAllocation bytes must be finite and >= 0 (got ${bytes})`);
       }
-      if (bytes > budgetBytes) {
+      if (maxBufferSize !== undefined && bytes > maxBufferSize) {
         throw new Error(
-          `Allocation of ${bytes} bytes exceeds VRAM budget of ${budgetBytes} bytes`,
+          `Allocation of ${bytes} bytes exceeds device maxBufferSize of ${maxBufferSize} bytes`,
+        );
+      }
+
+      if (startupProbePending) {
+        await readyPromise;
+      }
+
+      mergeStoredBudgets(readParsedFromStorage());
+      const budget = currentBudgetBytes();
+      const pendingBefore = sumActivePending();
+      if (pendingBefore + bytes > budget) {
+        throw new Error(
+          `Allocation of ${bytes} bytes (+ ${pendingBefore} in-flight) exceeds VRAM budget of ${budget} bytes`,
         );
       }
 
       const token = nextAllocToken++;
       activeAllocations.set(token, bytes);
-      persist(sumActivePendingBytes(), now());
+      syncPageHideListener();
+
+      if (locks) {
+        await ensureInstanceLock();
+      }
+      writeState(sumActivePending(), now());
 
       try {
         const resource = await allocate();
         if (confirm) await confirm(resource);
         activeAllocations.delete(token);
-        const remaining = sumActivePendingBytes();
-        persist(remaining, remaining !== null ? now() : null);
+        const remaining = sumActivePending();
+        writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null);
+        if (remaining === 0) {
+          releaseLockIfHeld();
+        }
+        syncPageHideListener();
         return resource;
       } catch (err: unknown) {
         activeAllocations.delete(token);
         const shouldRatchet =
           (guardOpts?.ratchetOnError ?? defaultRatchetOnError) || isOutOfMemoryError(err);
         if (shouldRatchet && bytes > 0) {
-          ratchetBudgetForCrash(bytes);
+          applyCrashRatchet(bytes);
         }
-        const remaining = sumActivePendingBytes();
-        persist(remaining, remaining !== null ? now() : null);
+        const remaining = sumActivePending();
+        writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null);
+        if (remaining === 0) {
+          releaseLockIfHeld();
+        }
+        syncPageHideListener();
         throw err;
       }
     },
     setBudgetBytes(bytes: number): void {
       assertPositiveFinite("budgetBytes", bytes);
-      budgetBytes = Math.max(minBudgetBytes, Math.floor(bytes));
-      const remaining = sumActivePendingBytes();
-      persist(remaining, remaining !== null ? now() : null);
+      manualBudgetBytes = Math.max(effectiveMinBytes, Math.floor(bytes));
+      const remaining = sumActivePending();
+      writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
+        preserveOwnManual: true,
+      });
     },
     resetBudget(): void {
-      budgetBytes = defaultBudgetBytes;
+      ratchetedBudgetBytes = null;
+      manualBudgetBytes = null;
       lastCrashBytes = null;
-      if (storage) {
-        try {
-          storage.removeItem(storageKey);
-        } catch {
-          storage = null;
-        }
+      const remaining = sumActivePending();
+      writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
+        clearBudgets: true,
+      });
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (activeAllocations.size > 0) {
+        activeAllocations.clear();
+        writeState(null, null);
       }
+      releaseLockIfHeld();
+      syncPageHideListener();
     },
   };
 }
