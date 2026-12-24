@@ -34,6 +34,7 @@ export {
   buildTuneCacheKey,
   classifyMemoryTier,
   compileShaders,
+  createAudioWorkletHost,
   createFixedStepLoop,
   createGpuContext,
   createGpuGraph,
@@ -73,6 +74,16 @@ export {
   tuneWasmProgram,
 } from "./runtime";
 export type {
+  AudioWorkletContextLike,
+  AudioWorkletHostBaseOptions,
+  AudioWorkletHostHandle,
+  AudioWorkletHostOptions,
+  AudioWorkletIoColumns,
+  AudioWorkletLoaderLike,
+  AudioWorkletNodeCreateOptions,
+  AudioWorkletNodeLike,
+  AudioWorkletPortLike,
+  AudioWorkletWasmSource,
   AutotuneCommandEncoderLike,
   AutotuneComputePassLike,
   AutotuneGpuDeviceLike,
@@ -259,6 +270,7 @@ export type {
   VolumePairHandle,
   VolumePairOptions,
   VolumeTextureLike,
+  ResolvedAudioWorkletLayout,
   WasmThreadRecommendationOptions,
 } from "./runtime";
 export {

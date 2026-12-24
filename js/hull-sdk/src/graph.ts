@@ -153,6 +153,7 @@ export interface HullCpuTableColumnLayoutLike {
   readonly bytes: number;
   readonly elemSize: number;
   readonly len: number;
+  readonly elemType?: string;
 }
 
 export interface HullCpuTableLayoutLike {
