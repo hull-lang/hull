@@ -267,3 +267,21 @@ export type {
   TuneComputeKernelResult,
   TuneComputeStats,
 } from "./autotune_gpu_types";
+
+export {
+  classifyMemoryTier,
+  createMemoryBudgetSentinel,
+  type GuardAllocationOptions,
+  type MemoryBudgetSentinelHandle,
+  type MemoryBudgetSentinelOptions,
+  type MemoryTier,
+} from "./memory_sentinel";
+
+export {
+  recommendedWasmThreads,
+  selectComputeBackend,
+  type BackendProbeResult,
+  type ComputeBackendDecision,
+  type SelectComputeBackendOptions,
+  type WasmThreadRecommendationOptions,
+} from "./capability_router";
