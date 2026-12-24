@@ -584,7 +584,200 @@ describe("classifyMemoryTier & createMemoryBudgetSentinel", () => {
 
     boot2.resetBudget();
     expect(boot2.budgetBytes).toBe(2048 * MB);
-    expect(storage.getItem(key)).toBeNull();
+    const afterReset = JSON.parse(storage.getItem(key) ?? "{}");
+    expect("ratchetedBudgetBytes" in afterReset).toBe(false);
+    expect("manualBudgetBytes" in afterReset).toBe(false);
+    expect("lastCrashBytes" in afterReset).toBe(false);
+    expect(afterReset.budgetRev).toBeGreaterThan(0);
+  });
+
+  test("re-reads storage inside Web Lock startup probe so a tab finishing right before lock acquisition is never flagged as a crash (F2)", async () => {
+    const storage = makeMockStorage();
+    const key = "lock-reread-key";
+
+    // Tab A has a pending entry in storage, and finishes cleanly BEFORE Tab B's lock callback executes.
+    storage.setItem(
+      key,
+      JSON.stringify({
+        budgetRev: 0,
+        pending: { "tab-a": { bytes: 800 * MB, startedAt: 1 } },
+        pendingBytes: 800 * MB,
+        startedAt: 1,
+      }),
+    );
+
+    const racingLocks: LockManagerLike = {
+      async request<T>(
+        name: string,
+        _options: { readonly ifAvailable?: boolean },
+        callback: (lock: object | null) => Promise<T> | T,
+      ): Promise<T> {
+        // Simulate Tab A finishing cleanly and clearing its pending entry just before Tab B acquires the lock.
+        storage.setItem(
+          key,
+          JSON.stringify({
+            budgetRev: 0,
+            pending: {},
+            pendingBytes: null,
+            startedAt: null,
+          }),
+        );
+        return await callback({ name });
+      },
+    };
+
+    const tabB = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks: racingLocks,
+      window: null,
+      instanceId: "tab-b",
+      isMobile: false,
+      adapterInfo: { vendor: "apple" },
+    });
+    await tabB.ready;
+    expect(tabB.recoveredFromOomCrash).toBe(false);
+    expect(tabB.budgetBytes).toBe(2048 * MB);
+  });
+
+  test("monotonic budgetRev prevents sibling tabs from reverting resetBudget() or setBudgetBytes() increases (F3)", async () => {
+    const storage = makeMockStorage();
+    const key = "budget-rev-key";
+
+    // Start with a ratcheted budget of 600 MB at rev 1.
+    storage.setItem(
+      key,
+      JSON.stringify({
+        budgetRev: 1,
+        ratchetedBudgetBytes: 600 * MB,
+        lastCrashBytes: 800 * MB,
+        pending: {},
+        pendingBytes: null,
+        startedAt: null,
+      }),
+    );
+
+    const tabA = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks: null,
+      window: null,
+      instanceId: "tab-a",
+      isMobile: true,
+    });
+    const tabB = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks: null,
+      window: null,
+      instanceId: "tab-b",
+      isMobile: true,
+    });
+    expect(tabA.budgetBytes).toBe(600 * MB);
+    expect(tabB.budgetBytes).toBe(600 * MB);
+
+    // Tab A calls resetBudget() (rev 1 -> 2). Tab B runs an allocation and MUST adopt the reset, not revert it!
+    tabA.resetBudget();
+    expect(tabA.budgetBytes).toBe(1024 * MB);
+    await tabB.guardAllocation(200 * MB, () => "ok");
+    expect(tabB.budgetBytes).toBe(1024 * MB);
+
+    // Tab A raises manual budget via setBudgetBytes(1500 MB) (rev 2 -> 3).
+    // Tab B runs an allocation and MUST adopt 1500 MB instead of reverting to 1024 MB!
+    tabA.setBudgetBytes(1500 * MB);
+    expect(tabA.budgetBytes).toBe(1500 * MB);
+    await tabB.guardAllocation(200 * MB, () => "ok");
+    expect(tabB.budgetBytes).toBe(1500 * MB);
+  });
+
+  test("caps manualBudgetBytes on load and setBudgetBytes, rejects > MAX_SAFE_INTEGER (F4)", () => {
+    const storage = makeMockStorage({
+      "cap-manual": JSON.stringify({
+        budgetRev: 2,
+        manualBudgetBytes: 50_000 * MB,
+        pending: {},
+        pendingBytes: null,
+      }),
+    });
+
+    // Without maxBufferSize: mobile default 1024 MB -> maxManual = 4096 MB.
+    const s1 = createMemoryBudgetSentinel({
+      storageKey: "cap-manual",
+      storage,
+      locks: null,
+      window: null,
+      isMobile: true,
+    });
+    expect(s1.budgetBytes).toBe(4096 * MB);
+    s1.setBudgetBytes(99_999 * MB);
+    expect(s1.budgetBytes).toBe(4096 * MB);
+    expect(() => s1.setBudgetBytes(Number.MAX_SAFE_INTEGER + 1024)).toThrow(RangeError);
+
+    // With maxBufferSize = 128 MB -> maxManual = 512 MB.
+    const s2 = createMemoryBudgetSentinel({
+      storageKey: "cap-manual-dev",
+      storage: makeMockStorage(),
+      locks: null,
+      window: null,
+      isMobile: false,
+      adapterInfo: { vendor: "nvidia" },
+      maxBufferSize: 128 * MB,
+    });
+    s2.setBudgetBytes(2000 * MB);
+    expect(s2.budgetBytes).toBe(512 * MB);
+  });
+
+  test("ratchets from total in-flight bytes on OOM error (F5) and throws in guardAllocation after dispose() (F6)", async () => {
+    const sentinel = createMemoryBudgetSentinel({
+      storage: makeMockStorage(),
+      locks: null,
+      window: null,
+      isMobile: true,
+      defaultMobileMb: 1000,
+      minBudgetMb: 128,
+      crashRatchetRatio: 0.75,
+    });
+
+    const bigInFlight = createDeferred<string>();
+    const p1 = sentinel.guardAllocation(800 * MB, () => bigInFlight.promise);
+
+    // Small 100 MB allocation triggers OOM while 800 MB is already in-flight -> total peak = 900 MB.
+    // Ratchet should be floor(900 MB * 0.75) = 675 MB (NOT 100 MB * 0.75 -> 128 MB floor!).
+    await expect(
+      sentinel.guardAllocation(100 * MB, () => {
+        throw new Error("out of device memory");
+      }),
+    ).rejects.toThrow(/out of device memory/);
+    expect(sentinel.lastCrashBytes).toBe(900 * MB);
+    expect(sentinel.budgetBytes).toBe(675 * MB);
+
+    bigInFlight.resolve("done");
+    await p1;
+
+    // F6: disposed sentinel must reject guardAllocation and report canFit === false.
+    sentinel.dispose();
+    expect(sentinel.canFit(16 * MB)).toBe(false);
+    await expect(sentinel.guardAllocation(16 * MB, () => "nope")).rejects.toThrow(/disposed/i);
+  });
+
+  test("detects Android tablets as mobile even when userAgentData.mobile is false (F9)", () => {
+    const originalNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 14; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        userAgentData: { mobile: false },
+      },
+    });
+    try {
+      expect(classifyMemoryTier({ vendor: "arm", description: "Mali-G710" })).toBe("mobile");
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: originalNavigator,
+      });
+    }
   });
 
   test("recovers gracefully from corrupt JSON, throwing Storage, and validates crashRatchetRatio", async () => {
@@ -1052,6 +1245,103 @@ describe("selectComputeBackend", () => {
     expect(a.backend).toBe("webgpu");
     expect(gpuCalls).toBe(1);
     expect(wasmCalls).toBe(1);
+
+    cache.close();
+  });
+
+  test("markCompileDone clears compile timer so slow step sampling is never aborted by maxGpuCompileMs (F1)", async () => {
+    let wasAborted = false;
+    const decision = await selectComputeBackend({
+      hasWebGpu: true,
+      isMobile: true,
+      maxGpuCompileMs: 25,
+      probeWasm: () => ({ stepMs: 10.0 }),
+      probeGpu: async (signal, markCompileDone) => {
+        signal.addEventListener("abort", () => {
+          wasAborted = true;
+        });
+        // Compile finishes in 5 ms, then step sampling takes 55 ms (> maxGpuCompileMs of 25 ms).
+        await new Promise((r) => setTimeout(r, 5));
+        markCompileDone();
+        await new Promise((r) => setTimeout(r, 55));
+        return { stepMs: 1.5, compileMs: 5 };
+      },
+    });
+
+    expect(wasAborted).toBe(false);
+    expect(decision.backend).toBe("webgpu");
+    expect(decision.reason).toBe("faster");
+    expect(decision.gpuStepMs).toBe(1.5);
+    expect(decision.gpuCompileMs).toBe(5);
+  });
+
+  test("always enforces maxGpuCompileMs timer even when probeWasm is absent or throws (F7)", async () => {
+    // 1. No probeWasm + hung probeGpu -> rejects with timeout Error instead of hanging forever.
+    await expect(
+      selectComputeBackend({
+        hasWebGpu: true,
+        maxGpuCompileMs: 25,
+        probeGpu: () => new Promise(() => {}),
+      }),
+    ).rejects.toThrow(/timed out/);
+
+    // 2. Failing probeWasm + hung probeGpu -> rejects with AggregateError.
+    let caught: unknown = null;
+    try {
+      await selectComputeBackend({
+        hasWebGpu: true,
+        maxGpuCompileMs: 25,
+        probeWasm: async () => {
+          throw new Error("wasm broken");
+        },
+        probeGpu: () => new Promise(() => {}),
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+  });
+
+  test("skips GPU cache on blank/empty adapterInfo and never returns wasm from cache when probeWasm is omitted (F8)", async () => {
+    const cache = createTuneCache({ indexedDB: null, localStorage: null });
+
+    // Blank adapterInfo must skip cache write just like omitted adapterInfo.
+    await selectComputeBackend({
+      hasWebGpu: true,
+      cache,
+      cacheKey: "blank-adapter",
+      adapterInfo: { vendor: "   ", architecture: "" },
+      probeWasm: () => ({ stepMs: 4.0 }),
+      probeGpu: async () => ({ stepMs: 1.0, compileMs: 20 }),
+    });
+    expect(await cache.get("blank-adapter")).toBeUndefined();
+
+    // Seed cache with a comparison where Wasm won (gpu slower than Wasm).
+    const adapterInfo = { vendor: "apple", architecture: "metal-3" };
+    const withWasm = await selectComputeBackend({
+      hasWebGpu: true,
+      cache,
+      cacheKey: "gpu-slower-cached",
+      adapterInfo,
+      probeWasm: () => ({ stepMs: 1.0 }),
+      probeGpu: async () => ({ stepMs: 5.0, compileMs: 50 }),
+    });
+    expect(withWasm.backend).toBe("wasm");
+
+    // Subsequent GPU-only caller (no probeWasm) hits cache and MUST get webgpu, NEVER wasm!
+    const gpuOnly = await selectComputeBackend({
+      hasWebGpu: true,
+      cache,
+      cacheKey: "gpu-slower-cached",
+      adapterInfo,
+      probeGpu: async () => {
+        throw new Error("should hit cache");
+      },
+    });
+    expect(gpuOnly.backend).toBe("webgpu");
+    expect(gpuOnly.reason).toBe("cached");
+    expect(gpuOnly.cached).toBe(true);
+    expect(gpuOnly.wasmStepMs).toBeNull();
 
     cache.close();
   });

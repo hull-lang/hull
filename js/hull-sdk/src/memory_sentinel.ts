@@ -79,6 +79,7 @@ interface PendingInstanceEntry {
 }
 
 interface ParsedPersistedState {
+  readonly budgetRev: number;
   readonly ratchetedBudgetBytes: number | null;
   readonly manualBudgetBytes: number | null;
   readonly legacyBudgetBytes: number | null;
@@ -95,6 +96,7 @@ const DEFAULT_MOBILE_MB = 1024;
 const DEFAULT_MIN_BUDGET_MB = 128;
 const DEFAULT_CRASH_RATCHET_RATIO = 0.75;
 
+const ANDROID_UA_RE = /android/i;
 const MOBILE_UA_RE = /android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini/i;
 const TRADEMARK_RE = /\((?:tm|r)\)|[™®]/gi;
 const DISCRETE_INTEL_RE = /\barc\b.*\b(a[357]\d0|b[57]\d0|pro\s+a)/i;
@@ -114,9 +116,13 @@ function createInstanceId(): string {
   return `inst-${Date.now().toString(36)}-${seq.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** Conservatively detects mobile devices from UA-CH, `navigator.userAgent`, and iPadOS touch hints. */
+/** Conservatively detects mobile devices (including Android tablets and iPadOS desktop UA). */
 export function detectIsMobile(): boolean {
   if (typeof navigator === "undefined") return false;
+  const ua = typeof navigator.userAgent === "string" ? navigator.userAgent : "";
+  // Check Android UA before trusting userAgentData.mobile === false (Android tablets).
+  if (ANDROID_UA_RE.test(ua)) return true;
+
   const nav: object = navigator;
   if ("userAgentData" in nav) {
     const uad: unknown = nav.userAgentData;
@@ -124,12 +130,12 @@ export function detectIsMobile(): boolean {
       typeof uad === "object" &&
       uad !== null &&
       "mobile" in uad &&
-      typeof uad.mobile === "boolean"
+      typeof uad.mobile === "boolean" &&
+      uad.mobile
     ) {
-      return uad.mobile;
+      return true;
     }
   }
-  const ua = typeof navigator.userAgent === "string" ? navigator.userAgent : "";
   if (MOBILE_UA_RE.test(ua)) return true;
   if (
     /macintosh/i.test(ua) &&
@@ -269,6 +275,7 @@ function parsePendingMap(raw: unknown): Record<string, PendingInstanceEntry> {
 
 function parsePersistedState(raw: unknown): ParsedPersistedState | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const budgetRev = parseSafeNonNegative("budgetRev" in raw ? raw.budgetRev : null) ?? 0;
   const ratchetedBudgetBytes = parseSafePositiveBytes(
     "ratchetedBudgetBytes" in raw ? raw.ratchetedBudgetBytes : null,
   );
@@ -281,6 +288,7 @@ function parsePersistedState(raw: unknown): ParsedPersistedState | null {
   const hasPendingField = "pending" in raw;
   const pending = hasPendingField ? parsePendingMap(raw.pending) : {};
   const hasAnyValidField =
+    budgetRev > 0 ||
     ratchetedBudgetBytes !== null ||
     manualBudgetBytes !== null ||
     legacyBudgetBytes !== null ||
@@ -290,6 +298,7 @@ function parsePersistedState(raw: unknown): ParsedPersistedState | null {
     ("pendingBytes" in raw && raw.pendingBytes === null);
   if (!hasAnyValidField) return null;
   return {
+    budgetRev,
     ratchetedBudgetBytes,
     manualBudgetBytes,
     legacyBudgetBytes,
@@ -361,6 +370,15 @@ export function createMemoryBudgetSentinel(
       ? Math.max(1, Math.min(rawTierDefaultBytes, Math.floor(maxBufferSize * 4)))
       : Math.max(1, rawTierDefaultBytes);
   const effectiveMinBytes = Math.max(1, Math.min(rawMinBudgetBytes, defaultBudgetBytes));
+  const maxManualBudgetBytes = Math.max(
+    effectiveMinBytes,
+    Math.min(
+      Number.MAX_SAFE_INTEGER,
+      maxBufferSize !== undefined
+        ? Math.floor(maxBufferSize * 4)
+        : Math.floor(defaultBudgetBytes * 4),
+    ),
+  );
 
   let storage: Storage | null =
     opts?.storage !== undefined ? opts.storage : resolveDefaultStorage();
@@ -369,6 +387,7 @@ export function createMemoryBudgetSentinel(
   const win: SentinelWindowLike | null =
     opts?.window !== undefined ? opts.window : resolveDefaultWindow();
 
+  let localBudgetRev = 0;
   let ratchetedBudgetBytes: number | null = null;
   let manualBudgetBytes: number | null = null;
   let recoveredFromOomCrash = false;
@@ -395,6 +414,9 @@ export function createMemoryBudgetSentinel(
 
   const clampRatcheted = (raw: number): number =>
     Math.max(effectiveMinBytes, Math.min(defaultBudgetBytes, Math.floor(raw)));
+
+  const clampManual = (raw: number): number =>
+    Math.max(effectiveMinBytes, Math.min(maxManualBudgetBytes, Math.floor(raw)));
 
   const readParsedFromStorage = (): ParsedPersistedState | null => {
     if (!storage) return null;
@@ -427,13 +449,23 @@ export function createMemoryBudgetSentinel(
     }
   };
 
-  const mergeStoredBudgets = (
-    stored: ParsedPersistedState | null,
-    preserveOwnManual = false,
-  ): void => {
+  const mergeStoredBudgets = (stored: ParsedPersistedState | null): void => {
     if (!stored) return;
-    if (!preserveOwnManual && stored.manualBudgetBytes !== null) {
-      const clampedManual = Math.max(effectiveMinBytes, stored.manualBudgetBytes);
+    if (stored.budgetRev > localBudgetRev) {
+      localBudgetRev = stored.budgetRev;
+      manualBudgetBytes =
+        stored.manualBudgetBytes !== null ? clampManual(stored.manualBudgetBytes) : null;
+      const storedRatchet = stored.ratchetedBudgetBytes ?? stored.legacyBudgetBytes;
+      ratchetedBudgetBytes = storedRatchet !== null ? clampRatcheted(storedRatchet) : null;
+      lastCrashBytes = stored.lastCrashBytes;
+      return;
+    }
+    if (stored.budgetRev < localBudgetRev) {
+      return;
+    }
+    // Same revision (e.g. concurrent tab ratchet or legacy record without budgetRev): take tighter bound.
+    if (stored.manualBudgetBytes !== null) {
+      const clampedManual = clampManual(stored.manualBudgetBytes);
       manualBudgetBytes =
         manualBudgetBytes === null ? clampedManual : Math.min(manualBudgetBytes, clampedManual);
     }
@@ -453,14 +485,13 @@ export function createMemoryBudgetSentinel(
     startedAt: number | null,
     optsWrite?: {
       readonly dropPendingIds?: readonly string[];
-      readonly clearBudgets?: boolean;
-      readonly preserveOwnManual?: boolean;
+      readonly skipMerge?: boolean;
     },
   ): void => {
     if (!storage) return;
     const stored = readParsedFromStorage();
-    if (!optsWrite?.clearBudgets) {
-      mergeStoredBudgets(stored, optsWrite?.preserveOwnManual === true);
+    if (!optsWrite?.skipMerge) {
+      mergeStoredBudgets(stored);
     }
 
     const pending: Record<string, PendingInstanceEntry> = {};
@@ -484,18 +515,8 @@ export function createMemoryBudgetSentinel(
       }
     }
 
-    const hasBudgetState =
-      ratchetedBudgetBytes !== null || manualBudgetBytes !== null || lastCrashBytes !== null;
-    if (optsWrite?.clearBudgets && totalPending === 0 && !hasBudgetState) {
-      try {
-        storage.removeItem(storageKey);
-      } catch {
-        storage = null;
-      }
-      return;
-    }
-
     const payload: Record<string, unknown> = {
+      budgetRev: localBudgetRev,
       pending,
       pendingBytes: totalPending > 0 ? totalPending : null,
       startedAt: totalPending > 0 ? latestStartedAt : null,
@@ -518,6 +539,8 @@ export function createMemoryBudgetSentinel(
   };
 
   const applyCrashRatchet = (crashBytes: number): void => {
+    const stored = readParsedFromStorage();
+    mergeStoredBudgets(stored);
     const safeCrashBytes = Math.floor(crashBytes);
     lastCrashBytes = safeCrashBytes;
     const current = currentBudgetBytes();
@@ -526,8 +549,9 @@ export function createMemoryBudgetSentinel(
     const nextBudget = Math.max(effectiveMinBytes, Math.min(current, ratcheted));
     ratchetedBudgetBytes = clampRatcheted(nextBudget);
     if (manualBudgetBytes !== null) {
-      manualBudgetBytes = Math.min(manualBudgetBytes, nextBudget);
+      manualBudgetBytes = clampManual(Math.min(manualBudgetBytes, nextBudget));
     }
+    localBudgetRev = Math.max(localBudgetRev, stored?.budgetRev ?? 0) + 1;
   };
 
   const lockNameFor = (id: string): string => `hull-vram-lock:${storageKey}:${id}`;
@@ -604,7 +628,7 @@ export function createMemoryBudgetSentinel(
     if (initialStored.legacyPendingBytes !== null && initialStored.legacyPendingBytes > 0) {
       recoveredFromOomCrash = true;
       applyCrashRatchet(initialStored.legacyPendingBytes);
-      writeState(null, null);
+      writeState(null, null, { skipMerge: true });
     } else if (pendingEntries.length > 0) {
       if (!locks) {
         const deadIds: string[] = [];
@@ -616,35 +640,30 @@ export function createMemoryBudgetSentinel(
         if (deadBytes > 0) {
           recoveredFromOomCrash = true;
           applyCrashRatchet(deadBytes);
-          writeState(null, null, { dropPendingIds: deadIds });
+          writeState(null, null, { dropPendingIds: deadIds, skipMerge: true });
         }
       } else {
         startupProbePending = true;
         readyPromise = (async () => {
-          const deadIds: string[] = [];
-          let deadBytes = 0;
-          for (const [id, entry] of pendingEntries) {
-            let heldByLiveTab = false;
+          for (const [id] of pendingEntries) {
             try {
-              heldByLiveTab = await locks.request(
-                lockNameFor(id),
-                { ifAvailable: true },
-                (lock) => lock === null,
-              );
+              await locks.request(lockNameFor(id), { ifAvailable: true }, (lock) => {
+                if (lock === null) return;
+                // Re-read storage WHILE holding the lock so a tab that finished cleanly
+                // right before lock acquisition is never falsely flagged as an OOM crash.
+                const fresh = readParsedFromStorage();
+                const stillPending = fresh?.pending[id];
+                if (!stillPending || stillPending.bytes <= 0) return;
+                recoveredFromOomCrash = true;
+                applyCrashRatchet(stillPending.bytes);
+                writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
+                  dropPendingIds: [id],
+                  skipMerge: true,
+                });
+              });
             } catch {
-              heldByLiveTab = false;
+              // Ignore lock errors; do not falsely ratchet when lock status is unknown.
             }
-            if (!heldByLiveTab) {
-              deadIds.push(id);
-              deadBytes += entry.bytes;
-            }
-          }
-          if (deadBytes > 0) {
-            recoveredFromOomCrash = true;
-            applyCrashRatchet(deadBytes);
-            writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
-              dropPendingIds: deadIds,
-            });
           }
         })().finally(() => {
           startupProbePending = false;
@@ -673,7 +692,7 @@ export function createMemoryBudgetSentinel(
       return readyPromise;
     },
     canFit(bytes: number): boolean {
-      if (!Number.isFinite(bytes) || bytes < 0) return false;
+      if (disposed || !Number.isFinite(bytes) || bytes < 0) return false;
       if (maxBufferSize !== undefined && bytes > maxBufferSize) return false;
       return sumActivePending() + bytes <= currentBudgetBytes();
     },
@@ -683,6 +702,9 @@ export function createMemoryBudgetSentinel(
       confirm?: (resource: T) => void | Promise<void>,
       guardOpts?: GuardAllocationOptions,
     ): Promise<T> {
+      if (disposed) {
+        throw new Error("MemoryBudgetSentinel has been disposed");
+      }
       if (!Number.isFinite(bytes) || bytes < 0) {
         throw new RangeError(`guardAllocation bytes must be finite and >= 0 (got ${bytes})`);
       }
@@ -694,6 +716,9 @@ export function createMemoryBudgetSentinel(
 
       if (startupProbePending) {
         await readyPromise;
+        if (disposed) {
+          throw new Error("MemoryBudgetSentinel has been disposed");
+        }
       }
 
       mergeStoredBudgets(readParsedFromStorage());
@@ -726,14 +751,19 @@ export function createMemoryBudgetSentinel(
         syncPageHideListener();
         return resource;
       } catch (err: unknown) {
+        // Capture total in-flight bytes BEFORE removing token so an OOM triggered by a small
+        // allocation on top of existing in-flight work ratchets from the actual peak load.
+        const inFlightBeforeRelease = sumActivePending();
         activeAllocations.delete(token);
         const shouldRatchet =
           (guardOpts?.ratchetOnError ?? defaultRatchetOnError) || isOutOfMemoryError(err);
-        if (shouldRatchet && bytes > 0) {
-          applyCrashRatchet(bytes);
+        if (shouldRatchet && inFlightBeforeRelease > 0) {
+          applyCrashRatchet(inFlightBeforeRelease);
         }
         const remaining = sumActivePending();
-        writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null);
+        writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
+          skipMerge: shouldRatchet && inFlightBeforeRelease > 0,
+        });
         if (remaining === 0) {
           releaseLockIfHeld();
         }
@@ -743,19 +773,28 @@ export function createMemoryBudgetSentinel(
     },
     setBudgetBytes(bytes: number): void {
       assertPositiveFinite("budgetBytes", bytes);
-      manualBudgetBytes = Math.max(effectiveMinBytes, Math.floor(bytes));
+      if (bytes > Number.MAX_SAFE_INTEGER) {
+        throw new RangeError(
+          `budgetBytes must be <= Number.MAX_SAFE_INTEGER (got ${bytes})`,
+        );
+      }
+      const stored = readParsedFromStorage();
+      localBudgetRev = Math.max(localBudgetRev, stored?.budgetRev ?? 0) + 1;
+      manualBudgetBytes = clampManual(bytes);
       const remaining = sumActivePending();
       writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
-        preserveOwnManual: true,
+        skipMerge: true,
       });
     },
     resetBudget(): void {
+      const stored = readParsedFromStorage();
+      localBudgetRev = Math.max(localBudgetRev, stored?.budgetRev ?? 0) + 1;
       ratchetedBudgetBytes = null;
       manualBudgetBytes = null;
       lastCrashBytes = null;
       const remaining = sumActivePending();
       writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
-        clearBudgets: true,
+        skipMerge: true,
       });
     },
     dispose(): void {

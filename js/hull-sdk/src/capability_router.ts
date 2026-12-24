@@ -48,7 +48,14 @@ export type ComputeBackendDecision =
 
 export interface SelectComputeBackendOptions {
   readonly hasWebGpu: boolean;
-  readonly probeGpu?: (signal?: AbortSignal) => Promise<BackendProbeResult> | BackendProbeResult;
+  /**
+   * Probes WebGPU pipeline compile + step latency. Call `markCompileDone()` once pipeline
+   * creation finishes so the `maxGpuCompileMs` deadline stops before step sampling begins.
+   */
+  readonly probeGpu?: (
+    signal: AbortSignal,
+    markCompileDone: () => void,
+  ) => Promise<BackendProbeResult> | BackendProbeResult;
   readonly probeWasm?: () => Promise<BackendProbeResult> | BackendProbeResult;
   readonly maxGpuCompileMs?: number;
   readonly gpuSpeedupMargin?: number;
@@ -139,6 +146,16 @@ function isNonNegativeFinite(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+function hasAdapterIdentity(adapterInfo?: GpuAdapterInfoLike | null): boolean {
+  if (!adapterInfo) return false;
+  return (
+    (adapterInfo.vendor ?? "").trim().length > 0 ||
+    (adapterInfo.architecture ?? "").trim().length > 0 ||
+    (adapterInfo.device ?? "").trim().length > 0 ||
+    (adapterInfo.description ?? "").trim().length > 0
+  );
+}
+
 function parseCachedPayload(raw: unknown): CachedBackendPayload | null {
   if (typeof raw !== "object" || raw === null) return null;
   if (!("version" in raw) || raw.version !== 2) return null;
@@ -167,12 +184,26 @@ type GpuProbeOutcome =
   | { readonly kind: "timeout" }
   | { readonly kind: "error"; readonly error: unknown };
 
-async function runGpuProbeWithOptionalTimeout(
-  probeGpu: (signal?: AbortSignal) => Promise<BackendProbeResult> | BackendProbeResult,
-  timeoutMs: number | null,
+async function runGpuProbeWithCompileTimeout(
+  probeGpu: (
+    signal: AbortSignal,
+    markCompileDone: () => void,
+  ) => Promise<BackendProbeResult> | BackendProbeResult,
+  timeoutMs: number,
 ): Promise<GpuProbeOutcome> {
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const gpuPromise = Promise.resolve().then(() => probeGpu(controller?.signal));
+  const controller = new AbortController();
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let compileDone = false;
+
+  const markCompileDone = (): void => {
+    compileDone = true;
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+  };
+
+  const gpuPromise = Promise.resolve().then(() => probeGpu(controller.signal, markCompileDone));
   gpuPromise.catch(() => {});
 
   const wrapped = gpuPromise.then(
@@ -191,14 +222,12 @@ async function runGpuProbeWithOptionalTimeout(
     (error: unknown): GpuProbeOutcome => ({ kind: "error", error }),
   );
 
-  if (timeoutMs === null) {
-    return wrapped;
-  }
-
-  let timerId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<GpuProbeOutcome>((resolve) => {
+    if (compileDone) return;
     timerId = setTimeout(() => {
-      controller?.abort();
+      timerId = null;
+      if (compileDone) return;
+      controller.abort();
       resolve({ kind: "timeout" });
     }, timeoutMs);
   });
@@ -206,7 +235,10 @@ async function runGpuProbeWithOptionalTimeout(
   try {
     return await Promise.race([wrapped, timeoutPromise]);
   } finally {
-    if (timerId !== null) clearTimeout(timerId);
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
   }
 }
 
@@ -251,8 +283,8 @@ async function runSelectComputeBackend(
         !(opts.hasWebGpu && !cached.gpuProbed && opts.probeGpu !== undefined) &&
         !(opts.probeWasm !== undefined && cached.wasmStepMs === null)
       ) {
-        if (cached.wasmStepMs === null) {
-          // GPU-only caller: never demote cached GPU-only measurements when no Wasm fallback exists.
+        if (!opts.probeWasm || cached.wasmStepMs === null) {
+          // GPU-only caller (no probeWasm): never return backend:"wasm" or demote slow GPU-only cache hits.
           return {
             backend: "webgpu",
             reason: "cached",
@@ -328,15 +360,21 @@ async function runSelectComputeBackend(
     }
   }
 
-  // Enforce real wall-clock compile timeout race whenever a Wasm fallback succeeded.
-  const gpuOutcome = await runGpuProbeWithOptionalTimeout(
-    opts.probeGpu,
-    wasmStepMs !== null ? maxGpuCompileMs : null,
-  );
+  // Always enforce the compile deadline timer so a hung probeGpu never hangs forever.
+  const gpuOutcome = await runGpuProbeWithCompileTimeout(opts.probeGpu, maxGpuCompileMs);
 
   if (gpuOutcome.kind === "timeout") {
     if (wasmStepMs === null) {
-      throw new Error("selectComputeBackend: WebGPU probe timed out with no Wasm fallback");
+      const timeoutErr = new Error(
+        `selectComputeBackend: WebGPU compile timed out after ${maxGpuCompileMs}ms with no Wasm fallback`,
+      );
+      if (hasWasmError) {
+        throw new AggregateError(
+          [timeoutErr, wasmErr],
+          "selectComputeBackend: WebGPU compile timed out and Wasm probe failed",
+        );
+      }
+      throw timeoutErr;
     }
     // Incomplete timed-out probe is not persisted.
     return {
@@ -431,8 +469,8 @@ async function runSelectComputeBackend(
 
 /**
  * Selects between WebGPU and Wasm SIMD execution based on live capability, shader compile
- * latency budget (with real timeout race + `AbortSignal`), step-time speedup margin, and
- * optional persistent cache with concurrent in-flight deduplication.
+ * latency budget (with real timeout race + `AbortSignal` + `markCompileDone`), step-time
+ * speedup margin, and optional persistent cache with concurrent in-flight deduplication.
  */
 export async function selectComputeBackend(
   opts: SelectComputeBackendOptions,
@@ -466,8 +504,12 @@ export async function selectComputeBackend(
   }
   const wasmThreads = recommendedWasmThreads(threadOpts);
 
-  const hasExplicitIdentity = opts.envSignature !== undefined || opts.adapterInfo != null;
-  const envSignature = opts.envSignature ?? detectEnvSignature(opts.adapterInfo);
+  const explicitSig =
+    opts.envSignature !== undefined && opts.envSignature.trim().length > 0
+      ? opts.envSignature.trim()
+      : undefined;
+  const hasExplicitIdentity = explicitSig !== undefined || hasAdapterIdentity(opts.adapterInfo);
+  const envSignature = explicitSig ?? detectEnvSignature(opts.adapterInfo);
 
   if (opts.cache && opts.cacheKey) {
     let byKey = inFlightSelections.get(opts.cache);
