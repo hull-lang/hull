@@ -78,12 +78,10 @@ interface RecordedPass {
 
 function createRecordingComputeEncoder(opts: {
   readonly supportIndirect?: boolean;
-  readonly throwOnDispatchCall?: number;
   readonly throwOnSetBindGroup?: (index: number, bindGroup: string | null) => boolean;
 } = {}) {
   const supportIndirect = opts.supportIndirect ?? true;
   const passes: RecordedPass[] = [];
-  let dispatchCalls = 0;
 
   const encoder = {
     beginComputePass(descriptor?: { readonly label?: string; readonly timestampWrites?: unknown }) {
@@ -104,10 +102,6 @@ function createRecordingComputeEncoder(opts: {
           }
         },
         dispatchWorkgroups(x: number, y?: number, z?: number) {
-          dispatchCalls += 1;
-          if (opts.throwOnDispatchCall !== undefined && dispatchCalls === opts.throwOnDispatchCall) {
-            throw new Error("simulated dispatch failure");
-          }
           record.ops.push(`dispatch:${x},${y},${z}`);
         },
         end() {
@@ -120,10 +114,6 @@ function createRecordingComputeEncoder(opts: {
       return {
         ...base,
         dispatchWorkgroupsIndirect(indirectBuffer: MockIndirectBuffer, indirectOffset: number) {
-          dispatchCalls += 1;
-          if (opts.throwOnDispatchCall !== undefined && dispatchCalls === opts.throwOnDispatchCall) {
-            throw new Error("simulated indirect dispatch failure");
-          }
           record.ops.push(`indirect:${indirectBuffer.label ?? "buf"}@${indirectOffset}`);
         },
       };

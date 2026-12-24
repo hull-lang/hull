@@ -13,6 +13,12 @@ export const INDIRECT_DISPATCH_STRIDE_BYTES = 12;
 const WORDS_PER_DISPATCH = 3;
 const MAX_U32 = 0xffffffff;
 
+/**
+ * Workgroup counts for a WebGPU `dispatchWorkgroupsIndirect` record.
+ * Each dimension must be an integer `u32` in `[0, 0xffffffff]`.
+ * Note: WebGPU silently skips any indirect dispatch whose `x`, `y`, or `z` count
+ * exceeds `device.limits.maxComputeWorkgroupsPerDimension` (default `65535`).
+ */
 export interface IndirectDispatchArgs {
   readonly x: number;
   readonly y?: number;
