@@ -290,3 +290,18 @@ export {
   type SelectComputeBackendOptions,
   type WasmThreadRecommendationOptions,
 } from "./capability_router";
+
+export {
+  createAudioWorkletHost,
+  type AudioWorkletContextLike,
+  type AudioWorkletHostBaseOptions,
+  type AudioWorkletHostHandle,
+  type AudioWorkletHostOptions,
+  type AudioWorkletIoColumns,
+  type AudioWorkletLoaderLike,
+  type AudioWorkletNodeCreateOptions,
+  type AudioWorkletNodeLike,
+  type AudioWorkletPortLike,
+  type AudioWorkletWasmSource,
+  type ResolvedAudioWorkletLayout,
+} from "./audio_worklet";
