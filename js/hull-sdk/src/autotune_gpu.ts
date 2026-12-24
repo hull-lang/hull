@@ -22,7 +22,9 @@ import {
   createTimestampScratch,
   isValidCachedGpuConfig,
   runTimedComputeBatch,
+  runTimedComputeMultiBatch,
   specializeComputeWgsl,
+  type TimedComputePassSpec,
 } from "./autotune_wgsl";
 
 function isDocumentHidden(): boolean {
@@ -232,21 +234,6 @@ export async function tuneComputeKernel<
     let multiBatchCompiled = 0;
     const effectivePrepPerPipelineMs = (): number =>
       multiBatchCompiled > 0 ? multiBatchWallMs / multiBatchCompiled : baselineCompileMs;
-    const maxPrepareBatchSize = (): number => {
-      if (baselineCompileMs <= 0) return 4;
-      const perPipelineMs = effectivePrepPerPipelineMs();
-      const remainingExploreMs = Math.max(0, totalBudgetMs * 0.45 - (now() - startMs));
-      if (multiBatchCompiled > 0 && baselineCompileMs / Math.max(0.1, perPipelineMs) >= 1.6) {
-        const parallelRatio = baselineCompileMs / Math.max(0.1, perPipelineMs);
-        const scaledCap = Math.min(12, Math.max(8, Math.ceil(parallelRatio * 4)));
-        const affordable = Math.floor(remainingExploreMs / Math.max(1, perPipelineMs));
-        return Math.max(4, Math.min(scaledCap, affordable || 4));
-      }
-      const affordable = Math.floor(remainingExploreMs / Math.max(10, perPipelineMs));
-      if (perPipelineMs >= 40) return Math.max(2, Math.min(3, affordable || 2));
-      if (perPipelineMs >= 15) return Math.max(2, Math.min(4, affordable || 3));
-      return 8;
-    };
     const requestedMinSampleMs = opts?.minSampleMs ?? 2;
     let cachedWorkDoneFloorMs: number | null = null;
     const getWorkDoneMinSampleMs = (budgetForRun: number): number => {
@@ -265,8 +252,48 @@ export async function tuneComputeKernel<
           : getWorkDoneMinSampleMs(budgetForRun);
       const activeFloorMs = activeTs !== null ? 0.1 : (cachedWorkDoneFloorMs ?? 0.1);
       const minImprovementRatio = Math.min(0.5, (2 * activeFloorMs) / Math.max(0.1, minSampleMs * 2));
-      const measureCandidate = async (idx: number, cfg: GpuTuneConfig, sampleMs: number): Promise<number> => {
-        if (failedIndices.has(idx) || !isDispatchFeasible(cfg)) return Infinity;
+      let calibratedDispatches: number | null = null;
+      let baselineDispatchMs = 0;
+      const warmedPipelines = new Set<number>();
+
+      const maxPrepareBatchSize = (): number => {
+        const perPipelineMs = effectivePrepPerPipelineMs();
+        const remainingExploreMs = Math.max(0, totalBudgetMs * 0.45 - (now() - startMs));
+        if (perPipelineMs < 15) {
+          if (activeTs !== null) {
+            const cap = Math.min(12, activeTs.maxSlots);
+            if (baselineDispatchMs > 0 && calibratedDispatches !== null) {
+              const estCandGpuMs = baselineDispatchMs * (calibratedDispatches + 1);
+              if (estCandGpuMs >= 5) {
+                const gpuBudgetMs = Math.max(0, totalBudgetMs * 0.55 - (now() - startMs));
+                const gpuAffordable = Math.floor(gpuBudgetMs / estCandGpuMs);
+                return Math.max(1, Math.min(cap, gpuAffordable));
+              }
+            }
+            return cap;
+          }
+          return baselineCompileMs <= 0 ? 4 : 8;
+        }
+        if (multiBatchCompiled > 0 && baselineCompileMs / Math.max(0.1, perPipelineMs) >= 1.6) {
+          const parallelRatio = baselineCompileMs / Math.max(0.1, perPipelineMs);
+          const scaledCap = Math.min(12, Math.max(8, Math.ceil(parallelRatio * 4)));
+          const affordable = Math.floor(remainingExploreMs / Math.max(1, perPipelineMs));
+          return Math.max(4, Math.min(scaledCap, affordable || 4));
+        }
+        const affordable = Math.floor(remainingExploreMs / Math.max(10, perPipelineMs));
+        if (perPipelineMs >= 40) return Math.max(2, Math.min(3, affordable || 2));
+        return Math.max(2, Math.min(4, affordable || 3));
+      };
+
+      const prepareCandidate = async (
+        idx: number,
+        cfg: GpuTuneConfig,
+      ): Promise<{
+        readonly pipeline: TPipeline;
+        readonly bgs: readonly (TBindGroup | null | undefined)[];
+        readonly dispatchOne: (pass: AutotuneComputePassLike<TPipeline, TBindGroup>) => void;
+      } | null> => {
+        if (failedIndices.has(idx) || !isDispatchFeasible(cfg)) return null;
         let entry = compiled.get(idx);
         if (!entry) {
           try {
@@ -275,7 +302,7 @@ export async function tuneComputeKernel<
           } catch (err) {
             if (idx === baselineIndex) throw err;
             failedIndices.add(idx);
-            return Infinity;
+            return null;
           }
         }
         const { specialized, pipeline } = entry;
@@ -294,16 +321,160 @@ export async function tuneComputeKernel<
             Math.max(1, Math.ceil(elementCount / (specialized.workgroupSize * specialized.elementsPerInvocation))),
           );
         };
+        return { pipeline, bgs, dispatchOne };
+      };
 
-        const warm = await runTimedComputeBatch(device, pipeline, bgs, 1, dispatchOne, activeTs, now);
-        if (warm.failed) {
-          if (idx === baselineIndex) throw new Error(`tuneComputeKernel: default kernel failed validation: ${warm.errorMessage ?? "unknown"}`);
-          failedIndices.add(idx);
-          return Infinity;
+      const calibrateBaselineTs = async (
+        sampleMs: number,
+        ts: NonNullable<typeof activeTs>,
+      ): Promise<number> => {
+        const prepared = await prepareCandidate(baselineIndex, defaultCfg);
+        if (!prepared) {
+          throw new Error(`tuneComputeKernel: default kernel could not be prepared`);
         }
-        if (activeTs && warm.timestampUnavailable) throw new TimestampFallbackSignal();
+        const { pipeline, bgs, dispatchOne } = prepared;
+        // Safe 2-dispatch Step 1 (1 warmup + 1 timed) so slow 60-200ms kernels never stall the GPU.
+        const step1 = await runTimedComputeMultiBatch(
+          device,
+          [{ pipeline, bindGroups: bgs, dispatches: 1, warmupDispatches: 1, dispatchOne }],
+          ts,
+          now,
+        );
+        if (step1.failed) {
+          throw new Error(
+            `tuneComputeKernel: default kernel failed validation: ${step1.errorMessage ?? "unknown"}`,
+          );
+        }
+        if (step1.timestampUnavailable) throw new TimestampFallbackSignal();
+        warmedPipelines.add(baselineIndex);
 
-        let dispatches = 1;
+        const ms1 = step1.msList[0] ?? 0;
+        if (ms1 >= sampleMs * 0.85) {
+          calibratedDispatches = 1;
+          baselineDispatchMs = ms1;
+          return ms1;
+        }
+        if (shouldAbort()) {
+          return ms1;
+        }
+        if (ms1 > 0.2) {
+          const target = Math.min(256, Math.max(2, Math.ceil((sampleMs / ms1) * 1.25)));
+          const step2 = await runTimedComputeMultiBatch(
+            device,
+            [{ pipeline, bindGroups: bgs, dispatches: target, dispatchOne }],
+            ts,
+            now,
+          );
+          if (step2.failed) {
+            throw new Error(
+              `tuneComputeKernel: default kernel failed validation: ${step2.errorMessage ?? "unknown"}`,
+            );
+          }
+          if (step2.timestampUnavailable) throw new TimestampFallbackSignal();
+          const msT = step2.msList[0] ?? 0;
+          if (msT > 0) {
+            calibratedDispatches = target;
+            baselineDispatchMs = msT / target;
+            return baselineDispatchMs;
+          }
+          // Guard quantized boundary straddling with a bounded probe (target * 4, capped at 256)
+          // instead of jumping straight to 256 dispatches on a >0.2ms kernel.
+          if (target < 256 && !shouldAbort()) {
+            const probe = Math.min(256, target * 4);
+            const step3 = await runTimedComputeMultiBatch(
+              device,
+              [{ pipeline, bindGroups: bgs, dispatches: probe, dispatchOne }],
+              ts,
+              now,
+            );
+            if (step3.failed) {
+              throw new Error(
+                `tuneComputeKernel: default kernel failed validation: ${step3.errorMessage ?? "unknown"}`,
+              );
+            }
+            if (step3.timestampUnavailable) throw new TimestampFallbackSignal();
+            const msProbe = step3.msList[0] ?? 0;
+            if (msProbe > 0) {
+              baselineDispatchMs = msProbe / probe;
+              calibratedDispatches = Math.min(
+                256,
+                Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+              );
+              return baselineDispatchMs;
+            }
+          }
+          if (!shouldAbort()) throw new TimestampFallbackSignal();
+          return 0;
+        }
+        // Fast/quantized kernel (ms1 <= 0.2ms): probe 32 and 256 dispatches in ONE command buffer (~<=58ms GPU).
+        const step2 = await runTimedComputeMultiBatch(
+          device,
+          [
+            { pipeline, bindGroups: bgs, dispatches: 32, dispatchOne },
+            { pipeline, bindGroups: bgs, dispatches: 256, dispatchOne },
+          ],
+          ts,
+          now,
+        );
+        if (step2.failed) {
+          throw new Error(
+            `tuneComputeKernel: default kernel failed validation: ${step2.errorMessage ?? "unknown"}`,
+          );
+        }
+        if (step2.timestampUnavailable) throw new TimestampFallbackSignal();
+        const ms32 = step2.msList[0] ?? 0;
+        const ms256 = step2.msList[1] ?? 0;
+        if (ms32 >= sampleMs * 0.85) {
+          baselineDispatchMs = ms32 / 32;
+          calibratedDispatches = Math.min(
+            32,
+            Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+          );
+          return baselineDispatchMs;
+        }
+        if (ms256 > 0) {
+          baselineDispatchMs = ms256 / 256;
+          calibratedDispatches = Math.min(
+            256,
+            Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+          );
+          return baselineDispatchMs;
+        }
+        if (!shouldAbort()) throw new TimestampFallbackSignal();
+        return 0;
+      };
+
+      const targetDispatchesForSample = (sampleMs: number): number => {
+        const baseD = calibratedDispatches ?? 1;
+        if (baselineDispatchMs <= 0) {
+          return Math.min(256, Math.max(1, Math.round(baseD * (sampleMs / minSampleMs))));
+        }
+        if (baselineDispatchMs * baseD >= sampleMs) {
+          return baseD;
+        }
+        return Math.min(256, Math.max(baseD, Math.ceil(sampleMs / baselineDispatchMs)));
+      };
+
+      const measureCandidate = async (idx: number, cfg: GpuTuneConfig, sampleMs: number): Promise<number> => {
+        if (activeTs !== null && idx === baselineIndex && calibratedDispatches === null) {
+          return calibrateBaselineTs(sampleMs, activeTs);
+        }
+        const prepared = await prepareCandidate(idx, cfg);
+        if (!prepared) return Infinity;
+        const { pipeline, bgs, dispatchOne } = prepared;
+
+        if (!warmedPipelines.has(idx)) {
+          const warm = await runTimedComputeBatch(device, pipeline, bgs, 1, dispatchOne, activeTs, now);
+          if (warm.failed) {
+            if (idx === baselineIndex) throw new Error(`tuneComputeKernel: default kernel failed validation: ${warm.errorMessage ?? "unknown"}`);
+            failedIndices.add(idx);
+            return Infinity;
+          }
+          if (activeTs && warm.timestampUnavailable) throw new TimestampFallbackSignal();
+          warmedPipelines.add(idx);
+        }
+
+        let dispatches = calibratedDispatches !== null ? targetDispatchesForSample(sampleMs) : 1;
         while (true) {
           const res = await runTimedComputeBatch(device, pipeline, bgs, dispatches, dispatchOne, activeTs, now);
           if (res.failed) {
@@ -314,7 +485,12 @@ export async function tuneComputeKernel<
           if (activeTs && res.timestampUnavailable) throw new TimestampFallbackSignal();
           if (res.ms >= sampleMs * 0.85 || dispatches >= 256 || shouldAbort()) {
             if (activeTs && res.ms <= 0 && !shouldAbort()) throw new TimestampFallbackSignal();
-            return res.ms > 0 ? res.ms / dispatches : 0;
+            const perDispatch = res.ms > 0 ? res.ms / dispatches : 0;
+            if (idx === baselineIndex && calibratedDispatches === null && perDispatch > 0) {
+              calibratedDispatches = dispatches;
+              baselineDispatchMs = perDispatch;
+            }
+            return perDispatch;
           }
           const next =
             res.ms <= 0
@@ -327,6 +503,191 @@ export async function tuneComputeKernel<
         }
       };
 
+      const measureBatchTs = async (
+        configs: readonly (readonly number[])[],
+        indices: readonly number[],
+        sampleMs: number,
+        ts: NonNullable<typeof activeTs>,
+      ): Promise<readonly number[]> => {
+        if (indices.length === 1 && indices[0] === baselineIndex && calibratedDispatches === null) {
+          return [await calibrateBaselineTs(sampleMs, ts)];
+        }
+        if (calibratedDispatches === null) {
+          await calibrateBaselineTs(minSampleMs, ts);
+        }
+        const dispatches = targetDispatchesForSample(sampleMs);
+        const results: number[] = new Array<number>(indices.length).fill(Infinity);
+        interface PendingPass {
+          readonly outPos: number;
+          readonly idx: number;
+          readonly cfg: GpuTuneConfig;
+          readonly spec: TimedComputePassSpec<TPipeline, TBindGroup>;
+        }
+        const pending: PendingPass[] = [];
+        const seenWarmInBatch = new Set<number>();
+
+        for (let i = 0; i < indices.length; i++) {
+          const idx = indices[i];
+          if (idx === undefined) continue;
+          const cfg = toCfg(configs[i] ?? []);
+          const prepared = await prepareCandidate(idx, cfg);
+          if (!prepared) continue;
+          const needsWarm = !warmedPipelines.has(idx) && !seenWarmInBatch.has(idx);
+          seenWarmInBatch.add(idx);
+          pending.push({
+            outPos: i,
+            idx,
+            cfg,
+            spec: {
+              pipeline: prepared.pipeline,
+              bindGroups: prepared.bgs,
+              dispatches,
+              warmupDispatches: needsWarm ? 1 : 0,
+              dispatchOne: prepared.dispatchOne,
+            },
+          });
+        }
+
+        const recordBatchOutcomes = async (
+          items: readonly PendingPass[],
+          msList: readonly number[],
+        ): Promise<void> => {
+          let anyPositive = false;
+          for (let k = 0; k < items.length; k++) {
+            const item = items[k];
+            if (!item) continue;
+            warmedPipelines.add(item.idx);
+            const ms = msList[k] ?? 0;
+            if (ms > 0) {
+              anyPositive = true;
+              results[item.outPos] = ms / dispatches;
+            } else {
+              results[item.outPos] = 0;
+            }
+          }
+          if (!anyPositive && dispatches >= 256 && !shouldAbort()) {
+            throw new TimestampFallbackSignal();
+          }
+          if (dispatches < 256 && !shouldAbort()) {
+            const zeros = items.filter((item) => results[item.outPos] === 0);
+            if (zeros.length > 0 && now() - startMs < totalBudgetMs) {
+              const scaled = Math.min(256, dispatches * 16);
+              const retry = await runTimedComputeMultiBatch(
+                device,
+                zeros.map((item, k) => ({
+                  ...item.spec,
+                  dispatches: scaled,
+                  warmupDispatches: k === 0 ? 1 : 0,
+                })),
+                ts,
+                now,
+              );
+              if (retry.failed || retry.timestampUnavailable) {
+                throw new TimestampFallbackSignal();
+              }
+              for (let k = 0; k < zeros.length; k++) {
+                const item = zeros[k];
+                if (!item) continue;
+                const retryMs = retry.msList[k] ?? 0;
+                results[item.outPos] = retryMs > 0 ? retryMs / scaled : 0;
+              }
+            }
+          }
+        };
+
+        const isolateValidationFailures = async (
+          sub: readonly PendingPass[],
+        ): Promise<readonly PendingPass[]> => {
+          const pushScope = device.pushErrorScope;
+          const popScope = device.popErrorScope;
+          if (!pushScope || !popScope) {
+            return [];
+          }
+          const uniqueItems: PendingPass[] = [];
+          const seenIdx = new Set<number>();
+          for (const item of sub) {
+            if (seenIdx.has(item.idx)) continue;
+            seenIdx.add(item.idx);
+            uniqueItems.push(item);
+          }
+          // Submit 1-dispatch probes under independent validation scopes with zero mapAsync/workDone round-trips.
+          const scopePromises: Promise<{ readonly message: string } | null>[] = [];
+          for (const item of uniqueItems) {
+            pushScope.call(device, "validation");
+            try {
+              const encoder = device.createCommandEncoder({ label: "hull-autotune-validate" });
+              const pass = encoder.beginComputePass({ label: "hull-autotune-validate-pass" });
+              pass.setPipeline(item.spec.pipeline);
+              for (let b = 0; b < item.spec.bindGroups.length; b++) {
+                const bg = item.spec.bindGroups[b];
+                if (bg !== undefined) pass.setBindGroup(b, bg);
+              }
+              item.spec.dispatchOne(pass);
+              pass.end();
+              device.queue.submit([encoder.finish()]);
+            } catch (err) {
+              popScope.call(device).catch(() => null);
+              throw err;
+            }
+            scopePromises.push(popScope.call(device));
+          }
+          const errs = await Promise.all(scopePromises);
+          for (let i = 0; i < uniqueItems.length; i++) {
+            const item = uniqueItems[i];
+            const err = errs[i] ?? null;
+            if (!item) continue;
+            if (err !== null) {
+              if (item.idx === baselineIndex) {
+                throw new Error(`tuneComputeKernel: default kernel failed validation: ${err.message}`);
+              }
+              failedIndices.add(item.idx);
+            } else {
+              warmedPipelines.add(item.idx);
+            }
+          }
+          return sub.filter((item) => !failedIndices.has(item.idx));
+        };
+
+        for (let offset = 0; offset < pending.length; offset += ts.maxSlots) {
+          const sub = pending.slice(offset, offset + ts.maxSlots);
+          // Always warm slot 0 so post-idle GPU wake penalty never biases the first pass (e.g. baseline in playoff).
+          const subSpecs = sub.map((item, k) =>
+            k === 0 && (item.spec.warmupDispatches ?? 0) === 0
+              ? { ...item.spec, warmupDispatches: 1 }
+              : item.spec,
+          );
+          const batchRes = await runTimedComputeMultiBatch(device, subSpecs, ts, now);
+          if (batchRes.failed) {
+            const survivors = await isolateValidationFailures(sub);
+            if (survivors.length === 0 || shouldAbort() || now() - startMs >= totalBudgetMs) {
+              continue;
+            }
+            const retrySpecs = survivors.map((item, k) => ({
+              ...item.spec,
+              warmupDispatches: k === 0 ? 1 : 0,
+            }));
+            const retryRes = await runTimedComputeMultiBatch(device, retrySpecs, ts, now);
+            if (retryRes.failed) {
+              for (const item of survivors) {
+                if (item.idx === baselineIndex) {
+                  throw new Error(
+                    `tuneComputeKernel: default kernel failed validation: ${retryRes.errorMessage ?? "unknown"}`,
+                  );
+                }
+                failedIndices.add(item.idx);
+              }
+              continue;
+            }
+            if (retryRes.timestampUnavailable) throw new TimestampFallbackSignal();
+            await recordBatchOutcomes(survivors, retryRes.msList);
+            continue;
+          }
+          if (batchRes.timestampUnavailable) throw new TimestampFallbackSignal();
+          await recordBatchOutcomes(sub, batchRes.msList);
+        }
+        return results;
+      };
+
       const knownPrepMs = effectivePrepPerPipelineMs();
       return searchOnlineFactored(
         axes,
@@ -335,6 +696,12 @@ export async function tuneComputeKernel<
           budgetMs: budgetForRun,
           minSampleMs,
           minImprovementRatio,
+          ...(activeTs !== null
+            ? {
+                evaluateBatch: (configs: readonly (readonly number[])[], indices: readonly number[], sampleMs: number) =>
+                  measureBatchTs(configs, indices, sampleMs, activeTs),
+              }
+            : {}),
           ...(opts?.seedCount !== undefined ? { seedCount: opts.seedCount } : {}),
           ...(opts?.playoffCount !== undefined ? { playoffCount: opts.playoffCount } : {}),
           ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),

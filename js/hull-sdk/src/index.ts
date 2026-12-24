@@ -210,6 +210,7 @@ export {
 
 export {
   searchOnlineFactored,
+  type FactoredBatchEvaluator,
   type FactoredEvaluator,
   type FactoredSearchOptions,
   type FactoredSearchResult,

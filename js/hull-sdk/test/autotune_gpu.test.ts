@@ -62,21 +62,54 @@ function createMockGpuDevice(opts: {
   let createdBuffers = 0;
   let destroyedBuffers = 0;
   let simClockMs = 0;
-  let lastPassNs = 0n;
+  let gpuClockNs = 1_000_000n;
+
+  interface MockQuerySet {
+    readonly stamps: BigUint64Array;
+    destroy(): void;
+  }
+  interface MockBuffer {
+    readonly bytes: Uint8Array;
+    mapAsync(mode: number, offset?: number, size?: number): Promise<void>;
+    getMappedRange(offset?: number, size?: number): ArrayBuffer;
+    unmap(): void;
+    destroy(): void;
+  }
+  interface RecordedPass {
+    pipeline: MockPipeline | null;
+    dispatches: number;
+    readonly tsWrites?: {
+      readonly querySet: MockQuerySet;
+      readonly beginningOfPassWriteIndex: number;
+      readonly endOfPassWriteIndex: number;
+    };
+  }
+  interface RecordedCmd {
+    readonly passes: readonly RecordedPass[];
+    readonly resolves: readonly {
+      readonly qs: MockQuerySet;
+      readonly first: number;
+      readonly count: number;
+      readonly dst: MockBuffer;
+      readonly dstOffset: number;
+    }[];
+    readonly copies: readonly {
+      readonly src: MockBuffer;
+      readonly srcOffset: number;
+      readonly dst: MockBuffer;
+      readonly dstOffset: number;
+      readonly size: number;
+    }[];
+  }
 
   const features = new Set<string>(opts.supportTimestamp ? ["timestamp-query"] : []);
   const device: AutotuneGpuDeviceLike<
     { readonly code: string },
     MockPipeline,
     { readonly id: string },
-    { destroy(): void },
-    {
-      mapAsync(mode: number): Promise<void>;
-      getMappedRange(): ArrayBuffer;
-      unmap(): void;
-      destroy(): void;
-    },
-    { readonly durationMs: number; readonly passNs: bigint }
+    MockQuerySet,
+    MockBuffer,
+    RecordedCmd
   > = {
     features,
     limits: { maxComputeInvocationsPerWorkgroup: 256, maxComputeWorkgroupsPerDimension: 65535 },
@@ -98,20 +131,23 @@ function createMockGpuDevice(opts: {
         vec: compute.entryPoint.endsWith("_vec4") ? 4 : 1,
       };
     },
-    createQuerySet() {
+    createQuerySet({ count }) {
       createdQuerySets += 1;
-      return { destroy() { destroyedQuerySets += 1; } };
-    },
-    createBuffer() {
-      createdBuffers += 1;
-      const backing = new ArrayBuffer(16);
       return {
-        async mapAsync() {
-          const u64 = new BigUint64Array(backing);
-          u64[0] = 1_000_000n;
-          u64[1] = 1_000_000n + lastPassNs;
+        stamps: new BigUint64Array(count),
+        destroy() { destroyedQuerySets += 1; },
+      };
+    },
+    createBuffer({ size }) {
+      createdBuffers += 1;
+      const backing = new ArrayBuffer(size);
+      const bytes = new Uint8Array(backing);
+      return {
+        bytes,
+        async mapAsync() {},
+        getMappedRange(offset = 0, len = size - offset) {
+          return backing.slice(offset, offset + len);
         },
-        getMappedRange() { return backing; },
         unmap() {},
         destroy() { destroyedBuffers += 1; },
       };
@@ -119,44 +155,80 @@ function createMockGpuDevice(opts: {
     createCommandEncoder(): AutotuneCommandEncoderLike<
       MockPipeline,
       { readonly id: string },
-      { destroy(): void },
-      {
-        mapAsync(mode: number): Promise<void>;
-        getMappedRange(): ArrayBuffer;
-        unmap(): void;
-        destroy(): void;
-      },
-      { readonly durationMs: number; readonly passNs: bigint }
+      MockQuerySet,
+      MockBuffer,
+      RecordedCmd
     > {
-      let currentPipeline: MockPipeline | null = null;
-      let dispatches = 0;
+      const passes: RecordedPass[] = [];
+      const resolves: {
+        readonly qs: MockQuerySet;
+        readonly first: number;
+        readonly count: number;
+        readonly dst: MockBuffer;
+        readonly dstOffset: number;
+      }[] = [];
+      const copies: {
+        readonly src: MockBuffer;
+        readonly srcOffset: number;
+        readonly dst: MockBuffer;
+        readonly dstOffset: number;
+        readonly size: number;
+      }[] = [];
       return {
-        beginComputePass() {
+        beginComputePass(desc) {
+          const rec: RecordedPass = {
+            pipeline: null,
+            dispatches: 0,
+            ...(desc?.timestampWrites ? { tsWrites: desc.timestampWrites } : {}),
+          };
+          passes.push(rec);
           return {
             setPipeline(p) {
-              currentPipeline = p;
+              rec.pipeline = p;
             },
             setBindGroup() {},
             dispatchWorkgroups() {
-              dispatches += 1;
+              rec.dispatches += 1;
             },
             end() {},
           };
         },
-        resolveQuerySet() {},
-        copyBufferToBuffer() {},
+        resolveQuerySet(qs, first, count, dst, dstOffset) {
+          resolves.push({ qs, first, count, dst, dstOffset });
+        },
+        copyBufferToBuffer(src, srcOffset, dst, dstOffset, size) {
+          copies.push({ src, srcOffset, dst, dstOffset, size: size ?? src.bytes.byteLength });
+        },
         finish() {
-          const singleMs = currentPipeline ? opts.scoreMs(currentPipeline) : 1;
-          const durationMs = singleMs * dispatches;
-          return { durationMs, passNs: BigInt(Math.round(durationMs * 1_000_000)) };
+          return { passes, resolves, copies };
         },
       };
     },
     queue: {
       submit(cbs) {
         for (const cb of cbs) {
-          simClockMs += cb.durationMs;
-          lastPassNs = cb.passNs;
+          for (const p of cb.passes) {
+            const singleMs = p.pipeline ? opts.scoreMs(p.pipeline) : 1;
+            const durationMs = singleMs * p.dispatches;
+            const durNs = BigInt(Math.round(durationMs * 1_000_000));
+            simClockMs += durationMs;
+            if (p.tsWrites) {
+              p.tsWrites.querySet.stamps[p.tsWrites.beginningOfPassWriteIndex] = gpuClockNs;
+              gpuClockNs += durNs;
+              p.tsWrites.querySet.stamps[p.tsWrites.endOfPassWriteIndex] = gpuClockNs;
+            } else {
+              gpuClockNs += durNs;
+            }
+          }
+          for (const r of cb.resolves) {
+            const view = new BigUint64Array(r.dst.bytes.buffer, r.dstOffset, r.count);
+            for (let i = 0; i < r.count; i++) {
+              view[i] = r.qs.stamps[r.first + i] ?? 0n;
+            }
+          }
+          for (const c of cb.copies) {
+            c.dst.bytes.set(c.src.bytes.subarray(c.srcOffset, c.srcOffset + c.size), c.dstOffset);
+          }
         }
       },
       async onSubmittedWorkDone() {},
