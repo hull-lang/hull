@@ -12,6 +12,7 @@ const layout = @import("wgsl_layout.zig");
 const bnd_chk = @import("wgsl_bindings.zig");
 const perf_chk = @import("wgsl_perf.zig");
 const compute_perf = @import("wgsl_compute_perf.zig");
+const spinwait_chk = @import("wgsl_spinwait.zig");
 const uniformity = @import("wgsl_uniformity.zig");
 const scopes_chk = @import("wgsl_scopes.zig");
 const tune_meta = @import("wgsl_tune_meta.zig");
@@ -33,7 +34,7 @@ pub const Code = enum {
     invalid_align_attr, invalid_binding_attr, reserved_word, storage_buffer_limit,
     storage_texture_limit, uniform_buffer_limit, unsupported_storage_texture_access,
     frag_tap_budget, frag_loop_mat_mul, frag_loop_sample, compute_reg_pressure,
-    invalid_tune_meta,
+    spin_wait_deadlock, invalid_tune_meta,
 };
 
 pub const EntryPointMeta = struct { name: []const u8, stage: []const u8 };
@@ -373,6 +374,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
     try bnd_chk.checkBindingsAndLimits(gpa, toks, bnd_decls.items, fn_spans.items, rep.entry_points, &rep, addDiag);
     try perf_chk.checkFragmentPerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
     try compute_perf.checkComputePerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
+    try spinwait_chk.checkComputeSpinWaits(gpa, toks, fn_spans.items, &rep, addDiag);
     try tune_meta.extractTuneMeta(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
     return rep;
 }
