@@ -396,6 +396,8 @@ export function createMemoryBudgetSentinel(
 
   let nextAllocToken = 1;
   const activeAllocations = new Map<number, number>();
+  let wavePeakBytes = 0;
+  let waveRatcheted = false;
   let pageHideAttached = false;
   let releaseInstanceLock: (() => void) | null = null;
   let acquiringLockPromise: Promise<void> | null = null;
@@ -645,6 +647,7 @@ export function createMemoryBudgetSentinel(
       } else {
         startupProbePending = true;
         readyPromise = (async () => {
+          let totalDeadBytes = 0;
           for (const [id] of pendingEntries) {
             try {
               await locks.request(lockNameFor(id), { ifAvailable: true }, (lock) => {
@@ -654,16 +657,21 @@ export function createMemoryBudgetSentinel(
                 const fresh = readParsedFromStorage();
                 const stillPending = fresh?.pending[id];
                 if (!stillPending || stillPending.bytes <= 0) return;
-                recoveredFromOomCrash = true;
-                applyCrashRatchet(stillPending.bytes);
+                totalDeadBytes += stillPending.bytes;
                 writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
                   dropPendingIds: [id],
-                  skipMerge: true,
                 });
               });
             } catch {
               // Ignore lock errors; do not falsely ratchet when lock status is unknown.
             }
+          }
+          if (totalDeadBytes > 0) {
+            recoveredFromOomCrash = true;
+            applyCrashRatchet(totalDeadBytes);
+            writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
+              skipMerge: true,
+            });
           }
         })().finally(() => {
           startupProbePending = false;
@@ -732,10 +740,21 @@ export function createMemoryBudgetSentinel(
 
       const token = nextAllocToken++;
       activeAllocations.set(token, bytes);
+      wavePeakBytes = Math.max(wavePeakBytes, sumActivePending());
       syncPageHideListener();
 
       if (locks) {
         await ensureInstanceLock();
+        if (disposed) {
+          activeAllocations.delete(token);
+          if (activeAllocations.size === 0) {
+            wavePeakBytes = 0;
+            waveRatcheted = false;
+            releaseLockIfHeld();
+          }
+          syncPageHideListener();
+          throw new Error("MemoryBudgetSentinel has been disposed");
+        }
       }
       writeState(sumActivePending(), now());
 
@@ -744,6 +763,10 @@ export function createMemoryBudgetSentinel(
         if (confirm) await confirm(resource);
         activeAllocations.delete(token);
         const remaining = sumActivePending();
+        if (remaining === 0) {
+          wavePeakBytes = 0;
+          waveRatcheted = false;
+        }
         writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null);
         if (remaining === 0) {
           releaseLockIfHeld();
@@ -751,18 +774,23 @@ export function createMemoryBudgetSentinel(
         syncPageHideListener();
         return resource;
       } catch (err: unknown) {
-        // Capture total in-flight bytes BEFORE removing token so an OOM triggered by a small
-        // allocation on top of existing in-flight work ratchets from the actual peak load.
-        const inFlightBeforeRelease = sumActivePending();
+        // Ratchet at most once per concurrent allocation wave from the wave's peak load.
+        const peakForWave = Math.max(wavePeakBytes, sumActivePending());
         activeAllocations.delete(token);
         const shouldRatchet =
-          (guardOpts?.ratchetOnError ?? defaultRatchetOnError) || isOutOfMemoryError(err);
-        if (shouldRatchet && inFlightBeforeRelease > 0) {
-          applyCrashRatchet(inFlightBeforeRelease);
+          !waveRatcheted &&
+          ((guardOpts?.ratchetOnError ?? defaultRatchetOnError) || isOutOfMemoryError(err));
+        if (shouldRatchet && peakForWave > 0) {
+          waveRatcheted = true;
+          applyCrashRatchet(peakForWave);
         }
         const remaining = sumActivePending();
+        if (remaining === 0) {
+          wavePeakBytes = 0;
+          waveRatcheted = false;
+        }
         writeState(remaining > 0 ? remaining : null, remaining > 0 ? now() : null, {
-          skipMerge: shouldRatchet && inFlightBeforeRelease > 0,
+          skipMerge: shouldRatchet && peakForWave > 0,
         });
         if (remaining === 0) {
           releaseLockIfHeld();
@@ -804,6 +832,8 @@ export function createMemoryBudgetSentinel(
         activeAllocations.clear();
         writeState(null, null);
       }
+      wavePeakBytes = 0;
+      waveRatcheted = false;
       releaseLockIfHeld();
       syncPageHideListener();
     },

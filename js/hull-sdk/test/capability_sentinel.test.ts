@@ -760,6 +760,99 @@ describe("classifyMemoryTier & createMemoryBudgetSentinel", () => {
     await expect(sentinel.guardAllocation(16 * MB, () => "nope")).rejects.toThrow(/disposed/i);
   });
 
+  test("ratchets ONCE across multiple dead tabs on the Web Locks path (two 300 MB dead tabs -> 450 MB, lastCrashBytes 600 MB)", async () => {
+    const storage = makeMockStorage();
+    const key = "multi-dead-locks-key";
+    const { locks } = makeMockLocks();
+
+    storage.setItem(
+      key,
+      JSON.stringify({
+        budgetRev: 0,
+        pending: {
+          "dead-tab-1": { bytes: 300 * MB, startedAt: 10 },
+          "dead-tab-2": { bytes: 300 * MB, startedAt: 11 },
+        },
+        pendingBytes: 600 * MB,
+        startedAt: 11,
+      }),
+    );
+
+    const survivor = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks,
+      window: null,
+      instanceId: "survivor",
+      isMobile: true,
+      defaultMobileMb: 1024,
+      minBudgetMb: 128,
+      crashRatchetRatio: 0.75,
+    });
+    await survivor.ready;
+
+    expect(survivor.recoveredFromOomCrash).toBe(true);
+    expect(survivor.lastCrashBytes).toBe(600 * MB);
+    expect(survivor.budgetBytes).toBe(450 * MB);
+  });
+
+  test("ratchets ONCE per concurrent OOM wave (eight 100 MB OOM failures -> 600 MB, lastCrashBytes 800 MB) and rejects post-lock dispose", async () => {
+    const sentinel = createMemoryBudgetSentinel({
+      storage: makeMockStorage(),
+      locks: null,
+      window: null,
+      isMobile: true,
+      defaultMobileMb: 1024,
+      minBudgetMb: 128,
+      crashRatchetRatio: 0.75,
+    });
+
+    const gates = Array.from({ length: 8 }, () => createDeferred<void>());
+    const wave = gates.map((g) =>
+      sentinel.guardAllocation(100 * MB, async () => {
+        await g.promise;
+        throw new Error("out of device memory");
+      }),
+    );
+    expect(sentinel.activePendingBytes).toBe(800 * MB);
+
+    for (const g of gates) g.resolve();
+    const settled = await Promise.allSettled(wave);
+    expect(settled.every((r) => r.status === "rejected")).toBe(true);
+    expect(sentinel.activePendingBytes).toBe(0);
+    expect(sentinel.lastCrashBytes).toBe(800 * MB);
+    expect(sentinel.budgetBytes).toBe(600 * MB);
+
+    // Post-lock dispose guard: disposing while awaiting lock acquisition must abort before allocate().
+    const lockGate = createDeferred<void>();
+    const slowLocks: LockManagerLike = {
+      async request<T>(
+        name: string,
+        _options: { readonly ifAvailable?: boolean },
+        callback: (lock: object | null) => Promise<T> | T,
+      ): Promise<T> {
+        await lockGate.promise;
+        return await callback({ name });
+      },
+    };
+    const lockSentinel = createMemoryBudgetSentinel({
+      storage: makeMockStorage(),
+      locks: slowLocks,
+      window: null,
+      isMobile: true,
+    });
+    let allocateCalled = false;
+    const pendingAlloc = lockSentinel.guardAllocation(64 * MB, () => {
+      allocateCalled = true;
+      return "should-not-run";
+    });
+    lockSentinel.dispose();
+    lockGate.resolve();
+    await expect(pendingAlloc).rejects.toThrow(/disposed/i);
+    expect(allocateCalled).toBe(false);
+    expect(lockSentinel.activePendingBytes).toBe(0);
+  });
+
   test("detects Android tablets as mobile even when userAgentData.mobile is false (F9)", () => {
     const originalNavigator = globalThis.navigator;
     Object.defineProperty(globalThis, "navigator", {
