@@ -496,7 +496,7 @@ describe("slow-Naga Firefox chunked GPU compile + warm-start priors", () => {
         activeInBatch += 1;
         if (activeInBatch > maxBatchSize) maxBatchSize = activeInBatch;
         await Promise.resolve();
-        clockMs += 55;
+        clockMs += 200;
         activeInBatch -= 1;
         return {
           wg: Number(/@workgroup_size\((\d+)\)/.exec(compute.module.code)?.[1] ?? 64),
