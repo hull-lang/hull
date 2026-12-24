@@ -377,11 +377,13 @@ export async function tuneComputeKernel<
             baselineDispatchMs = msT / target;
             return baselineDispatchMs;
           }
-          // Guard quantized boundary straddling: probe 256 before falling back to work-done.
+          // Guard quantized boundary straddling with a bounded probe (target * 4, capped at 256)
+          // instead of jumping straight to 256 dispatches on a >0.2ms kernel.
           if (target < 256 && !shouldAbort()) {
+            const probe = Math.min(256, target * 4);
             const step3 = await runTimedComputeMultiBatch(
               device,
-              [{ pipeline, bindGroups: bgs, dispatches: 256, dispatchOne }],
+              [{ pipeline, bindGroups: bgs, dispatches: probe, dispatchOne }],
               ts,
               now,
             );
@@ -391,10 +393,13 @@ export async function tuneComputeKernel<
               );
             }
             if (step3.timestampUnavailable) throw new TimestampFallbackSignal();
-            const ms256 = step3.msList[0] ?? 0;
-            if (ms256 > 0) {
-              calibratedDispatches = 256;
-              baselineDispatchMs = ms256 / 256;
+            const msProbe = step3.msList[0] ?? 0;
+            if (msProbe > 0) {
+              baselineDispatchMs = msProbe / probe;
+              calibratedDispatches = Math.min(
+                256,
+                Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+              );
               return baselineDispatchMs;
             }
           }
@@ -420,13 +425,19 @@ export async function tuneComputeKernel<
         const ms32 = step2.msList[0] ?? 0;
         const ms256 = step2.msList[1] ?? 0;
         if (ms32 >= sampleMs * 0.85) {
-          calibratedDispatches = 32;
           baselineDispatchMs = ms32 / 32;
+          calibratedDispatches = Math.min(
+            32,
+            Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+          );
           return baselineDispatchMs;
         }
         if (ms256 > 0) {
-          calibratedDispatches = 256;
           baselineDispatchMs = ms256 / 256;
+          calibratedDispatches = Math.min(
+            256,
+            Math.max(1, Math.ceil((sampleMs / baselineDispatchMs) * 1.25)),
+          );
           return baselineDispatchMs;
         }
         if (!shouldAbort()) throw new TimestampFallbackSignal();
@@ -558,10 +569,27 @@ export async function tuneComputeKernel<
             throw new TimestampFallbackSignal();
           }
           if (dispatches < 256 && !shouldAbort()) {
-            for (let k = 0; k < items.length; k++) {
-              const item = items[k];
-              if (item && results[item.outPos] === 0) {
-                results[item.outPos] = await measureCandidate(item.idx, item.cfg, sampleMs);
+            const zeros = items.filter((item) => results[item.outPos] === 0);
+            if (zeros.length > 0 && now() - startMs < totalBudgetMs) {
+              const scaled = Math.min(256, dispatches * 16);
+              const retry = await runTimedComputeMultiBatch(
+                device,
+                zeros.map((item, k) => ({
+                  ...item.spec,
+                  dispatches: scaled,
+                  warmupDispatches: k === 0 ? 1 : 0,
+                })),
+                ts,
+                now,
+              );
+              if (retry.failed || retry.timestampUnavailable) {
+                throw new TimestampFallbackSignal();
+              }
+              for (let k = 0; k < zeros.length; k++) {
+                const item = zeros[k];
+                if (!item) continue;
+                const retryMs = retry.msList[k] ?? 0;
+                results[item.outPos] = retryMs > 0 ? retryMs / scaled : 0;
               }
             }
           }

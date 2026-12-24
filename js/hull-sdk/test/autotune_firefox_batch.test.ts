@@ -625,8 +625,8 @@ describe("Firefox 162 batched GPU autotuning (100ms mapAsync quantum)", () => {
     expect(sim60.stats().liveBuffers).toBe(0);
   });
 
-  test("Step-2 quantized boundary straddling probes 256 before falling back and always warms slot 0 in multi-pass batches", async () => {
-    // Baseline ms1 = 0.25ms (> 0.2ms -> target = 6), simulate target=6 reading 0ns due to coarse quantization while 256 reads positive!
+  test("Step-2 quantized boundary straddling probes bounded target*4 inside budget and always warms slot 0 in multi-pass batches", async () => {
+    // Baseline ms1 = 0.25ms (> 0.2ms -> target = 5 at minSampleMs=1), simulate target=5 reading 0ns while target*4=20 reads positive!
     const sim = createFirefoxSimDevice({
       mapAsyncLatencyMs: 5,
       workDoneLatencyMs: 5,
@@ -634,7 +634,7 @@ describe("Firefox 162 batched GPU autotuning (100ms mapAsync quantum)", () => {
       adapterInfo: { vendor: "Apple", architecture: "common-3" },
       scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 0.08 : 0.25),
       customPassNs: (p, dispatches) => {
-        if (p.wg === 64 && p.items === 1 && p.vec === 1 && dispatches > 1 && dispatches < 256) {
+        if (p.wg === 64 && p.items === 1 && p.vec === 1 && dispatches === 5) {
           return 0n;
         }
         return null;
@@ -648,12 +648,54 @@ describe("Firefox 162 batched GPU autotuning (100ms mapAsync quantum)", () => {
     });
     expect(res.stats.completed).toBe(true);
     expect(res.stats.timingMode).toBe("timestamp-query");
+    expect(res.stats.elapsedMs).toBeLessThanOrEqual(500);
     expect(res.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
     // Every multi-pass batch (including playoff where pipelines are already warmed) begins with an untimed warmup pass.
     expect(sim.stats().multiPassFirstPassWasUntimed.length).toBeGreaterThanOrEqual(2);
     expect(sim.stats().multiPassFirstPassWasUntimed.every(Boolean)).toBe(true);
     expect(sim.stats().liveQuerySets).toBe(0);
     expect(sim.stats().liveBuffers).toBe(0);
+  });
+
+  test("fast 0.05ms kernels stay compact (no 256 lock-in) and 20x-faster candidates batch zero-timestamp retries inside Firefox 650ms budget", async () => {
+    // N1 check: 0.05ms kernel on 2ms latency finishes well under 250ms (not 460ms from 256 lock-in).
+    const simFast = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 2,
+      workDoneLatencyMs: 2,
+      compileMs: 0,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 0.025 : 0.05),
+    });
+    const rFast = await tuneComputeKernel(simFast.device, WGSL, SPACE_24, () => ({ id: 0 }), 65536, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 500,
+      minSampleMs: 2,
+      now: simFast.now,
+    });
+    expect(rFast.stats.completed).toBe(true);
+    expect(rFast.stats.elapsedMs).toBeLessThan(260);
+    expect(rFast.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+
+    // N3 check: 20x faster candidate reads 0ns at baseline dispatch count on 100us quantum -> batched retry finds winner inside 650ms!
+    const sim20x = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 100,
+      workDoneLatencyMs: 100,
+      compileMs: 0,
+      timestampQuantumNs: 100_000n,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 0.015 : 0.3),
+    });
+    const r20x = await tuneComputeKernel(sim20x.device, WGSL, SPACE_24, () => ({ id: 0 }), 65536, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 650,
+      minSampleMs: 1,
+      now: sim20x.now,
+    });
+    expect(r20x.stats.completed).toBe(true);
+    expect(r20x.stats.elapsedMs).toBeLessThanOrEqual(650);
+    expect(r20x.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+    expect(sim20x.stats().liveQuerySets).toBe(0);
+    expect(sim20x.stats().liveBuffers).toBe(0);
   });
 
   test("all-zero timestamps and mapAsync rejection fall back cleanly to work-done with 0 live GPU resources", async () => {
