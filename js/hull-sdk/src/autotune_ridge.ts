@@ -36,6 +36,8 @@ export interface FactoredSearchOptions {
     indices: readonly number[],
     configs: readonly (readonly number[])[],
   ) => void | Promise<void>;
+  readonly warmStartIndices?: readonly number[];
+  readonly maxPrepareBatchSize?: number | (() => number);
   readonly now?: () => number;
 }
 
@@ -115,10 +117,13 @@ export async function searchOnlineFactored(
   const attempted = new Set<number>();
   let evaluations = 0;
   let totalEvalWallMs = 0;
+  let totalPrepWallMs = 0;
+  let totalPrepItems = 0;
   let aborted = false;
   let lastYieldMs = startMs;
 
   const avgEvalWallMs = (): number => (evaluations > 0 ? totalEvalWallMs / evaluations : minSampleMs * 1.5);
+  const estPrepPerItemMs = (): number => (totalPrepItems > 0 ? totalPrepWallMs / totalPrepItems : 0);
   const minPlayoffReserveMs = (): number => (totalConfigs > 1 ? 4 * Math.max(avgEvalWallMs(), minSampleMs * 1.5) : 0);
 
   const maybeYield = async (): Promise<void> => {
@@ -140,21 +145,64 @@ export async function searchOnlineFactored(
   const evalBatch = async (indices: readonly number[], sampleMs: number, ratio: number): Promise<void> => {
     const pending = indices.filter((i) => !attempted.has(i));
     if (pending.length === 0 || aborted) return;
-    if (shouldAbort()) { aborted = true; return; }
-    if (!canAffordExplore(ratio)) return;
-    if (opts?.prepareBatch) await opts.prepareBatch(pending, pending.map(configOf));
-    for (const idx of pending) {
+    const hasChunking = opts?.maxPrepareBatchSize !== undefined;
+    const resolveChunkSize = (): number => {
+      const raw =
+        typeof opts?.maxPrepareBatchSize === "function"
+          ? opts.maxPrepareBatchSize()
+          : opts?.maxPrepareBatchSize;
+      if (typeof raw === "number" && Number.isFinite(raw) && raw >= 1) {
+        return Math.floor(raw);
+      }
+      return pending.length;
+    };
+
+    let offset = 0;
+    while (offset < pending.length) {
       if (shouldAbort()) { aborted = true; return; }
       if (!canAffordExplore(ratio)) return;
-      attempted.add(idx);
-      const t0 = now();
-      const ms = await evaluate(configOf(idx), idx, sampleMs);
-      const wall = Math.max(0, now() - t0);
-      evaluations += 1;
-      totalEvalWallMs += wall;
-      if (wall > 0) evalWallByIdx.set(idx, wall);
-      if (Number.isFinite(ms) && ms > 0) measured.set(idx, ms);
-      await maybeYield();
+      let chunkSize = Math.min(pending.length - offset, resolveChunkSize());
+      if (hasChunking && opts?.prepareBatch && estPrepPerItemMs() > 0 && evaluations > 0) {
+        const avail = budgetMs - (now() - startMs) - minPlayoffReserveMs();
+        const perItem = estPrepPerItemMs() + avgEvalWallMs();
+        const fit = Math.floor(avail / Math.max(0.1, perItem));
+        if (fit <= 0) {
+          if (measured.size >= 2) return;
+          chunkSize = 1;
+        } else {
+          chunkSize = Math.min(chunkSize, fit);
+        }
+      }
+      const chunk = pending.slice(offset, offset + chunkSize);
+      offset += chunk.length;
+      let prepWall = 0;
+      if (opts?.prepareBatch) {
+        const prepStart = now();
+        await opts.prepareBatch(chunk, chunk.map(configOf));
+        prepWall = Math.max(0, now() - prepStart);
+        totalPrepWallMs += prepWall;
+        totalPrepItems += chunk.length;
+      }
+      const finishPreparedChunk = hasChunking && prepWall > 0;
+      for (const idx of chunk) {
+        if (shouldAbort()) { aborted = true; return; }
+        if (finishPreparedChunk) {
+          const elapsed = now() - startMs;
+          if (elapsed >= budgetMs) return;
+          if (measured.size >= 2 && budgetMs - elapsed - avgEvalWallMs() < minPlayoffReserveMs()) return;
+        } else if (!canAffordExplore(ratio)) {
+          return;
+        }
+        attempted.add(idx);
+        const t0 = now();
+        const ms = await evaluate(configOf(idx), idx, sampleMs);
+        const wall = Math.max(0, now() - t0);
+        evaluations += 1;
+        totalEvalWallMs += wall;
+        if (wall > 0) evalWallByIdx.set(idx, wall);
+        if (Number.isFinite(ms) && ms > 0) measured.set(idx, ms);
+        await maybeYield();
+      }
     }
   };
 
@@ -171,11 +219,26 @@ export async function searchOnlineFactored(
   const defaultSeeds = Math.min(totalConfigs - 1, Math.max(maxAxisLen * 2, sumAxisLens + 2, 12));
   const seedCount = Math.min(totalConfigs - 1, Math.max(0, opts?.seedCount ?? defaultSeeds));
   if (!aborted && seedCount > 0) {
-    await evalBatch(
-      sampleBalancedLhs(plan.dims, plan.strides, seedCount, totalConfigs, new Set([baselineIndex]), rng),
-      minSampleMs,
-      0.38,
-    );
+    const seedExclude = new Set<number>([baselineIndex]);
+    const warmStarts: number[] = [];
+    if (opts?.warmStartIndices) {
+      for (const idx of opts.warmStartIndices) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < totalConfigs && !seedExclude.has(idx)) {
+          seedExclude.add(idx);
+          warmStarts.push(idx);
+          if (warmStarts.length >= seedCount) break;
+        }
+      }
+    }
+    const lhsNeeded = Math.max(0, seedCount - warmStarts.length);
+    const lhsSeeds =
+      lhsNeeded > 0
+        ? sampleBalancedLhs(plan.dims, plan.strides, lhsNeeded, totalConfigs, seedExclude, rng)
+        : [];
+    const seeds = warmStarts.length > 0 ? [...warmStarts, ...lhsSeeds] : lhsSeeds;
+    if (seeds.length > 0) {
+      await evalBatch(seeds, minSampleMs, 0.38);
+    }
   }
 
   let lastWeights: Float64Array | null = null;

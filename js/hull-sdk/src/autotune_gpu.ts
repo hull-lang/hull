@@ -2,6 +2,7 @@
 
 import { buildTuneCacheKey, detectEnvSignature, getDefaultTuneCache } from "./autotune_cache";
 import { defaultNow, detectTimerResolutionUs } from "./autotune_math";
+import { getBuiltinGpuPriors } from "./autotune_priors";
 import { searchOnlineFactored, type TuneAxis } from "./autotune_ridge";
 import type {
   AutotuneComputePassLike,
@@ -110,28 +111,48 @@ export async function tuneComputeKernel<
     );
   }
 
+  const adapterInfo = opts?.adapterInfo ?? device.adapterInfo;
   const cache = opts?.cache ?? getDefaultTuneCache();
   const cacheKey = buildTuneCacheKey({
     hullVersion: opts?.hullVersion ?? "v1",
     layoutHash: buildGpuFingerprint(wgsl, space, elementCount, opts?.layoutHash),
     kernelName: `gpu:${space.entryPoint}`,
-    envSignature: opts?.envSignature ?? detectEnvSignature(opts?.adapterInfo ?? device.adapterInfo),
+    envSignature: opts?.envSignature ?? detectEnvSignature(adapterInfo),
   });
+
+  let totalCompileMs = 0;
+  let baselineCompileMs = 0;
+  let activeCompiles = 0;
+  let compileSpanStart = 0;
 
   const compileOne = async (
     cfg: GpuTuneConfig,
+    isBaseline = false,
   ): Promise<{ readonly specialized: SpecializedComputeWgsl; readonly pipeline: TPipeline }> => {
-    const specialized = specializeComputeWgsl(wgsl, space, cfg, maxWg);
-    const module = device.createShaderModule({
-      code: specialized.code,
-      label: `hull-tune-${specialized.entryPoint}-wg${cfg.workgroup}-i${cfg.items}-v${cfg.vec}`,
-    });
-    const pipeline = await device.createComputePipelineAsync({
-      label: `hull-tune-${specialized.entryPoint}`,
-      layout: opts?.pipelineLayout ?? "auto",
-      compute: { module, entryPoint: specialized.entryPoint },
-    });
-    return { specialized, pipeline };
+    const t0 = now();
+    if (activeCompiles === 0) compileSpanStart = t0;
+    activeCompiles += 1;
+    try {
+      const specialized = specializeComputeWgsl(wgsl, space, cfg, maxWg);
+      const module = device.createShaderModule({
+        code: specialized.code,
+        label: `hull-tune-${specialized.entryPoint}-wg${cfg.workgroup}-i${cfg.items}-v${cfg.vec}`,
+      });
+      const pipeline = await device.createComputePipelineAsync({
+        label: `hull-tune-${specialized.entryPoint}`,
+        layout: opts?.pipelineLayout ?? "auto",
+        compute: { module, entryPoint: specialized.entryPoint },
+      });
+      if (isBaseline && baselineCompileMs === 0) {
+        baselineCompileMs = Math.max(0, now() - t0);
+      }
+      return { specialized, pipeline };
+    } finally {
+      activeCompiles -= 1;
+      if (activeCompiles === 0) {
+        totalCompileMs += Math.max(0, now() - compileSpanStart);
+      }
+    }
   };
 
   const cachedRaw = await cache.get<unknown>(cacheKey);
@@ -145,7 +166,17 @@ export async function tuneComputeKernel<
         workgroupSize: specialized.workgroupSize,
         elementsPerInvocation: specialized.elementsPerInvocation,
         cached: true,
-        stats: { baselineMs: 0, bestMs: 0, speedup: 1, evaluations: 0, elapsedMs: Math.max(0, now() - startMs), aborted: false, completed: true, timingMode: "cached" },
+        stats: {
+          baselineMs: 0,
+          bestMs: 0,
+          speedup: 1,
+          evaluations: 0,
+          elapsedMs: Math.max(0, now() - startMs),
+          compileMs: totalCompileMs,
+          aborted: false,
+          completed: true,
+          timingMode: "cached",
+        },
       };
     } catch {
       await cache.delete(cacheKey);
@@ -177,7 +208,34 @@ export async function tuneComputeKernel<
         validVecs.length +
       validVecs.indexOf(defaultCfg.vec);
 
+    const warmCandidates: readonly GpuTuneConfig[] = [
+      ...(opts?.warmStart ?? []),
+      ...(opts?.useBuiltinPriors !== false ? getBuiltinGpuPriors(space, adapterInfo) : []),
+    ];
+    const warmStartIndices: number[] = [];
+    const seenWarm = new Set<number>([baselineIndex]);
+    for (const cfg of warmCandidates) {
+      const wi = validWorkgroups.indexOf(cfg.workgroup);
+      const ii = validItems.indexOf(cfg.items);
+      const vi = validVecs.indexOf(cfg.vec);
+      if (wi < 0 || ii < 0 || vi < 0) continue;
+      if (!isDispatchFeasible(cfg)) continue;
+      const idx = (wi * validItems.length + ii) * validVecs.length + vi;
+      if (!seenWarm.has(idx)) {
+        seenWarm.add(idx);
+        warmStartIndices.push(idx);
+      }
+    }
+
     const totalBudgetMs = opts?.budgetMs ?? 500;
+    const maxPrepareBatchSize = (): number => {
+      if (baselineCompileMs <= 0) return 4;
+      const remainingExploreMs = Math.max(0, totalBudgetMs * 0.45 - (now() - startMs));
+      const affordable = Math.floor(remainingExploreMs / Math.max(10, baselineCompileMs));
+      if (baselineCompileMs >= 40) return Math.max(2, Math.min(3, affordable || 2));
+      if (baselineCompileMs >= 15) return Math.max(2, Math.min(4, affordable || 3));
+      return 8;
+    };
     const requestedMinSampleMs = opts?.minSampleMs ?? 2;
     let cachedWorkDoneFloorMs: number | null = null;
     const getWorkDoneMinSampleMs = (budgetForRun: number): number => {
@@ -201,7 +259,7 @@ export async function tuneComputeKernel<
         let entry = compiled.get(idx);
         if (!entry) {
           try {
-            entry = await compileOne(cfg);
+            entry = await compileOne(cfg, idx === baselineIndex);
             compiled.set(idx, entry);
           } catch (err) {
             if (idx === baselineIndex) throw err;
@@ -268,6 +326,8 @@ export async function tuneComputeKernel<
           ...(opts?.seedCount !== undefined ? { seedCount: opts.seedCount } : {}),
           ...(opts?.playoffCount !== undefined ? { playoffCount: opts.playoffCount } : {}),
           ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
+          ...(warmStartIndices.length > 0 ? { warmStartIndices } : {}),
+          maxPrepareBatchSize,
           baselineIndex,
           shouldAbort,
           now,
@@ -285,7 +345,7 @@ export async function tuneComputeKernel<
             }
             if (toBuild.length === 0) return;
             const settled = await Promise.allSettled(
-              toBuild.map(async (item) => [item.idx, await compileOne(item.cfg)] as const),
+              toBuild.map(async (item) => [item.idx, await compileOne(item.cfg, item.idx === baselineIndex)] as const),
             );
             for (let i = 0; i < settled.length; i++) {
               const outcome = settled[i];
@@ -335,6 +395,7 @@ export async function tuneComputeKernel<
         speedup: improved ? search.speedup : 1,
         evaluations: search.evaluations,
         elapsedMs: Math.max(0, now() - startMs),
+        compileMs: totalCompileMs,
         aborted: search.aborted,
         completed: search.completed,
         timingMode,
