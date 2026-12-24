@@ -5,7 +5,7 @@ Production-ready Solid 2 + Vite 8 + Hull starter templates. Every template is ch
 | Template | Demonstrates | Entry Files |
 | :--- | :--- | :--- |
 | **`minimal`** *(default)* | Lean `.hull?wasm` SoA simulation + `.hull?canvas` WebGPU wave chart + `createHullStage` + `prog.createFixedLoop` | [`minimal/src/sim.hull`](minimal/src/sim.hull), [`minimal/src/chart.hull`](minimal/src/chart.hull) |
-| **`compute-vfx`** | `gpu hull` (0 B Wasm RAM) + multi-kernel `@compute(64)` (`init_particles` + `step_particles`) + `rand_f32`/`hash_u32` + `@shared fn` curl/vortex math + `// @hull-structs` + typed `ENTRY_BINDINGS` + `dispatchChainedCompute` | [`compute-vfx/src/field.hull`](compute-vfx/src/field.hull), [`compute-vfx/src/render.wgsl`](compute-vfx/src/render.wgsl) |
+| **`compute-vfx`** | `gpu hull` (0 B Wasm RAM) + multi-kernel `@compute(64)` (`init_particles` + `@tune` `step_particles` emitting `TUNE_SPACES`) + `rand_f32`/`hash_u32` + `@shared fn` curl/vortex math + `// @hull-structs` + typed `ENTRY_BINDINGS` + `dispatchChainedCompute` | [`compute-vfx/src/field.hull`](compute-vfx/src/field.hull), [`compute-vfx/src/render.wgsl`](compute-vfx/src/render.wgsl) |
 | **`3d-scene`** | Instanced 3D WebGPU scene (256 beveled cubes), `depth24plus` resize-managed depth buffer, pure `.hull` Wasm perspective orbit camera, hemisphere + key/rim lighting, ACES filmic tone mapping | [`3d-scene/src/scene.hull`](3d-scene/src/scene.hull), [`3d-scene/src/scene.wgsl`](3d-scene/src/scene.wgsl) |
 
 ## Scaffold with `hull-vite init`
@@ -31,12 +31,14 @@ Or with plain `git` sparse checkout:
 ```sh
 git clone --depth=1 --filter=blob:none --sparse https://github.com/hull-lang/hull.git my-app
 cd my-app && git sparse-checkout set templates/compute-vfx
+cd templates/compute-vfx
 ```
 
 ## Run, Build & Verify
 
+From inside the cloned or scaffolded template directory:
+
 ```sh
-cd my-app
 bun install
 bun run dev
 bun run build

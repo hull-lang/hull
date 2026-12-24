@@ -1,8 +1,10 @@
 # hull-3d-scene
 
-Instanced 3D WebGPU starter with a pure `.hull` Wasm perspective orbit camera, 256 instanced cubes, `depth24plus` depth buffer, hemisphere + key/rim lighting, ACES filmic tone mapping, and zero-drift `// @hull-structs` + `ENTRY_BINDINGS`. Ready to extend with `libs/hull-3d` or `libs/hull-physics`.
+Instanced 3D WebGPU starter with a pure `.hull` Wasm perspective orbit camera, 256 instanced cubes, `depth24plus` depth buffer, hemisphere + key/rim lighting, ACES filmic tone mapping, and zero-drift `// @hull-structs` + `ENTRY_BINDINGS`. Ready to extend with [`@hull-lang/engine`](https://github.com/hull-lang/hull-engine) or pure `.hull` libraries from [`hull-lang/hull`](https://github.com/hull-lang/hull/tree/main/libs).
 
 ## Quickstart
+
+`@hull-lang/vite` auto-fetches a verified `hull` binary during Vite runs; install `hull` on `PATH` for direct CLI checks (`curl -fsSL https://hull-lang.org/install.sh | sh`):
 
 ```sh
 bun install

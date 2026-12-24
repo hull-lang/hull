@@ -4,6 +4,8 @@ Minimal Solid 2 + Vite 8 + Hull starter with `.hull?wasm` SoA simulation, `.hull
 
 ## Quickstart
 
+`@hull-lang/vite` auto-fetches a verified `hull` binary during Vite runs; install `hull` on `PATH` for direct CLI checks (`curl -fsSL https://hull-lang.org/install.sh | sh`):
+
 ```sh
 bun install
 bun run dev

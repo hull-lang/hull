@@ -17,7 +17,6 @@
     "solid-js": "^2.0.5"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260101.0",
     "@hull-lang/vite": "^0.9.1",
     "@solidjs/vite-plugin": "^3.0.1",
     "@webgpu/types": "^0.1.60",
