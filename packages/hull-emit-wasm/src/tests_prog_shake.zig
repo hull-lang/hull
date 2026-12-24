@@ -235,3 +235,105 @@ test "unknown keep_exports name fails closed with UnknownKeepExport diagnostic" 
     );
     try std.testing.expectEqualStrings("does_not_exist", diag2.token_text);
 }
+
+test "keep_exports rejects orphaned @tune accessors, keeps transitive @tune helpers, and guards missing exports" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\hull B[64] {
+        \\  x: [64]f32
+        \\  y: [64]f32
+        \\}
+        \\@tune(tile: [32, 0], unroll: [1, 2])
+        \\fn helper_x(n: u32) {
+        \\  for i in 0..n { B.x[i] += 1.0 }
+        \\}
+        \\pub action driver(n: u32) {
+        \\  helper_x(n)
+        \\}
+        \\@tune(tile: [32, 0], unroll: [1, 2])
+        \\pub action step(n: u32) {
+        \\  for i in 0..n { B.y[i] += 2.0 }
+        \\}
+        \\pub action init() {
+        \\  B.x[0] = 0.0
+        \\}
+        \\
+    ;
+
+    // 1. Orphaned @tune accessor for unkept `step` fails closed with specific diagnostic (never over-exports).
+    var diag: emit.CompileDiag = .{};
+    try std.testing.expectError(
+        error.UnknownKeepExport,
+        compileWithOpts(gpa, src, .{ .keep_exports = &.{ "init", "__hull_set_tune_tile_step" } }, &diag),
+    );
+    try std.testing.expectEqualStrings("__hull_set_tune_tile_step", diag.token_text);
+    try std.testing.expect(std.mem.indexOf(u8, diag.message, "target `@tune` function") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.hint, "Include the target `@tune` function") != null);
+
+    // 2. Keeping `driver` transitively keeps private `@tune fn helper_x` and its accessors, while pruning `step`.
+    var kept_drv = try compileWithOpts(gpa, src, .{ .keep_exports = &.{"driver"} }, null);
+    defer kept_drv.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), kept_drv.tune_spaces.len);
+    try std.testing.expectEqualStrings("helper_x", kept_drv.tune_spaces[0].fn_name);
+    try std.testing.expect(std.mem.indexOf(u8, kept_drv.bridge_js, "__hull_set_tune_tile_step") == null);
+
+    // 3. Keeping `step` + its accessor succeeds, and missing export in a mismatched Wasm throws clear Error (not TypeError).
+    var kept_step = try compileWithOpts(gpa, src, .{ .keep_exports = &.{ "step", "__hull_set_tune_tile_step" } }, null);
+    defer kept_step.deinit(gpa);
+    var only_init = try compileWithOpts(gpa, src, .{ .keep_exports = &.{"init"} }, null);
+    defer only_init.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), only_init.tune_spaces.len);
+
+    // Feed `only_init` Wasm bytes into `kept_step`'s bridge (which has HULL_TUNE_SPACES.step) to test missing-export guard!
+    var script: std.ArrayList(u8) = .empty;
+    defer script.deinit(gpa);
+    try script.appendSlice(gpa, kept_step.bridge_js);
+    try script.appendSlice(gpa, "\nimport assert from \"node:assert/strict\";\nconst initWasm = new Uint8Array([");
+    for (only_init.wasm_bytes, 0..) |b, i| {
+        if (i > 0) try script.append(gpa, ',');
+        try script.print(gpa, "{d}", .{b});
+    }
+    try script.appendSlice(gpa,
+        \\]);
+        \\const prog = createProgramFromBytes(initWasm);
+        \\assert.throws(() => prog.setTuneConfig("step", { tile: 32 }), (e) => e instanceof Error && !(e instanceof TypeError) && /missing from Wasm/.test(e.message));
+        \\assert.throws(() => prog.getTuneConfig("step"), (e) => e instanceof Error && !(e instanceof TypeError) && /missing from Wasm/.test(e.message));
+        \\prog.dispose();
+        \\
+    );
+    try runNodeScript(script.items);
+}
+
+test "E_TUNE_INELIGIBLE reports specific stride-mismatch diagnostics for mixed SoA/aosoa4 and mixed aosoa4 strides" {
+    const gpa = std.testing.allocator;
+    const mix_soa_src =
+        \\hull Flat[64] { v: [64]f32 }
+        \\@layout(aosoa4)
+        \\hull Pack[64] { v: [64]f32 }
+        \\@tune
+        \\pub action mix_layouts(n: u32) {
+        \\  for i in 0..n { Pack.v[i] = Flat.v[i] + 1.0 }
+        \\}
+        \\
+    ;
+    var d1: emit.CompileDiag = .{};
+    try std.testing.expectError(error.TuneIneligible, compileWithOpts(gpa, mix_soa_src, .{}, &d1));
+    try std.testing.expect(std.mem.indexOf(u8, d1.message, "mixes SoA and `@layout(aosoa4)`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d1.hint, "block strides") != null);
+
+    const mix_stride_src =
+        \\@layout(aosoa4)
+        \\hull Narrow[64] { a: [64]f32 }
+        \\@layout(aosoa4)
+        \\hull Wide[64] { a: [64]f32  b: [64]f32 }
+        \\@tune
+        \\pub action mix2(n: u32) {
+        \\  for i in 0..n { Wide.a[i] = Narrow.a[i] + 1.0 }
+        \\}
+        \\
+    ;
+    var d2: emit.CompileDiag = .{};
+    try std.testing.expectError(error.TuneIneligible, compileWithOpts(gpa, mix_stride_src, .{}, &d2));
+    try std.testing.expect(std.mem.indexOf(u8, d2.message, "different block strides") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d2.hint, "same block stride") != null);
+}

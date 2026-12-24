@@ -172,7 +172,7 @@ pub fn emitSlabSeed(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ir: *const 
     try out.appendSlice(gpa, "\ntypedef struct { uint64_t hash; uint32_t bytes; float* samples; uint32_t sample_count; uint32_t ring_mask; void* slab_mem; } SlabProof;\n");
     try out.appendSlice(gpa, "static SlabProof slab_seed(void) {\n    SlabProof p = {0};\n");
     const seed_tbl: ?*const ir_mod.schema.SlabTable = for (ir.tables.items) |*t| {
-        if (!t.is_uniform) break t;
+        if (!t.is_uniform and !t.is_gpu_only) break t;
     } else null;
     if (seed_tbl) |t| {
         const tn = try slab_c.sanitizeIdentAlloc(gpa, t.name);

@@ -160,6 +160,7 @@ export interface HullCpuTableLayoutLike {
   readonly totalBytes: number;
   readonly capacity?: number;
   readonly gpuOnly?: false;
+  readonly layout?: "soa" | "aosoa4";
   readonly columns?: Readonly<Record<string, HullCpuTableColumnLayoutLike>>;
 }
 
@@ -254,7 +255,14 @@ export function createHullTableBuffer<TBuffer extends TableBufferLike>(
   label: string,
   usage: number,
 ): TBuffer {
-  if (!table.gpuOnly) return device.createBuffer({ label, size: table.totalBytes, usage });
+  if (!table.gpuOnly) {
+    if (table.layout === "aosoa4") {
+      throw new Error(
+        `createTableBuffers: table '${label}' uses CPU-only @layout(aosoa4) and cannot be uploaded as a GPU storage buffer`,
+      );
+    }
+    return device.createBuffer({ label, size: table.totalBytes, usage });
+  }
   const buffer = device.createBuffer({ label, size: table.byteLength, usage: usage | BUFFER_COPY_DST });
   try {
     device.queue.writeBuffer(buffer, 0, new Uint32Array([table.capacity]).buffer);

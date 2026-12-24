@@ -164,3 +164,97 @@ test "hull shake traces live call_indirect slots in hull-wasm-vm, verifies parit
     try std.testing.expectEqual(@as(u8, 1), try cmd_shake.runShake(io, gpa, &.{ in_path, "--keep=dispatch", "--out=" ++ in_path ++ "/child.wasm", "--json" }, &aw_io.writer, null));
     try std.testing.expect(std.mem.indexOf(u8, aw_io.written(), "E_SHAKE_IO") != null);
 }
+
+test "hull shake --keep=<fn> automatically retains matching @tune accessor exports and drops unkept @tune accessors" {
+    const cmd_build = @import("cmd_build.zig");
+    const vm = @import("hull_wasm_vm");
+    const io, const gpa = .{ std.testing.io, std.testing.allocator };
+    const dir = ".hull/test-shake-tune-cli";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const hull_path = dir ++ "/sim.hull";
+    try sys.writeFile(io, hull_path,
+        \\hull A[64] {
+        \\  x: [64]f32
+        \\  y: [64]f32
+        \\}
+        \\@tune(tile: [32, 0], unroll: [1, 2])
+        \\fn helper_x(n: u32) {
+        \\  for i in 0..n { A.x[i] += 1.0 }
+        \\}
+        \\pub action driver(n: u32) {
+        \\  helper_x(n)
+        \\}
+        \\@tune(tile: [32, 0], unroll: [1, 2])
+        \\pub action step(n: u32) {
+        \\  for i in 0..n { A.x[i] += 1.0 }
+        \\}
+        \\@tune(tile: [32, 0], unroll: [1, 2])
+        \\pub action other(n: u32) {
+        \\  for i in 0..n { A.y[i] += 2.0 }
+        \\}
+        \\
+    );
+
+    var aw_bld: Io.Writer.Allocating = .init(gpa);
+    defer aw_bld.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_build.runBuild(io, gpa, &.{ hull_path, "--target=wasm", "--out=" ++ dir ++ "/dist" }, &aw_bld.writer, null));
+
+    // 1. Direct keep (`--keep=step`): retains `step` accessors, strips `other` and `helper_x` accessors.
+    const out_wasm = dir ++ "/shaken.wasm";
+    var aw_shk: Io.Writer.Allocating = .init(gpa);
+    defer aw_shk.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_shake.runShake(io, gpa, &.{
+        dir ++ "/dist/program.wasm",
+        "--keep=step",
+        "--out=" ++ out_wasm,
+        "--json",
+    }, &aw_shk.writer, null));
+
+    const shaken_bytes = try sys.readFileAlloc(io, gpa, out_wasm);
+    defer gpa.free(shaken_bytes);
+    var mod = try vm.Module.parse(gpa, shaken_bytes);
+    defer mod.deinit(gpa);
+    var inst = try vm.Instance.init(gpa, &mod);
+    defer inst.deinit();
+
+    _ = try inst.call("__hull_set_tune_tile_step", &.{.{ .i32 = 32 }});
+    _ = try inst.call("__hull_set_tune_unroll_step", &.{.{ .i32 = 1 }});
+    try std.testing.expectEqual(@as(i32, 32), (try inst.call("__hull_get_tune_tile_step", &.{})).?.i32);
+    try std.testing.expectEqual(@as(i32, 1), (try inst.call("__hull_get_tune_unroll_step", &.{})).?.i32);
+    _ = try inst.call("step", &.{.{ .i32 = 16 }});
+
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("other"));
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("__hull_set_tune_tile_other"));
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("__hull_get_tune_tile_other"));
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("__hull_set_tune_unroll_other"));
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("__hull_get_tune_unroll_other"));
+    try std.testing.expectError(error.ExportNotFound, mod.findExportFunc("__hull_set_tune_tile_helper_x"));
+
+    // 2. Transitive keep (`--keep=driver` calling private `@tune fn helper_x`): retains `helper_x` accessors!
+    const out_drv = dir ++ "/shaken-driver.wasm";
+    var aw_drv: Io.Writer.Allocating = .init(gpa);
+    defer aw_drv.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_shake.runShake(io, gpa, &.{
+        dir ++ "/dist/program.wasm",
+        "--keep=driver",
+        "--out=" ++ out_drv,
+        "--json",
+    }, &aw_drv.writer, null));
+
+    const drv_bytes = try sys.readFileAlloc(io, gpa, out_drv);
+    defer gpa.free(drv_bytes);
+    var dmod = try vm.Module.parse(gpa, drv_bytes);
+    defer dmod.deinit(gpa);
+    var dinst = try vm.Instance.init(gpa, &dmod);
+    defer dinst.deinit();
+    _ = try dinst.call("__hull_set_tune_tile_helper_x", &.{.{ .i32 = 32 }});
+    _ = try dinst.call("__hull_set_tune_unroll_helper_x", &.{.{ .i32 = 2 }});
+    try std.testing.expectEqual(@as(i32, 32), (try dinst.call("__hull_get_tune_tile_helper_x", &.{})).?.i32);
+    try std.testing.expectEqual(@as(i32, 2), (try dinst.call("__hull_get_tune_unroll_helper_x", &.{})).?.i32);
+    _ = try dinst.call("driver", &.{.{ .i32 = 16 }});
+    try std.testing.expectError(error.ExportNotFound, dmod.findExportFunc("__hull_set_tune_tile_step"));
+    try std.testing.expectError(error.ExportNotFound, dmod.findExportFunc("__hull_set_tune_tile_other"));
+}

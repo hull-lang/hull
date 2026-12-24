@@ -5,7 +5,7 @@ Wire into `vite.config.ts` with `hull({ check: true })` (plus optional standalon
 
 | Import Query | Output | Key Exports |
 | :--- | :--- | :--- |
-| `./sim.hull?wasm` | `--target=wasm` | `createProgram`, `createProgramStreaming`, `HULL_LAYOUT`, `WASM_BYTES`, `WASM_MODULE`, `SIMD_WASM_BYTES`, `wasmUrl` (import `./sim.hull?structs` for WGSL source) |
+| `./sim.hull?wasm` | `--target=wasm` | `createProgram`, `createProgramStreaming`, `HULL_LAYOUT`, `HULL_TUNE_SPACES`, `WASM_BYTES`, `WASM_MODULE`, `SIMD_WASM_BYTES`, `wasmUrl` (import `./sim.hull?structs` for WGSL source) |
 | `./chart.hull?canvas` | `--target=canvas` | `createHullHost`, `mountHullGpu`, `wgsl` |
 | `./net.hull?sim` | `--target=sim` | Binary delta codec, spatial hash, 64-tick rollback, `stateHash` |
 | `./sim.hull?structs` | `structs.wgsl` | Raw WGSL struct source string |

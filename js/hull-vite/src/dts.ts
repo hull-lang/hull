@@ -6,8 +6,15 @@ import { buildWgslModuleDtsBody, processWgslFile } from "./wgsl";
 
 export { discoverHullImports, discoverWgslImports } from "./dts_discover";
 
+function stripAmbientDeclare(body: string): string {
+  return body.replace(
+    /^(\s*(?:export\s+)?)declare\s+(const|let|var|function|class|enum)\b/gm,
+    "$1$2",
+  );
+}
+
 function wrapAmbientModule(pattern: string, body: string): string {
-  const indented = body
+  const indented = stripAmbientDeclare(body)
     .trim()
     .split("\n")
     .map((line) => (line.length > 0 ? `  ${line}` : ""))
@@ -23,8 +30,8 @@ function formatHullModule(pattern: string, target: HullQueryTarget, rawDts: stri
   if (target === "wasm") {
     body = body
       .replace(
-        "export declare const WASM_MODULE: WebAssembly.Module;",
-        "export declare const WASM_MODULE: WebAssembly.Module | null;",
+        /export\s+(?:declare\s+)?const WASM_MODULE: WebAssembly\.Module;/,
+        "export const WASM_MODULE: WebAssembly.Module | null;",
       )
       .replace(
         /(\bcreateProgramStreaming\(\s*)wasmUrl:\s*string\s*\|\s*URL/,

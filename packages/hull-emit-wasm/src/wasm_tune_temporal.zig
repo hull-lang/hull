@@ -149,7 +149,13 @@ pub fn tryEmitTemporalTiledLoop(
     });
     defer lifter.deinit();
     lifter.lift() catch |err| switch (err) {
-        error.NotVectorizable => return false,
+        error.NotVectorizable => {
+            if (lifter.mismatch_a != 0 and fc.tune_state.stride_mismatch_a == 0) {
+                fc.tune_state.stride_mismatch_a = lifter.mismatch_a;
+                fc.tune_state.stride_mismatch_b = lifter.mismatch_b;
+            }
+            return false;
+        },
         error.OutOfMemory => |e| return e,
     };
 

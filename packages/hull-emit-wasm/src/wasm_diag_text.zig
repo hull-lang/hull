@@ -84,6 +84,17 @@ pub fn errorHint(err: CompileError) []const u8 {
     };
 }
 
+pub fn applyTuneStrideMismatch(diag: *CompileDiag, a: u32, b: u32) void {
+    if (a == 0 or b == 0) return;
+    if (a == 1 or b == 1) {
+        diag.message = "`@tune` loop mixes SoA and `@layout(aosoa4)` tables (incompatible SIMD strides)";
+        diag.hint = "Keep each `@tune` loop to one layout (all SoA, or `@layout(aosoa4)` tables with matching block strides / column counts), or remove `@tune`.";
+    } else {
+        diag.message = "`@tune` loop mixes `@layout(aosoa4)` tables with different block strides";
+        diag.hint = "Keep each `@tune` loop to `@layout(aosoa4)` tables with the same block stride (same column count), split into separate loops, or use default `@layout(soa)`.";
+    }
+}
+
 test "every compile error has a message and a hint" {
     inline for (@typeInfo(CompileError).error_set.?) |e| {
         const err = @field(CompileError, e.name);

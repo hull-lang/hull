@@ -29,6 +29,8 @@ pub const CapturedInnerLoop = struct {
 pub const TuneCompileState = struct {
     loops_tuned: u32 = 0,
     max_cap: u32 = 0,
+    stride_mismatch_a: u32 = 0,
+    stride_mismatch_b: u32 = 0,
     capturing_temporal_inner: bool = false,
     capture_loop_depth: u32 = 0,
     captured_inner: ?CapturedInnerLoop = null,
@@ -268,16 +270,29 @@ pub fn emitBridgeTuneMethods(gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !v
         \\      if (unroll !== undefined && !space.unrolls.includes(unroll)) {
         \\        throw new Error(`Invalid unroll ${unroll} for "${fnName}" (allowed: ${space.unrolls.join(", ")})`);
         \\      }
-        \\      if (tile !== undefined) _ex[space.tileSetter](tile);
-        \\      if (unroll !== undefined) _ex[space.unrollSetter](unroll);
+        \\      const setTile = tile !== undefined ? _ex[space.tileSetter] : null;
+        \\      const setUnroll = unroll !== undefined ? _ex[space.unrollSetter] : null;
+        \\      if (tile !== undefined && typeof setTile !== "function") {
+        \\        throw new Error(`@tune export "${space.tileSetter}" is missing from Wasm module for "${fnName}" (function may have been pruned)`);
+        \\      }
+        \\      if (unroll !== undefined && typeof setUnroll !== "function") {
+        \\        throw new Error(`@tune export "${space.unrollSetter}" is missing from Wasm module for "${fnName}" (function may have been pruned)`);
+        \\      }
+        \\      if (setTile) setTile(tile);
+        \\      if (setUnroll) setUnroll(unroll);
         \\    },
         \\    getTuneConfig(fnName) {
         \\      if (_disposed) throw new Error("Cannot read tuning from a disposed HullProgram");
         \\      const space = HULL_TUNE_SPACES[fnName];
         \\      if (!space) throw new Error(`Unknown @tune function "${fnName}"`);
+        \\      const getTile = _ex[`__hull_get_tune_tile_${fnName}`];
+        \\      const getUnroll = _ex[`__hull_get_tune_unroll_${fnName}`];
+        \\      if (typeof getTile !== "function" || typeof getUnroll !== "function") {
+        \\        throw new Error(`@tune getter exports for "${fnName}" are missing from Wasm module (function may have been pruned)`);
+        \\      }
         \\      return {
-        \\        tile: _ex[`__hull_get_tune_tile_${fnName}`](),
-        \\        unroll: _ex[`__hull_get_tune_unroll_${fnName}`](),
+        \\        tile: getTile(),
+        \\        unroll: getUnroll(),
         \\      };
         \\    },
         \\

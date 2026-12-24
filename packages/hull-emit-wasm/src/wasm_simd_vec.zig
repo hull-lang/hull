@@ -83,6 +83,8 @@ pub const Lifter = struct {
     min_cap: u32 = max_cap,
     /// `0` = none, `1` = SoA, `>= 16` = AoSoA-4 `block_stride` (rejects mixed layouts/strides).
     vec_stride: u32 = 0,
+    mismatch_a: u32 = 0,
+    mismatch_b: u32 = 0,
 
     pub fn aosoaStride(self: *const Lifter) u32 { return if (self.vec_stride >= 16) self.vec_stride else 0; }
 
@@ -343,7 +345,13 @@ pub const Lifter = struct {
     fn recordAddrAccess(self: *Lifter, off: u32, addr: Node, written: bool) LiftError!void {
         const stride: u32 = if (addr.b == none) 0 else addr.b;
         const req: u32 = if (stride >= 16) stride else 1;
-        if (self.vec_stride == 0) self.vec_stride = req else if (self.vec_stride != req) return error.NotVectorizable;
+        if (self.vec_stride == 0) {
+            self.vec_stride = req;
+        } else if (self.vec_stride != req) {
+            self.mismatch_a = self.vec_stride;
+            self.mismatch_b = req;
+            return error.NotVectorizable;
+        }
         if (stride >= 16) {
             if (addr.a != none or addr.imm < 4 or (addr.imm % 4) != 0) return error.NotVectorizable;
             try self.regions.append(self.gpa, .{ .off = off, .len = (@as(u64, addr.imm) / 4) * stride, .stride = stride, .by_iv = true, .written = written });

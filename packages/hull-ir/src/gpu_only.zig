@@ -13,10 +13,11 @@ const lexer = syntax.lexer;
 pub const MESSAGE = "CPU code cannot use a `gpu hull` table";
 pub const HINT = "A `gpu hull` table has no Wasm memory. Use it in a `@compute fn`, or remove `gpu` from its declaration.";
 
-/// Diagnostic at the first `gpu hull` declaration, for targets that keep each table in CPU memory.
+/// Diagnostic at the first `gpu hull` or `uniform hull` declaration, for targets that keep each table in CPU memory.
 pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.ast.Diagnostic {
     const decls = &unit.parse.decls;
     const di = std.mem.indexOfScalar(bool, decls.items(.is_gpu_only), true) orelse return null;
+    const is_uniform = decls.items(.is_uniform)[di];
     const tok = decls.items(.name_tok)[di];
     const start = unit.tokens.items(.start)[tok];
     const lc = lexer.lineCol(source, start);
@@ -26,9 +27,43 @@ pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.as
         .byte_end = start + @as(u32, @intCast(lexer.sliceOf(source, &unit.tokens, tok).len)),
         .line = lc.line,
         .col = lc.col,
-        .message = "this target cannot build a `gpu hull` table",
-        .tip = "Build with `--target=wasm` or `--target=rust`. Other targets keep each table in CPU memory.",
+        .message = if (is_uniform) "this target cannot build a `uniform hull` table" else "this target cannot build a `gpu hull` table",
+        .tip = "Build with `--target=wasm`, `--target=rust`, or `--target=native` (table layouts only). Other targets keep each table in CPU memory.",
     };
+}
+
+/// Diagnostic at the first `@compute`, `@vertex`, `@fragment`, or `@gpu_fn` declaration,
+/// for `--target=native` which lowers table layouts and `@canvas` passes but not WGSL stages.
+pub fn nativeGpuStageDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.ast.Diagnostic {
+    const decls = &unit.parse.decls;
+    const is_c = decls.items(.is_compute);
+    const is_v = decls.items(.is_vertex);
+    const is_f = decls.items(.is_fragment);
+    const is_g = decls.items(.is_gpu_fn);
+    for (0..decls.len) |di| {
+        if (!is_c[di] and !is_v[di] and !is_f[di] and !is_g[di]) continue;
+        const tok = decls.items(.name_tok)[di];
+        const start = unit.tokens.items(.start)[tok];
+        const lc = lexer.lineCol(source, start);
+        const msg: []const u8 = if (is_c[di])
+            "`--target=native` cannot lower `@compute fn` kernels (only table layouts and `@canvas` passes)"
+        else if (is_v[di])
+            "`--target=native` cannot lower `@vertex fn` shaders (only table layouts and `@canvas` passes)"
+        else if (is_f[di])
+            "`--target=native` cannot lower `@fragment fn` shaders (only table layouts and `@canvas` passes)"
+        else
+            "`--target=native` cannot lower `@gpu_fn` helpers (only table layouts and `@canvas` passes)";
+        return .{
+            .code = "E_NATIVE_UNSUPPORTED_STAGE",
+            .byte_start = start,
+            .byte_end = start + @as(u32, @intCast(lexer.sliceOf(source, &unit.tokens, tok).len)),
+            .line = lc.line,
+            .col = lc.col,
+            .message = msg,
+            .tip = "Use `--target=wasm` or `--target=rust` for `@compute`/`@vertex`/`@fragment`/`@gpu_fn` stages, or split table declarations into a shared schema file for `--target=native`.",
+        };
+    }
+    return null;
 }
 
 /// Diagnostic at the first `@layout(aosoa4)` table declaration, for targets that only support flat SoA.
