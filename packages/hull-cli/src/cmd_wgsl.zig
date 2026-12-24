@@ -41,6 +41,7 @@ pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
         .frag_loop_mat_mul => "W_WGSL_FRAG_LOOP_MAT_MUL",
         .frag_loop_sample => "W_WGSL_FRAG_LOOP_SAMPLE",
         .compute_reg_pressure => "W_WGSL_COMPUTE_REG_PRESSURE",
+        .spin_wait_deadlock => "W_WGSL_SPIN_WAIT",
         .invalid_tune_meta => "E_WGSL_INVALID_TUNE_META",
     };
 }

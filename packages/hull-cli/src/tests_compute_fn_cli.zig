@@ -207,6 +207,21 @@ test "hull check --wgsl --json reports compute_costs + W_WGSL_COMPUTE_REG_PRESSU
     try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"compute_costs\":[{\"name\":\"cs_heavy\",\"peak_live_scalars\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"code\":\"W_WGSL_COMPUTE_REG_PRESSURE\",\"severity\":\"warning\"") != null);
 
+    // Track D: non-blocking W_WGSL_SPIN_WAIT warning exits 0 with ok:true.
+    const spin_wgsl = dir ++ "/spin.wgsl";
+    try sys.writeFile(io, spin_wgsl,
+        \\@group(0) @binding(0) var<storage, read_write> flags: array<atomic<u32>>;
+        \\@compute @workgroup_size(64)
+        \\fn cs_spin(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  while (atomicLoad(&flags[gid.x]) == 0u) {}
+        \\}
+    );
+    var aw_spin: Io.Writer.Allocating = .init(gpa);
+    defer aw_spin.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", spin_wgsl }, &aw_spin.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_spin.written(), "\"ok\":true,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_spin.written(), "\"code\":\"W_WGSL_SPIN_WAIT\",\"severity\":\"warning\",\"line\":4,\"col\":3") != null);
+
     // P0-2: advisory warning exits 0 (non-blocking) and prints `warning[W_PROVER_COMPUTE_RACE]`.
     const racy_hull = dir ++ "/racy.hull";
     try sys.writeFile(io, racy_hull,
