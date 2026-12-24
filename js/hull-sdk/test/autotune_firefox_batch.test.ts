@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createTuneCache,
+  searchOnlineFactored,
   tuneComputeKernel,
   type AutotuneCommandEncoderLike,
   type AutotuneGpuDeviceLike,
@@ -66,6 +67,9 @@ function createFirefoxSimDevice(opts: {
   readonly workDoneLatencyMs: number;
   readonly compileMs?: number;
   readonly timestampQuantumNs?: bigint;
+  readonly zeroTimestamps?: boolean;
+  readonly rejectMapAsync?: boolean;
+  readonly customPassNs?: (p: SimPipeline, dispatches: number, timedPassIndex: number) => bigint | null;
   readonly adapterInfo?: { readonly vendor: string; readonly architecture: string };
   readonly scoreMs: (p: SimPipeline) => number;
   readonly failValidation?: (p: SimPipeline) => boolean;
@@ -76,10 +80,13 @@ function createFirefoxSimDevice(opts: {
   let workDoneCalls = 0;
   let submitCalls = 0;
   let maxSinglePassDispatches = 0;
+  let maxDispatchesPerSubmit = 0;
+  const submitDispatches: number[] = [];
+  const multiPassFirstPassWasUntimed: boolean[] = [];
   let liveQuerySets = 0;
   let liveBuffers = 0;
   let mappedBuffers = 0;
-  let lastValidationErr: { readonly message: string } | null = null;
+  const errorScopeStack: ({ readonly message: string } | null)[] = [];
   const quantumNs = opts.timestampQuantumNs ?? 1n;
 
   const quantize = (ns: bigint): bigint =>
@@ -138,10 +145,12 @@ function createFirefoxSimDevice(opts: {
       };
     },
     pushErrorScope() {
-      lastValidationErr = null;
+      errorScopeStack.push(null);
     },
     async popErrorScope() {
-      return lastValidationErr;
+      const err = errorScopeStack.pop() ?? null;
+      await Promise.resolve();
+      return err;
     },
     createQuerySet({ count }) {
       liveQuerySets += 1;
@@ -168,6 +177,7 @@ function createFirefoxSimDevice(opts: {
           mapAsyncCalls += 1;
           await Promise.resolve();
           clockMs += opts.mapAsyncLatencyMs;
+          if (opts.rejectMapAsync) throw new Error("simulated mapAsync rejection");
           isMapped = true;
           mappedBuffers += 1;
         },
@@ -243,29 +253,48 @@ function createFirefoxSimDevice(opts: {
     queue: {
       submit(cbs) {
         submitCalls += 1;
+        let totalInSubmit = 0;
         for (const cb of cbs) {
           let batchFailed = false;
+          let timedPassesInCb = 0;
           for (const p of cb.passes) {
+            totalInSubmit += p.dispatches;
             if (p.dispatches > maxSinglePassDispatches) {
               maxSinglePassDispatches = p.dispatches;
             }
+            if (p.tsWrites) timedPassesInCb += 1;
             if (p.pipeline && opts.failValidation?.(p.pipeline)) {
-              lastValidationErr = {
+              const err = {
                 message: `validation error on wg=${p.pipeline.wg} items=${p.pipeline.items} vec=${p.pipeline.vec}`,
               };
+              if (errorScopeStack.length > 0) {
+                errorScopeStack[errorScopeStack.length - 1] = err;
+              }
               batchFailed = true;
             }
           }
+          if (timedPassesInCb >= 2 && cb.passes.length > 0) {
+            multiPassFirstPassWasUntimed.push(cb.passes[0]?.tsWrites === undefined);
+          }
           if (batchFailed) continue;
+          let timedIdx = 0;
           for (const p of cb.passes) {
             const singleMs = p.pipeline ? opts.scoreMs(p.pipeline) : 0.01;
             const durMs = singleMs * p.dispatches;
-            const durNs = BigInt(Math.round(durMs * 1_000_000));
+            const customNs =
+              p.tsWrites && p.pipeline ? opts.customPassNs?.(p.pipeline, p.dispatches, timedIdx) ?? null : null;
+            const durNs = customNs !== null ? customNs : BigInt(Math.round(durMs * 1_000_000));
             clockMs += durMs;
             if (p.tsWrites) {
-              p.tsWrites.querySet.stamps[p.tsWrites.beginningOfPassWriteIndex] = quantize(gpuNs);
-              gpuNs += durNs;
-              p.tsWrites.querySet.stamps[p.tsWrites.endOfPassWriteIndex] = quantize(gpuNs);
+              timedIdx += 1;
+              if (opts.zeroTimestamps) {
+                p.tsWrites.querySet.stamps[p.tsWrites.beginningOfPassWriteIndex] = 1_000n;
+                p.tsWrites.querySet.stamps[p.tsWrites.endOfPassWriteIndex] = 1_000n;
+              } else {
+                p.tsWrites.querySet.stamps[p.tsWrites.beginningOfPassWriteIndex] = quantize(gpuNs);
+                gpuNs += durNs;
+                p.tsWrites.querySet.stamps[p.tsWrites.endOfPassWriteIndex] = quantize(gpuNs);
+              }
             } else {
               gpuNs += durNs;
             }
@@ -279,6 +308,10 @@ function createFirefoxSimDevice(opts: {
           for (const c of cb.copies) {
             c.dst.bytes.set(c.src.bytes.subarray(c.srcOffset, c.srcOffset + c.size), c.dstOffset);
           }
+        }
+        submitDispatches.push(totalInSubmit);
+        if (totalInSubmit > maxDispatchesPerSubmit) {
+          maxDispatchesPerSubmit = totalInSubmit;
         }
       },
       async onSubmittedWorkDone() {
@@ -297,6 +330,9 @@ function createFirefoxSimDevice(opts: {
       workDoneCalls,
       submitCalls,
       maxSinglePassDispatches,
+      maxDispatchesPerSubmit,
+      submitDispatches,
+      multiPassFirstPassWasUntimed,
       liveQuerySets,
       liveBuffers,
       mappedBuffers,
@@ -515,5 +551,214 @@ describe("Firefox 162 batched GPU autotuning (100ms mapAsync quantum)", () => {
     ts?.destroy(); // idempotent
     expect(sim.stats().liveQuerySets).toBe(0);
     expect(sim.stats().liveBuffers).toBe(0);
+  });
+
+  test("Firefox 100ms mapAsync isolates {32, 2, 4} validation failure in parallel and still completes inside 650ms with <=6 mapAsync calls", async () => {
+    const sim = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 100,
+      workDoneLatencyMs: 100,
+      compileMs: 0,
+      timestampQuantumNs: 100_000n,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      failValidation: (p) => p.wg === 32 && p.items === 2 && p.vec === 4,
+      scoreMs: (p) => (p.wg === 64 && p.items === 2 && p.vec === 4 ? 0.003 : 0.01),
+    });
+    const cache = createTuneCache({ indexedDB: null, localStorage: null });
+    const res = await tuneComputeKernel(sim.device, WGSL, SPACE_24, () => ({ id: 0 }), 65536, {
+      cache,
+      budgetMs: 650,
+      minSampleMs: 1,
+      now: sim.now,
+    });
+    expect(res.stats.completed).toBe(true);
+    expect(res.stats.aborted).toBe(false);
+    expect(res.stats.timingMode).toBe("timestamp-query");
+    expect(res.stats.elapsedMs).toBeLessThanOrEqual(650);
+    expect(sim.stats().mapAsyncCalls).toBeLessThanOrEqual(6);
+    expect(sim.stats().workDoneCalls).toBe(0);
+    expect(res.config).toEqual({ workgroup: 64, items: 2, vec: 4 });
+    expect(sim.stats().liveQuerySets).toBe(0);
+    expect(sim.stats().liveBuffers).toBe(0);
+    expect(sim.stats().mappedBuffers).toBe(0);
+  });
+
+  test("60ms and 200ms/dispatch slow kernels calibrate in <=2 total dispatches per submit and 60ms completes with winner", async () => {
+    // 200ms/dispatch kernel: Step 1 uses 1 warmup + 1 timed = 2 dispatches (400ms), never stalling GPU.
+    const sim200 = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 2,
+      workDoneLatencyMs: 2,
+      compileMs: 0,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: () => 200.0,
+    });
+    const r200 = await tuneComputeKernel(sim200.device, WGSL, SPACE_24, () => ({ id: 0 }), 65536, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 500,
+      minSampleMs: 2,
+      now: sim200.now,
+    });
+    expect(sim200.stats().maxDispatchesPerSubmit).toBeLessThanOrEqual(2);
+    expect(r200.stats.elapsedMs).toBeLessThanOrEqual(500);
+    expect(sim200.stats().liveQuerySets).toBe(0);
+    expect(sim200.stats().liveBuffers).toBe(0);
+
+    // 60ms/dispatch kernel: calibration submit has <=2 total dispatches, completes and finds {32, 2, 4} winner!
+    const sim60 = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 2,
+      workDoneLatencyMs: 2,
+      compileMs: 0,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 25.0 : 60.0),
+    });
+    const r60 = await tuneComputeKernel(sim60.device, WGSL, SPACE_24, () => ({ id: 0 }), 65536, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 500,
+      minSampleMs: 2,
+      now: sim60.now,
+    });
+    expect(sim60.stats().submitDispatches[0]).toBeLessThanOrEqual(2);
+    expect(r60.stats.completed).toBe(true);
+    expect(r60.stats.timingMode).toBe("timestamp-query");
+    expect(r60.stats.elapsedMs).toBeLessThanOrEqual(500);
+    expect(r60.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+    expect(sim60.stats().liveQuerySets).toBe(0);
+    expect(sim60.stats().liveBuffers).toBe(0);
+  });
+
+  test("Step-2 quantized boundary straddling probes 256 before falling back and always warms slot 0 in multi-pass batches", async () => {
+    // Baseline ms1 = 0.25ms (> 0.2ms -> target = 6), simulate target=6 reading 0ns due to coarse quantization while 256 reads positive!
+    const sim = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 5,
+      workDoneLatencyMs: 5,
+      compileMs: 0,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 0.08 : 0.25),
+      customPassNs: (p, dispatches) => {
+        if (p.wg === 64 && p.items === 1 && p.vec === 1 && dispatches > 1 && dispatches < 256) {
+          return 0n;
+        }
+        return null;
+      },
+    });
+    const res = await tuneComputeKernel(sim.device, WGSL, SPACE_24, () => ({ id: 0 }), 32768, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 500,
+      minSampleMs: 1,
+      now: sim.now,
+    });
+    expect(res.stats.completed).toBe(true);
+    expect(res.stats.timingMode).toBe("timestamp-query");
+    expect(res.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+    // Every multi-pass batch (including playoff where pipelines are already warmed) begins with an untimed warmup pass.
+    expect(sim.stats().multiPassFirstPassWasUntimed.length).toBeGreaterThanOrEqual(2);
+    expect(sim.stats().multiPassFirstPassWasUntimed.every(Boolean)).toBe(true);
+    expect(sim.stats().liveQuerySets).toBe(0);
+    expect(sim.stats().liveBuffers).toBe(0);
+  });
+
+  test("all-zero timestamps and mapAsync rejection fall back cleanly to work-done with 0 live GPU resources", async () => {
+    for (const mode of ["zero", "reject"] as const) {
+      const sim = createFirefoxSimDevice({
+        mapAsyncLatencyMs: 2,
+        workDoneLatencyMs: 2,
+        compileMs: 0,
+        zeroTimestamps: mode === "zero",
+        rejectMapAsync: mode === "reject",
+        adapterInfo: { vendor: "Apple", architecture: "common-3" },
+        scoreMs: (p) => (p.wg === 32 && p.items === 2 && p.vec === 4 ? 0.12 : 0.45),
+      });
+      const res = await tuneComputeKernel(sim.device, WGSL, SPACE_24, () => ({ id: 0 }), 16384, {
+        cache: createTuneCache({ indexedDB: null, localStorage: null }),
+        budgetMs: 500,
+        minSampleMs: 1,
+        now: sim.now,
+      });
+      expect(res.stats.completed).toBe(true);
+      expect(res.stats.timingMode).toBe("work-done");
+      expect(res.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+      expect(sim.stats().liveQuerySets).toBe(0);
+      expect(sim.stats().liveBuffers).toBe(0);
+      expect(sim.stats().mappedBuffers).toBe(0);
+    }
+  });
+
+  test("splits >16 passes (playoffCount: 10) cleanly across sub-batches with 0 leaks", async () => {
+    const sim = createFirefoxSimDevice({
+      mapAsyncLatencyMs: 5,
+      workDoneLatencyMs: 5,
+      compileMs: 0,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      scoreMs: (p) => (p.wg === 128 && p.items === 4 && p.vec === 4 ? 0.05 : 0.25),
+    });
+    const res = await tuneComputeKernel(sim.device, WGSL, SPACE_24, () => ({ id: 0 }), 32768, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 500,
+      minSampleMs: 1,
+      playoffCount: 10,
+      now: sim.now,
+    });
+    expect(res.stats.completed).toBe(true);
+    expect(res.stats.timingMode).toBe("timestamp-query");
+    expect(res.config).toEqual({ workgroup: 128, items: 4, vec: 4 });
+    expect(sim.stats().liveQuerySets).toBe(0);
+    expect(sim.stats().liveBuffers).toBe(0);
+    expect(sim.stats().mappedBuffers).toBe(0);
+  });
+
+  test("searchOnlineFactored direct evaluateBatch succeeds and throws RangeError on mismatched result lengths", async () => {
+    const axes = [
+      { name: "wg", values: [32, 64, 128] },
+      { name: "vec", values: [1, 4] },
+    ];
+    let clock = 0;
+    const batchCalls: number[][] = [];
+    const res = await searchOnlineFactored(
+      axes,
+      () => {
+        throw new Error("sequential evaluate should not be called when evaluateBatch is provided");
+      },
+      {
+        budgetMs: 400,
+        minSampleMs: 1,
+        now: () => clock,
+        evaluateBatch: (configs, indices) => {
+          batchCalls.push([...indices]);
+          clock += 10;
+          return configs.map(([wg, vec]) => (wg === 128 && vec === 4 ? 0.2 : 1.0));
+        },
+      },
+    );
+    expect(res.completed).toBe(true);
+    expect(res.bestConfig).toEqual([128, 4]);
+    expect(batchCalls.length).toBeGreaterThanOrEqual(2);
+    // Final call is the interleaved playoff starting with baseline index 0 repeated across >=2 rounds.
+    const playoffIndices = batchCalls[batchCalls.length - 1] ?? [];
+    expect(playoffIndices[0]).toBe(0);
+    expect(playoffIndices.filter((i) => i === 0).length).toBeGreaterThanOrEqual(2);
+
+    // Mismatched length during exploration -> RangeError
+    await expect(
+      searchOnlineFactored(axes, () => 1, {
+        budgetMs: 200,
+        evaluateBatch: () => [1, 2, 3],
+      }),
+    ).rejects.toThrow(RangeError);
+
+    // Mismatched length during playoff -> RangeError
+    let callNum = 0;
+    await expect(
+      searchOnlineFactored(axes, () => 1, {
+        budgetMs: 200,
+        seedCount: 2,
+        evaluateBatch: (_cfgs, indices) => {
+          callNum += 1;
+          // Baseline (call 1) and exploration batches return right length; playoff returns truncated array.
+          if (indices.length >= 4 && indices[0] === 0 && indices.indexOf(0, 1) > 0) {
+            return [1.0];
+          }
+          return indices.map((i) => (i === 0 ? 1.0 : 0.5 + callNum * 0.01));
+        },
+      }),
+    ).rejects.toThrow(RangeError);
   });
 });

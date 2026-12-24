@@ -71,6 +71,7 @@ export {
   type CpuTuneConfig,
   type DestroyableTarget,
   type ExternalTextureResourceLike,
+  type FactoredBatchEvaluator,
   type FactoredEvaluator,
   type FactoredSearchOptions,
   type FactoredSearchResult,

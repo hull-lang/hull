@@ -267,7 +267,7 @@ export async function tuneComputeKernel<
               if (estCandGpuMs >= 5) {
                 const gpuBudgetMs = Math.max(0, totalBudgetMs * 0.55 - (now() - startMs));
                 const gpuAffordable = Math.floor(gpuBudgetMs / estCandGpuMs);
-                return Math.max(2, Math.min(cap, gpuAffordable || 2));
+                return Math.max(1, Math.min(cap, gpuAffordable));
               }
             }
             return cap;
@@ -333,13 +333,10 @@ export async function tuneComputeKernel<
           throw new Error(`tuneComputeKernel: default kernel could not be prepared`);
         }
         const { pipeline, bgs, dispatchOne } = prepared;
-        // Safe 2-pass probe: at most 6 dispatches total even for a slow 10ms/dispatch kernel.
+        // Safe 2-dispatch Step 1 (1 warmup + 1 timed) so slow 60-200ms kernels never stall the GPU.
         const step1 = await runTimedComputeMultiBatch(
           device,
-          [
-            { pipeline, bindGroups: bgs, dispatches: 1, warmupDispatches: 1, dispatchOne },
-            { pipeline, bindGroups: bgs, dispatches: 4, dispatchOne },
-          ],
+          [{ pipeline, bindGroups: bgs, dispatches: 1, warmupDispatches: 1, dispatchOne }],
           ts,
           now,
         );
@@ -352,22 +349,16 @@ export async function tuneComputeKernel<
         warmedPipelines.add(baselineIndex);
 
         const ms1 = step1.msList[0] ?? 0;
-        const ms4 = step1.msList[1] ?? 0;
         if (ms1 >= sampleMs * 0.85) {
           calibratedDispatches = 1;
           baselineDispatchMs = ms1;
           return ms1;
         }
-        if (ms4 >= sampleMs * 0.85) {
-          calibratedDispatches = 4;
-          baselineDispatchMs = ms4 / 4;
-          return baselineDispatchMs;
-        }
         if (shouldAbort()) {
-          return ms4 > 0 ? ms4 / 4 : ms1 > 0 ? ms1 : 0;
+          return ms1;
         }
-        if (ms4 > 0) {
-          const target = Math.min(256, Math.max(8, Math.ceil(4 * (sampleMs / ms4) * 1.25)));
+        if (ms1 > 0.2) {
+          const target = Math.min(256, Math.max(2, Math.ceil((sampleMs / ms1) * 1.25)));
           const step2 = await runTimedComputeMultiBatch(
             device,
             [{ pipeline, bindGroups: bgs, dispatches: target, dispatchOne }],
@@ -381,12 +372,36 @@ export async function tuneComputeKernel<
           }
           if (step2.timestampUnavailable) throw new TimestampFallbackSignal();
           const msT = step2.msList[0] ?? 0;
-          if (msT <= 0 && !shouldAbort()) throw new TimestampFallbackSignal();
-          calibratedDispatches = target;
-          baselineDispatchMs = msT > 0 ? msT / target : 0;
-          return baselineDispatchMs;
+          if (msT > 0) {
+            calibratedDispatches = target;
+            baselineDispatchMs = msT / target;
+            return baselineDispatchMs;
+          }
+          // Guard quantized boundary straddling: probe 256 before falling back to work-done.
+          if (target < 256 && !shouldAbort()) {
+            const step3 = await runTimedComputeMultiBatch(
+              device,
+              [{ pipeline, bindGroups: bgs, dispatches: 256, dispatchOne }],
+              ts,
+              now,
+            );
+            if (step3.failed) {
+              throw new Error(
+                `tuneComputeKernel: default kernel failed validation: ${step3.errorMessage ?? "unknown"}`,
+              );
+            }
+            if (step3.timestampUnavailable) throw new TimestampFallbackSignal();
+            const ms256 = step3.msList[0] ?? 0;
+            if (ms256 > 0) {
+              calibratedDispatches = 256;
+              baselineDispatchMs = ms256 / 256;
+              return baselineDispatchMs;
+            }
+          }
+          if (!shouldAbort()) throw new TimestampFallbackSignal();
+          return 0;
         }
-        // Fast quantized kernel (ms4 === 0): probe 32 and 256 dispatches in ONE command buffer.
+        // Fast/quantized kernel (ms1 <= 0.2ms): probe 32 and 256 dispatches in ONE command buffer (~<=58ms GPU).
         const step2 = await runTimedComputeMultiBatch(
           device,
           [
@@ -522,29 +537,16 @@ export async function tuneComputeKernel<
           });
         }
 
-        for (let offset = 0; offset < pending.length; offset += ts.maxSlots) {
-          const sub = pending.slice(offset, offset + ts.maxSlots);
-          const batchRes = await runTimedComputeMultiBatch(
-            device,
-            sub.map((item) => item.spec),
-            ts,
-            now,
-          );
-          if (batchRes.failed) {
-            // Isolate which candidate(s) failed validation without poisoning healthy peers.
-            for (const item of sub) {
-              results[item.outPos] = await measureCandidate(item.idx, item.cfg, sampleMs);
-            }
-            continue;
-          }
-          if (batchRes.timestampUnavailable) throw new TimestampFallbackSignal();
-
+        const recordBatchOutcomes = async (
+          items: readonly PendingPass[],
+          msList: readonly number[],
+        ): Promise<void> => {
           let anyPositive = false;
-          for (let k = 0; k < sub.length; k++) {
-            const item = sub[k];
+          for (let k = 0; k < items.length; k++) {
+            const item = items[k];
             if (!item) continue;
             warmedPipelines.add(item.idx);
-            const ms = batchRes.msList[k] ?? 0;
+            const ms = msList[k] ?? 0;
             if (ms > 0) {
               anyPositive = true;
               results[item.outPos] = ms / dispatches;
@@ -556,13 +558,104 @@ export async function tuneComputeKernel<
             throw new TimestampFallbackSignal();
           }
           if (dispatches < 256 && !shouldAbort()) {
-            for (let k = 0; k < sub.length; k++) {
-              const item = sub[k];
+            for (let k = 0; k < items.length; k++) {
+              const item = items[k];
               if (item && results[item.outPos] === 0) {
                 results[item.outPos] = await measureCandidate(item.idx, item.cfg, sampleMs);
               }
             }
           }
+        };
+
+        const isolateValidationFailures = async (
+          sub: readonly PendingPass[],
+        ): Promise<readonly PendingPass[]> => {
+          const pushScope = device.pushErrorScope;
+          const popScope = device.popErrorScope;
+          if (!pushScope || !popScope) {
+            return [];
+          }
+          const uniqueItems: PendingPass[] = [];
+          const seenIdx = new Set<number>();
+          for (const item of sub) {
+            if (seenIdx.has(item.idx)) continue;
+            seenIdx.add(item.idx);
+            uniqueItems.push(item);
+          }
+          // Submit 1-dispatch probes under independent validation scopes with zero mapAsync/workDone round-trips.
+          const scopePromises: Promise<{ readonly message: string } | null>[] = [];
+          for (const item of uniqueItems) {
+            pushScope.call(device, "validation");
+            try {
+              const encoder = device.createCommandEncoder({ label: "hull-autotune-validate" });
+              const pass = encoder.beginComputePass({ label: "hull-autotune-validate-pass" });
+              pass.setPipeline(item.spec.pipeline);
+              for (let b = 0; b < item.spec.bindGroups.length; b++) {
+                const bg = item.spec.bindGroups[b];
+                if (bg !== undefined) pass.setBindGroup(b, bg);
+              }
+              item.spec.dispatchOne(pass);
+              pass.end();
+              device.queue.submit([encoder.finish()]);
+            } catch (err) {
+              popScope.call(device).catch(() => null);
+              throw err;
+            }
+            scopePromises.push(popScope.call(device));
+          }
+          const errs = await Promise.all(scopePromises);
+          for (let i = 0; i < uniqueItems.length; i++) {
+            const item = uniqueItems[i];
+            const err = errs[i] ?? null;
+            if (!item) continue;
+            if (err !== null) {
+              if (item.idx === baselineIndex) {
+                throw new Error(`tuneComputeKernel: default kernel failed validation: ${err.message}`);
+              }
+              failedIndices.add(item.idx);
+            } else {
+              warmedPipelines.add(item.idx);
+            }
+          }
+          return sub.filter((item) => !failedIndices.has(item.idx));
+        };
+
+        for (let offset = 0; offset < pending.length; offset += ts.maxSlots) {
+          const sub = pending.slice(offset, offset + ts.maxSlots);
+          // Always warm slot 0 so post-idle GPU wake penalty never biases the first pass (e.g. baseline in playoff).
+          const subSpecs = sub.map((item, k) =>
+            k === 0 && (item.spec.warmupDispatches ?? 0) === 0
+              ? { ...item.spec, warmupDispatches: 1 }
+              : item.spec,
+          );
+          const batchRes = await runTimedComputeMultiBatch(device, subSpecs, ts, now);
+          if (batchRes.failed) {
+            const survivors = await isolateValidationFailures(sub);
+            if (survivors.length === 0 || shouldAbort() || now() - startMs >= totalBudgetMs) {
+              continue;
+            }
+            const retrySpecs = survivors.map((item, k) => ({
+              ...item.spec,
+              warmupDispatches: k === 0 ? 1 : 0,
+            }));
+            const retryRes = await runTimedComputeMultiBatch(device, retrySpecs, ts, now);
+            if (retryRes.failed) {
+              for (const item of survivors) {
+                if (item.idx === baselineIndex) {
+                  throw new Error(
+                    `tuneComputeKernel: default kernel failed validation: ${retryRes.errorMessage ?? "unknown"}`,
+                  );
+                }
+                failedIndices.add(item.idx);
+              }
+              continue;
+            }
+            if (retryRes.timestampUnavailable) throw new TimestampFallbackSignal();
+            await recordBatchOutcomes(survivors, retryRes.msList);
+            continue;
+          }
+          if (batchRes.timestampUnavailable) throw new TimestampFallbackSignal();
+          await recordBatchOutcomes(sub, batchRes.msList);
         }
         return results;
       };

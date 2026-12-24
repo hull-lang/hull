@@ -248,6 +248,11 @@ export async function searchOnlineFactored(
         for (const idx of chunk) attempted.add(idx);
         const t0 = now();
         const msList = await batchEvaluator(chunk.map(configOf), chunk, sampleMs);
+        if (msList.length !== chunk.length) {
+          throw new RangeError(
+            `searchOnlineFactored: evaluateBatch returned ${msList.length} results for ${chunk.length} configs`,
+          );
+        }
         const wall = Math.max(0, now() - t0);
         evaluations += chunk.length;
         totalEvalWallMs += wall;
@@ -463,6 +468,11 @@ export async function searchOnlineFactored(
           }
         }
         const results = await batchEvaluator(interleavedConfigs, interleavedIndices, playoffSampleMs);
+        if (results.length !== interleavedIndices.length) {
+          throw new RangeError(
+            `searchOnlineFactored: evaluateBatch returned ${results.length} results for ${interleavedIndices.length} configs`,
+          );
+        }
         evaluations += interleavedIndices.length;
         if (shouldAbort()) {
           aborted = true;
