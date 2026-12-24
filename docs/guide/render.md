@@ -62,4 +62,5 @@ Runs in `<5 ms` with zero browser/GPU:
 - Balanced delimiters, entry points, WGSL §15.3 reserved words, §13.3 duplicate bindings.
 - Core limits (`<= 8` storage buffers, `<= 4` storage textures, `<= 12` uniforms), `read_write` storage texture formats (`r32uint`/`r32sint`/`r32float`), `derivative_uniformity`, `var<uniform>` alignment.
 - Fragment perf budgets: `W_WGSL_FRAG_TAP_BUDGET` (`<= 16` unconditional / `<= 28` total taps), `W_WGSL_FRAG_LOOP_MAT_MUL`, `W_WGSL_FRAG_LOOP_SAMPLE` (`<= 4` loop taps or implicit-derivative samples in loops).
+- Compute deadlock guard: `W_WGSL_SPIN_WAIT` flags unbounded atomic spin-wait loops reachable from `@compute` entry points (deadlocks GPUs without inter-workgroup forward-progress guarantees).
 - Native Rust hosts: `hull check --wgsl --rust-out=bindings.rs <file.wgsl>` emits typed binding tables.
