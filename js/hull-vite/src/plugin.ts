@@ -20,6 +20,11 @@ import {
   replaceQuotedLiteral,
 } from "./wasm_prune";
 import type { BundleUsageState, HullTreeShakeWasmConfig } from "./wasm_prune";
+import {
+  encodeTunePayload,
+  extractTuneSpacesJson,
+  rewriteTuneSpacesForBuild,
+} from "./wasm_tune_rewrite";
 import { buildWgslModuleJs, minifyWgsl, processWgslFile } from "./wgsl";
 
 export interface HullPluginOptions {
@@ -275,6 +280,9 @@ interface TrackedBuildWasm {
   readonly simdB64: string;
   readonly knownExports: readonly string[];
   readonly explicitKeepApplied: boolean;
+  readonly tuneTag: string | null;
+  readonly tuneToken: string | null;
+  readonly tuneJson: string | null;
 }
 
 interface PendingWasmRewrite {
@@ -282,6 +290,8 @@ interface PendingWasmRewrite {
   readonly newRefId: string | null;
   readonly oldBuildHash: string | null;
   readonly newBuildHash: string | null;
+  readonly oldTuneToken: string | null;
+  readonly newTuneToken: string | null;
   readonly stripSimdB64: string;
 }
 
@@ -687,6 +697,7 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
         const stem = basename(parsed.filePath, extname(parsed.filePath));
         let wasmUrlExpr = '""';
         let stripInlineBase64 = false;
+        let bridgeJs = jsSrc;
 
         if (compiled.wasmPath) {
           const wasmBytes = readFileSync(compiled.wasmPath);
@@ -699,6 +710,19 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
             wasmUrlExpr = `import.meta.ROLLUP_FILE_URL_${refId}`;
             if (canPruneBuild) {
               const meta = parseProgramBridgeMeta(jsSrc);
+              let tuneTag: string | null = null;
+              let tuneToken: string | null = null;
+              let tuneJson: string | null = null;
+              if (shakeCfg.keep === undefined) {
+                const candidateTag = meta.buildHash ?? refId;
+                const rewrittenTune = rewriteTuneSpacesForBuild(jsSrc, candidateTag);
+                if (rewrittenTune) {
+                  bridgeJs = rewrittenTune.js;
+                  tuneTag = candidateTag;
+                  tuneToken = rewrittenTune.token;
+                  tuneJson = rewrittenTune.json;
+                }
+              }
               state.trackedBuildWasm.set(id, {
                 entryFile: parsed.filePath,
                 stem,
@@ -707,6 +731,9 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
                 simdB64: meta.simdB64,
                 knownExports: meta.knownExports,
                 explicitKeepApplied: shakeCfg.keep !== undefined,
+                tuneTag,
+                tuneToken,
+                tuneJson,
               });
             }
           } else {
@@ -721,7 +748,7 @@ export async function createProgramStreaming(_url = wasmUrl, opts = {}) {
           stripInlineBase64 = true;
         }
 
-        return rewriteHullWasmJs(jsSrc, wasmUrlExpr, stripInlineBase64);
+        return rewriteHullWasmJs(bridgeJs, wasmUrlExpr, stripInlineBase64);
       }
 
       if (parsed.target === "canvas") {
@@ -807,6 +834,7 @@ export function mountHullGpu(c, o = {}) {
       for (const entry of state.trackedBuildWasm.values()) {
         let newRefId: string | null = null;
         let newBuildHash: string | null = null;
+        let newTuneToken: string | null = null;
         if (
           !entry.explicitKeepApplied &&
           !state.usage.hasDynamicActions &&
@@ -833,22 +861,36 @@ export function mountHullGpu(c, o = {}) {
                 source: readFileSync(shaken.wasmPath),
               });
             }
+            const shakenJs = readFileSync(shaken.jsPath, "utf8");
             if (entry.buildHash) {
-              const newMeta = parseProgramBridgeMeta(readFileSync(shaken.jsPath, "utf8"));
+              const newMeta = parseProgramBridgeMeta(shakenJs);
               if (newMeta.buildHash && newMeta.buildHash !== entry.buildHash) {
                 newBuildHash = newMeta.buildHash;
+              }
+            }
+            if (entry.tuneToken !== null && entry.tuneTag !== null) {
+              const shakenTune = extractTuneSpacesJson(shakenJs);
+              if (shakenTune !== null && shakenTune.json !== entry.tuneJson) {
+                newTuneToken = encodeTunePayload(entry.tuneTag, shakenTune.json);
               }
             }
           }
         }
 
         const stripSimdB64 = shouldStripSimd && entry.simdB64.length > 0 ? entry.simdB64 : "";
-        if (newRefId !== null || newBuildHash !== null || stripSimdB64.length > 0) {
+        if (
+          newRefId !== null ||
+          newBuildHash !== null ||
+          newTuneToken !== null ||
+          stripSimdB64.length > 0
+        ) {
           state.rewrites.push({
             oldRefId: newRefId !== null ? entry.refId : null,
             newRefId,
             oldBuildHash: newBuildHash !== null ? entry.buildHash : null,
             newBuildHash,
+            oldTuneToken: newTuneToken !== null ? entry.tuneToken : null,
+            newTuneToken,
             stripSimdB64,
           });
         }
@@ -875,6 +917,9 @@ export function mountHullGpu(c, o = {}) {
         }
         if (rw.oldBuildHash !== null && rw.newBuildHash !== null) {
           next = replaceQuotedLiteral(next, rw.oldBuildHash, rw.newBuildHash);
+        }
+        if (rw.oldTuneToken !== null && rw.newTuneToken !== null) {
+          next = replaceQuotedLiteral(next, rw.oldTuneToken, rw.newTuneToken);
         }
         if (rw.stripSimdB64.length > 0) {
           next = replaceQuotedLiteral(next, rw.stripSimdB64, "");

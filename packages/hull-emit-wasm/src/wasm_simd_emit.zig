@@ -56,7 +56,13 @@ pub fn vectorize(fc: *FuncCompiler, loop: ScalarLoop) error{OutOfMemory}!void {
     });
     defer lifter.deinit();
     lifter.lift() catch |err| switch (err) {
-        error.NotVectorizable => return,
+        error.NotVectorizable => {
+            if (lifter.mismatch_a != 0 and fc.tune_state.stride_mismatch_a == 0) {
+                fc.tune_state.stride_mismatch_a = lifter.mismatch_a;
+                fc.tune_state.stride_mismatch_b = lifter.mismatch_b;
+            }
+            return;
+        },
         error.OutOfMemory => |e| return e,
     };
 

@@ -198,3 +198,73 @@ test "CLI end-to-end: hull fmt + hull build --target=rust handles trailing comma
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "E_RUST_UNSUPPORTED_SYNTAX") == null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "compute.wgsl=") != null);
 }
+
+test "CLI end-to-end: hull build --target=native accepts uniform hull, gpu hull, and wide staggered SoA tables" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const dir = ".hull/test-native-uniform-gpu-cli";
+    sys.deleteTreeBestEffort(io, dir);
+    defer sys.deleteTreeBestEffort(io, dir);
+    try sys.ensureDir(io, dir);
+
+    const src =
+        \\uniform hull Globals[1] {
+        \\  time: f32
+        \\  dt: f32
+        \\}
+        \\
+        \\gpu hull Particles[1024] {
+        \\  x: [1024]f32
+        \\  y: [1024]f32
+        \\}
+        \\
+        \\hull WideStagger[2048] {
+        \\  a: [2048]f32
+        \\  b: [2048]f32
+        \\  c: [2048]f32
+        \\  d: [2048]f32
+        \\}
+        \\
+    ;
+    const hull_path = dir ++ "/scene.hull";
+    const out_dir = dir ++ "/out";
+    try sys.writeFile(io, hull_path, src);
+
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const rc = try cmd_build.runBuild(io, gpa, &.{
+        hull_path, "--target=native", "--out=" ++ out_dir,
+    }, &aw.writer, null);
+    try std.testing.expectEqual(@as(u8, 0), rc);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[native]") != null);
+
+    const manifest = try sys.readFileAlloc(io, gpa, out_dir ++ "/native-manifest.json");
+    defer gpa.free(manifest);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, manifest, .{});
+    defer parsed.deinit();
+    const tables = parsed.value.object.get("tables").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), tables.len);
+    try std.testing.expectEqualStrings("Globals", tables[0].object.get("name").?.string);
+    try std.testing.expectEqualStrings("Particles", tables[1].object.get("name").?.string);
+    try std.testing.expectEqualStrings("WideStagger", tables[2].object.get("name").?.string);
+
+    // Native harness must skip both `uniform hull` and `gpu hull` in `slab_seed` and seed CPU table `WideStagger`.
+    const objc = try sys.readFileAlloc(io, gpa, out_dir ++ "/native_app.m");
+    defer gpa.free(objc);
+    try std.testing.expect(std.mem.indexOf(u8, objc, "calloc(1, sizeof(Slab_Particles))") == null);
+    try std.testing.expect(std.mem.indexOf(u8, objc, "calloc(1, sizeof(Slab_WideStagger))") != null);
+
+    // Native fails closed on `@compute fn` stages rather than silently dropping kernels.
+    const kernel_path = dir ++ "/kernel.hull";
+    try sys.writeFile(io, kernel_path,
+        \\gpu hull Particles[64] { x: [64]f32 }
+        \\@compute(64) fn mv(i: u32, p: mut Particles) { p.x[i] += 1.0 }
+        \\
+    );
+    var aw_k: Io.Writer.Allocating = .init(gpa);
+    defer aw_k.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_build.runBuild(io, gpa, &.{
+        kernel_path, "--target=native", "--out=" ++ dir ++ "/out-k",
+    }, &aw_k.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_k.written(), "error[E_NATIVE_UNSUPPORTED_STAGE]") != null);
+}

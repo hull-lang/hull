@@ -181,7 +181,7 @@ pub fn runExtraTarget(
                 var prog = emit_wasm.compileProgramWasmWithOptions(gpa, src, unit, &ir, compile_opts, &diag) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.UnknownKeepExport => {
-                        try stdout.print("error[E_CLI_ARGS]: unknown `--keep=` export `{s}` in `{s}`\n  tip: {s}\n", .{ diag.token_text, path, diag.hint });
+                        try stdout.print("error[E_CLI_ARGS]: {s} (`{s}` in `{s}`)\n  tip: {s}\n", .{ diag.message, diag.token_text, path, diag.hint });
                         return 1;
                     },
                     else => {

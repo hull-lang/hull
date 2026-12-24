@@ -13,6 +13,7 @@ const rng = @import("wasm_rng.zig");
 const math_pow = @import("wasm_math_pow.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
+const diag_text = @import("wasm_diag_text.zig");
 const stmt = @import("wasm_compile_stmt.zig");
 const bridge = @import("wasm_prog_bridge.zig");
 const dts_mod = @import("wasm_prog_dts.zig");
@@ -317,7 +318,10 @@ pub fn compileProgramWasmWithOptions(
         errdefer if (body_owned) gpa.free(body);
         if (f.tune_global_base) |gbase| {
             if (fc.tune_state.loops_tuned == 0) {
-                if (diag_out) |d| ctx_mod.populateDiag(d, error.TuneIneligible, source, &unit.tokens, f.name, f.name_tok);
+                if (diag_out) |d| {
+                    ctx_mod.populateDiag(d, error.TuneIneligible, source, &unit.tokens, f.name, f.name_tok);
+                    diag_text.applyTuneStrideMismatch(d, fc.tune_state.stride_mismatch_a, fc.tune_state.stride_mismatch_b);
+                }
                 return error.TuneIneligible;
             }
             var sp = try tune_mod.resolveSpace(gpa, f.name, f.tune_spec, fc.tune_state.max_cap, gbase, gbase + 1);

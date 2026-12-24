@@ -172,6 +172,7 @@ export {
   migrateHullSlab,
   type HullHmrModuleLike,
   type HullHmrProgramLike,
+  type HullSlabBlockColumnLayoutLike,
   type HullSlabColumnLayoutLike,
   type HullSlabLayoutLike,
   type HullSlabMigrationResult,

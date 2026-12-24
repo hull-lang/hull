@@ -124,6 +124,65 @@ fn failShake(w: anytype, json_mode: bool, code: []const u8, file: []const u8, ms
     return 1;
 }
 
+/// Automatically retains `__hull_{set,get}_tune_{tile,unroll}_*` exports whose tune globals
+/// are accessed by any reachable function (both directly kept and transitively called `@tune` fns).
+fn appendTuneKeepExports(
+    gpa: std.mem.Allocator,
+    raw_wasm: []const u8,
+    traced_slots: ?[]const shake.TracedSlot,
+    keep_list: *std.ArrayList([]const u8),
+) !void {
+    var parsed = shake.wasm_parse.parseModule(gpa, raw_wasm) catch return;
+    defer parsed.deinit(gpa);
+    var plan = shake.reachability.computeReachability(gpa, &parsed, .{
+        .keep_exports = keep_list.items,
+        .traced_table_slots = traced_slots,
+    }) catch return;
+    defer plan.deinit(gpa);
+
+    const prefixes = [_][]const u8{
+        "__hull_set_tune_tile_",
+        "__hull_get_tune_tile_",
+        "__hull_set_tune_unroll_",
+        "__hull_get_tune_unroll_",
+    };
+    var deps: shake.wasm_instr.ExprDeps = .{};
+    defer deps.deinit(gpa);
+
+    for (parsed.exports) |exp| {
+        if (exp.kind != .func or exp.index < parsed.num_imported_funcs) continue;
+        var is_tune_exp = false;
+        for (prefixes) |p| if (exp.name.len > p.len and std.mem.startsWith(u8, exp.name, p)) {
+            is_tune_exp = true;
+            break;
+        };
+        if (!is_tune_exp) continue;
+
+        deps.globals.clearRetainingCapacity();
+        deps.calls.clearRetainingCapacity();
+        deps.ref_funcs.clearRetainingCapacity();
+        deps.types.clearRetainingCapacity();
+        deps.indirect_tables.clearRetainingCapacity();
+        deps.table_ops.clearRetainingCapacity();
+        deps.elem_ops.clearRetainingCapacity();
+        shake.wasm_instr.scanExprDeps(gpa, parsed.bodies[exp.index - parsed.num_imported_funcs].expr_raw, &deps) catch continue;
+
+        var touches_live_global = false;
+        for (deps.globals.items) |gi| if (gi < plan.keep_global.len and plan.keep_global[gi]) {
+            touches_live_global = true;
+            break;
+        };
+        if (!touches_live_global) continue;
+
+        var already = false;
+        for (keep_list.items) |k| if (std.mem.eql(u8, k, exp.name)) {
+            already = true;
+            break;
+        };
+        if (!already) try keep_list.append(gpa, exp.name);
+    }
+}
+
 pub fn runShake(
     io: Io,
     gpa: std.mem.Allocator,
@@ -239,11 +298,14 @@ pub fn runShake(
         if (tracer) |tr| try tr.end(gpa, trace_tok);
     }
 
+    const traced_slots: ?[]const shake.TracedSlot = if (trace_specs.items.len > 0) collector.slots.items else null;
+    try appendTuneKeepExports(gpa, raw_wasm, traced_slots, &keep_list);
+
     const shake_tok = if (tracer) |tr| tr.begin("shake_wasm", "be") else undefined;
     var res = shake.shakeWasm(gpa, raw_wasm, .{
         .keep_exports = keep_list.items,
         .strip_custom = opts.strip_custom,
-        .traced_table_slots = if (trace_specs.items.len > 0) collector.slots.items else null,
+        .traced_table_slots = traced_slots,
     }) catch |err| {
         const code = if (err == error.UnknownKeepExport) "E_CLI_ARGS" else "E_SHAKE_PARSE";
         return failShake(stdout, opts.json_mode, code, in_path, @errorName(err), "Verify `--keep=` export names and Wasm 2.0 + SIMD128 input validity.");

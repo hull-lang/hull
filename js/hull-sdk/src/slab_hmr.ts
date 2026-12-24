@@ -1,36 +1,22 @@
 // Stateful HMR helpers for migrating Hull linear-memory SoA slabs across hot module reloads.
 
-export interface HullSlabColumnLayoutLike {
-  readonly offset: number;
-  readonly bytes: number;
-  readonly elemSize: number;
-  readonly len: number;
-  readonly lanes?: number;
-  readonly elemType?: string;
-  readonly enumName?: string;
-  readonly handleTarget?: string;
-}
+import {
+  collectTableColumnNames,
+  copyRange,
+  hasOwn,
+  migrateTableColumns,
+  type HullSlabBlockColumnLayoutLike,
+  type HullSlabColumnLayoutLike,
+  type HullSlabLayoutLike,
+  type HullSlabTableLayoutLike,
+} from "./slab_hmr_cols";
 
-export interface HullSlabTableLayoutLike {
-  readonly baseOffset?: number;
-  readonly lenOffset?: number;
-  readonly orderOffset?: number;
-  readonly gensOffset?: number;
-  readonly policy?: "reject" | "ring" | "lru" | "drop_newest";
-  readonly capacity: number;
-  readonly totalBytes: number;
-  readonly gpuOnly?: boolean;
-  readonly columns: Readonly<Record<string, HullSlabColumnLayoutLike>>;
-}
-
-export interface HullSlabLayoutLike {
-  readonly totalBytes: number;
-  readonly minPages?: number;
-  readonly layoutHash?: string | number;
-  readonly buildHash?: string;
-  readonly enums?: Readonly<Record<string, readonly string[]>>;
-  readonly tables: Readonly<Record<string, HullSlabTableLayoutLike>>;
-}
+export type {
+  HullSlabBlockColumnLayoutLike,
+  HullSlabColumnLayoutLike,
+  HullSlabLayoutLike,
+  HullSlabTableLayoutLike,
+};
 
 export interface HullSlabMigrationResult {
   readonly mode: "raw" | "migrated";
@@ -81,77 +67,6 @@ function toUint8View(bytes: Uint8Array | ArrayBuffer): Uint8Array {
   return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
 }
 
-function hasOwn(obj: object, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(obj, key);
-}
-
-function copyRange(
-  src: Uint8Array,
-  srcOffset: number,
-  dst: Uint8Array,
-  dstOffset: number,
-  byteLength: number,
-): boolean {
-  if (
-    byteLength <= 0 ||
-    srcOffset < 0 ||
-    dstOffset < 0 ||
-    srcOffset + byteLength > src.byteLength ||
-    dstOffset + byteLength > dst.byteLength
-  ) {
-    return false;
-  }
-  dst.set(src.subarray(srcOffset, srcOffset + byteLength), dstOffset);
-  return true;
-}
-
-function enumVariantsEqual(
-  oldVariants: readonly string[] | undefined,
-  newVariants: readonly string[] | undefined,
-): boolean {
-  if (!oldVariants || !newVariants) return false;
-  if (oldVariants.length !== newVariants.length) return false;
-  for (let i = 0; i < oldVariants.length; i++) {
-    if (oldVariants[i] !== newVariants[i]) return false;
-  }
-  return true;
-}
-
-function columnsCompatible(
-  oldCol: HullSlabColumnLayoutLike,
-  newCol: HullSlabColumnLayoutLike,
-  oldLayout: HullSlabLayoutLike,
-  newLayout: HullSlabLayoutLike,
-): boolean {
-  if (oldCol.elemSize <= 0 || oldCol.elemSize !== newCol.elemSize) return false;
-  if ((oldCol.lanes ?? 1) !== (newCol.lanes ?? 1)) return false;
-  if (
-    oldCol.elemType !== undefined &&
-    newCol.elemType !== undefined &&
-    oldCol.elemType !== newCol.elemType
-  ) {
-    return false;
-  }
-  if (oldCol.handleTarget !== newCol.handleTarget) return false;
-  if (oldCol.enumName !== undefined || newCol.enumName !== undefined) {
-    if (oldCol.enumName === undefined || newCol.enumName === undefined) return false;
-    if (oldCol.enumName !== newCol.enumName) return false;
-    const hasEnumsMeta = oldLayout.enums !== undefined || newLayout.enums !== undefined;
-    if (hasEnumsMeta) {
-      const oldVariants =
-        oldLayout.enums && hasOwn(oldLayout.enums, oldCol.enumName)
-          ? oldLayout.enums[oldCol.enumName]
-          : undefined;
-      const newVariants =
-        newLayout.enums && hasOwn(newLayout.enums, newCol.enumName)
-          ? newLayout.enums[newCol.enumName]
-          : undefined;
-      if (!enumVariantsEqual(oldVariants, newVariants)) return false;
-    }
-  }
-  return true;
-}
-
 /**
  * Migrates Hull linear-memory slab bytes from `oldLayout` into `newLayout`.
  *
@@ -185,7 +100,7 @@ export function migrateHullSlab(
     for (const tableName of Object.keys(newLayout.tables)) {
       const tbl = newLayout.tables[tableName];
       if (!tbl || tbl.gpuOnly) continue;
-      for (const colName of Object.keys(tbl.columns)) {
+      for (const colName of collectTableColumnNames(tbl)) {
         copiedColumns.push(`${tableName}.${colName}`);
       }
     }
@@ -203,7 +118,7 @@ export function migrateHullSlab(
 
     const oldTbl = hasOwn(oldLayout.tables, tableName) ? oldLayout.tables[tableName] : undefined;
     if (!oldTbl || oldTbl.gpuOnly) {
-      for (const colName of Object.keys(newTbl.columns)) {
+      for (const colName of collectTableColumnNames(newTbl)) {
         skippedColumns.push(`${tableName}.${colName}`);
       }
       continue;
@@ -320,28 +235,19 @@ export function migrateHullSlab(
       }
     }
 
-    for (const colName of Object.keys(newTbl.columns)) {
-      const newCol = newTbl.columns[colName];
-      if (!newCol) continue;
-      const key = `${tableName}.${colName}`;
-      const oldCol = hasOwn(oldTbl.columns, colName) ? oldTbl.columns[colName] : undefined;
-      if (!oldCol || !columnsCompatible(oldCol, newCol, oldLayout, newLayout)) {
-        skippedColumns.push(key);
-        continue;
-      }
-
-      const copyCount = Math.min(oldCol.len, newCol.len);
-      const copyBytes = Math.min(copyCount * newCol.elemSize, oldCol.bytes, newCol.bytes);
-      if (copyBytes === 0) {
-        copiedColumns.push(key);
-        continue;
-      }
-      if (copyRange(src, oldCol.offset, dst, newCol.offset, copyBytes)) {
-        copiedColumns.push(key);
-      } else {
-        skippedColumns.push(key);
-      }
-    }
+    migrateTableColumns({
+      tableName,
+      oldTbl,
+      newTbl,
+      oldLayout,
+      newLayout,
+      src,
+      dst,
+      srcView,
+      dstView,
+      copiedColumns,
+      skippedColumns,
+    });
   }
 
   return { mode: "migrated", copiedColumns, skippedColumns };

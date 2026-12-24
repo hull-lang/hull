@@ -223,7 +223,12 @@ pub fn runBuild(
         try stdout.print("warning[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
     }
 
-    if (target != .wasm and target != .rust) if (gpu_only.targetDiag(src, &unit)) |d| {
+    if (target != .wasm and target != .rust and target != .native) if (gpu_only.targetDiag(src, &unit)) |d| {
+        const loc = linked.mapLine(path, d.line);
+        try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
+        return 1;
+    };
+    if (target == .native) if (gpu_only.nativeGpuStageDiag(src, &unit)) |d| {
         const loc = linked.mapLine(path, d.line);
         try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ d.code, loc.file, loc.line, d.col, d.message, d.tip });
         return 1;

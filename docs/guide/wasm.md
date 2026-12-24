@@ -14,9 +14,9 @@
 - CPU `@tune` / `@tune(tile: [...], unroll: [1, 2, 4])` on `action`/`fn` with row-independent SIMD store loops (or temporal `for s in 0..steps { for i in 0..n { ... } }`) emits bit-exact runtime-tiled/unrolled Wasm, `HULL_TUNE_SPACES`, and atomic `prog.setTuneConfig` / `prog.getTuneConfig` (compatible with `@hull-lang/sdk` `tuneWasmProgram`).
 
 ## Opt-In `@layout(aosoa4)` CPU Tables
-- `@layout(aosoa4)` (default `@layout(soa)`) interleaves 4 lanes/col in 16B SIMD128 blocks (`blockStride = cols * 16` at 16B-aligned `dataOffset`).
-- `E_LAYOUT_INVALID`: requires `Cap >= 4`, `Cap % 4 == 0` (incl. `.config.hull` `capacities`), >=1 `f32`/`i32`/`u32` col; forbids `gpu`/`uniform`/`persist`, `index`/`derived`, GPU stages, and non-Wasm targets (`--target=wasm`/`hull run` only).
-- `HULL_LAYOUT` exposes `layout: "aosoa4"`, `blockStride`, `dataOffset`, `columns: {}`, `blockColumns`; `prog.tables[T]` exposes `get_<col>`/`set_<col>` + `bytes: Uint8Array` (no flat arrays); omitted from `structs.wgsl`. Works with SIMD128 & `@tune` (unaligned-start `f32` reductions peel first, so grouping can differ from SoA).
+- `@layout(aosoa4)` (default `@layout(soa)`) interleaves 4 lanes/col in 16B SIMD128 blocks (`blockStride = cols * 16` at 16B `dataOffset`).
+- `E_LAYOUT_INVALID`: needs `Cap >= 4`, `Cap % 4 == 0` (incl. `.config.hull` `capacities`), >=1 `f32`/`i32`/`u32` col; forbids `gpu`/`uniform`/`persist`, `index`/`derived`, GPU stages, and non-Wasm targets (`--target=wasm`/`hull run` only).
+- `HULL_LAYOUT` exposes `layout: "aosoa4"`, `blockStride`, `dataOffset`, `columns: {}`, `blockColumns`; `prog.tables[T]` has `get_<col>`/`set_<col>` + `bytes`; omitted from `structs.wgsl`. SIMD128 & `@tune` need one stride/loop (mixed SoA or `aosoa4` strides stay scalar / `E_TUNE_INELIGIBLE`); unaligned `f32` reductions peel first.
 
 ## Layer 1: Compile-Time `.hull` Export Pruning
 Prune unreachable exports, SIMD bytes, and column metadata at compile time while preserving bit-exact `SlabLayout`, `layoutHash`, and WGSL outputs:

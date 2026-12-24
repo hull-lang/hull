@@ -82,6 +82,7 @@ test "3D kernels, atomics, and gpu hull tables pass fmt, check, build, check --w
     try expectCmd(.check, &.{path}, 0, "ok ");
     try expectCmd(.build, &.{ path, "--target=wasm", "--out=" ++ DIR ++ "/wasm" }, 0, "compute.wgsl=");
     try expectCmd(.build, &.{ path, "--target=rust", "--out=" ++ DIR ++ "/rust" }, 0, "compute.wgsl=");
+    try expectCmd(.build, &.{ path, "--target=native", "--out=" ++ DIR ++ "/native" }, 1, "error[E_NATIVE_UNSUPPORTED_STAGE] ");
     try expectCmd(.wgsl, &.{ "--wgsl", DIR ++ "/wasm" }, 0, "entry_points=2");
     try expectCmd(.run, &.{ path, "--call=count(1,2)*3", "--call=count(5,7)*4", "--call=total" }, 0, "total -> 7");
 
@@ -101,9 +102,14 @@ test "targets that keep tables in CPU memory reject gpu hull" {
     try sys.ensureDir(io, dir);
     const path = dir ++ "/grid.hull";
     try sys.writeFile(io, path, SRC);
-    inline for (.{ "arm64", "canvas", "canvas-media", "native", "sim", "web", "x64" }) |target| {
+    inline for (.{ "arm64", "canvas", "canvas-media", "sim", "web", "x64" }) |target| {
         try expectCmd(.build, &.{ path, "--target=" ++ target, "--out=" ++ dir ++ "/out" }, 1, "error[E_GPU_ONLY_TABLE] " ++ path ++ ":3:10:");
     }
+
+    const uni_path = dir ++ "/uniform.hull";
+    try sys.writeFile(io, uni_path, "uniform hull Globals[1] {\n  t: f32\n}\n");
+    try expectCmd(.build, &.{ uni_path, "--target=web", "--out=" ++ dir ++ "/out" }, 1, "this target cannot build a `uniform hull` table");
+    try expectCmd(.build, &.{ uni_path, "--target=web", "--out=" ++ dir ++ "/out" }, 1, "--target=native");
 
     const cpu_path = dir ++ "/cpu.hull";
     try sys.writeFile(io, cpu_path, "gpu hull Volume[8] {\n  d: [8]f32\n}\n\naction poke() {\n  Volume.d[0] = 1.0\n}\n");

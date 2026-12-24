@@ -51,11 +51,11 @@ fn sliceContainsDispatch(haystack: []const []const u8, base_name: []const u8) bo
     return false;
 }
 
-fn compactReachable(
+fn markReachable(
     gpa: std.mem.Allocator,
     source: []const u8,
     unit: *const syntax.ParsedUnit,
-    funcs: *std.ArrayList(pir.ProgFunc),
+    funcs: []const pir.ProgFunc,
     reachable: []bool,
     queue: *std.ArrayList(usize),
 ) !void {
@@ -63,7 +63,7 @@ fn compactReachable(
     const tags = tokens.items(.tag);
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
-        const f = &funcs.items[queue.items[head]];
+        const f = &funcs[queue.items[head]];
         var ti: usize = f.body_start_tok + 1;
         const limit: usize = f.end_tok -| 1;
         while (ti < limit) : (ti += 1) {
@@ -71,7 +71,7 @@ fn compactReachable(
             const nxt = pir.skipComments(tags, ti + 1, limit);
             if (nxt >= limit or tags[nxt] != .l_paren) continue;
             const callee_name = lexer.sliceOf(source, tokens, ti);
-            for (funcs.items, 0..) |*cand, ci| {
+            for (funcs, 0..) |*cand, ci| {
                 if (!reachable[ci] and std.mem.eql(u8, cand.name, callee_name)) {
                     reachable[ci] = true;
                     try queue.append(gpa, ci);
@@ -79,7 +79,13 @@ fn compactReachable(
             }
         }
     }
+}
 
+fn compactMarked(
+    gpa: std.mem.Allocator,
+    funcs: *std.ArrayList(pir.ProgFunc),
+    reachable: []const bool,
+) void {
     var write_i: usize = 0;
     for (funcs.items, 0..) |*f, idx| {
         if (reachable[idx]) {
@@ -91,6 +97,18 @@ fn compactReachable(
         }
     }
     funcs.shrinkRetainingCapacity(write_i);
+}
+
+fn compactReachable(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    funcs: *std.ArrayList(pir.ProgFunc),
+    reachable: []bool,
+    queue: *std.ArrayList(usize),
+) !void {
+    try markReachable(gpa, source, unit, funcs.items, reachable, queue);
+    compactMarked(gpa, funcs, reachable);
 }
 
 /// Applies `pub`-only exports (when at least one function is marked `pub`) and prunes
@@ -165,12 +183,32 @@ pub fn resolveExports(
         };
     };
 
+    const n = funcs.items.len;
+    const reachable: []bool = if (n > 0) try gpa.alloc(bool, n) else &.{};
+    defer if (n > 0) gpa.free(reachable);
+    if (n > 0) {
+        @memset(reachable, false);
+        var queue: std.ArrayList(usize) = .empty;
+        defer queue.deinit(gpa);
+        for (funcs.items, 0..) |*f, idx| {
+            const keep_fn = f.is_exported and sliceContains(keep, f.name);
+            const keep_disp = pir.hasBatchDispatch(f, funcs.items) and sliceContainsDispatch(keep, f.name);
+            if (keep_fn or keep_disp) {
+                reachable[idx] = true;
+                try queue.append(gpa, idx);
+            }
+        }
+        try markReachable(gpa, source, unit, funcs.items, reachable, &queue);
+    }
+
     // Validate every requested export name before mutating `funcs`.
+    // `@tune` accessors are only valid when their target function is kept (directly or transitively).
     for (keep) |req| {
         if (can_slab_hash and std.mem.eql(u8, req, "hull_slab_hash")) continue;
         if (can_reset_auth and std.mem.eql(u8, req, "hull_reset_authoritative")) continue;
         var matched = false;
-        for (funcs.items) |*f| {
+        var orphaned_tune = false;
+        for (funcs.items, 0..) |*f, idx| {
             if (f.is_exported and std.mem.eql(u8, f.name, req)) {
                 matched = true;
                 break;
@@ -186,46 +224,34 @@ pub fn resolveExports(
                 }
             }
             if (tune_enabled and tune_mod.isCpuTunableFunc(f) and tune_mod.isTuneExportFor(req, f.name)) {
-                matched = true;
-                break;
+                if (reachable[idx]) {
+                    matched = true;
+                    break;
+                }
+                orphaned_tune = true;
             }
         }
         if (!matched) {
             if (diag_out) |d| {
                 ctx_mod.populateDiag(d, error.UnknownKeepExport, source, &unit.tokens, req, 0);
                 d.token_text = req;
+                if (orphaned_tune) {
+                    d.message = "`@tune` accessor export in `--keep` requires its target `@tune` function to be kept";
+                    d.hint = "Include the target `@tune` function (or a caller of it) in `--keep=`, or omit the `__hull_*_tune_*` accessor.";
+                }
             }
             return error.UnknownKeepExport;
         }
     }
 
-    const n = funcs.items.len;
     if (n > 0) {
-        const reachable = try gpa.alloc(bool, n);
-        defer gpa.free(reachable);
-        @memset(reachable, false);
-
-        var queue: std.ArrayList(usize) = .empty;
-        defer queue.deinit(gpa);
-
-        for (funcs.items, 0..) |*f, idx| {
+        for (funcs.items) |*f| {
             const keep_fn = f.is_exported and sliceContains(keep, f.name);
             const keep_disp = pir.hasBatchDispatch(f, funcs.items) and sliceContainsDispatch(keep, f.name);
-            var keep_tune = false;
-            if (tune_enabled and tune_mod.isCpuTunableFunc(f)) {
-                for (keep) |req| if (tune_mod.isTuneExportFor(req, f.name)) {
-                    keep_tune = true;
-                    break;
-                };
-            }
             f.is_exported = keep_fn;
             f.export_dispatch = keep_disp;
-            if (keep_fn or keep_disp or keep_tune) {
-                reachable[idx] = true;
-                try queue.append(gpa, idx);
-            }
         }
-        try compactReachable(gpa, source, unit, funcs, reachable, &queue);
+        compactMarked(gpa, funcs, reachable);
     }
 
     return .{
