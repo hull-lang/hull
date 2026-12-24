@@ -49,10 +49,11 @@ hull-vite smoke --json
   - `E_WGSL_UNSUPPORTED_STORAGE_TEXTURE_ACCESS` — Core WebGPU allows `read_write` ONLY on `r32uint`, `r32sint`, `r32float`.
   - `E_WGSL_DERIVATIVE_UNIFORMITY` — `dpdx*`, `dpdy*`, `fwidth*`, `textureSample`, `textureSampleCompare`, `textureSampleBias` inside non-uniform control flow.
   - `E_WGSL_UNIFORM_ARRAY_STRIDE`, `E_WGSL_UNIFORM_RUNTIME_ARRAY`, `E_WGSL_UNIFORM_STRUCT_ALIGN`, `E_WGSL_STORAGE_RUNTIME_ARRAY_POSITION`, `E_WGSL_INVALID_ALIGN_ATTR`, `E_WGSL_MISSING_WORKGROUP_SIZE`, `E_WGSL_UNBALANCED_DELIMITER`, `E_WGSL_INVALID_TUNE_META` (strict `// @hull-tune-meta` validation + top-level `tune_spaces` reflection for `@hull-lang/vite` `TUNE_SPACES`).
-- **Static fragment-cost warnings (inspect `frag_costs` in JSON & fix hot shaders):**
+- **Static fragment-cost & compute-deadlock warnings (inspect `frag_costs` / diagnostics in JSON & fix hot shaders):**
   - `W_WGSL_FRAG_TAP_BUDGET` — `> 16` unconditional texture taps or `> 28` total static taps per `@fragment`.
   - `W_WGSL_FRAG_LOOP_MAT_MUL` — `mat3`/`mat4` multiplication inside a `@fragment` loop (hoist linear step outside loop).
   - `W_WGSL_FRAG_LOOP_SAMPLE` — implicit-derivative sample inside a `@fragment` loop (blocks early-out; switch to `textureSampleLevel`/`textureSampleGrad`) or `> 4` unconditional loop taps.
+  - `W_WGSL_SPIN_WAIT` — unbounded `while`/`loop`/`for` atomic spin-wait reachable from a `@compute` entry point (deadlocks GPUs without inter-workgroup forward-progress guarantees such as Apple Silicon or mobile TBDR; split across dispatches via `dispatchCoalescedCompute` / `dispatchResidentLoop` or bound the loop).
 
 ---
 
@@ -142,7 +143,10 @@ Runs headless Chrome with `--disable-gpu-vsync --disable-frame-rate-limit --run-
 | Symptom | Root Cause | Exact Fix |
 | :--- | :--- | :--- |
 | Simulation runs 2× fast on 120 Hz display | Stepping physics directly per `requestAnimationFrame` | Switch to `prog.createFixedLoop({ hz: 60, targetMs: 1000 / 120, ... })` (or `createFixedStepLoop` from `@hull-lang/sdk`) and gate GPU uploads on `stepsRan > 0` |
-| Flickering / corrupted compute output on Metal | Two dependent compute dispatches in one `GPUComputePassEncoder` (no intra-pass storage barrier) | Dispatch dependent passes via `dispatchChainedCompute(encoder, passes)` (`@hull-lang/sdk`) |
+| High compute pass-transition overhead or per-step CPU readback stalls | Opening a new compute pass or calling `queue.submit()` / `mapAsync()` per simulation substep | WebGPU defines each dispatch as its own usage scope — batch dependent storage-buffer dispatches in one pass via `dispatchCoalescedCompute` or multi-step ping-pong/indirect loops via `dispatchResidentLoop` + `createIndirectDispatchBuffer` / `createTexturePair` (`@hull-lang/sdk`); reserve `dispatchChainedCompute` for per-pass labels or `timestampWrites` |
+| `W_WGSL_SPIN_WAIT` or GPU hang on Apple Silicon / mobile TBDR | Inter-workgroup atomic spin-wait loop in a `@compute` shader (no inter-workgroup forward-progress guarantee) | Replace spin-wait barriers with multi-dispatch passes (`dispatchCoalescedCompute` / `dispatchResidentLoop`) or add an unconditional literal-step loop bound |
+| Silent browser tab kills on large GPU allocations | Exceeding device VRAM/UMA memory limits without persistence across reloads | Guard large allocations via `createMemoryBudgetSentinel` (`@hull-lang/sdk`) to classify `discrete`/`uma`/`mobile` tiers and auto-ratchet budgets after OOM kills |
+| Mobile Wasm thread stall or slow WebGPU shader compile on startup | Spawning 2–3 threads on mobile `big.LITTLE` cores, or blocking startup on slow Naga/mobile pipeline compiles | Route execution via `selectComputeBackend` + `recommendedWasmThreads`, and seed GPU/CPU autotuners with `warmStart` / `selectPortableSeeds` / `useBuiltinPriors` (`@hull-lang/sdk`) |
 | `msaaStoreViolations > 0` or high Retina fragment time | MSAA color attachment with `resolveTarget` uses `storeOp: "store"` (flushes 4× MSAA tile to DRAM) | Use `createMsaaTarget(ctx.device, { width, height, format: ctx.hdrFormat, samples: 4 })` (`@hull-lang/sdk`), which enforces `storeOp: "discard"` by construction |
 | `liveTexturesDelta > 0`, `liveBuffersDelta > 0`, or `driftRatio > 1.15` | Creating textures/buffers/bindGroups inside `render()` or forgetting `.destroy()` on resize/unmount | Manage context/targets via `createGpuContext` + `createGpuGraph`, mount via `createHullStage` (`@hull-lang/sdk/solid`) or `useHullStage` (`@hull-lang/sdk/react`), and cache bind groups (`bindGroupsPerFrame <= 2`) |
 | Multiple canvases exhaust WebGPU devices or stall | Spawning a separate `GPUDevice` per preview card | Host all live panels on one fixed canvas and single `GPUDevice` via `createViewportHost(ctx, panels, { signal })` (`@hull-lang/sdk`) |
