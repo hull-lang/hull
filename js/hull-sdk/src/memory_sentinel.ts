@@ -647,31 +647,44 @@ export function createMemoryBudgetSentinel(
       } else {
         startupProbePending = true;
         readyPromise = (async () => {
-          let totalDeadBytes = 0;
-          for (const [id] of pendingEntries) {
-            try {
-              await locks.request(lockNameFor(id), { ifAvailable: true }, (lock) => {
-                if (lock === null) return;
-                // Re-read storage WHILE holding the lock so a tab that finished cleanly
-                // right before lock acquisition is never falsely flagged as an OOM crash.
-                const fresh = readParsedFromStorage();
-                const stillPending = fresh?.pending[id];
-                if (!stillPending || stillPending.bytes <= 0) return;
-                totalDeadBytes += stillPending.bytes;
+          try {
+            await locks.request(`hull-vram-recover:${storageKey}`, {}, async () => {
+              const latest = readParsedFromStorage();
+              if (!latest) return;
+              mergeStoredBudgets(latest);
+              const candidates = Object.entries(latest.pending);
+              if (candidates.length === 0) return;
+
+              const deadIds: string[] = [];
+              let totalDeadBytes = 0;
+              for (const [id] of candidates) {
+                try {
+                  await locks.request(lockNameFor(id), { ifAvailable: true }, (lock) => {
+                    if (lock === null) return;
+                    // Re-read storage WHILE holding the tab's lock so a tab finishing right
+                    // before lock acquisition is never falsely flagged as an OOM crash.
+                    const fresh = readParsedFromStorage();
+                    const stillPending = fresh?.pending[id];
+                    if (!stillPending || stillPending.bytes <= 0) return;
+                    deadIds.push(id);
+                    totalDeadBytes += stillPending.bytes;
+                  });
+                } catch {
+                  // Ignore lock errors; do not falsely ratchet when lock status is unknown.
+                }
+              }
+
+              if (totalDeadBytes > 0) {
+                recoveredFromOomCrash = true;
+                applyCrashRatchet(totalDeadBytes);
                 writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
-                  dropPendingIds: [id],
+                  dropPendingIds: deadIds,
+                  skipMerge: true,
                 });
-              });
-            } catch {
-              // Ignore lock errors; do not falsely ratchet when lock status is unknown.
-            }
-          }
-          if (totalDeadBytes > 0) {
-            recoveredFromOomCrash = true;
-            applyCrashRatchet(totalDeadBytes);
-            writeState(sumActivePending() > 0 ? sumActivePending() : null, now(), {
-              skipMerge: true,
+              }
             });
+          } catch {
+            // Ignore recovery lock errors; avoid falsely ratcheting when lock status is unknown.
           }
         })().finally(() => {
           startupProbePending = false;

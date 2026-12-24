@@ -56,39 +56,51 @@ function makeMockLocks(): {
   readonly heldNames: () => string[];
   readonly forceRelease: (name: string) => void;
 } {
-  const held = new Map<string, () => void>();
+  const held = new Set<string>();
+  const waiters = new Map<string, Array<() => void>>();
+
+  const releaseName = (name: string): void => {
+    held.delete(name);
+    const q = waiters.get(name);
+    const next = q?.shift();
+    if (q && q.length === 0) waiters.delete(name);
+    if (next) next();
+  };
+
   const locks: LockManagerLike = {
     async request<T>(
       name: string,
       options: { readonly ifAvailable?: boolean },
       callback: (lock: object | null) => Promise<T> | T,
     ): Promise<T> {
-      if (held.has(name)) {
+      while (held.has(name)) {
         if (options.ifAvailable) {
           return await callback(null);
         }
-        throw new Error(`Lock ${name} already held`);
+        await new Promise<void>((resolve) => {
+          let q = waiters.get(name);
+          if (!q) {
+            q = [];
+            waiters.set(name, q);
+          }
+          q.push(resolve);
+        });
       }
-      let releaseNow = (): void => {
-        held.delete(name);
-      };
-      held.set(name, releaseNow);
+      held.add(name);
       try {
         return await callback({ name });
       } finally {
-        held.delete(name);
+        releaseName(name);
       }
     },
     async query() {
-      return { held: Array.from(held.keys()).map((name) => ({ name })) };
+      return { held: Array.from(held).map((name) => ({ name })) };
     },
   };
   return {
     locks,
-    heldNames: () => Array.from(held.keys()),
-    forceRelease: (name: string) => {
-      held.delete(name);
-    },
+    heldNames: () => Array.from(held),
+    forceRelease: releaseName,
   };
 }
 
@@ -794,6 +806,57 @@ describe("classifyMemoryTier & createMemoryBudgetSentinel", () => {
     expect(survivor.recoveredFromOomCrash).toBe(true);
     expect(survivor.lastCrashBytes).toBe(600 * MB);
     expect(survivor.budgetBytes).toBe(450 * MB);
+  });
+
+  test("serializes simultaneous recovery across two tabs booting after two dead 300 MB tabs (both converge to 450 MB, never 168.75 MB)", async () => {
+    const storage = makeMockStorage();
+    const key = "dual-boot-recover-key";
+    const { locks } = makeMockLocks();
+
+    storage.setItem(
+      key,
+      JSON.stringify({
+        budgetRev: 0,
+        pending: {
+          "dead-tab-1": { bytes: 300 * MB, startedAt: 10 },
+          "dead-tab-2": { bytes: 300 * MB, startedAt: 11 },
+        },
+        pendingBytes: 600 * MB,
+        startedAt: 11,
+      }),
+    );
+
+    const tabB = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks,
+      window: null,
+      instanceId: "tab-b",
+      isMobile: true,
+      defaultMobileMb: 1024,
+      minBudgetMb: 128,
+      crashRatchetRatio: 0.75,
+    });
+    const tabC = createMemoryBudgetSentinel({
+      storageKey: key,
+      storage,
+      locks,
+      window: null,
+      instanceId: "tab-c",
+      isMobile: true,
+      defaultMobileMb: 1024,
+      minBudgetMb: 128,
+      crashRatchetRatio: 0.75,
+    });
+
+    await Promise.all([tabB.ready, tabC.ready]);
+
+    expect(tabB.budgetBytes).toBe(450 * MB);
+    expect(tabC.budgetBytes).toBe(450 * MB);
+    expect(tabB.lastCrashBytes).toBe(600 * MB);
+    expect(tabC.lastCrashBytes).toBe(600 * MB);
+    expect(tabB.recoveredFromOomCrash).toBe(true);
+    expect(tabC.recoveredFromOomCrash).toBe(false);
   });
 
   test("ratchets ONCE per concurrent OOM wave (eight 100 MB OOM failures -> 600 MB, lastCrashBytes 800 MB) and rejects post-lock dispose", async () => {
