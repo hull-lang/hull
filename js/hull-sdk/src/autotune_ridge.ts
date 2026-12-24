@@ -36,6 +36,7 @@ export interface FactoredSearchOptions {
     indices: readonly number[],
     configs: readonly (readonly number[])[],
   ) => number | void | Promise<number | void>;
+  readonly evaluateBatch?: FactoredBatchEvaluator;
   readonly initialPrepPerItemMs?: number;
   readonly warmStartIndices?: readonly number[];
   readonly maxPrepareBatchSize?: number | (() => number);
@@ -59,6 +60,12 @@ export type FactoredEvaluator = (
   index: number,
   sampleMs: number,
 ) => number | Promise<number>;
+
+export type FactoredBatchEvaluator = (
+  configs: readonly (readonly number[])[],
+  indices: readonly number[],
+  sampleMs: number,
+) => readonly number[] | Promise<readonly number[]>;
 
 const DEFAULT_SEED = 0x9e3779b9;
 
@@ -122,8 +129,14 @@ export async function searchOnlineFactored(
   const measured = new Map<number, number>();
   const evalWallByIdx = new Map<number, number>();
   const attempted = new Set<number>();
+  const hasBatchEval = opts?.evaluateBatch !== undefined;
   let evaluations = 0;
   let totalEvalWallMs = 0;
+  let evalBatches = 0;
+  let totalBatchWallMs = 0;
+  let multiBatchCount = 0;
+  let multiBatchWallMs = 0;
+  let multiBatchOverheadMs = 0;
   let totalPrepWallMs = 0;
   let totalPrepItems = 0;
   let aborted = false;
@@ -136,9 +149,31 @@ export async function searchOnlineFactored(
       ? opts.initialPrepPerItemMs
       : 0;
   const avgEvalWallMs = (): number => (evaluations > 0 ? totalEvalWallMs / evaluations : minSampleMs * 1.5);
+  const avgBatchWallMs = (): number => {
+    if (multiBatchCount > 0) return multiBatchWallMs / multiBatchCount;
+    if (evalBatches > 0) {
+      const baseWall = totalBatchWallMs / evalBatches;
+      const baseGpu = Math.max(measured.get(baselineIndex) ?? 0, minSampleMs);
+      // Baseline calibration may take 2 round-trips when IPC latency dominates GPU time.
+      return baseWall > baseGpu * 4 ? baseWall * 0.55 : baseWall;
+    }
+    return minSampleMs * 1.5;
+  };
+  const estBatchOverheadMs = (): number => {
+    if (multiBatchCount > 0) return multiBatchOverheadMs / multiBatchCount;
+    const baseGpu = Math.max(measured.get(baselineIndex) ?? 0, minSampleMs);
+    return Math.max(0, avgBatchWallMs() - baseGpu);
+  };
   const estPrepPerItemMs = (): number =>
     totalPrepItems > 0 ? totalPrepWallMs / totalPrepItems : initialPrepPerItemMs;
-  const minPlayoffReserveMs = (): number => (totalConfigs > 1 ? 4 * Math.max(avgEvalWallMs(), minSampleMs * 1.5) : 0);
+  const minPlayoffReserveMs = (): number => {
+    if (totalConfigs <= 1) return 0;
+    if (hasBatchEval) {
+      const baseGpu = Math.max(measured.get(baselineIndex) ?? 0, minSampleMs * 1.5);
+      return Math.max(avgBatchWallMs() * 1.15, 4 * baseGpu);
+    }
+    return 4 * Math.max(avgEvalWallMs(), minSampleMs * 1.5);
+  };
 
   const maybeYield = async (): Promise<void> => {
     if (yieldIntervalMs > 0 && now() - lastYieldMs >= yieldIntervalMs) {
@@ -151,7 +186,7 @@ export async function searchOnlineFactored(
     if (evaluations === 0) return true;
     const elapsed = now() - startMs;
     if (elapsed >= budgetMs * ratio) return false;
-    const estNext = avgEvalWallMs();
+    const estNext = hasBatchEval ? avgBatchWallMs() : avgEvalWallMs();
     if (measured.size >= 2 && budgetMs - elapsed - estNext < minPlayoffReserveMs()) return false;
     return true;
   };
@@ -179,10 +214,16 @@ export async function searchOnlineFactored(
       let chunkSize = Math.min(pending.length - offset, resolveChunkSize());
       if (hasChunking && opts?.prepareBatch && estPrepPerItemMs() > 0 && evaluations > 0) {
         const avail = budgetMs - (now() - startMs) - minPlayoffReserveMs();
-        const perItem = estPrepPerItemMs() + avgEvalWallMs();
-        const fit = Math.floor(avail / Math.max(0.1, perItem));
-        if (fit <= 0) return;
-        chunkSize = Math.min(chunkSize, fit);
+        if (hasBatchEval) {
+          const fit = Math.floor((avail - estBatchOverheadMs()) / Math.max(0.1, estPrepPerItemMs()));
+          if (fit <= 0) return;
+          chunkSize = Math.min(chunkSize, fit);
+        } else {
+          const perItem = estPrepPerItemMs() + avgEvalWallMs();
+          const fit = Math.floor(avail / Math.max(0.1, perItem));
+          if (fit <= 0) return;
+          chunkSize = Math.min(chunkSize, fit);
+        }
       }
       const chunk = pending.slice(offset, offset + chunkSize);
       offset += chunk.length;
@@ -199,6 +240,38 @@ export async function searchOnlineFactored(
           totalPrepWallMs += prepWall;
           totalPrepItems += compiledNow;
         }
+      }
+      const batchEvaluator = opts?.evaluateBatch;
+      if (batchEvaluator) {
+        if (shouldAbort()) { aborted = true; return; }
+        if (measured.size >= 2 && now() - startMs >= budgetMs) return;
+        for (const idx of chunk) attempted.add(idx);
+        const t0 = now();
+        const msList = await batchEvaluator(chunk.map(configOf), chunk, sampleMs);
+        const wall = Math.max(0, now() - t0);
+        evaluations += chunk.length;
+        totalEvalWallMs += wall;
+        evalBatches += 1;
+        totalBatchWallMs += wall;
+        const perItemWall = chunk.length > 0 ? wall / chunk.length : 0;
+        let batchGpuSum = 0;
+        for (let i = 0; i < chunk.length; i++) {
+          const idx = chunk[i];
+          const ms = msList[i];
+          if (idx === undefined) continue;
+          if (perItemWall > 0) evalWallByIdx.set(idx, perItemWall);
+          if (ms !== undefined && Number.isFinite(ms) && ms > 0) {
+            measured.set(idx, ms);
+            batchGpuSum += Math.max(ms, sampleMs);
+          }
+        }
+        if (chunk.length >= 2) {
+          multiBatchCount += 1;
+          multiBatchWallMs += wall;
+          multiBatchOverheadMs += Math.max(0, wall - batchGpuSum);
+        }
+        await maybeYield();
+        continue;
       }
       const finishPreparedChunk = hasChunking && prepWall > 0;
       for (const idx of chunk) {
@@ -339,62 +412,130 @@ export async function searchOnlineFactored(
       .slice(0, maxOthers)
       .map(([idx]) => idx);
 
-    const estEvalCost = (id: number, sampleMs: number): number => {
-      const perCall = measured.get(id) ?? 0;
-      const obs = evalWallByIdx.get(id) ?? avgEvalWallMs();
-      const scaled =
-        perCall > 0
-          ? perCall >= sampleMs * 0.85
-            ? perCall * 2
-            : perCall * 2 + sampleMs * 1.25
-          : sampleMs * 1.7;
-      return Math.max(obs, scaled);
-    };
-    const estOneRoundCost = (countOthers: number, sampleMs: number): number => {
-      let sum = estEvalCost(baselineIndex, sampleMs);
-      for (let i = 0; i < countOthers; i++) {
-        const id = sortedOthers[i];
-        if (id !== undefined) sum += estEvalCost(id, sampleMs);
-      }
-      return sum;
-    };
-
     let chosenOthers = sortedOthers.length;
-    while (chosenOthers > 1 && estOneRoundCost(chosenOthers, targetPlayoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
-      chosenOthers -= 1;
-    }
-    const finalists = [baselineIndex, ...sortedOthers.slice(0, chosenOthers)];
-    let playoffSampleMs = targetPlayoffSampleMs;
-    if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
-      const perTrialCap = (remainingPlayoffMs * 0.55) / (finalists.length * 2);
-      playoffSampleMs = Math.max(minSampleMs * 0.75, Math.min(targetPlayoffSampleMs, perTrialCap));
-      if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
-        playoffSampleMs = minSampleMs;
-      }
-    }
-    const bonusRoundCost = estOneRoundCost(chosenOthers, playoffSampleMs);
+    let finalists = [baselineIndex, ...sortedOthers.slice(0, chosenOthers)];
     let completedRounds = 0;
+    const batchEvaluator = opts?.evaluateBatch;
 
-    for (let round = 0; round < 3 && !aborted; round++) {
-      if (round >= 2 && now() - startMs + bonusRoundCost > budgetMs) break;
-      let roundFinished = true;
-      for (const idx of finalists) {
-        if (shouldAbort()) { aborted = true; roundFinished = false; break; }
-        if ((round > 0 || idx !== baselineIndex) && now() - startMs >= budgetMs) {
-          roundFinished = false;
-          break;
+    if (batchEvaluator) {
+      const overheadMs = estBatchOverheadMs();
+      const estPassGpuMs = (id: number, sampleMs: number): number => {
+        const perCall = measured.get(id) ?? 0;
+        return perCall > 0 ? Math.max(perCall, sampleMs) : sampleMs;
+      };
+      const estOneRoundGpuMs = (countOthers: number, sampleMs: number): number => {
+        let sum = estPassGpuMs(baselineIndex, sampleMs);
+        for (let i = 0; i < countOthers; i++) {
+          const id = sortedOthers[i];
+          if (id !== undefined) sum += estPassGpuMs(id, sampleMs);
         }
-        const ms = await evaluate(configOf(idx), idx, playoffSampleMs);
-        evaluations += 1;
-        if (Number.isFinite(ms) && ms > 0) {
-          const list = playoffTrials.get(idx) ?? [];
-          list.push(ms);
-          playoffTrials.set(idx, list);
+        return sum;
+      };
+
+      let playoffSampleMs = targetPlayoffSampleMs;
+      if (overheadMs + estOneRoundGpuMs(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+        const gpuBudget = Math.max(0, remainingPlayoffMs * 0.92 - overheadMs);
+        const perTrialCap = gpuBudget / Math.max(1, finalists.length * 2);
+        playoffSampleMs = Math.max(minSampleMs, Math.min(targetPlayoffSampleMs, perTrialCap));
+      }
+      while (
+        chosenOthers > 1 &&
+        overheadMs + estOneRoundGpuMs(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92
+      ) {
+        chosenOthers -= 1;
+      }
+      finalists = [baselineIndex, ...sortedOthers.slice(0, chosenOthers)];
+      const rounds =
+        finalists.length * 3 <= 16 &&
+        overheadMs + estOneRoundGpuMs(chosenOthers, playoffSampleMs) * 3 <= remainingPlayoffMs * 0.85
+          ? 3
+          : 2;
+
+      if (shouldAbort()) {
+        aborted = true;
+      } else if (now() - startMs < budgetMs) {
+        const interleavedIndices: number[] = [];
+        const interleavedConfigs: number[][] = [];
+        for (let r = 0; r < rounds; r++) {
+          for (const idx of finalists) {
+            interleavedIndices.push(idx);
+            interleavedConfigs.push(configOf(idx));
+          }
+        }
+        const results = await batchEvaluator(interleavedConfigs, interleavedIndices, playoffSampleMs);
+        evaluations += interleavedIndices.length;
+        if (shouldAbort()) {
+          aborted = true;
+        } else {
+          for (let i = 0; i < interleavedIndices.length; i++) {
+            const idx = interleavedIndices[i];
+            const ms = results[i];
+            if (idx !== undefined && ms !== undefined && Number.isFinite(ms) && ms > 0) {
+              const list = playoffTrials.get(idx) ?? [];
+              list.push(ms);
+              playoffTrials.set(idx, list);
+            }
+          }
+          completedRounds = rounds;
         }
         await maybeYield();
       }
-      if (roundFinished) completedRounds += 1;
-      if (now() - startMs >= budgetMs) break;
+    } else {
+      const estEvalCost = (id: number, sampleMs: number): number => {
+        const perCall = measured.get(id) ?? 0;
+        const obs = evalWallByIdx.get(id) ?? avgEvalWallMs();
+        const scaled =
+          perCall > 0
+            ? perCall >= sampleMs * 0.85
+              ? perCall * 2
+              : perCall * 2 + sampleMs * 1.25
+            : sampleMs * 1.7;
+        return Math.max(obs, scaled);
+      };
+      const estOneRoundCost = (countOthers: number, sampleMs: number): number => {
+        let sum = estEvalCost(baselineIndex, sampleMs);
+        for (let i = 0; i < countOthers; i++) {
+          const id = sortedOthers[i];
+          if (id !== undefined) sum += estEvalCost(id, sampleMs);
+        }
+        return sum;
+      };
+
+      while (chosenOthers > 1 && estOneRoundCost(chosenOthers, targetPlayoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+        chosenOthers -= 1;
+      }
+      finalists = [baselineIndex, ...sortedOthers.slice(0, chosenOthers)];
+      let playoffSampleMs = targetPlayoffSampleMs;
+      if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+        const perTrialCap = (remainingPlayoffMs * 0.55) / (finalists.length * 2);
+        playoffSampleMs = Math.max(minSampleMs * 0.75, Math.min(targetPlayoffSampleMs, perTrialCap));
+        if (estOneRoundCost(chosenOthers, playoffSampleMs) * 2 > remainingPlayoffMs * 0.92) {
+          playoffSampleMs = minSampleMs;
+        }
+      }
+      const bonusRoundCost = estOneRoundCost(chosenOthers, playoffSampleMs);
+
+      for (let round = 0; round < 3 && !aborted; round++) {
+        if (round >= 2 && now() - startMs + bonusRoundCost > budgetMs) break;
+        let roundFinished = true;
+        for (const idx of finalists) {
+          if (shouldAbort()) { aborted = true; roundFinished = false; break; }
+          if ((round > 0 || idx !== baselineIndex) && now() - startMs >= budgetMs) {
+            roundFinished = false;
+            break;
+          }
+          const ms = await evaluate(configOf(idx), idx, playoffSampleMs);
+          evaluations += 1;
+          if (Number.isFinite(ms) && ms > 0) {
+            const list = playoffTrials.get(idx) ?? [];
+            list.push(ms);
+            playoffTrials.set(idx, list);
+          }
+          await maybeYield();
+        }
+        if (roundFinished) completedRounds += 1;
+        if (now() - startMs >= budgetMs) break;
+      }
     }
 
     for (const [idx, trials] of playoffTrials) {
