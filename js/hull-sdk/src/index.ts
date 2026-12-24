@@ -20,10 +20,16 @@ export {
 export {
   dispatchChainedCompute,
   dispatchCoalescedCompute,
+  dispatchResidentLoop,
   type CommandEncoderLike,
   type ComputeDispatchSpec,
+  type ComputeDispatchTarget,
+  type ComputeIndirectDispatch,
   type ComputePassDescriptorLike,
   type ComputePassEncoderLike,
+  type ResidentLoopBindGroups,
+  type ResidentLoopSpec,
+  type ResidentLoopStage,
 } from "./compute";
 
 export {
@@ -102,9 +108,13 @@ export {
 
 export {
   createPingPongBuffers,
+  createTexturePair,
   createVolumePair,
   type PingPongBuffersHandle,
   type PingPongBuffersOptions,
+  type TextureDeviceLike,
+  type TexturePairHandle,
+  type TexturePairOptions,
   type VolumeDeviceLike,
   type VolumeFormat,
   type VolumePairHandle,
@@ -166,6 +176,16 @@ export {
   type IndirectDrawQueueLike,
   type IndirectRenderPassLike,
 } from "./indirect";
+
+export {
+  INDIRECT_DISPATCH_STRIDE_BYTES,
+  createIndirectDispatchBuffer,
+  type IndirectDispatchArgs,
+  type IndirectDispatchBufferHandle,
+  type IndirectDispatchBufferOptions,
+  type IndirectDispatchDeviceLike,
+  type IndirectDispatchQueueLike,
+} from "./indirect_compute";
 
 export {
   createStatefulHmrBridge,
