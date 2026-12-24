@@ -80,6 +80,8 @@ export function selectPortableSeeds<TConfig>(
     };
   }
 
+  deviceOrder.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
   interface Aggregate {
     readonly key: string;
     readonly config: TConfig;
@@ -100,7 +102,7 @@ export function selectPortableSeeds<TConfig>(
     let bestKey: string | null = null;
     let bestEntry: { readonly config: TConfig; readonly ms: number } | null = null;
     for (const [key, entry] of table) {
-      if (entry.ms < minMs) {
+      if (entry.ms < minMs || (entry.ms === minMs && (bestKey === null || key < bestKey))) {
         minMs = entry.ms;
         bestKey = key;
         bestEntry = entry;
@@ -148,7 +150,9 @@ export function selectPortableSeeds<TConfig>(
     if (
       bestAvg === null ||
       mean > bestAvgMean ||
-      (mean === bestAvgMean && agg.worstRetained > bestAvg.worstRetained)
+      (mean === bestAvgMean &&
+        (agg.worstRetained > bestAvg.worstRetained ||
+          (agg.worstRetained === bestAvg.worstRetained && agg.key < bestAvg.key)))
     ) {
       bestAvg = agg;
       bestAvgMean = mean;
@@ -157,7 +161,8 @@ export function selectPortableSeeds<TConfig>(
     if (
       bestMax === null ||
       agg.worstRetained > bestMaxWorst ||
-      (agg.worstRetained === bestMaxWorst && mean > bestMaxMean)
+      (agg.worstRetained === bestMaxWorst &&
+        (mean > bestMaxMean || (mean === bestMaxMean && agg.key < bestMax.key)))
     ) {
       bestMax = agg;
       bestMaxWorst = agg.worstRetained;
@@ -225,6 +230,8 @@ function classifyGpuVendor(adapterInfo?: GpuAdapterInfoLike | null): GpuVendorFa
   return "portable";
 }
 
+// Cross-vendor architectural heuristics (SIMD/wavefront width, thread coarsening, vec4 coalescing)
+// used to seed initial autotune chunks before online empirical timing takes over — not benchmark constants.
 const GPU_PRIORS_APPLE: readonly GpuTuneConfig[] = [
   { workgroup: 32, items: 2, vec: 4 },
   { workgroup: 64, items: 2, vec: 4 },
@@ -273,8 +280,8 @@ const GPU_PRIORS_PORTABLE: readonly GpuTuneConfig[] = [
 ];
 
 /**
- * Returns feasible, deduplicated, vendor-aware warm-start GPU compute configs matching `space`
- * (excluding the default config, which is always evaluated first as baseline).
+ * Returns feasible, deduplicated, vendor-aware heuristic warm-start GPU compute configs matching
+ * `space` (excluding the default config, which is always evaluated first as baseline).
  */
 export function getBuiltinGpuPriors(
   space: HullGpuTuneSpace,
@@ -311,6 +318,8 @@ export function getBuiltinGpuPriors(
   return out;
 }
 
+// Cross-architecture L1d/SIMD heuristics (32–48 KB x86-64 vs 128 KB Apple Silicon L1d)
+// used to seed initial autotune candidates before empirical timing — not benchmark constants.
 const CPU_PRIORS_PORTABLE: readonly CpuTuneConfig[] = [
   { tile: 256, unroll: 4 },
   { tile: 256, unroll: 2 },
@@ -322,8 +331,8 @@ const CPU_PRIORS_PORTABLE: readonly CpuTuneConfig[] = [
 ];
 
 /**
- * Returns feasible, deduplicated portable L1d/SIMD warm-start CPU configs matching `space`
- * (covering both 32–48 KB x86-64 and 128 KB Apple Silicon L1d caches, excluding default).
+ * Returns feasible, deduplicated portable L1d/SIMD heuristic warm-start CPU configs matching
+ * `space` (covering 32–48 KB x86-64 and 128 KB Apple Silicon L1d caches, excluding default).
  */
 export function getBuiltinCpuPriors(space: HullCpuTuneSpace): readonly CpuTuneConfig[] {
   const out: CpuTuneConfig[] = [];

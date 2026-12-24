@@ -228,12 +228,23 @@ export async function tuneComputeKernel<
     }
 
     const totalBudgetMs = opts?.budgetMs ?? 500;
+    let multiBatchWallMs = 0;
+    let multiBatchCompiled = 0;
+    const effectivePrepPerPipelineMs = (): number =>
+      multiBatchCompiled > 0 ? multiBatchWallMs / multiBatchCompiled : baselineCompileMs;
     const maxPrepareBatchSize = (): number => {
       if (baselineCompileMs <= 0) return 4;
+      const perPipelineMs = effectivePrepPerPipelineMs();
       const remainingExploreMs = Math.max(0, totalBudgetMs * 0.45 - (now() - startMs));
-      const affordable = Math.floor(remainingExploreMs / Math.max(10, baselineCompileMs));
-      if (baselineCompileMs >= 40) return Math.max(2, Math.min(3, affordable || 2));
-      if (baselineCompileMs >= 15) return Math.max(2, Math.min(4, affordable || 3));
+      if (multiBatchCompiled > 0 && baselineCompileMs / Math.max(0.1, perPipelineMs) >= 1.6) {
+        const parallelRatio = baselineCompileMs / Math.max(0.1, perPipelineMs);
+        const scaledCap = Math.min(12, Math.max(8, Math.ceil(parallelRatio * 4)));
+        const affordable = Math.floor(remainingExploreMs / Math.max(1, perPipelineMs));
+        return Math.max(4, Math.min(scaledCap, affordable || 4));
+      }
+      const affordable = Math.floor(remainingExploreMs / Math.max(10, perPipelineMs));
+      if (perPipelineMs >= 40) return Math.max(2, Math.min(3, affordable || 2));
+      if (perPipelineMs >= 15) return Math.max(2, Math.min(4, affordable || 3));
       return 8;
     };
     const requestedMinSampleMs = opts?.minSampleMs ?? 2;
@@ -316,6 +327,7 @@ export async function tuneComputeKernel<
         }
       };
 
+      const knownPrepMs = effectivePrepPerPipelineMs();
       return searchOnlineFactored(
         axes,
         (vals, idx, sampleMs) => measureCandidate(idx, toCfg(vals), sampleMs),
@@ -327,6 +339,7 @@ export async function tuneComputeKernel<
           ...(opts?.playoffCount !== undefined ? { playoffCount: opts.playoffCount } : {}),
           ...(opts?.seed !== undefined ? { seed: opts.seed } : {}),
           ...(warmStartIndices.length > 0 ? { warmStartIndices } : {}),
+          ...(knownPrepMs > 0 ? { initialPrepPerItemMs: knownPrepMs } : {}),
           maxPrepareBatchSize,
           baselineIndex,
           shouldAbort,
@@ -343,10 +356,16 @@ export async function tuneComputeKernel<
               }
               toBuild.push({ idx, cfg });
             }
-            if (toBuild.length === 0) return;
+            if (toBuild.length === 0) return 0;
+            const batchStart = now();
             const settled = await Promise.allSettled(
               toBuild.map(async (item) => [item.idx, await compileOne(item.cfg, item.idx === baselineIndex)] as const),
             );
+            const batchWall = Math.max(0, now() - batchStart);
+            if (toBuild.length >= 2) {
+              multiBatchWallMs += batchWall;
+              multiBatchCompiled += toBuild.length;
+            }
             for (let i = 0; i < settled.length; i++) {
               const outcome = settled[i];
               const item = toBuild[i];
@@ -358,6 +377,7 @@ export async function tuneComputeKernel<
                 failedIndices.add(item.idx);
               }
             }
+            return toBuild.length;
           },
         },
       );

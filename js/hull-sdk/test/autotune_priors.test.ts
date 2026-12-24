@@ -86,18 +86,35 @@ describe("selectPortableSeeds (GPU Goldmines Min-Avg / Min-Max)", () => {
       },
     ];
 
-    // cfgA: mean = (1.0 + 0.9804 + 0.9615 + 0.5) / 4 = 0.8605, worst = 0.50
-    // cfgB: mean = (0.8333 + 0.8475 + 0.8197 + 0.8621) / 4 = 0.8406, worst = 0.8197
-    // cfgC: mean = (0.6667 + 1.0 + 1.0 + 1.0) / 4 = 0.9167, worst = 0.6667
-    // Wait: let's check exact values — cfgC has highest mean (0.9167), cfgB has highest worst-case (0.8197)!
+    // cfgA: mean = 0.8605, worst = 0.5000; cfgB: mean = 0.8406, worst = 0.8197 (Min-Max);
+    // cfgC: mean = 0.9167 (Min-Avg), worst = 0.6667.
     const sel = selectPortableSeeds(observations);
     expect(sel.minAvg).toEqual(cfgC);
     expect(sel.minMax).toEqual(cfgB);
     expect(sel.minAvgMeanRetained).toBeCloseTo((2 / 3 + 3) / 4, 4);
     expect(sel.minMaxWorstRetained).toBeCloseTo(1 / 1.22, 4);
     expect(sel.minMaxWorstRetained).toBeGreaterThan(0.8);
-    expect(sel.deviceBest).toEqual([cfgA, cfgC]);
+    expect(sel.deviceBest).toEqual([cfgC, cfgA]);
     expect(sel.orderedSeeds).toEqual([cfgC, cfgB, cfgA]);
+  });
+
+  test("is 100% invariant to input device and timing order, including exact metric ties", () => {
+    const c1: GpuTuneConfig = { workgroup: 32, items: 2, vec: 4 };
+    const c2: GpuTuneConfig = { workgroup: 64, items: 2, vec: 4 };
+    const obsForward: readonly PortableDeviceObservation<GpuTuneConfig>[] = [
+      { device: "z-gpu", timings: [{ config: c2, ms: 1.0 }, { config: c1, ms: 1.0 }] },
+      { device: "a-gpu", timings: [{ config: c1, ms: 1.0 }, { config: c2, ms: 1.0 }] },
+    ];
+    const obsReversed: readonly PortableDeviceObservation<GpuTuneConfig>[] = [
+      { device: "a-gpu", timings: [{ config: c2, ms: 1.0 }, { config: c1, ms: 1.0 }] },
+      { device: "z-gpu", timings: [{ config: c1, ms: 1.0 }, { config: c2, ms: 1.0 }] },
+    ];
+    const r1 = selectPortableSeeds(obsForward);
+    const r2 = selectPortableSeeds(obsReversed);
+    expect(r1).toEqual(r2);
+    expect(r1.minAvg).toEqual(c1);
+    expect(r1.minMax).toEqual(c1);
+    expect(r1.deviceBest).toEqual([c1]);
   });
 
   test("falls back to highest available coverage and handles empty/invalid inputs cleanly", () => {
@@ -415,6 +432,246 @@ describe("slow-Naga Firefox chunked GPU compile + warm-start priors", () => {
     expect(rApple.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
     // First non-baseline compiled config on Apple is {32, 2, 4}
     expect(nagaApple.stats().compiledOrder[1]).toEqual({ workgroup: 32, items: 2, vec: 4 });
+  });
+
+  test("recovers via warm-start priors in 0.62 polish gate when baseline compile consumes 38–62% of budget (200ms / 500ms)", async () => {
+    const slowBaseline = makeSlowNagaDevice({
+      compileMsPerPipeline: 200,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      winner: { workgroup: 32, items: 2, vec: 4 },
+    });
+    const cache = createTuneCache({ indexedDB: null, localStorage: null });
+    const res = await tuneComputeKernel(
+      slowBaseline.device,
+      NAGA_WGSL,
+      FULL_GPU_SPACE,
+      () => ({ id: 0 }),
+      16384,
+      { cache, budgetMs: 500, minSampleMs: 1, now: slowBaseline.now },
+    );
+
+    expect(res.stats.completed).toBe(true);
+    expect(res.stats.aborted).toBe(false);
+    expect(res.stats.elapsedMs).toBeLessThanOrEqual(500);
+    // Warm-start #1 ({32, 2, 4}) is compiled right after baseline instead of an arbitrary axis neighbor
+    expect(slowBaseline.stats().compiledOrder[1]).toEqual({ workgroup: 32, items: 2, vec: 4 });
+    expect(res.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+
+    const hit = await tuneComputeKernel(
+      slowBaseline.device,
+      NAGA_WGSL,
+      FULL_GPU_SPACE,
+      () => ({ id: 0 }),
+      16384,
+      { cache, budgetMs: 500, minSampleMs: 1, now: slowBaseline.now },
+    );
+    expect(hit.cached).toBe(true);
+    expect(hit.config).toEqual({ workgroup: 32, items: 2, vec: 4 });
+  });
+
+  test("retains compile-cost estimate across timestamp-query fallback with slow compiles and leaks 0 resources", async () => {
+    let clockMs = 0;
+    let liveQs = 0;
+    let liveBufs = 0;
+    let maxBatchSize = 0;
+    let activeInBatch = 0;
+
+    const device: AutotuneGpuDeviceLike<
+      { readonly code: string },
+      NagaPipeline,
+      { readonly id: number },
+      { destroy(): void },
+      { mapAsync(): Promise<void>; getMappedRange(): ArrayBuffer; unmap(): void; destroy(): void },
+      { readonly dur: number }
+    > = {
+      features: new Set(["timestamp-query"]),
+      limits: {
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupsPerDimension: 65535,
+      },
+      adapterInfo: { vendor: "Intel", architecture: "xe" },
+      createShaderModule: ({ code }) => ({ code }),
+      async createComputePipelineAsync({ compute }) {
+        activeInBatch += 1;
+        if (activeInBatch > maxBatchSize) maxBatchSize = activeInBatch;
+        await Promise.resolve();
+        clockMs += 55;
+        activeInBatch -= 1;
+        return {
+          wg: Number(/@workgroup_size\((\d+)\)/.exec(compute.module.code)?.[1] ?? 64),
+          items: Number(/=\s*(\d+)u;/.exec(compute.module.code)?.[1] ?? 1),
+          vec: compute.entryPoint.endsWith("_vec4") ? 4 : 1,
+        };
+      },
+      createQuerySet() {
+        liveQs += 1;
+        return { destroy() { liveQs -= 1; } };
+      },
+      createBuffer() {
+        liveBufs += 1;
+        const backing = new ArrayBuffer(16);
+        return {
+          async mapAsync() {
+            const u64 = new BigUint64Array(backing);
+            u64[0] = 1000n;
+            u64[1] = 1000n; // zero-delta triggers fallback to work-done
+          },
+          getMappedRange: () => backing,
+          unmap() {},
+          destroy() { liveBufs -= 1; },
+        };
+      },
+      createCommandEncoder() {
+        let pipe: NagaPipeline | null = null;
+        let dispatches = 0;
+        return {
+          beginComputePass() {
+            return {
+              setPipeline(p) { pipe = p; },
+              setBindGroup() {},
+              dispatchWorkgroups() { dispatches += 1; },
+              end() {},
+            };
+          },
+          resolveQuerySet() {},
+          copyBufferToBuffer() {},
+          finish() {
+            const isWin = pipe !== null && pipe.wg === 64 && pipe.items === 2 && pipe.vec === 4;
+            return { dur: (isWin ? 0.16 : 0.65) * dispatches };
+          },
+        };
+      },
+      queue: {
+        submit(cbs) { for (const cb of cbs) clockMs += cb.dur; },
+        async onSubmittedWorkDone() {},
+      },
+    };
+
+    const res = await tuneComputeKernel(device, NAGA_WGSL, FULL_GPU_SPACE, () => ({ id: 0 }), 16384, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 650,
+      minSampleMs: 1,
+      now: () => clockMs,
+    });
+    expect(res.stats.timingMode).toBe("work-done");
+    expect(res.stats.completed).toBe(true);
+    expect(res.stats.elapsedMs).toBeLessThanOrEqual(650);
+    expect(maxBatchSize).toBeLessThanOrEqual(3);
+    expect(res.config).toEqual({ workgroup: 64, items: 2, vec: 4 });
+    expect({ liveQs, liveBufs }).toEqual({ liveQs: 0, liveBufs: 0 });
+  });
+
+  test("scales chunk cap up to 12 when an 8-lane parallel compiler finishes multi-pipeline batches near baselineCompileMs", async () => {
+    let clockMs = 0;
+    const batchSizes: number[] = [];
+    let pendingInWave = 0;
+    let waveQueued = false;
+
+    const parallelDevice: AutotuneGpuDeviceLike<
+      { readonly code: string },
+      NagaPipeline,
+      { readonly id: number },
+      { destroy(): void },
+      { mapAsync(): Promise<void>; getMappedRange(): ArrayBuffer; unmap(): void; destroy(): void },
+      { readonly dur: number }
+    > = {
+      limits: {
+        maxComputeInvocationsPerWorkgroup: 256,
+        maxComputeWorkgroupSizeX: 256,
+        maxComputeWorkgroupsPerDimension: 65535,
+      },
+      adapterInfo: { vendor: "NVIDIA", architecture: "ada" },
+      createShaderModule: ({ code }) => ({ code }),
+      async createComputePipelineAsync({ compute }) {
+        pendingInWave += 1;
+        if (!waveQueued) {
+          waveQueued = true;
+          await Promise.resolve();
+          const waveSize = pendingInWave;
+          pendingInWave = 0;
+          waveQueued = false;
+          batchSizes.push(waveSize);
+          // 8 parallel compiler lanes: 50ms per wave of up to 8 pipelines
+          clockMs += Math.ceil(waveSize / 8) * 50;
+        } else {
+          await Promise.resolve();
+        }
+        return {
+          wg: Number(/@workgroup_size\((\d+)\)/.exec(compute.module.code)?.[1] ?? 64),
+          items: Number(/=\s*(\d+)u;/.exec(compute.module.code)?.[1] ?? 1),
+          vec: compute.entryPoint.endsWith("_vec4") ? 4 : 1,
+        };
+      },
+      createCommandEncoder() {
+        let pipe: NagaPipeline | null = null;
+        let dispatches = 0;
+        return {
+          beginComputePass() {
+            return {
+              setPipeline(p) { pipe = p; },
+              setBindGroup() {},
+              dispatchWorkgroups() { dispatches += 1; },
+              end() {},
+            };
+          },
+          finish() {
+            const isWin = pipe !== null && pipe.wg === 128 && pipe.items === 4 && pipe.vec === 4;
+            return { dur: (isWin ? 0.14 : 0.65) * dispatches };
+          },
+        };
+      },
+      queue: {
+        submit(cbs) { for (const cb of cbs) clockMs += cb.dur; },
+        async onSubmittedWorkDone() {},
+      },
+    };
+
+    const res = await tuneComputeKernel(parallelDevice, NAGA_WGSL, FULL_GPU_SPACE, () => ({ id: 0 }), 16384, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 650,
+      minSampleMs: 1,
+      now: () => clockMs,
+    });
+    expect(res.stats.completed).toBe(true);
+    // Wave 0 = baseline (1), Wave 1 = conservative probe (<= 3), Wave 2+ scales up (>= 6, <= 12)
+    expect(batchSizes[0]).toBe(1);
+    expect(batchSizes[1]).toBeLessThanOrEqual(3);
+    expect(Math.max(...batchSizes.slice(2))).toBeGreaterThanOrEqual(6);
+    expect(Math.max(...batchSizes)).toBeLessThanOrEqual(12);
+  });
+
+  test("honors GPU custom warmStart and useBuiltinPriors: false", async () => {
+    const dev = makeSlowNagaDevice({
+      compileMsPerPipeline: 65,
+      adapterInfo: { vendor: "Apple", architecture: "common-3" },
+      winner: { workgroup: 256, items: 4, vec: 1 },
+    });
+    const res = await tuneComputeKernel(dev.device, NAGA_WGSL, FULL_GPU_SPACE, () => ({ id: 0 }), 16384, {
+      cache: createTuneCache({ indexedDB: null, localStorage: null }),
+      budgetMs: 650,
+      minSampleMs: 1,
+      now: dev.now,
+      warmStart: [{ workgroup: 256, items: 4, vec: 1 }],
+      useBuiltinPriors: false,
+    });
+    expect(res.stats.completed).toBe(true);
+    expect(dev.stats().compiledOrder[1]).toEqual({ workgroup: 256, items: 4, vec: 1 });
+    expect(res.config).toEqual({ workgroup: 256, items: 4, vec: 1 });
+  });
+
+  test("fails fast with RangeError on invalid static or dynamic maxPrepareBatchSize", async () => {
+    const axes = [{ name: "x", values: [1, 2, 3, 4] }];
+    for (const bad of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        searchOnlineFactored(axes, () => 1, { maxPrepareBatchSize: bad }),
+      ).rejects.toThrow(RangeError);
+    }
+    for (const bad of [0, -2, 1.5, Number.NaN]) {
+      await expect(
+        searchOnlineFactored(axes, () => 1, { maxPrepareBatchSize: () => bad }),
+      ).rejects.toThrow(RangeError);
+    }
   });
 });
 
