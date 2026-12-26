@@ -205,6 +205,7 @@ test "hull check --wgsl --json reports compute_costs + W_WGSL_COMPUTE_REG_PRESSU
     defer aw_json.deinit();
     try std.testing.expectEqual(@as(u8, 0), try cmd_wgsl.runWgslCheck(io, gpa, &.{ "--wgsl", "--json", heavy_wgsl }, &aw_json.writer, null));
     try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"compute_costs\":[{\"name\":\"cs_heavy\",\"peak_live_scalars\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"peak_fn\":\"cs_heavy\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw_json.written(), "\"code\":\"W_WGSL_COMPUTE_REG_PRESSURE\",\"severity\":\"warning\"") != null);
 
     // Track D: non-blocking W_WGSL_SPIN_WAIT warning exits 0 with ok:true.

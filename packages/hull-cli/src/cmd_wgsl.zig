@@ -344,9 +344,11 @@ pub fn runWgslCheck(
             for (rep.compute_costs.items, 0..) |*cc, cci| {
                 if (cci > 0) try stdout.writeByte(',');
                 try json_out.writeJsonKv(stdout, "{\"name\":", cc.name);
-                try stdout.print(",\"peak_live_scalars\":{d},\"peak_line\":{d},\"peak_live_vars\":[", .{
+                try stdout.print(",\"peak_live_scalars\":{d},\"peak_line\":{d}", .{
                     cc.peak_live_scalars, cc.peak_line,
                 });
+                try json_out.writeJsonKv(stdout, ",\"peak_fn\":", cc.peak_fn);
+                try stdout.writeAll(",\"peak_live_vars\":[");
                 for (cc.peakLiveVars(), 0..) |vn, vi| {
                     if (vi > 0) try stdout.writeByte(',');
                     try json_out.writeJsonStr(stdout, vn);

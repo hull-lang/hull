@@ -188,3 +188,41 @@ test "invalid kernel signatures fail when `hull check` did not run" {
     try expectFailure(TABLES ++ "@compute fn move(i: u32, b: mut Bodies) { b.x[i] = 1.0 }", "move");
     try expectFailure("hull Bad[8] { target: [8]f32 }\n@compute fn k(i: u32, b: mut Bad) { b.target[i] = 1.0 }", "target: [8]");
 }
+
+test "bit-exact WGSL strength reduction, algebraic identities, and constant-cond if folding" {
+    try expectKernel(
+        \\let q: u32 = b.id[i] / 8
+        \\let r: u32 = b.id[i] % 16
+        \\let s: i32 = b.s[i] / 8
+        \\let fx: f32 = b.x[i] * 1.0 / 4.0
+        \\let id_u: u32 = b.id[i] + 0 | 0
+        \\let sel: f32 = if 2 > 1 { fx } else { b.vx[i] }
+        \\b.id[i] = q + r + id_u
+        \\b.s[i] = s
+        \\b.x[i] = sel
+    , &.{
+        "let q: u32 = _tbl_Bodies.id[i] >> 3u;",
+        "let r: u32 = _tbl_Bodies.id[i] & 15u;",
+        "let s: i32 = _tbl_Bodies.s[i] / 8;",
+        "let fx: f32 = _tbl_Bodies.x[i] * 0.25;",
+        "let id_u: u32 = _tbl_Bodies.id[i];",
+        "let sel: f32 = fx;",
+    });
+    try expectWgsl(
+        \\@shared fn scale_v(v: Vec3) -> Vec3 {
+        \\  let a = v / 2.0 * 1.0
+        \\  return 1.0 * a
+        \\}
+    , &.{
+        "let a = v * 0.5;",
+        "return a;",
+    });
+}
+
+test "algebraic identity and constant-cond if folds strip lvalue and int_lit metadata" {
+    // Folded constant-cond `if` with an i32 literal arm and an i32 variable arm must produce a typed i32 rvalue,
+    // never leaking `int_lit = true` to silently coerce into u32.
+    try expectFailure("@shared fn bad_mix(v: Vec3, s: i32, u: u32) -> f32 {\n  let x = (if 1 == 1 { 1 } else { s }) + u\n  return v.x + f32(x)\n}", "+ u");
+    // Folded algebraic identity (`wrapping_add(x, 0)`) must return an rvalue, not an assignable place.
+    try expectFailure("@shared fn bad_wrap(v: Vec3, a: u32) -> f32 {\n  let mut x: u32 = a\n  wrapping_add(x, 0) = 5\n  return v.x + f32(x)\n}", "wrapping_add");
+}
