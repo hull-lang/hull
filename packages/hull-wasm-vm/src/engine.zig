@@ -19,6 +19,53 @@ pub const Fp = [*]align(8) u8;
 pub const Table = [*]const *const anyopaque;
 pub const Handler = *const fn (Ip, Fp, [*]u8, usize, *Machine, Table) Exit;
 
+pub const TrapKind = enum {
+    unreachable_executed,
+    undefined_table_element,
+    indirect_call_type_mismatch,
+    memory_out_of_bounds,
+    integer_divide_by_zero,
+    integer_overflow,
+    invalid_conversion_to_integer,
+    call_stack_exhausted,
+    stack_overflow,
+
+    pub fn name(self: TrapKind) []const u8 {
+        return switch (self) {
+            .unreachable_executed => "UnreachableExecuted",
+            .undefined_table_element => "UndefinedTableElement",
+            .indirect_call_type_mismatch => "IndirectCallTypeMismatch",
+            .memory_out_of_bounds => "MemoryOutOfBounds",
+            .integer_divide_by_zero => "IntegerDivideByZero",
+            .integer_overflow => "IntegerOverflow",
+            .invalid_conversion_to_integer => "InvalidConversionToInteger",
+            .call_stack_exhausted => "CallStackExhausted",
+            .stack_overflow => "StackOverflow",
+        };
+    }
+
+    pub fn description(self: TrapKind) []const u8 {
+        return switch (self) {
+            .unreachable_executed => "unreachable instruction executed (assertion or runtime bounds check failed)",
+            .undefined_table_element => "indirect call target table element is uninitialized or out of range",
+            .indirect_call_type_mismatch => "indirect call target function signature does not match expected type",
+            .memory_out_of_bounds => "linear memory access out of bounds",
+            .integer_divide_by_zero => "integer division or remainder by zero",
+            .integer_overflow => "integer arithmetic overflow (e.g. INT_MIN / -1 or float-to-int out of range)",
+            .invalid_conversion_to_integer => "invalid float-to-integer conversion (NaN)",
+            .call_stack_exhausted => "call stack depth limit exceeded (recursion overflow)",
+            .stack_overflow => "VM operand/frame stack memory limit exceeded",
+        };
+    }
+};
+
+pub const TrapInfo = struct {
+    kind: TrapKind,
+    func_idx: u32,
+    func_name: ?[]const u8 = null,
+    pc: u32,
+};
+
 pub const Exit = enum(u8) {
     done,
     yield,
@@ -32,6 +79,21 @@ pub const Exit = enum(u8) {
     call_stack_exhausted,
     stack_overflow,
     out_of_memory,
+
+    pub fn toTrapKind(self: Exit) ?TrapKind {
+        return switch (self) {
+            .unreachable_executed => .unreachable_executed,
+            .undefined_table_element => .undefined_table_element,
+            .indirect_call_type_mismatch => .indirect_call_type_mismatch,
+            .memory_out_of_bounds => .memory_out_of_bounds,
+            .divide_by_zero => .integer_divide_by_zero,
+            .integer_overflow => .integer_overflow,
+            .invalid_conversion => .invalid_conversion_to_integer,
+            .call_stack_exhausted => .call_stack_exhausted,
+            .stack_overflow => .stack_overflow,
+            .done, .yield, .out_of_memory => null,
+        };
+    }
 
     pub fn toError(self: Exit) VmError!void {
         return switch (self) {
@@ -64,6 +126,8 @@ pub const Machine = struct {
     /// Resume point for the non-tail-call dispatch loop.
     ip: Ip = undefined,
     fp: Fp = undefined,
+    /// Instruction pointer recorded on the cold trap exit path.
+    trap_ip: ?Ip = null,
     indirect_trace: ?ir.IndirectTraceHook = null,
     global_read_mask: ?[]bool = null,
     frames: [ir.max_call_depth]CallFrame = undefined,
@@ -87,6 +151,11 @@ pub const Machine = struct {
         return @intCast(cur);
     }
 };
+
+pub inline fn trap(m: *Machine, ip: Ip, code: Exit) Exit {
+    m.trap_ip = ip;
+    return code;
+}
 
 pub inline fn next(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
     if (comptime threaded) {

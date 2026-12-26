@@ -7,6 +7,7 @@ const sys = @import("hull_sys");
 const trace = @import("hull_trace");
 const lock_mod = @import("hull_lock");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 
 pub const SEAL_FULL = lock_mod.Capabilities{
     .uses_pure = true,
@@ -28,10 +29,23 @@ pub fn parseSeal(val: []const u8) ?lock_mod.Capabilities {
 pub fn runLock(
     io: Io,
     gpa: std.mem.Allocator,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .lock);
+        return 0;
+    }
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{ "--seal", "--pkg", "--out" })) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, false, flag, "lock");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var check_mode = false;
     var pkg_name: []const u8 = "workspace";
     var out_path: []const u8 = "hull.lock";

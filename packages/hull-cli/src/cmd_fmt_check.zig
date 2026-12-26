@@ -11,6 +11,7 @@ const verify_mod = @import("hull_verify");
 const sim_mod = @import("hull_sim");
 const headless = @import("hull_headless");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const cmd_test_dev = @import("cmd_test_dev.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
@@ -22,10 +23,23 @@ const json_out = @import("json_out.zig");
 
 pub const writeJsonStr = json_out.writeJsonStr;
 
-pub fn runFmt(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+pub fn runFmt(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .fmt);
+        return 0;
+    }
+    const json_mode = json_out.hasFlag(raw_args, "--json");
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{})) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_mode, flag, "fmt");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var check_only = false;
     var write_in_place = false;
-    const json_mode = json_out.hasFlag(args, "--json");
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(gpa);
 
@@ -119,11 +133,24 @@ pub fn runFmt(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: 
     return if (dirty) 1 else 0;
 }
 
-pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
-    for (args) |a| if (std.mem.eql(u8, a, "--wgsl") or std.mem.startsWith(u8, a, "--wgsl=")) {
-        return cmd_wgsl.runWgslCheck(io, gpa, args, stdout, tracer);
+pub fn runCheck(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .check);
+        return 0;
+    }
+    for (raw_args) |a| if (std.mem.eql(u8, a, "--wgsl") or std.mem.startsWith(u8, a, "--wgsl=")) {
+        return cmd_wgsl.runWgslCheck(io, gpa, raw_args, stdout, tracer);
     };
-    const json_mode = json_out.hasFlag(args, "--json");
+    const json_mode = json_out.hasFlag(raw_args, "--json");
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{"--capacities-from"})) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_mode, flag, "check");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var apply_fix = false;
     var layout_mode = false;
     var budget_mode = false;
@@ -345,6 +372,10 @@ pub fn runCheck(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout
 }
 
 pub fn runVerify(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(args)) {
+        try cli_args.printSubcommandHelp(stdout, .verify);
+        return 0;
+    }
     const check_rc = try runCheck(io, gpa, args, stdout, tracer);
     if (check_rc != 0) return check_rc;
     const test_rc = try cmd_test_dev.runTest(io, gpa, args, stdout, tracer);
@@ -357,6 +388,10 @@ pub fn runVerify(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdou
 }
 
 pub fn runTrace(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype) !u8 {
+    if (cli_args.hasHelpFlag(args)) {
+        try cli_args.printSubcommandHelp(stdout, .trace);
+        return 0;
+    }
     if (args.len < 3 or !std.mem.eql(u8, args[0], "diff")) {
         try stdout.writeAll("usage: slab trace diff <baseline.json> <current.json>\n");
         return 1;

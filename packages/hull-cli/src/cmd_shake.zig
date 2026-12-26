@@ -10,6 +10,7 @@ const trace = @import("hull_trace");
 const vm = @import("hull_wasm_vm");
 const shake = @import("hull_wasm_shake");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const json_out = @import("json_out.zig");
 const cmd_targets = @import("cmd_targets.zig");
 
@@ -186,17 +187,26 @@ fn appendTuneKeepExports(
 pub fn runShake(
     io: Io,
     gpa: std.mem.Allocator,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
-    var opts: ShakeCliOpts = .{};
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .shake);
+        return 0;
+    }
+    var opts: ShakeCliOpts = .{ .json_mode = json_out.hasFlag(raw_args, "--json") };
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{ "--keep", "--out", "--dts", "--trace-call" })) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, opts.json_mode, flag, "shake");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var trace_specs: std.ArrayList(TraceCallSpec) = .empty;
     defer trace_specs.deinit(gpa);
-
-    for (args) |a| {
-        if (std.mem.eql(u8, a, "--json")) opts.json_mode = true;
-    }
 
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;

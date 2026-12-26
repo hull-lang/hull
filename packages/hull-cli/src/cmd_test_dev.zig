@@ -11,6 +11,7 @@ const sim_mod = @import("hull_sim");
 const slab_dev = @import("hull_dev");
 const headless = @import("hull_headless");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
@@ -58,14 +59,21 @@ fn hasOptimisticAction(unit: *const syntax.ParsedUnit) bool {
     return false;
 }
 
-pub fn runTest(
-    io: Io,
-    gpa: std.mem.Allocator,
-    args: []const []const u8,
-    stdout: anytype,
-    tracer: ?*trace.Tracer,
-) !u8 {
-    const json_mode = json_out.hasFlag(args, "--json");
+pub fn runTest(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .@"test");
+        return 0;
+    }
+    const json_mode = json_out.hasFlag(raw_args, "--json");
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{})) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_mode, flag, "test");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var headless_mode = false;
     var parallel_mode = false;
     var files: std.ArrayList([]const u8) = .empty;
@@ -194,7 +202,20 @@ pub fn runTest(
     return if (any_fail) 1 else 0;
 }
 
-pub fn runDev(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype) !u8 {
+pub fn runDev(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .dev);
+        return 0;
+    }
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{ "--port", "--host" })) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, false, flag, "dev");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var entry_path: ?[]const u8 = null;
     var port: u16 = 4173;
     var host: []const u8 = "127.0.0.1";
@@ -245,13 +266,20 @@ pub fn runDev(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: 
     return 0;
 }
 
-pub fn runRender(
-    io: Io,
-    gpa: std.mem.Allocator,
-    args: []const []const u8,
-    stdout: anytype,
-    tracer: ?*trace.Tracer,
-) !u8 {
+pub fn runRender(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .render);
+        return 0;
+    }
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{ "--width", "--height" })) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_out.hasFlag(raw_args, "--json") or json_out.hasFlag(raw_args, "--a11y-json"), flag, "render");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var entry_path: ?[]const u8 = null;
     var svg_out: ?[]const u8 = null;
     var svg_stdout = false;

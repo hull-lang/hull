@@ -296,3 +296,127 @@ test "wgsl_compute_perf: a block-local in a loop body is dead after its block, a
     try std.testing.expect(carried >= 65);
     try std.testing.expect(rep.hasCode(.compute_reg_pressure));
 }
+
+test "wgsl_compute_perf: peak_line and peak_live_vars attribute register pressure across helpers and in warning message" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+        \\fn helper_mats(a: mat4x4<f32>) -> mat4x4<f32> {
+        \\  let hb: mat4x4<f32> = a * a;
+        \\  let hc: mat4x4<f32> = hb + a;
+        \\  return hc;
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn cs_heavy(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let idx = gid.x;
+        \\  let m0: mat4x4<f32> = mat4x4<f32>(buf[idx], buf[idx + 1u], buf[idx + 2u], buf[idx + 3u]);
+        \\  let m1: mat4x4<f32> = m0 * 2.0;
+        \\  let m2: mat4x4<f32> = m1 + m0;
+        \\  let m3: mat4x4<f32> = helper_mats(m2);
+        \\  buf[idx] = m3[0] + m2[0] + m1[0] + m0[0];
+        \\}
+    ;
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 1), rep.compute_costs.items.len);
+    const cc = &rep.compute_costs.items[0];
+    try std.testing.expectEqualStrings("cs_heavy", cc.name);
+    try std.testing.expect(cc.peak_live_scalars > 64);
+    // Peak occurs inside `helper_mats` at line 4 (`let hc = hb + a;`), with caller m0/m1/idx + callee a/hb/hc live.
+    try std.testing.expectEqual(@as(u32, 4), cc.peak_line);
+    const vars = cc.peakLiveVars();
+    try std.testing.expect(vars.len >= 5);
+    var saw_m0 = false;
+    var saw_hb = false;
+    var saw_hc = false;
+    for (vars) |vn| {
+        if (std.mem.eql(u8, vn, "m0")) saw_m0 = true;
+        if (std.mem.eql(u8, vn, "hb")) saw_hb = true;
+        if (std.mem.eql(u8, vn, "hc")) saw_hc = true;
+    }
+    try std.testing.expect(saw_m0 and saw_hb and saw_hc);
+
+    var checked_warn = false;
+    for (rep.diagnostics.items) |d| {
+        if (d.code == .compute_reg_pressure) {
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "at line 4") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "top live vars:") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "m0") != null);
+            checked_warn = true;
+        }
+    }
+    try std.testing.expect(checked_warn);
+}
+
+test "wgsl_compute_perf: 512 locals + 512 helper calls stays strictly O(N) memory (< 2 MB peak)" {
+    const base_gpa = std.testing.allocator;
+    var wgsl: std.ArrayList(u8) = .empty;
+    defer wgsl.deinit(base_gpa);
+    try wgsl.appendSlice(base_gpa,
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<f32>;
+        \\fn bump(x: f32) -> f32 { let t = x + 1.0; return t * 0.5; }
+        \\@compute @workgroup_size(64)
+        \\fn cs_many(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let idx = gid.x;
+        \\  var acc: f32 = 0.0;
+        \\
+    );
+    const N: usize = 512;
+    for (0..N) |i| {
+        try wgsl.print(base_gpa, "  let v{d}: f32 = buf[idx + {d}u];\n", .{ i, i });
+    }
+    for (0..N) |i| {
+        try wgsl.print(base_gpa, "  acc = acc + bump(v{d});\n", .{i});
+    }
+    try wgsl.appendSlice(base_gpa, "  buf[idx] = acc;\n}\n");
+
+    const PeakTracker = struct {
+        backing: std.mem.Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+            self.live -= memory.len;
+        }
+    };
+
+    var tracker: PeakTracker = .{ .backing = base_gpa };
+    var rep = try wchk.check(tracker.allocator(), wgsl.items);
+    defer rep.deinit(tracker.allocator());
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 1), rep.compute_costs.items.len);
+    const cc = &rep.compute_costs.items[0];
+    try std.testing.expect(cc.peak_live_scalars >= 512);
+    try std.testing.expectEqual(@as(usize, 32), cc.peakLiveVars().len);
+    // O(N) peak allocation must stay well below 2 MB (was >6 MB / 26.7 MB at N=1024 before fix).
+    try std.testing.expect(tracker.peak < 2 * 1024 * 1024);
+}

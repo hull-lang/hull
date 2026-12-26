@@ -12,6 +12,7 @@ const verify_mod = @import("hull_verify");
 const emit_wasm = @import("hull_emit_wasm");
 const vm = @import("hull_wasm_vm");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const det = @import("cmd_run_det.zig");
@@ -219,20 +220,34 @@ fn execSequence(io: Io, inst: *vm.Instance, calls: []const ResolvedCall, repeat_
     return sys.elapsedUs(io, seq_t0);
 }
 
+const RUN_VALUE_FLAGS = [_][]const u8{
+    "--call", "--repeat", "--bench", "--memory-pages", "--dump", "--out",
+    "--rollback-check", "--reset-leak-check", "--capacities-from",
+};
+
 pub fn runWasm(
     io: Io,
     gpa: std.mem.Allocator,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
-    var opts: RunOpts = .{};
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .run);
+        return 0;
+    }
+    var opts: RunOpts = .{ .json_mode = json_out.hasFlag(raw_args, "--json") };
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &RUN_VALUE_FLAGS)) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, opts.json_mode, flag, "run");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var call_specs: std.ArrayList(CallSpec) = .empty;
     defer call_specs.deinit(gpa);
-
-    for (args) |a| {
-        if (std.mem.eql(u8, a, "--json")) opts.json_mode = true;
-    }
 
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
@@ -332,14 +347,11 @@ pub fn runWasm(
 
     const exec_tok = if (tracer) |tr| tr.begin("vm_exec", "vm") else undefined;
     const total_us = execSequence(io, &inst, resolved, opts.repeat_seq, results) catch |err| {
-        try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped.");
+        try det.writeTrapError(stdout, opts.json_mode, path, &inst, err, "WebAssembly execution trapped.");
         return 1;
     };
 
-    var bench_min: u64 = 0;
-    var bench_p50: u64 = 0;
-    var bench_p95: u64 = 0;
-    var bench_mean: f64 = 0;
+    var bench_min: u64, var bench_p50: u64, var bench_p95: u64, var bench_mean: f64 = .{ 0, 0, 0, 0 };
     if (opts.bench_iters > 0) {
         const samples = try gpa.alloc(u64, opts.bench_iters);
         defer gpa.free(samples);
@@ -347,7 +359,7 @@ pub fn runWasm(
         for (0..opts.bench_iters) |bi| {
             if (!opts.no_reset) try inst.resetState();
             const dt = execSequence(io, &inst, resolved, opts.repeat_seq, results) catch |err| {
-                try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped during benchmark.");
+                try det.writeTrapError(stdout, opts.json_mode, path, &inst, err, "WebAssembly execution trapped during benchmark.");
                 return 1;
             };
             samples[bi] = dt;
@@ -363,30 +375,16 @@ pub fn runWasm(
 
     const mem = inst.memorySliceConst();
     if (opts.dump_range) |dr| {
-        const end = std.math.add(usize, dr.offset, dr.len) catch {
-            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, 1, 1, "dump range overflow", "Keep offset+len within linear memory.");
-            return 1;
-        };
-        if (end > mem.len) {
-            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, 1, 1, "dump range exceeds linear memory", "Keep offset+len <= memory_bytes.");
-            return 1;
-        }
+        const end = std.math.add(usize, dr.offset, dr.len) catch return failArg(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, "dump range overflow", "Keep offset+len within linear memory.");
+        if (end > mem.len) return failArg(stdout, opts.json_mode, "E_RUN_DUMP_OOB", path, "dump range exceeds linear memory", "Keep offset+len <= memory_bytes.");
         try sys.writeFile(io, opts.out_path.?, mem[dr.offset..end]);
     }
 
-    var hash_off: usize = 0;
-    var hash_len: usize = mem.len;
-    var fnv_val: u64 = 0;
+    var hash_off: usize, var hash_len: usize, var fnv_val: u64 = .{ 0, mem.len, 0 };
     var sha_hex: [64]u8 = undefined;
     if (opts.want_hash) {
-        if (opts.hash_range) |hr| {
-            hash_off = hr.offset;
-            hash_len = hr.len;
-        }
-        fnv_val = inst.fnv1aHash(hash_off, hash_len) catch {
-            try json_out.writeCliError(stdout, opts.json_mode, "E_RUN_HASH_OOB", path, 1, 1, "hash range exceeds linear memory", "Keep offset+len <= memory_bytes.");
-            return 1;
-        };
+        if (opts.hash_range) |hr| { hash_off = hr.offset; hash_len = hr.len; }
+        fnv_val = inst.fnv1aHash(hash_off, hash_len) catch return failArg(stdout, opts.json_mode, "E_RUN_HASH_OOB", path, "hash range exceeds linear memory", "Keep offset+len <= memory_bytes.");
         sha_hex = inst.sha256Hex(hash_off, hash_len) catch unreachable;
     }
 

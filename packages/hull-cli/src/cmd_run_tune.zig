@@ -10,6 +10,7 @@ const sys = @import("hull_sys");
 const emit_wasm = @import("hull_emit_wasm");
 const vm = @import("hull_wasm_vm");
 const json_out = @import("json_out.zig");
+const det = @import("cmd_run_det.zig");
 
 const Blake3 = std.crypto.hash.Blake3;
 
@@ -198,7 +199,7 @@ fn sweepFunction(
         const ev = evalCandidate(ctx.io, ctx.gpa, ctx.inst, ctx.calls, ctx.repeat_seq, ctx.trials, tile_setter, unroll_setter, cand, ctx.cand_rets) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                try json_out.writeCliError(stdout, ctx.json_mode, "E_RUN_TRAP", ctx.path, 1, 1, @errorName(err), "WebAssembly execution trapped during `--tune` sweep.");
+                try det.writeTrapError(stdout, ctx.json_mode, ctx.path, ctx.inst, err, "WebAssembly execution trapped during `--tune` sweep.");
                 return .{ .failed_exit = 1 };
             },
         };
@@ -234,7 +235,7 @@ fn sweepFunction(
         const ev = evalCandidate(ctx.io, ctx.gpa, ctx.inst, ctx.calls, ctx.repeat_seq, ctx.trials, tile_setter, unroll_setter, cand, ctx.cand_rets) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
-                try json_out.writeCliError(stdout, ctx.json_mode, "E_RUN_TRAP", ctx.path, 1, 1, @errorName(err), "WebAssembly execution trapped during `--tune` sweep.");
+                try det.writeTrapError(stdout, ctx.json_mode, ctx.path, ctx.inst, err, "WebAssembly execution trapped during `--tune` sweep.");
                 return .{ .failed_exit = 1 };
             },
         };
@@ -306,7 +307,7 @@ pub fn runTune(
     _ = execOnce(io, inst, calls, repeat_seq, cand_rets) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped during `--tune` probe.");
+            try det.writeTrapError(stdout, json_mode, path, inst, err, "WebAssembly execution trapped during `--tune` probe.");
             return 1;
         },
     };
@@ -351,7 +352,7 @@ pub fn runTune(
     const baseline = evalCandidate(io, gpa, base_inst, calls, repeat_seq, trials, null, null, .{ .tile = 0, .unroll = 0 }, base_rets) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "WebAssembly execution trapped during `--tune` baseline.");
+            try det.writeTrapError(stdout, json_mode, path, base_inst, err, "WebAssembly execution trapped during `--tune` baseline.");
             return 1;
         },
     };

@@ -5,6 +5,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const decode_body = @import("decode_body.zig");
+const decode_names = @import("decode_names.zig");
 const lower = @import("lower.zig");
 
 const VmError = ir.VmError;
@@ -194,6 +195,8 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
     const a = arena.allocator();
     var mod: ir.Module = .{};
     var func_types: []u32 = &.{};
+    var raw_names: std.ArrayList(decode_names.NameEntry) = .empty;
+    defer raw_names.deinit(gpa);
     var table0_is_funcref = false;
     var table0_min: u32 = 0;
 
@@ -202,7 +205,7 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
         const sec_id = try r.readByte();
         const sec_len = try r.readU32();
         var sr: Reader = .{ .data = try r.readBytes(sec_len) };
-        if (sec_id == 0x00) continue;
+        if (sec_id == 0x00) { decode_names.tryDecodeNameSection(gpa, a, &sr, &raw_names); continue; }
         const rank = try sectionRank(sec_id);
         if (rank <= last_rank) return error.InvalidSectionId;
         last_rank = rank;
@@ -304,6 +307,7 @@ pub fn decodeModule(gpa: std.mem.Allocator, wasm_bytes: []const u8) VmError!ir.M
         .global => if (e.index >= mod.globals.len) return error.InvalidGlobalIndex,
         .table => {}, // tables are skipped, never used
     };
+    mod.func_names = try decode_names.buildFuncNameTable(a, raw_names.items, mod.funcs.len);
     mod.arena = arena.state;
     return mod;
 }

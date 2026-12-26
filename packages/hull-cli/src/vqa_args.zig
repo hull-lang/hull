@@ -4,6 +4,7 @@
 const std = @import("std");
 const vqa = @import("hull_vqa");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const json_out = @import("json_out.zig");
 
 const DEFAULT_MIN_SSIM: f32 = 0.85;
@@ -33,6 +34,7 @@ pub const Options = struct {
     contact_sheet_path: ?[]const u8 = null,
     heatmap_path: ?[]const u8 = null,
     region_vars: std.ArrayList(RegionVarSpec) = .empty,
+    norm: ?cli_args.NormalizedArgs = null,
 
     /// Null disables the SSIM spike oracle. Sparse frames have no default limit, but an explicit
     /// `--min-ssim` always applies.
@@ -43,6 +45,7 @@ pub const Options = struct {
 
     pub fn deinit(self: *Options, gpa: std.mem.Allocator) void {
         self.region_vars.deinit(gpa);
+        if (self.norm) |*n| n.deinit(gpa);
     }
 };
 
@@ -75,14 +78,28 @@ fn parseRegionVarSpec(raw: []const u8) ?RegionVarSpec {
     return .{ .x = parts[0], .y = parts[1], .w = parts[2], .h = parts[3], .min_var = min_var };
 }
 
+const VQA_VALUE_FLAGS = [_][]const u8{
+    "--min-ssim", "--max-frozen-ssim", "--max-flicker", "--max-aliasing",
+    "--max-seam-step", "--max-tiling", "--min-region-variance", "--sheet-max-width",
+    "--raw", "--soa", "--contact-sheet", "--heatmap",
+};
+
 pub fn parseArgs(
     gpa: std.mem.Allocator,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: anytype,
     opts: *Options,
     paths: *std.ArrayList([]const u8),
 ) !bool {
-    opts.json_mode = json_out.hasFlag(args, "--json");
+    opts.json_mode = json_out.hasFlag(raw_args, "--json");
+    opts.norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &VQA_VALUE_FLAGS)) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, opts.json_mode, flag, "vqa");
+            return false;
+        },
+    };
+    const args = opts.norm.?.items;
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json")) continue;
         if (std.mem.eql(u8, a, "--expect-motion")) {

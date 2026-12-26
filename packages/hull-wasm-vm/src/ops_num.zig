@@ -20,7 +20,7 @@ pub fn unary(comptime w: W) eng.Handler {
     return struct {
         fn h(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
             const v = eng.get(In, fp, ip[0].b);
-            const out: Out = math.unary(w, In, Out, v) catch |err| return eng.exitOf(err);
+            const out: Out = math.unary(w, In, Out, v) catch |err| return eng.trap(m, ip, eng.exitOf(err));
             eng.set(Out, fp, ip[0].a, out);
             return eng.next(ip + 1, fp, mem, len, m, table);
         }
@@ -38,7 +38,7 @@ pub fn binary(comptime w: W, comptime mode: ir.Mode) eng.Handler {
             if (comptime ir.isCompare(w)) {
                 eng.set(u32, fp, ip[0].a, @intFromBool(math.compare(w, T, lhs, rhs)));
             } else {
-                const out: Out = math.binary(w, T, lhs, rhs) catch |err| return eng.exitOf(err);
+                const out: Out = math.binary(w, T, lhs, rhs) catch |err| return eng.trap(m, ip, eng.exitOf(err));
                 eng.set(Out, fp, ip[0].a, out);
             }
             return eng.next(ip + 1, fp, mem, len, m, table);
@@ -55,7 +55,7 @@ pub fn compareAct(comptime w: W, comptime imm: bool, comptime act: ir.Act) eng.H
             const rhs = if (imm) eng.immOf(T, ip[0].x.w.hi) else eng.get(T, fp, ip[0].c);
             const hit = math.compare(w, T, lhs, rhs) == (act == .br_if or act == .trap_if);
             if (act == .trap_if or act == .trap_unless) {
-                if (hit) return .unreachable_executed;
+                if (hit) return eng.trap(m, ip, .unreachable_executed);
                 return eng.next(ip + 1, fp, mem, len, m, table);
             }
             // One dispatch per outcome gives each direction its own branch history.
