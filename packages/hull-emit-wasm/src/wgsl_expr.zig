@@ -10,6 +10,7 @@ const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const access_mod = @import("wgsl_access.zig");
 const call_mod = @import("wgsl_call.zig");
+const opt_mod = @import("wgsl_expr_opt.zig");
 
 const BinOp = binop_mod.BinOp;
 const CompileError = low_mod.CompileError;
@@ -104,10 +105,15 @@ pub fn finishBinary(low: *Lowerer, tok: usize, op: BinOp, ty: Ty, lhs: Expr, rhs
         const folded = if (ty == .f32_t) val.foldFloat(op, a.float, b.float) else val.foldInt(op, ty, a.int, b.int);
         return low.constant(folded catch |err| return failFold(low, tok, err), res_ty);
     };
+    if (ty.isInt()) {
+        const rhs_const: ?u32 = if (rhs.value) |b| b.int else null;
+        if ((op == .div or op == .rem) and rhs_const == 0) return failFold(low, tok, error.DivideByZero);
+    }
+    if (!val.isComparison(op)) {
+        if (try opt_mod.tryOptimizeBinary(low, op, ty, lhs, rhs)) |opt| return opt;
+    }
     if (!ty.isInt()) return join(low, op, res_ty, lhs, rhs);
 
-    const rhs_const: ?u32 = if (rhs.value) |b| b.int else null;
-    if ((op == .div or op == .rem) and rhs_const == 0) return failFold(low, tok, error.DivideByZero);
     if (op == .shl or op == .shr) return join(low, op, res_ty, lhs, try shiftAmount(low, tok, rhs));
     return join(low, op, res_ty, lhs, rhs);
 }
@@ -153,10 +159,12 @@ fn emitVectorOp(low: *Lowerer, tok: usize, op: BinOp, a: Expr, b: Expr) CompileE
         .vec4_t
     else
         null;
-    return join(low, op, res_ty orelse return low.fail(tok, error.TypeMismatch, "operator does not accept these vector or matrix types"), lhs, rhs);
+    const out_ty = res_ty orelse return low.fail(tok, error.TypeMismatch, "operator does not accept these vector or matrix types");
+    if (try opt_mod.tryOptimizeVectorOp(low, op, out_ty, lhs, rhs)) |opt| return opt;
+    return join(low, op, out_ty, lhs, rhs);
 }
 
-fn join(low: *Lowerer, op: BinOp, ty: Ty, lhs: Expr, rhs: Expr) CompileError!Expr {
+pub fn join(low: *Lowerer, op: BinOp, ty: Ty, lhs: Expr, rhs: Expr) CompileError!Expr {
     const prec = op.prec();
     // WGSL does not define a relative precedence for logical, bitwise, or shift operators.
     const strict = prec <= 5 or prec == 8;
@@ -336,6 +344,9 @@ fn parseIfExpr(low: *Lowerer, hint: ?Ty) CompileError!Expr {
         return low.unsupported(if_tok, "`if` expression cannot select a matrix or struct in WGSL", "Use an `if` statement that assigns a `let mut` local.");
     }
     const ty: Ty = if (then_val.ty == else_val.ty) then_val.ty else .u32_t;
+    if (cond.value) |cv| {
+        return opt_mod.rvalue(try low.coerce(if_tok, if (cv.boolean) then_val else else_val, ty));
+    }
     return .{
         .text = try low.text("{s}({s}, {s}, {s})", .{
             try low.callee(if_tok, "select"),

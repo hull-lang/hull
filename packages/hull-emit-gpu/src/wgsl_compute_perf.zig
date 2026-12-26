@@ -428,6 +428,7 @@ pub fn checkComputePerf(
             .name = try rep.dupeOwned(gpa, f.name),
             .peak_live_scalars = acc.peak_scalars,
             .peak_line = if (acc.peak_line > 0) acc.peak_line else f.loc.line,
+            .peak_fn = try rep.dupeOwned(gpa, funcs[acc.peak_fi].name),
             .peak_live_var_count = var_cnt,
             .alu_ops = acc.alu_ops,
             .mem_ops = acc.mem_ops,

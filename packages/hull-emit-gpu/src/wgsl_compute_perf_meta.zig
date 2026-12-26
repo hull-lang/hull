@@ -22,6 +22,7 @@ pub const ComputeCostMeta = struct {
     name: []const u8,
     peak_live_scalars: u32,
     peak_line: u32 = 0,
+    peak_fn: []const u8 = "",
     peak_live_vars: [MAX_PEAK_LIVE_VARS][]const u8 = undefined,
     peak_live_var_count: u8 = 0,
     alu_ops: u32,
@@ -141,9 +142,13 @@ pub fn formatRegPressureMessage(
     errdefer buf.deinit(gpa);
     try buf.print(
         gpa,
-        "@compute '{s}' has estimated peak live scalar pressure {d} at line {d} (",
+        "@compute '{s}' has estimated peak live scalar pressure {d} at line {d}",
         .{ cc.name, cc.peak_live_scalars, cc.peak_line },
     );
+    if (cc.peak_fn.len > 0 and !std.mem.eql(u8, cc.peak_fn, cc.name)) {
+        try buf.print(gpa, " in fn '{s}'", .{cc.peak_fn});
+    }
+    try buf.appendSlice(gpa, " (");
     if (injected_spec) |spec| {
         try buf.print(gpa, "in @hull-structs \"{s}\"; ", .{spec});
     }

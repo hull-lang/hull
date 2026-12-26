@@ -326,6 +326,7 @@ test "wgsl_compute_perf: peak_line and peak_live_vars attribute register pressur
     try std.testing.expect(cc.peak_live_scalars > 64);
     // Peak occurs inside `helper_mats` at line 4 (`let hc = hb + a;`), with caller m0/m1/idx + callee a/hb/hc live.
     try std.testing.expectEqual(@as(u32, 4), cc.peak_line);
+    try std.testing.expectEqualStrings("helper_mats", cc.peak_fn);
     const vars = cc.peakLiveVars();
     try std.testing.expect(vars.len >= 5);
     var saw_m0 = false;
@@ -342,6 +343,7 @@ test "wgsl_compute_perf: peak_line and peak_live_vars attribute register pressur
     for (rep.diagnostics.items) |d| {
         if (d.code == .compute_reg_pressure) {
             try std.testing.expect(std.mem.indexOf(u8, d.message, "at line 4") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "in fn 'helper_mats'") != null);
             try std.testing.expect(std.mem.indexOf(u8, d.message, "top live vars:") != null);
             try std.testing.expect(std.mem.indexOf(u8, d.message, "m0") != null);
             checked_warn = true;
