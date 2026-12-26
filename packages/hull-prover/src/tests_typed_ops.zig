@@ -196,3 +196,74 @@ test "f32_to_f16 returns [0, 65535] and bitcast_u32 returns u32 range without fa
     errdefer for (rep.diagnostics.items) |d| std.debug.print("{s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
     try std.testing.expect(rep.isAllSafe());
 }
+
+test "soundness: wrapped unsigned modulo divisor/dividend and mutable i32 reassignment must fail closed" {
+    const gpa = std.testing.allocator;
+    const unsafe_cases = [_][]const u8{
+        // P0 #1a: wrapped unsigned divisor u32(0) - 1 -> 4294967295; 3 % 4294967295 = 3 OOB on Buf[2]
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action wrap_div1(a: u32) -> u32 {
+        \\  return Buf.val[a % (u32(0) - 1)]
+        \\}
+        ,
+        // P0 #1b: wrapped unsigned divisor u32(1) - 2 -> 4294967295
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action wrap_div2(a: u32) -> u32 {
+        \\  return Buf.val[a % (u32(1) - 2)]
+        \\}
+        ,
+        // P0 #1c: wrapped unsigned dividend (u32(4294967295) + 3) -> 2; 2 % 3 = 2 OOB on Buf[2]
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action wrap_num() -> u32 {
+        \\  return Buf.val[(u32(4294967295) + 3) % 3]
+        \\}
+        ,
+        // P0 #2a: mutable untyped i32 literal reassigned from u32 keeps i32 signedness in Wasm
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action retype_lit(a: u32) -> u32 {
+        \\  let mut x = 0
+        \\  x = a
+        \\  return Buf.val[(x - 1) % 2]
+        \\}
+        ,
+        // P0 #2b: mutable i32(0) reassigned from u32 keeps i32 signedness in Wasm
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action retype_i32(a: u32) -> u32 {
+        \\  let mut x = i32(0)
+        \\  x = a
+        \\  return Buf.val[(x - 1) % 2]
+        \\}
+        ,
+        // P0 #2c: mutable i32 local reassigned from high-bit u32 wraps negative -> x % 2 can be -1
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action retype_highbit(a: u32) -> u32 {
+        \\  let mut x = 0
+        \\  x = a
+        \\  return Buf.val[x % 2]
+        \\}
+        ,
+    };
+    for (unsafe_cases) |src| {
+        var r = try root.verifySource(gpa, src);
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.isAllSafe());
+        try std.testing.expect(r.hasCode("E_PROVER_OOB"));
+    }
+
+    // Valid unsigned counterparts MUST pass prover verification cleanly
+    const safe_src =
+        \\hull Buf[2] { val: [2]u32 }
+        \\pub action ok_sub_mod(a: u32) -> u32 {
+        \\  return Buf.val[(a - 4) % 2]
+        \\}
+        \\pub action ok_u32_mut(a: u32) -> u32 {
+        \\  let mut x = u32(0)
+        \\  x = a
+        \\  return Buf.val[(x - 1) % 2]
+        \\}
+    ;
+    var ok_rep = try root.verifySource(gpa, safe_src);
+    defer ok_rep.deinit(gpa);
+    errdefer for (ok_rep.diagnostics.items) |d| std.debug.print("{s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
+    try std.testing.expect(ok_rep.isAllSafe());
+}

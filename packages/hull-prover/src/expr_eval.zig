@@ -130,13 +130,12 @@ fn evalMulDiv(ctx: anytype, env: *const Env, pos: *usize, limit: usize, emit_che
         const sp: Span = .{ .start = lhs.span.start, .end = rhs.span.end };
         const is_flt = lhs.is_float or rhs.is_float;
         const res_ty = if (is_flt) null else typed.resultType(lhs, rhs);
-        const is_u = if (res_ty) |t| t.isUnsigned() else false;
         const val = if (is_flt)
             (if (is_star) typed.floatMul(lhs, rhs) else iv.AbsVal.TOP)
         else if (is_star)
             lhs.val.mul(rhs.val)
         else
-            try ctx.evalDivRem(lhs.val, rhs.val, rhs.is_literal_zero, sp, is_mod, is_u, emit_checks);
+            try ctx.evalDivRem(lhs.val, rhs.val, rhs.is_literal_zero, sp, is_mod, res_ty, emit_checks);
         lhs = .{ .val = val, .span = sp, .is_float = is_flt, .int_ty = res_ty, .complete = lhs.complete and rhs.complete };
     }
     return lhs;
@@ -428,8 +427,7 @@ fn evalCall(ctx: anytype, env: *const Env, name: []const u8, start_byte: u32, po
         const flt = args[0].is_float or args[1].is_float;
         if (flt) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };
         const res_ty = typed.resultType(args[0], args[1]);
-        const is_u = if (res_ty) |t| t.isUnsigned() else false;
-        return .{ .val = try ctx.evalDivRem(args[0].val, args[1].val, args[1].is_literal_zero, sp, true, is_u, emit_checks), .span = sp, .int_ty = res_ty };
+        return .{ .val = try ctx.evalDivRem(args[0].val, args[1].val, args[1].is_literal_zero, sp, true, res_ty, emit_checks), .span = sp, .int_ty = res_ty };
     }
     if (aw.isFloatBuiltinCall(name)) return .{ .val = iv.AbsVal.TOP, .span = sp, .is_float = true };
     if (argc == 1) if (iv.IntType.fromSlice(name)) |ty| {

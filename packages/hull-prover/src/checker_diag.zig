@@ -10,16 +10,19 @@ const report_mod = @import("report.zig");
 const Span = report_mod.Span;
 const Env = report_mod.Env;
 
-pub fn evalDivRem(ctx: anytype, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, is_unsigned: bool, emit_checks: bool) !iv.AbsVal {
-    const dr = if (is_rem)
-        (if (is_unsigned) a.iv.remUnsigned(b.iv) else a.iv.rem(b.iv))
-    else
-        a.iv.div(b.iv);
+pub fn evalDivRem(ctx: anytype, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, int_ty: ?iv.IntType, emit_checks: bool) !iv.AbsVal {
+    const dr = if (is_rem) blk: {
+        if (int_ty) |ty| if (ty.isUnsigned()) break :blk a.iv.remUnsigned(b.iv, ty);
+        break :blk a.iv.rem(b.iv);
+    } else a.iv.div(b.iv);
     if (emit_checks) {
         if (dr.div_by_zero) {
             if (!(ctx.options.skip_literal_div_zero and rhs_is_lit_zero)) {
                 const msg = try ctx.report.allocStr(ctx.gpa, "potential {s} by zero in action `{s}`", .{ if (is_rem) "modulo" else "division", ctx.proof.name });
-                const ce = try ctx.report.allocStr(ctx.gpa, "divisor [{d}, {d}] contains 0", .{ b.iv.lo, b.iv.hi });
+                const ce = if (b.iv.containsZero())
+                    try ctx.report.allocStr(ctx.gpa, "divisor [{d}, {d}] contains 0", .{ b.iv.lo, b.iv.hi })
+                else
+                    try ctx.report.allocStr(ctx.gpa, "unsigned divisor [{d}, {d}] may wrap to 0 or overflow", .{ b.iv.lo, b.iv.hi });
                 try ctx.report.emitDiag(ctx.gpa, ctx.source, ctx.proof, span, "E_PROVER_DIV_ZERO", msg, ce, "Guard the divisor with `if d != 0`, `clamp(d, 1, ...)`, or `requires d >= 1`.");
             }
         } else if (!a.isBottom() and !b.isBottom()) {

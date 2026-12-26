@@ -125,14 +125,14 @@ pub fn applyAssign(ctx: anytype, kind: aw.ts.AssignKind, cur: ExprVal, rhs: Expr
         .add, .div, .eq, .mul, .rem, .sub => return AbsVal.TOP,
         else => {},
     };
-    const is_u = if (resultType(cur, rhs)) |t| t.isUnsigned() else false;
+    const res_ty = resultType(cur, rhs);
     return switch (kind) {
         .eq => rhs.val,
         .add => cur.val.add(rhs.val),
         .sub => cur.val.sub(rhs.val),
         .mul => cur.val.mul(rhs.val),
-        .div => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, false, is_u, emit_checks),
-        .rem => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, true, is_u, emit_checks),
+        .div => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, false, res_ty, emit_checks),
+        .rem => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, true, res_ty, emit_checks),
         .bit_and => evalBitOp(.@"and", cur, rhs),
         .bit_or => evalBitOp(.@"or", cur, rhs),
         .bit_xor => evalBitOp(.xor, cur, rhs),

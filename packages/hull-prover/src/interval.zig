@@ -225,23 +225,26 @@ pub const Interval = struct {
         return .{ .value = res, .div_by_zero = true };
     }
 
-    fn remUnsignedNonZero(a: Interval, b: Interval) Interval {
-        if (a.isBottom() or b.isBottom()) return BOTTOM;
-        if (a.lo >= 0) return remNonZero(a, b);
-        const max_b = @max(abs128(b.lo), abs128(b.hi));
-        const bound: i128 = if (max_b >= POS_INF) POS_INF else max_b - 1;
-        return range(0, bound);
-    }
-
-    /// Sound unsigned remainder (`u8`/`u16`/`u32`/`u64`): always yields `[0, max(b) - 1]`
-    /// even when `a` is an arbitrary or wrapped expression.
-    pub fn remUnsigned(a: Interval, b: Interval) DivResult {
+    /// Sound unsigned remainder (`u8`/`u16`/`u32`/`u64`) accounting for modular wrap of
+    /// mathematical `i128` intervals in Wasm/native machine arithmetic.
+    pub fn remUnsigned(a: Interval, b: Interval, ty: IntType) DivResult {
         if (a.isBottom() or b.isBottom()) return .{ .value = BOTTOM, .div_by_zero = false };
-        if (b.containsZero()) {
-            return .{ .value = remUnsignedNonZero(a, b.meet(range(1, POS_INF))), .div_by_zero = true };
+        const max_u = ty.range().hi;
+        const wrap_max: i128 = if (ty == .u64) std.math.maxInt(u64) else std.math.maxInt(u32);
+        // If divisor `b` is not proven strictly within `[1, max_u]`, it may be zero or may
+        // have wrapped in unsigned machine arithmetic (e.g. `u32(0) - 1 == 4294967295`).
+        if (b.lo < 1 or b.hi > max_u) {
+            const dz = b.containsZero() or b.lo < 0 or b.hi > max_u;
+            return .{ .value = range(0, wrap_max), .div_by_zero = dz };
         }
-        if (b.hi <= 0) return .{ .value = BOTTOM, .div_by_zero = false };
-        return .{ .value = remUnsignedNonZero(a, b), .div_by_zero = false };
+        // Divisor `b` is strictly inside `[1, max_u]` (non-zero, unwrapped).
+        // Only apply exact singleton / same-quotient refinement when dividend `a` cannot wrap.
+        if (a.lo >= 0 and a.hi <= max_u) {
+            return .{ .value = remNonZero(a, b), .div_by_zero = false };
+        }
+        // Dividend `a` may have wrapped mod 2^w; for every wrapped unsigned dividend,
+        // `x mod b` is mathematically guaranteed to lie in `[0, b.hi - 1]`.
+        return .{ .value = range(0, b.hi - 1), .div_by_zero = false };
     }
 
     pub fn bitAnd(a: Interval, b: Interval) Interval {

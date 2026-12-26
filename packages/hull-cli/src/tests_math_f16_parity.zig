@@ -374,6 +374,14 @@ test "prover % const + prover-bounded for i in 0..n: end-to-end verify, prove, W
         \\  }
         \\  return sum
         \\}
+        \\pub action ok_sub_mod(a: u32) -> u32 {
+        \\  return Buckets.hits[(a - 4) % 2]
+        \\}
+        \\pub action ok_u32_mut(a: u32) -> u32 {
+        \\  let mut x = u32(0)
+        \\  x = a
+        \\  return Buckets.hits[(x - 1) % 2]
+        \\}
         \\
     ;
     var unit = try syntax.parseUnit(gpa, src);
@@ -397,6 +405,10 @@ test "prover % const + prover-bounded for i in 0..n: end-to-end verify, prove, W
     var inst = try vm.Instance.init(gpa, &mod);
     defer inst.deinit();
     const vm_sum: u32 = @bitCast((try inst.call("tally", &.{ .{ .i32 = 64 }, .{ .i32 = 7 }, .{ .i32 = 13 } })).?.i32);
+    for ([_]u32{ 0, 1, 2, 3, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF }) |edge| {
+        _ = (try inst.call("ok_sub_mod", &.{.{ .i32 = @bitCast(edge) }})).?.i32;
+        _ = (try inst.call("ok_u32_mut", &.{.{ .i32 = @bitCast(edge) }})).?.i32;
+    }
 
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, DIR);
