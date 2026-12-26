@@ -72,7 +72,7 @@ pub fn access(comptime w: W, comptime mode: ir.Addr) eng.Handler {
     const C = Cell(w);
     return struct {
         fn h(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
-            const ea = address(mode, sig.bytes, ip, fp, len) catch |fault| return exitOf(fault);
+            const ea = address(mode, sig.bytes, ip, fp, len) catch |fault| return eng.trap(m, ip, exitOf(fault));
             const cell: *align(1) C = @ptrCast(mem + ea);
             if (sig.store) {
                 const v = eng.get(T, fp, ip[0].a);
@@ -86,7 +86,7 @@ pub fn access(comptime w: W, comptime mode: ir.Addr) eng.Handler {
 }
 
 pub fn chkShl(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
-    const idx = checkedIndex(ip, fp) catch |fault| return exitOf(fault);
+    const idx = checkedIndex(ip, fp) catch |fault| return eng.trap(m, ip, exitOf(fault));
     eng.set(u32, fp, ip[0].a, idx << @as(u5, @truncate(ip[0].x.w.lo)));
     return eng.next(ip + 1, fp, mem, len, m, table);
 }

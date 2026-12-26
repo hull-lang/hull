@@ -12,6 +12,7 @@ const verify_mod = @import("hull_verify");
 const emit_web = @import("hull_emit_web");
 const emit_gpu = @import("hull_emit_gpu");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const json_out = @import("json_out.zig");
@@ -103,13 +104,22 @@ fn minOptU64(a: ?u64, b: ?u64) ?u64 {
     return b;
 }
 
-pub fn runBuild(
-    io: Io,
-    gpa: std.mem.Allocator,
-    args: []const []const u8,
-    stdout: anytype,
-    tracer: ?*trace.Tracer,
-) !u8 {
+const BUILD_VALUE_FLAGS = [_][]const u8{ "--out", "--target", "--format", "--keep", "--capacities-from" };
+
+pub fn runBuild(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .build);
+        return 0;
+    }
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &BUILD_VALUE_FLAGS)) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, false, flag, "build");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var out_dir: []const u8 = "dist";
     var format: emit_web.OutputFormat = .app;
     var target: BuildTarget = .web;

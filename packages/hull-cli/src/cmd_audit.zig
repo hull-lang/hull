@@ -18,6 +18,7 @@ const lock_mod = @import("hull_lock");
 const headless = @import("hull_headless");
 
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 const module_loader = @import("module_loader.zig");
 const cmd_budget = @import("cmd_budget.zig");
@@ -51,8 +52,21 @@ const AuditResult = struct {
     layout: ?*const headless.ResponsiveReport, caps: lock_mod.ModuleAudit, seal_name: []const u8, escalation: ?lock_mod.EscalationDetail,
 };
 
-pub fn runAudit(io: Io, gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
-    var opts: AuditOpts = .{ .json_mode = json_out.hasFlag(args, "--json") };
+pub fn runAudit(io: Io, gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype, tracer: ?*trace.Tracer) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .audit);
+        return 0;
+    }
+    var opts: AuditOpts = .{ .json_mode = json_out.hasFlag(raw_args, "--json") };
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{"--seal"})) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, opts.json_mode, flag, "audit");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(gpa);
 

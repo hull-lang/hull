@@ -165,6 +165,57 @@ fn restoreMemorySnapshot(inst: *vm.Instance, snap: []const u8) void {
     if (mem.len > n) @memset(mem[n..], 0);
 }
 
+pub fn trapActionTip(kind: vm.TrapKind) []const u8 {
+    return switch (kind) {
+        .unreachable_executed => "An `unreachable` trap fired (often a runtime bounds check or failed invariant); inspect the failing function.",
+        .undefined_table_element => "Indirect call targeted an uninitialized or out-of-range function table slot.",
+        .indirect_call_type_mismatch => "Match the callee signature with the expected `call_indirect` function type.",
+        .memory_out_of_bounds => "Keep linear memory load/store offsets within allocated pages, or increase `--memory-pages=<N>`.",
+        .integer_divide_by_zero => "Ensure integer divisors are non-zero before `/` or `%`.",
+        .integer_overflow => "Guard against signed division overflow (`INT_MIN / -1`) or out-of-range float-to-int truncation.",
+        .invalid_conversion_to_integer => "Guard against NaN before converting floating-point values to integers.",
+        .call_stack_exhausted => "Bound recursion depth to stay within the VM call stack limit.",
+        .stack_overflow => "Reduce frame size or recursion depth to fit within the VM stack limit.",
+    };
+}
+
+pub fn writeTrapError(
+    w: anytype,
+    json_mode: bool,
+    path: []const u8,
+    inst: *const vm.Instance,
+    err: anyerror,
+    fallback_tip: []const u8,
+) !void {
+    const ti = inst.lastTrap() orelse {
+        try json_out.writeCliError(w, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), fallback_tip);
+        return;
+    };
+    const kind_name = ti.kind.name();
+    const cause = ti.kind.description();
+    const tip = trapActionTip(ti.kind);
+    var msg_buf: [384]u8 = undefined;
+    const msg = if (ti.func_name) |fname|
+        std.fmt.bufPrint(&msg_buf, "{s} in function `{s}` (func#{d}, pc={d}): {s}", .{ kind_name, fname, ti.func_idx, ti.pc, cause }) catch kind_name
+    else
+        std.fmt.bufPrint(&msg_buf, "{s} in func#{d} (pc={d}): {s}", .{ kind_name, ti.func_idx, ti.pc, cause }) catch kind_name;
+
+    if (json_mode) {
+        try json_out.writeJsonKv(w, "{\"ok\":false,\"code\":\"E_RUN_TRAP\",\"file\":", path);
+        try w.writeAll(",\"line\":1,\"col\":1,\"trap\":{");
+        try json_out.writeJsonKv(w, "\"kind\":", kind_name);
+        try w.writeAll(",\"func\":");
+        if (ti.func_name) |fname| try json_out.writeJsonStr(w, fname) else try w.writeAll("null");
+        try w.print(",\"func_idx\":{d},\"pc\":{d}", .{ ti.func_idx, ti.pc });
+        try json_out.writeJsonKv(w, ",\"cause\":", cause);
+        try json_out.writeJsonKv(w, "},\"message\":", msg);
+        try json_out.writeJsonKv(w, ",\"tip\":", tip);
+        try w.writeAll("}\n");
+        return;
+    }
+    try w.print("error[E_RUN_TRAP] {s}:1:1: {s}\n  tip: {s}\n", .{ path, msg, tip });
+}
+
 pub fn runRollbackCheck(
     io: Io,
     gpa: std.mem.Allocator,
@@ -184,13 +235,13 @@ pub fn runRollbackCheck(
     const t0 = sys.nowMonotonic(io);
     try inst.resetState();
     _ = inst.call(spec.reset.name, reset_args) catch |err| {
-        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Reset function trapped during `--rollback-check`.");
+        try writeTrapError(stdout, json_mode, path, inst, err, "Reset function trapped during `--rollback-check`.");
         return null;
     };
     const prefix_ticks = spec.ticks - spec.depth;
     for (0..prefix_ticks) |_| {
         _ = inst.call(spec.step.name, step_args) catch |err| {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped before snapshot during `--rollback-check`.");
+            try writeTrapError(stdout, json_mode, path, inst, err, "Step function trapped before snapshot during `--rollback-check`.");
             return null;
         };
     }
@@ -200,7 +251,7 @@ pub fn runRollbackCheck(
 
     for (0..spec.depth) |_| {
         _ = inst.call(spec.step.name, step_args) catch |err| {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during first rollback window.");
+            try writeTrapError(stdout, json_mode, path, inst, err, "Step function trapped during first rollback window.");
             return null;
         };
     }
@@ -212,7 +263,7 @@ pub fn runRollbackCheck(
     restoreMemorySnapshot(inst, snap);
     for (0..spec.depth) |_| {
         _ = inst.call(spec.step.name, step_args) catch |err| {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during rollback replay.");
+            try writeTrapError(stdout, json_mode, path, inst, err, "Step function trapped during rollback replay.");
             return null;
         };
     }
@@ -258,7 +309,7 @@ pub fn runResetLeakCheck(
     const t0 = sys.nowMonotonic(io);
     try inst.resetState();
     _ = inst.call(spec.reset.name, reset_args) catch |err| {
-        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Initial reset trapped during `--reset-leak-check`.");
+        try writeTrapError(stdout, json_mode, path, inst, err, "Initial reset trapped during `--reset-leak-check`.");
         return null;
     };
     const fresh = try gpa.dupe(u8, inst.memorySliceConst());
@@ -268,12 +319,12 @@ pub fn runResetLeakCheck(
 
     for (0..RESET_LEAK_TICKS) |_| {
         _ = inst.call(spec.step.name, step_args) catch |err| {
-            try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Step function trapped during `--reset-leak-check`.");
+            try writeTrapError(stdout, json_mode, path, inst, err, "Step function trapped during `--reset-leak-check`.");
             return null;
         };
     }
     _ = inst.call(spec.reset.name, reset_args) catch |err| {
-        try json_out.writeCliError(stdout, json_mode, "E_RUN_TRAP", path, 1, 1, @errorName(err), "Second reset trapped during `--reset-leak-check`.");
+        try writeTrapError(stdout, json_mode, path, inst, err, "Second reset trapped during `--reset-leak-check`.");
         return null;
     };
     const after = inst.memorySliceConst();

@@ -9,11 +9,14 @@ const trace = @import("hull_trace");
 const emit_gpu = @import("hull_emit_gpu");
 const emit_rust = @import("hull_emit_rust");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 const layer_check = @import("layer_check.zig");
+const wgsl_expand = @import("wgsl_expand.zig");
 const json_out = @import("json_out.zig");
 
 const wgsl_check = emit_gpu.wgsl_check;
+const WGSL_VALUE_FLAGS = [_][]const u8{ "--rust-out", "--capacities-from" };
 
 pub fn wgslCodeName(code: wgsl_check.Code) []const u8 {
     return switch (code) {
@@ -126,18 +129,36 @@ fn collectWgslPaths(io: Io, gpa: std.mem.Allocator, input_path: []const u8, out:
 pub fn runWgslCheck(
     io: Io,
     gpa: std.mem.Allocator,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
-    const json_mode = json_out.hasFlag(args, "--json");
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .check);
+        return 0;
+    }
+    const json_mode = json_out.hasFlag(raw_args, "--json");
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &WGSL_VALUE_FLAGS)) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_mode, flag, "check");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
+
     var rust_out_path: ?[]const u8 = null;
+    var cap_cfg: ?[]const u8 = null;
+    var expand_structs = true;
     var inputs: std.ArrayList([]const u8) = .empty;
     defer inputs.deinit(gpa);
 
     for (args) |a| {
         if (cli.isGlobalFlag(a) or std.mem.eql(u8, a, "--json") or std.mem.eql(u8, a, "--wgsl")) continue;
-        if (std.mem.startsWith(u8, a, "--wgsl=")) {
+        if (std.mem.eql(u8, a, "--no-expand")) {
+            expand_structs = false;
+        } else if (std.mem.startsWith(u8, a, "--wgsl=")) {
             const val = a["--wgsl=".len..];
             if (val.len == 0) {
                 try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--wgsl=` requires a `.wgsl` file or directory path", "Run: `hull check --wgsl shader.wgsl` or `hull check --wgsl shaders/`.");
@@ -151,8 +172,15 @@ pub fn runWgslCheck(
                 return 1;
             }
             rust_out_path = val;
+        } else if (std.mem.startsWith(u8, a, "--capacities-from=")) {
+            const val = a["--capacities-from=".len..];
+            if (val.len == 0) {
+                try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", "", 1, 1, "`--capacities-from=` requires a non-empty `.config.hull` path", "Pass `--capacities-from=/path/to/.config.hull`.");
+                return 1;
+            }
+            cap_cfg = val;
         } else if (std.mem.startsWith(u8, a, "-")) {
-            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull check --wgsl`", "Use `--wgsl`, `--rust-out=<path>`, `--json`, or `--debug`.");
+            try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", a, 1, 1, "unknown flag for `hull check --wgsl`", "Use `--wgsl`, `--no-expand`, `--rust-out=<path>`, `--capacities-from=<path>`, `--json`, or `--debug`.");
             return 1;
         } else {
             try inputs.append(gpa, a);
@@ -177,6 +205,9 @@ pub fn runWgslCheck(
         try json_out.writeCliError(stdout, json_mode, "E_CLI_ARGS", rust_out_path.?, 1, 1, "`--rust-out=` requires a single `.wgsl` input file", "Pass one `.wgsl` file when emitting Rust bindings.");
         return 1;
     }
+
+    var structs_cache: wgsl_expand.StructsCache = .empty;
+    defer wgsl_expand.deinitCache(gpa, &structs_cache);
 
     var any_err = false;
     const multi_json = json_mode and files.items.len > 1;
@@ -215,13 +246,29 @@ pub fn runWgslCheck(
             try layer_check.checkWgslStructsLayers(io, gpa, cfg.layers.items, &cfg.packages, cdir, path, src, &layer_diags);
         };
 
+        var expand_diags: std.ArrayList(wgsl_expand.ExpandDiag) = .empty;
+        defer {
+            for (expand_diags.items) |ed| ed.deinit(gpa);
+            expand_diags.deinit(gpa);
+        }
+        var expanded: ?wgsl_expand.ExpandedWgsl = null;
+        defer if (expanded) |*ex| ex.deinit(gpa);
+        if (expand_structs and layer_diags.items.len == 0 and wgsl_expand.hasDirective(src)) {
+            expanded = try wgsl_expand.expandWgsl(io, gpa, path, src, &cfg, cap_cfg, &structs_cache, &expand_diags);
+        }
+
         const tok = if (tracer) |tr| tr.begin("wgsl_check", "gpu") else undefined;
-        var rep = try wgsl_check.check(gpa, src);
+        var rep = if (expand_diags.items.len == 0)
+            try wgsl_check.check(gpa, if (expanded) |*ex| ex.source else src)
+        else
+            wgsl_check.CheckReport{};
         defer rep.deinit(gpa);
         if (tracer) |tr| try tr.end(gpa, tok);
 
+        if (expanded) |*ex| try remapExpandedReport(gpa, ex, &rep);
+
         const elapsed_us = sys.elapsedUs(io, t0);
-        var ok = rep.isOk() and layer_diags.items.len == 0;
+        var ok = rep.isOk() and layer_diags.items.len == 0 and expand_diags.items.len == 0;
         var rust_collision = false;
 
         if (ok) {
@@ -294,12 +341,17 @@ pub fn runWgslCheck(
                 });
             }
             try stdout.writeAll("],\"compute_costs\":[");
-            for (rep.compute_costs.items, 0..) |cc, cci| {
+            for (rep.compute_costs.items, 0..) |*cc, cci| {
                 if (cci > 0) try stdout.writeByte(',');
                 try json_out.writeJsonKv(stdout, "{\"name\":", cc.name);
-                try stdout.print(",\"peak_live_scalars\":{d},\"alu_ops\":{d},\"mem_ops\":{d}}}", .{
-                    cc.peak_live_scalars, cc.alu_ops, cc.mem_ops,
+                try stdout.print(",\"peak_live_scalars\":{d},\"peak_line\":{d},\"peak_live_vars\":[", .{
+                    cc.peak_live_scalars, cc.peak_line,
                 });
+                for (cc.peakLiveVars(), 0..) |vn, vi| {
+                    if (vi > 0) try stdout.writeByte(',');
+                    try json_out.writeJsonStr(stdout, vn);
+                }
+                try stdout.print("],\"alu_ops\":{d},\"mem_ops\":{d}}}", .{ cc.alu_ops, cc.mem_ops });
             }
             try writeTuneSpacesJson(stdout, rep.tune_spaces.items);
             try stdout.writeAll("],\"diagnostics\":[");
@@ -320,6 +372,15 @@ pub fn runWgslCheck(
                 try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ ld.line, ld.col });
                 try json_out.writeJsonStr(stdout, ld.message);
                 try json_out.writeJsonKv(stdout, ",\"tip\":", ld.tip);
+                try stdout.writeByte('}');
+                diag_emitted += 1;
+            }
+            for (expand_diags.items) |ed| {
+                if (diag_emitted > 0) try stdout.writeByte(',');
+                try json_out.writeJsonKv(stdout, "{\"code\":", ed.code);
+                try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ ed.line, ed.col });
+                try json_out.writeJsonStr(stdout, ed.message);
+                try json_out.writeJsonKv(stdout, ",\"tip\":", ed.tip);
                 try stdout.writeByte('}');
                 diag_emitted += 1;
             }
@@ -345,6 +406,9 @@ pub fn runWgslCheck(
             for (layer_diags.items) |ld| {
                 try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ ld.code, path, ld.line, ld.col, ld.message, ld.tip });
             }
+            for (expand_diags.items) |ed| {
+                try stdout.print("error[{s}] {s}:{d}:{d}: {s}\n  tip: {s}\n", .{ ed.code, path, ed.line, ed.col, ed.message, ed.tip });
+            }
             if (rust_collision) {
                 try stdout.print(
                     "error[E_WGSL_RUST_NAME_COLLISION] {s}:1:1: distinct WGSL bindings collide on the same Rust SCREAMING_SNAKE constant name\n",
@@ -355,4 +419,23 @@ pub fn runWgslCheck(
     }
     if (multi_json) try stdout.writeAll("\n]\n");
     return if (any_err) 1 else 0;
+}
+
+fn remapExpandedReport(gpa: std.mem.Allocator, ex: *const wgsl_expand.ExpandedWgsl, rep: *wgsl_check.CheckReport) !void {
+    for (rep.diagnostics.items) |*d| d.line = ex.mapLine(d.line).line;
+    var reg_diag_idx: usize = 0;
+    for (rep.compute_costs.items) |*cc| {
+        const mapped = ex.mapLine(cc.peak_line);
+        cc.peak_line = mapped.line;
+        if (cc.peak_live_scalars <= wgsl_check.MAX_COMPUTE_LIVE_SCALARS) continue;
+        while (reg_diag_idx < rep.diagnostics.items.len) : (reg_diag_idx += 1) {
+            if (rep.diagnostics.items[reg_diag_idx].code == .compute_reg_pressure) {
+                const new_msg = try wgsl_check.formatComputeRegPressureMessage(gpa, cc, mapped.injected_spec);
+                gpa.free(rep.diagnostics.items[reg_diag_idx].message);
+                rep.diagnostics.items[reg_diag_idx].message = new_msg;
+                reg_diag_idx += 1;
+                break;
+            }
+        }
+    }
 }

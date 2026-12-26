@@ -19,6 +19,7 @@ const cmd_vqa = @import("cmd_vqa.zig");
 const cmd_run = @import("cmd_run.zig");
 const cmd_shake = @import("cmd_shake.zig");
 const cmd_guide = @import("cmd_guide.zig");
+const cli_args = @import("cli_args.zig");
 const config_loader = @import("config_loader.zig");
 
 /// Canonical enum of live CLI verbs. Both `main` dispatch and `CLI_VERBS` derive from
@@ -78,10 +79,19 @@ pub fn main(init: std.process.Init) !void {
     var debug_mode = false;
     var json_mode = false;
     var trace_path: ?[]const u8 = null;
-    for (args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--debug")) debug_mode = true;
-        if (std.mem.eql(u8, a, "--json") or std.mem.eql(u8, a, "--a11y-json")) json_mode = true;
-        if (std.mem.startsWith(u8, a, "--trace=")) trace_path = a["--trace=".len..];
+    {
+        var ai: usize = 1;
+        while (ai < args.len) : (ai += 1) {
+            const a = args[ai];
+            if (std.mem.eql(u8, a, "--debug")) debug_mode = true;
+            if (std.mem.eql(u8, a, "--json") or std.mem.eql(u8, a, "--a11y-json")) json_mode = true;
+            if (std.mem.startsWith(u8, a, "--trace=")) {
+                trace_path = a["--trace=".len..];
+            } else if (std.mem.eql(u8, a, "--trace") and ai + 1 < args.len and !std.mem.startsWith(u8, args[ai + 1], "--")) {
+                trace_path = args[ai + 1];
+                ai += 1;
+            }
+        }
     }
 
     const tracing_on = debug_mode or trace_path != null;
@@ -110,8 +120,12 @@ pub fn main(init: std.process.Init) !void {
             .verify => exit_code = try cmd_fmt_check.runVerify(io, gpa, rest, stdout, tr_ptr),
             .vqa => exit_code = try cmd_vqa.runVqa(io, gpa, rest, stdout, tr_ptr),
             .lsp => {
-                var lsp_ctx: LspConfigCtx = .{ .io = io };
-                try lsp.runWithOptions(io, gpa, &loadLspVerifyOptions, @ptrCast(&lsp_ctx));
+                if (cli_args.hasHelpFlag(rest)) {
+                    try cli_args.printSubcommandHelp(stdout, .lsp);
+                } else {
+                    var lsp_ctx: LspConfigCtx = .{ .io = io };
+                    try lsp.runWithOptions(io, gpa, &loadLspVerifyOptions, @ptrCast(&lsp_ctx));
+                }
             },
             .trace => exit_code = try cmd_fmt_check.runTrace(io, gpa, rest, stdout),
             .guide => exit_code = try cmd_guide.runGuide(gpa, rest, stdout),
@@ -155,7 +169,7 @@ pub fn printUsage(w: anytype) !void {
         \\
         \\Usage:
         \\  hull fmt [--check|--write] [--debug] [--trace=f.json] <file.hull...>
-        \\  hull check [--budget] [--layout] [--wgsl] [--rust-out=<path>] [--capacities-from=<.config.hull>] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
+        \\  hull check [--budget] [--layout] [--wgsl] [--no-expand] [--rust-out=<path>] [--capacities-from=<.config.hull>] [--json] [--fix] [--debug] [--trace=f.json] <file.hull...|path.wgsl|dir>
         \\  hull audit [--json] [--fix] [--seal=pure|ui|charts|full] [--debug] [--trace=f.json] <file.hull...>
         \\  hull test [--headless] [--parallel] [--json] [--debug] <file.hull...>
         \\  hull render <file.hull> [--svg[=<out.svg>]] [--a11y-json] [--dark] [--width=1280] [--height=800]
@@ -206,4 +220,5 @@ test {
     _ = @import("tests_rng_parity.zig");
     _ = @import("tests_tune_cli.zig");
     _ = @import("tests_aosoa_cli.zig");
+    _ = @import("tests_wgsl_expand_cli.zig");
 }

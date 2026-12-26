@@ -8,6 +8,7 @@ const sys = @import("hull_sys");
 const trace = @import("hull_trace");
 const vqa = @import("hull_vqa");
 const json_out = @import("json_out.zig");
+const cli_args = @import("cli_args.zig");
 const vqa_args = @import("vqa_args.zig");
 const vqa_json = @import("vqa_json.zig");
 
@@ -177,6 +178,10 @@ pub fn runVqa(
     stdout: anytype,
     tracer: ?*trace.Tracer,
 ) !u8 {
+    if (cli_args.hasHelpFlag(args)) {
+        try cli_args.printSubcommandHelp(stdout, .vqa);
+        return 0;
+    }
     var opts: vqa_args.Options = .{};
     defer opts.deinit(gpa);
     var paths: std.ArrayList([]const u8) = .empty;

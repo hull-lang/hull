@@ -6,6 +6,7 @@
 const std = @import("std");
 const guide_docs = @import("hull_guide_docs");
 const cli = @import("main.zig");
+const cli_args = @import("cli_args.zig");
 const json_out = @import("json_out.zig");
 
 pub const OVERVIEW_SNIPPET: []const u8 =
@@ -132,8 +133,21 @@ fn suggestTopic(query: []const u8) ?[]const u8 {
     return null;
 }
 
-pub fn runGuide(gpa: std.mem.Allocator, args: []const []const u8, stdout: anytype) !u8 {
-    const json_mode = json_out.hasFlag(args, "--json");
+pub fn runGuide(gpa: std.mem.Allocator, raw_args: []const []const u8, stdout: anytype) !u8 {
+    if (cli_args.hasHelpFlag(raw_args)) {
+        try cli_args.printSubcommandHelp(stdout, .guide);
+        return 0;
+    }
+    const json_mode = json_out.hasFlag(raw_args, "--json");
+    var norm = switch (try cli_args.normalizeArgs(gpa, raw_args, &.{})) {
+        .ok => |n| n,
+        .missing_value => |flag| {
+            try cli_args.writeMissingValueError(stdout, json_mode, flag, "guide");
+            return 1;
+        },
+    };
+    defer norm.deinit(gpa);
+    const args = norm.items;
     var topic_arg: ?[]const u8 = null;
 
     for (args) |a| {

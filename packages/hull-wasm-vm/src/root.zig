@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const eng = @import("engine.zig");
 const decode = @import("decode.zig");
 const exec = @import("exec.zig");
 
@@ -12,6 +13,8 @@ pub const FuncType = ir.FuncType;
 pub const ExportKind = ir.ExportKind;
 pub const Export = ir.Export;
 pub const VmError = ir.VmError;
+pub const TrapKind = eng.TrapKind;
+pub const TrapInfo = eng.TrapInfo;
 pub const IndirectTraceFn = ir.IndirectTraceFn;
 pub const IndirectTraceHook = ir.IndirectTraceHook;
 pub const SimdOp = ir.S;
@@ -55,6 +58,10 @@ pub const Module = struct {
     pub fn exports(self: *const Module) []const Export {
         return self.inner.exports;
     }
+
+    pub fn funcName(self: *const Module, idx: u32) ?[]const u8 {
+        return self.inner.funcName(idx);
+    }
 };
 
 pub const Instance = struct {
@@ -74,6 +81,10 @@ pub const Instance = struct {
 
     pub fn call(self: *Instance, name: []const u8, args: []const Value) VmError!?Value {
         return self.inner.call(name, args);
+    }
+
+    pub fn lastTrap(self: *const Instance) ?TrapInfo {
+        return self.inner.last_trap;
     }
 
     pub fn setIndirectTrace(self: *Instance, hook: ?IndirectTraceHook) void {
@@ -133,6 +144,7 @@ pub const Instance = struct {
 test {
     _ = @import("tests_simd.zig");
     _ = @import("tests_wasm_vm.zig");
+    _ = @import("tests_trap_info.zig");
     _ = @import("tests_lowering.zig");
     _ = @import("tests_robustness.zig");
 }

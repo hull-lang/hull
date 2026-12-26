@@ -378,6 +378,7 @@ pub const Module = struct {
     arena: std.heap.ArenaAllocator.State = .init,
     types: []FuncType = &.{},
     funcs: []FuncDef = &.{},
+    func_names: []?[]u8 = &.{},
     exports: []Export = &.{},
     globals: []GlobalDef = &.{},
     data_segs: []DataSeg = &.{},
@@ -402,5 +403,16 @@ pub const Module = struct {
             }
         }
         return error.ExportNotFound;
+    }
+
+    /// Returns the decoded `name`-section or exported name for `func_idx`, if any.
+    pub fn funcName(self: *const Module, func_idx: u32) ?[]const u8 {
+        if (func_idx < self.func_names.len) {
+            if (self.func_names[func_idx]) |n| return n;
+        }
+        for (self.exports) |e| {
+            if (e.kind == .func and e.index == func_idx) return e.name;
+        }
+        return null;
     }
 };

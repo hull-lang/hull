@@ -43,6 +43,8 @@ pub const EntryPointBindingMeta = bnd_chk.EntryPointBindingMeta;
 pub const StructMeta = struct { name: []const u8, size: u32, align_bytes: u32 };
 pub const FragCostMeta = perf_chk.FragCostMeta;
 pub const ComputeCostMeta = compute_perf.ComputeCostMeta;
+pub const MAX_COMPUTE_LIVE_SCALARS = compute_perf.MAX_COMPUTE_LIVE_SCALARS;
+pub const formatComputeRegPressureMessage = compute_perf.formatRegPressureMessage;
 pub const TuneSpaceMeta = tune_meta.TuneSpaceMeta;
 
 pub const Diagnostic = struct {

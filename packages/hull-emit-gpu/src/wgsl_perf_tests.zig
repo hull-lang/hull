@@ -296,3 +296,56 @@ test "wgsl_compute_perf: a block-local in a loop body is dead after its block, a
     try std.testing.expect(carried >= 65);
     try std.testing.expect(rep.hasCode(.compute_reg_pressure));
 }
+
+test "wgsl_compute_perf: peak_line and peak_live_vars attribute register pressure across helpers and in warning message" {
+    const gpa = std.testing.allocator;
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+        \\fn helper_mats(a: mat4x4<f32>) -> mat4x4<f32> {
+        \\  let hb: mat4x4<f32> = a * a;
+        \\  let hc: mat4x4<f32> = hb + a;
+        \\  return hc;
+        \\}
+        \\@compute @workgroup_size(64)
+        \\fn cs_heavy(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let idx = gid.x;
+        \\  let m0: mat4x4<f32> = mat4x4<f32>(buf[idx], buf[idx + 1u], buf[idx + 2u], buf[idx + 3u]);
+        \\  let m1: mat4x4<f32> = m0 * 2.0;
+        \\  let m2: mat4x4<f32> = m1 + m0;
+        \\  let m3: mat4x4<f32> = helper_mats(m2);
+        \\  buf[idx] = m3[0] + m2[0] + m1[0] + m0[0];
+        \\}
+    ;
+    var rep = try wchk.check(gpa, wgsl);
+    defer rep.deinit(gpa);
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 1), rep.compute_costs.items.len);
+    const cc = &rep.compute_costs.items[0];
+    try std.testing.expectEqualStrings("cs_heavy", cc.name);
+    try std.testing.expect(cc.peak_live_scalars > 64);
+    // Peak occurs inside `helper_mats` at line 4 (`let hc = hb + a;`), with caller m0/m1/idx + callee a/hb/hc live.
+    try std.testing.expectEqual(@as(u32, 4), cc.peak_line);
+    const vars = cc.peakLiveVars();
+    try std.testing.expect(vars.len >= 5);
+    var saw_m0 = false;
+    var saw_hb = false;
+    var saw_hc = false;
+    for (vars) |vn| {
+        if (std.mem.eql(u8, vn, "m0")) saw_m0 = true;
+        if (std.mem.eql(u8, vn, "hb")) saw_hb = true;
+        if (std.mem.eql(u8, vn, "hc")) saw_hc = true;
+    }
+    try std.testing.expect(saw_m0 and saw_hb and saw_hc);
+
+    var checked_warn = false;
+    for (rep.diagnostics.items) |d| {
+        if (d.code == .compute_reg_pressure) {
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "at line 4") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "top live vars:") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.message, "m0") != null);
+            checked_warn = true;
+        }
+    }
+    try std.testing.expect(checked_warn);
+}

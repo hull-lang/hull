@@ -16,8 +16,8 @@ pub fn halt(_: Ip, _: Fp, _: [*]u8, _: usize, _: *Machine, _: Table) Exit {
     return .done;
 }
 
-pub fn trapUnreachable(_: Ip, _: Fp, _: [*]u8, _: usize, _: *Machine, _: Table) Exit {
-    return .unreachable_executed;
+pub fn trapUnreachable(ip: Ip, _: Fp, _: [*]u8, _: usize, m: *Machine, _: Table) Exit {
+    return eng.trap(m, ip, .unreachable_executed);
 }
 
 pub fn jmp(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
@@ -28,7 +28,7 @@ pub fn truth(comptime when: bool, comptime trap: bool) eng.Handler {
     return struct {
         fn h(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
             if ((eng.get(u32, fp, ip[0].b) != 0) == when) {
-                if (trap) return .unreachable_executed;
+                if (trap) return eng.trap(m, ip, .unreachable_executed);
                 return eng.next(eng.jump(ip), fp, mem, len, m, table);
             }
             return eng.next(ip + 1, fp, mem, len, m, table);
@@ -40,7 +40,7 @@ pub fn truth(comptime when: bool, comptime trap: bool) eng.Handler {
 /// are passed in place.
 pub fn call(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
     const callee = &m.mod.funcs[@intCast(ip[0].x.u64)];
-    if (m.depth == ir.max_call_depth) return .call_stack_exhausted;
+    if (m.depth == ir.max_call_depth) return eng.trap(m, ip, .call_stack_exhausted);
     m.frames[m.depth] = .{ .ip = ip + 1, .fp_delta = ip[0].a };
     m.depth += 1;
     const base: Fp = @alignCast(fp + ip[0].a);
@@ -56,19 +56,19 @@ fn funcTypesEqual(a: ir.FuncType, b: ir.FuncType) bool {
 
 pub fn callIndirect(ip: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Table) Exit {
     const slot = eng.get(u32, fp, ip[0].b);
-    if (slot >= m.mod.table_entries.len) return .undefined_table_element;
-    const func_idx = m.mod.table_entries[slot] orelse return .undefined_table_element;
+    if (slot >= m.mod.table_entries.len) return eng.trap(m, ip, .undefined_table_element);
+    const func_idx = m.mod.table_entries[slot] orelse return eng.trap(m, ip, .undefined_table_element);
     const callee = &m.mod.funcs[func_idx];
     if (!funcTypesEqual(m.mod.types[callee.type_idx], m.mod.types[ip[0].x.w.lo])) {
-        return .indirect_call_type_mismatch;
+        return eng.trap(m, ip, .indirect_call_type_mismatch);
     }
     if (m.indirect_trace) |hook| hook.callback(hook.ctx, ip[0].x.w.hi, slot);
-    if (m.depth == ir.max_call_depth) return .call_stack_exhausted;
+    if (m.depth == ir.max_call_depth) return eng.trap(m, ip, .call_stack_exhausted);
     m.frames[m.depth] = .{ .ip = ip + 1, .fp_delta = ip[0].a };
     m.depth += 1;
     const at = (@intFromPtr(fp) - @intFromPtr(m.stack.ptr)) + ip[0].a;
     const end = at + callee.frame_bytes;
-    if (end > m.stack.len) m.growStack(end) catch |err| return eng.exitOf(err);
+    if (end > m.stack.len) m.growStack(end) catch |err| return eng.trap(m, ip, eng.exitOf(err));
     const base: Fp = @alignCast(m.stack.ptr + at);
     if (callee.zero_len > 0) @memset(base[callee.zero_off..][0..callee.zero_len], 0);
     return eng.next(callee.insts.ptr, base, mem, len, m, table);
@@ -83,7 +83,7 @@ pub fn enterSlow(_: Ip, fp: Fp, mem: [*]u8, len: usize, m: *Machine, table: Tabl
     const callee = &m.mod.funcs[@intCast(site[0].x.u64)];
     const at = @intFromPtr(fp) - @intFromPtr(m.stack.ptr);
     const end = at + callee.frame_bytes;
-    if (end > m.stack.len) m.growStack(end) catch |err| return eng.exitOf(err);
+    if (end > m.stack.len) m.growStack(end) catch |err| return eng.trap(m, site, eng.exitOf(err));
     const base: Fp = @alignCast(m.stack.ptr + at);
     @memset(base[callee.zero_off..][0..callee.zero_len], 0);
     return eng.next(callee.insts.ptr, base, mem, len, m, table);
