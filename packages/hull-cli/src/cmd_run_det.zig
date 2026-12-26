@@ -195,10 +195,12 @@ pub fn writeTrapError(
     const cause = ti.kind.description();
     const tip = trapActionTip(ti.kind);
     var msg_buf: [384]u8 = undefined;
-    const msg = if (ti.func_name) |fname|
-        std.fmt.bufPrint(&msg_buf, "{s} in function `{s}` (func#{d}, pc={d}): {s}", .{ kind_name, fname, ti.func_idx, ti.pc, cause }) catch kind_name
-    else
-        std.fmt.bufPrint(&msg_buf, "{s} in func#{d} (pc={d}): {s}", .{ kind_name, ti.func_idx, ti.pc, cause }) catch kind_name;
+    const msg = if (ti.func_name) |fname| blk: {
+        const max_name: usize = 128;
+        const shown = fname[0..@min(fname.len, max_name)];
+        const dots: []const u8 = if (fname.len > max_name) "..." else "";
+        break :blk std.fmt.bufPrint(&msg_buf, "{s} in function `{s}{s}` (func#{d}, pc={d}): {s}", .{ kind_name, shown, dots, ti.func_idx, ti.pc, cause }) catch kind_name;
+    } else std.fmt.bufPrint(&msg_buf, "{s} in func#{d} (pc={d}): {s}", .{ kind_name, ti.func_idx, ti.pc, cause }) catch kind_name;
 
     if (json_mode) {
         try json_out.writeJsonKv(w, "{\"ok\":false,\"code\":\"E_RUN_TRAP\",\"file\":", path);

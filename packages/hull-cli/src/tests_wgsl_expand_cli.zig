@@ -345,4 +345,42 @@ test "hull run reports exact E_RUN_TRAP function name, pc, and cause for Unreach
     const htrap = p_hull.value.object.get("trap").?.object;
     try std.testing.expectEqualStrings("IntegerDivideByZero", htrap.get("kind").?.string);
     try std.testing.expectEqualStrings("divide_action", htrap.get("func").?.string);
+
+    // 3. Long (>300-char) trapping Wasm export name truncates safely without dropping func#, pc=, or cause!
+    const long_name = "long_trap_" ++ ("a" ** 310);
+    comptime std.debug.assert(long_name.len == 320);
+    var long_wasm: std.ArrayList(u8) = .empty;
+    defer long_wasm.deinit(gpa);
+    try long_wasm.appendSlice(gpa, &.{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F, // t0: (i32, i32) -> i32
+        0x03, 0x02, 0x01, 0x00, // f0: t0
+    });
+    // Export section: 1 export of 320-byte name (320 = 0xC0 0x02 in uleb128; payload = 1 + 2 + 320 + 2 = 325 = 0xC5 0x02)
+    try long_wasm.appendSlice(gpa, &.{ 0x07, 0xC5, 0x02, 0x01, 0xC0, 0x02 });
+    try long_wasm.appendSlice(gpa, long_name);
+    try long_wasm.appendSlice(gpa, &.{ 0x00, 0x00 });
+    try long_wasm.appendSlice(gpa, &.{ 0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6D, 0x0B });
+    const long_wpath = dir ++ "/long_trap.wasm";
+    try sys.writeFile(io, long_wpath, long_wasm.items);
+
+    const call_arg = long_name ++ "(7,0)";
+    var aw_lh: Io.Writer.Allocating = .init(gpa);
+    defer aw_lh.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{ long_wpath, "--call", call_arg }, &aw_lh.writer, null));
+    try std.testing.expect(std.mem.indexOf(u8, aw_lh.written(), "IntegerDivideByZero") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_lh.written(), "func#0, pc=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_lh.written(), "division or remainder by zero") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw_lh.written(), "...`") != null);
+
+    var aw_lj: Io.Writer.Allocating = .init(gpa);
+    defer aw_lj.deinit();
+    try std.testing.expectEqual(@as(u8, 1), try cmd_run.runWasm(io, gpa, &.{ long_wpath, "--call", call_arg, "--json" }, &aw_lj.writer, null));
+    var p_long = try std.json.parseFromSlice(std.json.Value, gpa, aw_lj.written(), .{});
+    defer p_long.deinit();
+    const lobj = p_long.value.object;
+    const lmsg = lobj.get("message").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, lmsg, "func#0, pc=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lmsg, "division or remainder by zero") != null);
+    try std.testing.expectEqualStrings(long_name, lobj.get("trap").?.object.get("func").?.string);
 }

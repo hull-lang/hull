@@ -95,44 +95,41 @@ pub fn computeCallOverlap(
     return res;
 }
 
-pub fn recordPeakVars(
-    out_vars: *[MAX_PEAK_LIVE_VARS][]const u8,
-    out_count: *u8,
-    caller_vars: []const LiveVar,
-    own_vars: []const LiveVar,
+pub fn insertTopLiveVar(
+    top: *[MAX_PEAK_LIVE_VARS]LiveVar,
+    top_len: *usize,
+    lv: LiveVar,
 ) void {
-    var merged: [128]LiveVar = undefined;
-    var n: usize = 0;
-    const sources = [_][]const LiveVar{ caller_vars, own_vars };
-    for (sources) |src| {
-        for (src) |lv| {
-            var found = false;
-            for (merged[0..n]) |*ex| {
-                if (std.mem.eql(u8, ex.name, lv.name)) {
-                    if (lv.width > ex.width) ex.width = lv.width;
-                    found = true;
-                    break;
+    var i: usize = 0;
+    while (i < top_len.*) : (i += 1) {
+        if (std.mem.eql(u8, top[i].name, lv.name)) {
+            if (lv.width > top[i].width) {
+                top[i].width = lv.width;
+                var j = i;
+                while (j > 0 and top[j - 1].width < top[j].width) : (j -= 1) {
+                    const tmp = top[j - 1];
+                    top[j - 1] = top[j];
+                    top[j] = tmp;
                 }
             }
-            if (!found and n < merged.len) {
-                merged[n] = lv;
-                n += 1;
-            }
+            return;
         }
     }
-    // Stable insertion sort by descending scalar width so heaviest offenders appear first.
-    var i: usize = 1;
-    while (i < n) : (i += 1) {
-        const key = merged[i];
-        var j = i;
-        while (j > 0 and merged[j - 1].width < key.width) : (j -= 1) {
-            merged[j] = merged[j - 1];
+    if (top_len.* < MAX_PEAK_LIVE_VARS) {
+        var j = top_len.*;
+        while (j > 0 and top[j - 1].width < lv.width) : (j -= 1) {
+            top[j] = top[j - 1];
         }
-        merged[j] = key;
+        top[j] = lv;
+        top_len.* += 1;
+        return;
     }
-    const cnt = @min(n, MAX_PEAK_LIVE_VARS);
-    for (0..cnt) |k| out_vars[k] = merged[k].name;
-    out_count.* = @intCast(cnt);
+    if (lv.width <= top[MAX_PEAK_LIVE_VARS - 1].width) return;
+    var j: usize = MAX_PEAK_LIVE_VARS - 1;
+    while (j > 0 and top[j - 1].width < lv.width) : (j -= 1) {
+        top[j] = top[j - 1];
+    }
+    top[j] = lv;
 }
 
 pub fn formatRegPressureMessage(

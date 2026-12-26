@@ -29,21 +29,20 @@ const CallSite = struct {
     tok: usize,
     live_at_call: u32 = 0,
     overlap_scalars: u32 = 0,
-    live_vars: std.ArrayList(LiveVar) = .empty,
 };
 
 const FuncCost = struct {
     own_peak: u32 = 0,
+    own_peak_tok: ?usize = null,
     own_peak_line: u32 = 0,
-    own_peak_vars: std.ArrayList(LiveVar) = .empty,
     alu_ops: u32 = 0,
     mem_ops: u32 = 0,
+    locals: std.ArrayList(LocalLive) = .empty,
     param_widths: std.ArrayList(u32) = .empty,
     calls: std.ArrayList(CallSite) = .empty,
     fn deinit(self: *FuncCost, gpa: std.mem.Allocator) void {
-        self.own_peak_vars.deinit(gpa);
+        self.locals.deinit(gpa);
         self.param_widths.deinit(gpa);
-        for (self.calls.items) |*cs| cs.live_vars.deinit(gpa);
         self.calls.deinit(gpa);
     }
 };
@@ -155,8 +154,7 @@ fn analyzeFunc(
     all_costs: []const FuncCost,
     out: *FuncCost,
 ) !void {
-    var locals: std.ArrayList(LocalLive) = .empty;
-    defer locals.deinit(gpa);
+    const locals = &out.locals;
     var scope_ends: std.ArrayList(usize) = .empty;
     defer scope_ends.deinit(gpa);
     var loop_ends: std.ArrayList(usize) = .empty;
@@ -269,36 +267,28 @@ fn analyzeFunc(
         }
     }
     out.own_peak = peak;
-    if (peak_tok) |pt| {
-        out.own_peak_line = toks[pt].line;
-        for (locals.items) |lv| if (lv.decl_tok <= pt and pt <= lv.last_use) {
-            try out.own_peak_vars.append(gpa, .{ .name = lv.name, .width = lv.width });
-        };
-    }
+    out.own_peak_tok = peak_tok;
+    if (peak_tok) |pt| out.own_peak_line = toks[pt].line;
     for (out.calls.items) |*cs| {
         cs.live_at_call = liveSumAt(locals.items, cs.tok);
         const ov = meta_mod.computeCallOverlap(toks, cs.tok, locals.items, all_costs[cs.callee].param_widths.items);
         cs.overlap_scalars = @min(ov.overlap, cs.live_at_call);
-        for (locals.items, 0..) |lv, li| {
-            if (lv.decl_tok <= cs.tok and cs.tok <= lv.last_use) {
-                var is_ov = false;
-                for (ov.seen[0..ov.seen_len]) |sidx| if (sidx == li) {
-                    is_ov = true;
-                    break;
-                };
-                if (!is_ov) try cs.live_vars.append(gpa, .{ .name = lv.name, .width = lv.width });
-            }
-        }
     }
 }
+
+const PathStep = struct { caller_fi: usize, call_idx: usize };
 
 const Accum = struct {
     peak_scalars: u32 = 0,
     peak_line: u32 = 0,
-    peak_vars: [MAX_PEAK_LIVE_VARS][]const u8 = undefined,
-    peak_var_count: u8 = 0,
+    peak_fi: usize = 0,
+    peak_path: std.ArrayList(PathStep) = .empty,
     alu_ops: u32 = 0,
     mem_ops: u32 = 0,
+
+    fn deinit(self: *Accum, gpa: std.mem.Allocator) void {
+        self.peak_path.deinit(gpa);
+    }
 };
 
 fn walkCompute(
@@ -308,7 +298,7 @@ fn walkCompute(
     visiting: []bool,
     fi: usize,
     caller_live: u32,
-    active_vars: *std.ArrayList(LiveVar),
+    path_stack: *std.ArrayList(PathStep),
     acc: *Accum,
 ) std.mem.Allocator.Error!void {
     if (visiting[fi]) return;
@@ -320,18 +310,51 @@ fn walkCompute(
     if (total > acc.peak_scalars or (acc.peak_line == 0 and total == acc.peak_scalars)) {
         acc.peak_scalars = total;
         acc.peak_line = if (c.own_peak_line > 0) c.own_peak_line else funcs[fi].loc.line;
-        meta_mod.recordPeakVars(&acc.peak_vars, &acc.peak_var_count, active_vars.items, c.own_peak_vars.items);
+        acc.peak_fi = fi;
+        acc.peak_path.clearRetainingCapacity();
+        try acc.peak_path.appendSlice(gpa, path_stack.items);
     }
     acc.alu_ops +|= c.alu_ops;
     acc.mem_ops +|= c.mem_ops;
-    const saved_len = active_vars.items.len;
-    defer active_vars.shrinkRetainingCapacity(saved_len);
-    for (c.calls.items) |cs| {
-        active_vars.shrinkRetainingCapacity(saved_len);
-        try active_vars.appendSlice(gpa, cs.live_vars.items);
+    for (c.calls.items, 0..) |cs, ci| {
+        try path_stack.append(gpa, .{ .caller_fi = fi, .call_idx = ci });
+        defer _ = path_stack.pop();
         const base_live = caller_live +| (cs.live_at_call -| cs.overlap_scalars);
-        try walkCompute(gpa, costs, funcs, visiting, cs.callee, base_live, active_vars, acc);
+        try walkCompute(gpa, costs, funcs, visiting, cs.callee, base_live, path_stack, acc);
     }
+}
+
+fn resolveWinningPeakVars(
+    toks: []const Token,
+    costs: []const FuncCost,
+    acc: *const Accum,
+    out_vars: *[MAX_PEAK_LIVE_VARS][]const u8,
+) u8 {
+    var top: [MAX_PEAK_LIVE_VARS]LiveVar = undefined;
+    var top_len: usize = 0;
+    for (acc.peak_path.items) |step| {
+        const caller = &costs[step.caller_fi];
+        const cs = caller.calls.items[step.call_idx];
+        const ov = meta_mod.computeCallOverlap(toks, cs.tok, caller.locals.items, costs[cs.callee].param_widths.items);
+        for (caller.locals.items, 0..) |lv, li| {
+            if (lv.decl_tok <= cs.tok and cs.tok <= lv.last_use) {
+                var is_ov = false;
+                for (ov.seen[0..ov.seen_len]) |sidx| if (sidx == li) {
+                    is_ov = true;
+                    break;
+                };
+                if (!is_ov) meta_mod.insertTopLiveVar(&top, &top_len, .{ .name = lv.name, .width = lv.width });
+            }
+        }
+    }
+    const peak_fn = &costs[acc.peak_fi];
+    if (peak_fn.own_peak_tok) |pt| {
+        for (peak_fn.locals.items) |lv| if (lv.decl_tok <= pt and pt <= lv.last_use) {
+            meta_mod.insertTopLiveVar(&top, &top_len, .{ .name = lv.name, .width = lv.width });
+        };
+    }
+    for (0..top_len) |i| out_vars[i] = top[i].name;
+    return @intCast(top_len);
 }
 
 pub fn checkComputePerf(
@@ -384,24 +407,33 @@ pub fn checkComputePerf(
     defer gpa.free(visiting);
     @memset(visiting, false);
 
-    var active_vars: std.ArrayList(LiveVar) = .empty;
-    defer active_vars.deinit(gpa);
+    var path_stack: std.ArrayList(PathStep) = .empty;
+    defer path_stack.deinit(gpa);
+    var acc: Accum = .{};
+    defer acc.deinit(gpa);
 
     for (funcs, 0..) |f, fi| {
         if (!f.is_compute) continue;
-        active_vars.clearRetainingCapacity();
-        var acc: Accum = .{};
-        try walkCompute(gpa, costs, funcs, visiting, fi, 0, &active_vars, &acc);
+        path_stack.clearRetainingCapacity();
+        acc.peak_scalars = 0;
+        acc.peak_line = 0;
+        acc.peak_fi = fi;
+        acc.peak_path.clearRetainingCapacity();
+        acc.alu_ops = 0;
+        acc.mem_ops = 0;
+        try walkCompute(gpa, costs, funcs, visiting, fi, 0, &path_stack, &acc);
+        var raw_vars: [MAX_PEAK_LIVE_VARS][]const u8 = undefined;
+        const var_cnt = resolveWinningPeakVars(toks, costs, &acc, &raw_vars);
         var meta: ComputeCostMeta = .{
             .name = try rep.dupeOwned(gpa, f.name),
             .peak_live_scalars = acc.peak_scalars,
             .peak_line = if (acc.peak_line > 0) acc.peak_line else f.loc.line,
-            .peak_live_var_count = acc.peak_var_count,
+            .peak_live_var_count = var_cnt,
             .alu_ops = acc.alu_ops,
             .mem_ops = acc.mem_ops,
         };
-        for (0..acc.peak_var_count) |vi| {
-            meta.peak_live_vars[vi] = try rep.dupeOwned(gpa, acc.peak_vars[vi]);
+        for (0..var_cnt) |vi| {
+            meta.peak_live_vars[vi] = try rep.dupeOwned(gpa, raw_vars[vi]);
         }
         try rep.compute_costs.append(gpa, meta);
         if (meta.peak_live_scalars > MAX_COMPUTE_LIVE_SCALARS) {

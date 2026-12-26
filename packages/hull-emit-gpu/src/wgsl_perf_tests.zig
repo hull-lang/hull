@@ -349,3 +349,74 @@ test "wgsl_compute_perf: peak_line and peak_live_vars attribute register pressur
     }
     try std.testing.expect(checked_warn);
 }
+
+test "wgsl_compute_perf: 512 locals + 512 helper calls stays strictly O(N) memory (< 2 MB peak)" {
+    const base_gpa = std.testing.allocator;
+    var wgsl: std.ArrayList(u8) = .empty;
+    defer wgsl.deinit(base_gpa);
+    try wgsl.appendSlice(base_gpa,
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<f32>;
+        \\fn bump(x: f32) -> f32 { let t = x + 1.0; return t * 0.5; }
+        \\@compute @workgroup_size(64)
+        \\fn cs_many(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  let idx = gid.x;
+        \\  var acc: f32 = 0.0;
+        \\
+    );
+    const N: usize = 512;
+    for (0..N) |i| {
+        try wgsl.print(base_gpa, "  let v{d}: f32 = buf[idx + {d}u];\n", .{ i, i });
+    }
+    for (0..N) |i| {
+        try wgsl.print(base_gpa, "  acc = acc + bump(v{d});\n", .{i});
+    }
+    try wgsl.appendSlice(base_gpa, "  buf[idx] = acc;\n}\n");
+
+    const PeakTracker = struct {
+        backing: std.mem.Allocator,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live = self.live - memory.len + new_len;
+            if (self.live > self.peak) self.peak = self.live;
+            return ptr;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret_addr);
+            self.live -= memory.len;
+        }
+    };
+
+    var tracker: PeakTracker = .{ .backing = base_gpa };
+    var rep = try wchk.check(tracker.allocator(), wgsl.items);
+    defer rep.deinit(tracker.allocator());
+
+    try std.testing.expect(rep.isOk());
+    try std.testing.expectEqual(@as(usize, 1), rep.compute_costs.items.len);
+    const cc = &rep.compute_costs.items[0];
+    try std.testing.expect(cc.peak_live_scalars >= 512);
+    try std.testing.expectEqual(@as(usize, 32), cc.peakLiveVars().len);
+    // O(N) peak allocation must stay well below 2 MB (was >6 MB / 26.7 MB at N=1024 before fix).
+    try std.testing.expect(tracker.peak < 2 * 1024 * 1024);
+}
