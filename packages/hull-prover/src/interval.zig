@@ -225,6 +225,25 @@ pub const Interval = struct {
         return .{ .value = res, .div_by_zero = true };
     }
 
+    fn remUnsignedNonZero(a: Interval, b: Interval) Interval {
+        if (a.isBottom() or b.isBottom()) return BOTTOM;
+        if (a.lo >= 0) return remNonZero(a, b);
+        const max_b = @max(abs128(b.lo), abs128(b.hi));
+        const bound: i128 = if (max_b >= POS_INF) POS_INF else max_b - 1;
+        return range(0, bound);
+    }
+
+    /// Sound unsigned remainder (`u8`/`u16`/`u32`/`u64`): always yields `[0, max(b) - 1]`
+    /// even when `a` is an arbitrary or wrapped expression.
+    pub fn remUnsigned(a: Interval, b: Interval) DivResult {
+        if (a.isBottom() or b.isBottom()) return .{ .value = BOTTOM, .div_by_zero = false };
+        if (b.containsZero()) {
+            return .{ .value = remUnsignedNonZero(a, b.meet(range(1, POS_INF))), .div_by_zero = true };
+        }
+        if (b.hi <= 0) return .{ .value = BOTTOM, .div_by_zero = false };
+        return .{ .value = remUnsignedNonZero(a, b), .div_by_zero = false };
+    }
+
     pub fn bitAnd(a: Interval, b: Interval) Interval {
         if (a.isBottom() or b.isBottom()) return BOTTOM;
         if (a.isSingleton()) |av| {

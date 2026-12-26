@@ -11,6 +11,7 @@ const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const call_mod = @import("wgsl_call.zig");
 const rng = @import("wasm_rng.zig");
+const math_ext = @import("wasm_math_ext.zig");
 const stmt_mod = @import("wgsl_stmt.zig");
 
 const lexer = syntax.lexer;
@@ -24,7 +25,7 @@ pub fn hasSharedFunctions(unit: *const syntax.ParsedUnit) bool {
     return std.mem.indexOfScalar(bool, unit.parse.decls.items(.is_shared), true) != null;
 }
 
-/// Appends the `hash_u32` / `rand_f32` helper functions that GPU code in `unit` calls.
+/// Appends the `hash_u32` / `rand_f32` / `f32_to_f16` / `f16_to_f32` helpers called in GPU code.
 pub fn appendRngHelpers(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -32,9 +33,16 @@ pub fn appendRngHelpers(
     unit: *const syntax.ParsedUnit,
 ) std.mem.Allocator.Error!void {
     const uses_rand = ir.compute_sig.isCalledInGpuCode(source, unit, "rand_f32");
-    if (!uses_rand and !ir.compute_sig.isCalledInGpuCode(source, unit, "hash_u32")) return;
-    try out.appendSlice(gpa, rng.WGSL_HASH_U32);
-    if (uses_rand) try out.appendSlice(gpa, rng.WGSL_RAND_F32);
+    if (uses_rand or ir.compute_sig.isCalledInGpuCode(source, unit, "hash_u32")) {
+        try out.appendSlice(gpa, rng.WGSL_HASH_U32);
+        if (uses_rand) try out.appendSlice(gpa, rng.WGSL_RAND_F32);
+    }
+    if (ir.compute_sig.isCalledInGpuCode(source, unit, "f32_to_f16")) {
+        try out.appendSlice(gpa, math_ext.WGSL_F32_TO_F16);
+    }
+    if (ir.compute_sig.isCalledInGpuCode(source, unit, "f16_to_f32")) {
+        try out.appendSlice(gpa, math_ext.WGSL_F16_TO_F32);
+    }
 }
 
 /// Creates a lowerer that is positioned on the body of declaration `decl_idx`.

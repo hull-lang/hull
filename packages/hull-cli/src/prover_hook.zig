@@ -21,7 +21,7 @@ pub fn hasProvableAction(unit: *const syntax.ParsedUnit) bool {
         var i: usize = bs;
         while (i < limit) : (i += 1) {
             switch (tags[i]) {
-                .l_bracket, .slash, .percent, .plus, .minus, .star, .plus_eq, .minus_eq => return true,
+                .l_bracket, .slash, .percent, .plus, .minus, .star, .plus_eq, .minus_eq, .kw_for => return true,
                 else => {},
             }
         }

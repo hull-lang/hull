@@ -338,13 +338,13 @@ pub fn runExtraTarget(
             const elapsed_us = sys.elapsedUs(io, t0);
             if (rbundle.compute_wgsl) |cw| {
                 try stdout.print(
-                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, compute.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
-                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, cw.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
+                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, compute.wgsl={d}B, tables={d}, shared_fns={d}, actions={d}, {d} us)\n",
+                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, cw.len, rbundle.table_count, rbundle.shared_fn_count, rbundle.action_count, elapsed_us },
                 );
             } else {
                 try stdout.print(
-                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, tables={d}, shared_fns={d}, {d} us)\n",
-                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, rbundle.table_count, rbundle.shared_fn_count, elapsed_us },
+                    "built {s} -> {s}/ [rust] (hull_layout.rs={d}B, structs.wgsl={d}B, tables={d}, shared_fns={d}, actions={d}, {d} us)\n",
+                    .{ path, out_dir, rbundle.layout_rs.len, rbundle.structs_wgsl.len, rbundle.table_count, rbundle.shared_fn_count, rbundle.action_count, elapsed_us },
                 );
             }
             return 0;

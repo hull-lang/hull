@@ -120,8 +120,12 @@ const Ctx = struct {
         }
     }
 
-    pub fn evalDivRem(self: *Ctx, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, emit_checks: bool) !iv.AbsVal {
-        return cdiag.evalDivRem(self, a, b, rhs_is_lit_zero, span, is_rem, emit_checks);
+    pub fn evalDivRem(self: *Ctx, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, is_unsigned: bool, emit_checks: bool) !iv.AbsVal {
+        return cdiag.evalDivRem(self, a, b, rhs_is_lit_zero, span, is_rem, is_unsigned, emit_checks);
+    }
+
+    pub fn checkForBound(self: *Ctx, start_iv: iv.Interval, end_iv: iv.Interval, inclusive: bool, span: Span) !void {
+        return cdiag.checkForBound(self, start_iv, end_iv, inclusive, span);
     }
 
     pub fn checkBounds(self: *Ctx, table_name: []const u8, col_name: []const u8, cap: i64, idx: iv.Interval, span: Span) !void {
