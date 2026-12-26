@@ -20,8 +20,9 @@ fn isFloatOrVecTypeName(name: []const u8) bool {
 
 fn isFloatBuiltin(name: []const u8) bool {
     const fns = [_][]const u8{
-        "f32",   "f64", "sqrt",  "floor", "ceil", "round", "trunc",      "sin",      "cos", "exp",
-        "atan2", "pow", "fract", "sign",  "fma",  "mix",   "smoothstep", "rand_f32",
+        "f32",   "f64", "sqrt",  "floor", "ceil", "round", "trunc",      "sin",         "cos",        "exp",
+        "exp2",  "log", "log2",  "tanh",  "atan2", "pow",  "fract",      "sign",        "fma",        "mix",
+        "smoothstep",   "rand_f32",       "bitcast_f32",   "f16_to_f32",
     };
     for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
     return false;
@@ -102,7 +103,8 @@ fn exprLooksFloat(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: 
 
 fn isIntCast(name: []const u8) bool {
     return std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "u32") or
-        std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "bool");
+        std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "bool") or
+        std.mem.eql(u8, name, "bitcast_u32") or std.mem.eql(u8, name, "f32_to_f16");
 }
 
 /// Checks one identifier: a float builtin call, a `table.column` read, or a parameter or local.

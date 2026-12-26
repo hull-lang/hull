@@ -43,9 +43,12 @@ pub fn execFor(ctx: anytype, env: *Env, pos: *usize, limit: usize, emit_checks: 
     pos.* = ts.skipComments(tags, rb + 1, limit);
     const dd = ts.findTopLevelTag(tags, range_r, .dot_dot) orelse return;
     const inclusive = dd + 1 < range_r.end and tags[dd + 1] == .eq and starts[dd + 1] == starts[dd] + 2;
-    const s_val = (try ee.evalExprRange(ctx, env, .{ .start = range_r.start, .end = dd }, emit_checks)).val;
-    const e_val = (try ee.evalExprRange(ctx, env, .{ .start = if (inclusive) dd + 2 else dd + 1, .end = range_r.end }, emit_checks)).val;
+    const s_ev = try ee.evalExprRange(ctx, env, .{ .start = range_r.start, .end = dd }, emit_checks);
+    const e_ev = try ee.evalExprRange(ctx, env, .{ .start = if (inclusive) dd + 2 else dd + 1, .end = range_r.end }, emit_checks);
+    const s_val = s_ev.val;
+    const e_val = e_ev.val;
     if (s_val.isBottom() or e_val.isBottom()) { env.reachable = false; return; }
+    if (emit_checks) try ctx.checkForBound(s_val.iv, e_val.iv, inclusive, ts.spanOfRange(ctx.source, ctx.tokens, range_r));
     const iter_iv = iv.Interval.range(s_val.iv.lo, if (inclusive) e_val.iv.hi else iv.Interval.satSub1(e_val.iv.hi));
     if (iter_iv.isBottom()) return;
     const iter_abs = iv.AbsVal.fromInterval(iter_iv);

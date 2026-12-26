@@ -410,7 +410,7 @@ test "race_check atomic: warns on zero-step, masked, ORed, unkeyed/stale-key, lo
         \\@compute(64)
         \\fn zero_trip_loop_idx(i: u32, u: Cfg, o: mut Out) {
         \\  let mut idx = 0u
-        \\  for k in 0..u.n { idx = i }
+        \\  for k in 0..min(u.n, 64u) { idx = i }
         \\  if idx < 64 { o.val[idx] = i }
         \\}
         ,

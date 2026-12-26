@@ -24,18 +24,19 @@ const SlabLayout = layout.SlabLayout;
 /// Casts and math builtins that `hull-emit-wasm` and WGSL both implement for scalars.
 const KERNEL_BUILTINS = [_][]const u8{
     "f32",          "i32",          "u32",  "bool",  "sqrt",       "floor",      "ceil",     "round",    "trunc",
-    "sin",          "cos",          "exp",  "atan2", "pow",        "abs",        "min",      "max",      "clamp",
-    "fma",          "mix",          "sign", "fract", "smoothstep", "atomic_add", "hash_u32", "rand_f32", "wrapping_add",
-    "wrapping_mul", "wrapping_sub",
+    "sin",          "cos",          "exp",  "exp2",  "log",        "log2",       "tanh",     "atan2",    "pow",
+    "abs",          "min",          "max",  "clamp", "fma",        "mix",        "sign",     "fract",    "smoothstep",
+    "atomic_add",   "hash_u32",     "rand_f32",      "wrapping_add", "wrapping_mul", "wrapping_sub",
+    "bitcast_u32",  "bitcast_f32",  "f32_to_f16",    "f16_to_f32",
 };
 
 const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4" };
 
 const GPU_EXTRA_BUILTINS = [_][]const u8{
-    "tan",       "asin",        "acos",        "atan",    "sinh",      "cosh",       "tanh",
-    "exp2",      "log",         "log2",        "step",    "dot",       "cross",      "length",
+    "tan",       "asin",        "acos",        "atan",    "sinh",      "cosh",
+    "step",      "dot",         "cross",       "length",
     "distance",  "normalize",   "reflect",     "saturate", "select",   "inverseSqrt", "radians",
-    "degrees",   "bitcast_u32", "bitcast_f32",
+    "degrees",
 };
 
 fn inList(list: []const []const u8, name: []const u8) bool {

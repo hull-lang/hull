@@ -38,7 +38,7 @@ const GPU_BUILTINS = [_][]const u8{
     "cross",       "length",       "distance",     "normalize",    "reflect",     "fract",      "sign",
     "fma",         "saturate",     "select",       "inverseSqrt",  "radians",     "degrees",    "hash_u32",
     "rand_f32",    "wrapping_add", "wrapping_mul", "wrapping_sub", "dpdx",        "dpdy",       "fwidth",
-    "bitcast_u32", "bitcast_f32",
+    "bitcast_u32", "bitcast_f32", "f32_to_f16", "f16_to_f32",
 };
 
 fn eql(a: []const u8, b: []const u8) bool {

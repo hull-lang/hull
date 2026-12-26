@@ -12,7 +12,9 @@ const emit_gpu = @import("hull_emit_gpu");
 
 pub const rust_layout = @import("rust_layout.zig");
 pub const rust_shared_fn = @import("rust_shared_fn.zig");
+pub const rust_action = @import("rust_action.zig");
 pub const rust_wgsl_bindings = @import("rust_wgsl_bindings.zig");
+const mh = @import("rust_math_helpers.zig");
 
 pub const RustBundle = struct {
     layout_rs: []u8,
@@ -20,6 +22,7 @@ pub const RustBundle = struct {
     compute_wgsl: ?[]u8 = null,
     table_count: u32 = 0,
     shared_fn_count: u32 = 0,
+    action_count: u32 = 0,
 
     pub fn deinit(self: *RustBundle, gpa: std.mem.Allocator) void {
         gpa.free(self.layout_rs);
@@ -72,7 +75,45 @@ pub fn emitRustBundle(
     errdefer rs_out.deinit(gpa);
 
     try rust_layout.appendRustLayout(gpa, &rs_out, &layout);
-    const shared_fn_count = try rust_shared_fn.appendSharedFnsRust(gpa, &rs_out, source, unit);
+
+    var shared_arena = std.heap.ArenaAllocator.init(gpa);
+    defer shared_arena.deinit();
+    var used_helpers = mh.HelperSet.initEmpty();
+    var action_helpers = rust_action.ActionHelperSet.initEmpty();
+    var shared_sigs: std.StringHashMapUnmanaged(rust_shared_fn.SharedFnSig) = .empty;
+
+    var shared_buf: std.ArrayList(u8) = .empty;
+    defer shared_buf.deinit(gpa);
+    const shared_fn_count = try rust_shared_fn.appendSharedFnsRustCollect(
+        gpa,
+        shared_arena.allocator(),
+        &shared_buf,
+        source,
+        unit,
+        &used_helpers,
+        &shared_sigs,
+    );
+
+    var action_buf: std.ArrayList(u8) = .empty;
+    defer action_buf.deinit(gpa);
+    const action_count = try rust_action.appendActionsRust(
+        gpa,
+        &action_buf,
+        source,
+        unit,
+        ir_mod,
+        &layout,
+        funcs.items,
+        &shared_sigs,
+        &used_helpers,
+        &action_helpers,
+    );
+
+    try mh.emitUsedHelpers(gpa, &rs_out, used_helpers);
+    try rust_action.emitUsedActionHelpers(gpa, &rs_out, action_helpers);
+    try rs_out.appendSlice(gpa, shared_buf.items);
+    try rs_out.appendSlice(gpa, action_buf.items);
+
     const layout_rs = try rs_out.toOwnedSlice(gpa);
     errdefer gpa.free(layout_rs);
 
@@ -82,6 +123,7 @@ pub fn emitRustBundle(
         .compute_wgsl = compute_wgsl,
         .table_count = @intCast(layout.tables.items.len),
         .shared_fn_count = shared_fn_count,
+        .action_count = action_count,
     };
 }
 
@@ -97,6 +139,7 @@ pub fn emitWgslRustBindings(
 test {
     _ = @import("tests.zig");
     _ = @import("tests_parity.zig");
+    _ = @import("tests_action_parity.zig");
     _ = @import("tests_trailing_comma.zig");
     _ = @import("tests_alloc_failure.zig");
 }

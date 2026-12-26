@@ -34,10 +34,16 @@ pub const MathHelperIndices = struct {
     sin: ?u32 = null,
     cos: ?u32 = null,
     exp: ?u32 = null,
+    exp2: ?u32 = null,
+    log: ?u32 = null,
+    log2: ?u32 = null,
+    tanh: ?u32 = null,
     atan2: ?u32 = null,
     pow: ?u32 = null,
     hash_u32: ?u32 = null,
     rand_f32: ?u32 = null,
+    f32_to_f16: ?u32 = null,
+    f16_to_f32: ?u32 = null,
 };
 
 pub const CompileError = error{
