@@ -120,8 +120,12 @@ const Ctx = struct {
         }
     }
 
-    pub fn evalDivRem(self: *Ctx, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, emit_checks: bool) !iv.AbsVal {
-        return cdiag.evalDivRem(self, a, b, rhs_is_lit_zero, span, is_rem, emit_checks);
+    pub fn evalDivRem(self: *Ctx, a: iv.AbsVal, b: iv.AbsVal, rhs_is_lit_zero: bool, span: Span, is_rem: bool, int_ty: ?iv.IntType, emit_checks: bool) !iv.AbsVal {
+        return cdiag.evalDivRem(self, a, b, rhs_is_lit_zero, span, is_rem, int_ty, emit_checks);
+    }
+
+    pub fn checkForBound(self: *Ctx, start_iv: iv.Interval, end_iv: iv.Interval, inclusive: bool, span: Span) !void {
+        return cdiag.checkForBound(self, start_iv, end_iv, inclusive, span);
     }
 
     pub fn checkBounds(self: *Ctx, table_name: []const u8, col_name: []const u8, cap: i64, idx: iv.Interval, span: Span) !void {
@@ -215,7 +219,15 @@ const Ctx = struct {
             env.vars[vid] = v;
             env.setDeclFloat(vid, target_is_float);
             env.setDeclInt(vid, target_ty != null);
-            if (target_is_float) env.setType(vid, true, null) else if (target_ty == null) env.setType(vid, rhs.is_float, rhs.int_ty) else env.setType(vid, false, target_ty);
+            if (target_is_float) {
+                env.setType(vid, true, null);
+            } else if (target_ty != null) {
+                env.setType(vid, false, target_ty);
+            } else if (rhs.is_float) {
+                env.setType(vid, true, null);
+            } else {
+                env.setType(vid, false, rhs.int_ty orelse .i32);
+            }
         }
         if (v.isBottom()) env.reachable = false;
     }
@@ -368,12 +380,19 @@ const Ctx = struct {
             if (self.act.findVar(name)) |vid| {
                 const flt = if (am.kind == .eq) ((rhs_ev.is_float or env.isDeclFloat(vid)) and !env.isDeclInt(vid)) else (env.isFloat(vid) or rhs_ev.is_float);
                 var v = try typed.applyAssign(self, am.kind, .{ .val = env.vars[vid], .span = rhs_ev.span, .is_float = env.isFloat(vid), .int_ty = env.int_tys[vid] }, rhs_ev, emit_checks);
-                if (env.isDeclInt(vid)) if (env.int_tys[vid]) |ty| {
-                    if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, name, v.iv, rhs_ev.span);
-                    v = v.meet(iv.AbsVal.fromInterval(ty.range()));
-                };
+                if (env.int_tys[vid]) |ty| {
+                    if (env.isDeclInt(vid)) {
+                        if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, name, v.iv, rhs_ev.span);
+                        v = v.meet(iv.AbsVal.fromInterval(ty.range()));
+                    } else if (!flt and !v.isBottom() and !v.iv.isSubsetOf(ty.range())) {
+                        // Inferred local keeps its static Wasm integer type across assignments;
+                        // out-of-range values wrap/reinterpret into `ty.range()`.
+                        v = iv.AbsVal.fromInterval(ty.range());
+                    }
+                }
                 env.vars[vid] = v;
-                env.setType(vid, flt, if (env.isDeclInt(vid)) env.int_tys[vid] else if (am.kind == .eq) rhs_ev.int_ty else env.int_tys[vid]);
+                const next_ty = if (flt) null else (env.int_tys[vid] orelse if (am.kind == .eq) rhs_ev.int_ty else null);
+                env.setType(vid, flt, next_ty);
                 if (v.isBottom()) env.reachable = false;
             }
             return;

@@ -7,6 +7,7 @@ const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const expr_mod = @import("wgsl_expr.zig");
 const rng = @import("wasm_rng.zig");
+const math_ext = @import("wasm_math_ext.zig");
 
 const CompileError = low_mod.CompileError;
 const Expr = val.Expr;
@@ -50,6 +51,8 @@ const Shape = enum {
     deriv,
     bitcast_u32,
     bitcast_f32,
+    f32_to_f16,
+    f16_to_f32,
 };
 
 const builtins = std.StaticStringMap(Shape).initComptime(.{
@@ -79,6 +82,7 @@ const builtins = std.StaticStringMap(Shape).initComptime(.{
     .{ "wrapping_sub", .wrapping_sub }, .{ "dpdx", .deriv },
     .{ "dpdy", .deriv },                .{ "fwidth", .deriv },
     .{ "bitcast_u32", .bitcast_u32 },   .{ "bitcast_f32", .bitcast_f32 },
+    .{ "f32_to_f16", .f32_to_f16 },     .{ "f16_to_f32", .f16_to_f32 },
 });
 
 /// Builtins that emitted code calls even when the `.hull` source does not name them.
@@ -256,6 +260,20 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
         },
         .bitcast_u32 => return parseBitcast(low, tok, .u32_t, "u32"),
         .bitcast_f32 => return parseBitcast(low, tok, .f32_t, "f32"),
+        .f32_to_f16 => {
+            if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+            const x = try expr_mod.parseExprAs(low, .f32_t);
+            try closeCall(low, true);
+            low.inlined_bytes +|= math_ext.WGSL_F32_TO_F16.len;
+            return finish(low, tok, "_hull_f32_to_f16", .u32_t, &.{x});
+        },
+        .f16_to_f32 => {
+            if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+            const h = try expr_mod.parseExprAs(low, .u32_t);
+            try closeCall(low, true);
+            low.inlined_bytes +|= math_ext.WGSL_F16_TO_F32.len;
+            return finish(low, tok, "_hull_f16_to_f32", .f32_t, &.{h});
+        },
         else => {},
     }
 

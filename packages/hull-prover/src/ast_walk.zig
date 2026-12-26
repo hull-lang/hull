@@ -268,6 +268,7 @@ pub const ActionView = struct {
                                         iv.AbsVal.TOP;
                                     if (self.internVar(fkey, init_v)) |vid| {
                                         if (colIsFloat(col)) self.markParamFloat(vid);
+                                        if (colIntType(col)) |it| self.var_types[vid] = it;
                                     }
                                 }
                             }

@@ -9,6 +9,7 @@ const ir = @import("hull_ir");
 pub const wasm_enc = @import("wasm_enc.zig");
 pub const wasm_enc_ext = @import("wasm_enc_ext.zig");
 pub const wasm_math_helpers = @import("wasm_math_helpers.zig");
+pub const wasm_math_ext = @import("wasm_math_ext.zig");
 pub const soa_kernels = @import("soa_kernels.zig");
 pub const physics_kernels = @import("physics_kernels.zig");
 pub const table_kernels = @import("table_kernels.zig");

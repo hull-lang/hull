@@ -269,6 +269,10 @@ pub const IntType = enum {
         return AbsVal.fromInterval(self.range());
     }
 
+    pub inline fn isUnsigned(self: IntType) bool {
+        return self == .u8 or self == .u16 or self == .u32 or self == .u64;
+    }
+
     pub fn name(self: IntType) []const u8 {
         return @tagName(self);
     }

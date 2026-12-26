@@ -183,13 +183,62 @@ pub fn compileCall(fc: *FuncCompiler, name: []const u8) CompileError!ExprVal {
         return .{ .ty = .f32_t };
     }
 
-    if (std.mem.eql(u8, name, "sin") or std.mem.eql(u8, name, "cos") or std.mem.eql(u8, name, "exp")) {
+    if (std.mem.eql(u8, name, "sin") or std.mem.eql(u8, name, "cos") or
+        std.mem.eql(u8, name, "exp") or std.mem.eql(u8, name, "exp2") or
+        std.mem.eql(u8, name, "log") or std.mem.eql(u8, name, "log2") or
+        std.mem.eql(u8, name, "tanh"))
+    {
         if (fc.peek() == .r_paren) return error.ArityMismatch;
         try expr.compileExprAs(fc, .f32_t);
         try expectCloseParen(fc, true);
-        if (std.mem.eql(u8, name, "sin")) try ext.call(&fc.fb, fc.math_helpers.sin.?)
-        else if (std.mem.eql(u8, name, "cos")) try ext.call(&fc.fb, fc.math_helpers.cos.?)
-        else try ext.call(&fc.fb, fc.math_helpers.exp.?);
+        const callee_idx = if (std.mem.eql(u8, name, "sin")) fc.math_helpers.sin.?
+        else if (std.mem.eql(u8, name, "cos")) fc.math_helpers.cos.?
+        else if (std.mem.eql(u8, name, "exp")) fc.math_helpers.exp.?
+        else if (std.mem.eql(u8, name, "exp2")) fc.math_helpers.exp2.?
+        else if (std.mem.eql(u8, name, "log")) fc.math_helpers.log.?
+        else if (std.mem.eql(u8, name, "log2")) fc.math_helpers.log2.?
+        else fc.math_helpers.tanh.?;
+        try ext.call(&fc.fb, callee_idx);
+        return .{ .ty = .f32_t };
+    }
+
+    if (std.mem.eql(u8, name, "bitcast_u32")) {
+        if (fc.peek() == .r_paren) return error.ArityMismatch;
+        const val = try expr.compileExprVal(fc, .f32_t);
+        try expectCloseParen(fc, true);
+        if (val.ty == .f32_t) {
+            try ext.i32ReinterpretF32(&fc.fb);
+        } else if (val.ty != .i32_t and val.ty != .u32_t) {
+            return error.TypeMismatch;
+        }
+        return .{ .ty = .u32_t };
+    }
+
+    if (std.mem.eql(u8, name, "bitcast_f32")) {
+        if (fc.peek() == .r_paren) return error.ArityMismatch;
+        const val = try expr.compileExprVal(fc, .u32_t);
+        try expectCloseParen(fc, true);
+        if (val.ty == .i32_t or val.ty == .u32_t) {
+            try ext.f32ReinterpretI32(&fc.fb);
+        } else if (val.ty != .f32_t) {
+            return error.TypeMismatch;
+        }
+        return .{ .ty = .f32_t };
+    }
+
+    if (std.mem.eql(u8, name, "f32_to_f16")) {
+        if (fc.peek() == .r_paren) return error.ArityMismatch;
+        try expr.compileExprAs(fc, .f32_t);
+        try expectCloseParen(fc, true);
+        try ext.call(&fc.fb, fc.math_helpers.f32_to_f16.?);
+        return .{ .ty = .u32_t };
+    }
+
+    if (std.mem.eql(u8, name, "f16_to_f32")) {
+        if (fc.peek() == .r_paren) return error.ArityMismatch;
+        try expr.compileExprAs(fc, .u32_t);
+        try expectCloseParen(fc, true);
+        try ext.call(&fc.fb, fc.math_helpers.f16_to_f32.?);
         return .{ .ty = .f32_t };
     }
 

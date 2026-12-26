@@ -332,8 +332,9 @@ pub fn colLanes(st: schema.ScalarType) u32 {
 pub fn isBuiltinName(name: []const u8) bool {
     const builtins = [_][]const u8{
         "f32",   "f64",  "i32",  "u32",   "i64",  "u64",   "bool", "some",
-        "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "atan2", "pow",
+        "sqrt",  "floor", "ceil", "round", "trunc", "sin",  "cos",   "exp",  "exp2", "log", "log2", "tanh", "atan2", "pow",
         "abs",   "min",  "max",  "clamp", "fract", "sign",  "fma",   "mix",  "smoothstep", "select",
+        "bitcast_u32", "bitcast_f32", "f32_to_f16", "f16_to_f32",
         "insert", "alive", "delete", "atomic_add", "hash_u32", "rand_f32", "wrapping_add", "wrapping_mul", "wrapping_sub",
     };
     for (builtins) |b| if (std.mem.eql(u8, name, b)) return true;

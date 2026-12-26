@@ -86,6 +86,9 @@ pub fn evalBuiltin(name: []const u8, args: []const ExprVal, span: Span) ?ExprVal
     if ((std.mem.eql(u8, name, "hash_u32") or std.mem.eql(u8, name, "bitcast_u32")) and args.len == 1) {
         return .{ .val = AbsVal.fromInterval(IntType.u32.range()), .span = span, .int_ty = .u32 };
     }
+    if (std.mem.eql(u8, name, "f32_to_f16") and args.len == 1) {
+        return .{ .val = AbsVal.fromInterval(Interval.range(0, 65535)), .span = span, .int_ty = .u32 };
+    }
     if (std.mem.eql(u8, name, "rand_f32") and args.len == 1) {
         return .{ .val = AbsVal.fromInterval(Interval.range(0, 1)), .span = span, .is_float = true };
     }
@@ -122,13 +125,14 @@ pub fn applyAssign(ctx: anytype, kind: aw.ts.AssignKind, cur: ExprVal, rhs: Expr
         .add, .div, .eq, .mul, .rem, .sub => return AbsVal.TOP,
         else => {},
     };
+    const res_ty = resultType(cur, rhs);
     return switch (kind) {
         .eq => rhs.val,
         .add => cur.val.add(rhs.val),
         .sub => cur.val.sub(rhs.val),
         .mul => cur.val.mul(rhs.val),
-        .div => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, false, emit_checks),
-        .rem => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, true, emit_checks),
+        .div => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, false, res_ty, emit_checks),
+        .rem => try ctx.evalDivRem(cur.val, rhs.val, rhs.is_literal_zero, rhs.span, true, res_ty, emit_checks),
         .bit_and => evalBitOp(.@"and", cur, rhs),
         .bit_or => evalBitOp(.@"or", cur, rhs),
         .bit_xor => evalBitOp(.xor, cur, rhs),

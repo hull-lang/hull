@@ -24,7 +24,7 @@ pub const HelperId = enum(u6) {
     sqrt, abs, floor, ceil, round, trunc, min, max, clamp,
     exp, exp2, log, log2, pow, mix, smoothstep, step,
     dot, cross, length, distance, normalize, reflect, fract, sign, fma, saturate, inverse_sqrt, radians, degrees,
-    hash_u32, rand_f32,
+    hash_u32, rand_f32, f32_to_f16, f16_to_f32,
 };
 pub const HelperSet = std.EnumSet(HelperId);
 
@@ -122,6 +122,7 @@ pub fn lookupHelper(name: []const u8) ?HelperId {
         .{ "saturate", HelperId.saturate }, .{ "inverseSqrt", HelperId.inverse_sqrt },
         .{ "radians", HelperId.radians }, .{ "degrees", HelperId.degrees },
         .{ "hash_u32", HelperId.hash_u32 }, .{ "rand_f32", HelperId.rand_f32 },
+        .{ "f32_to_f16", HelperId.f32_to_f16 }, .{ "f16_to_f32", HelperId.f16_to_f32 },
     };
     inline for (map) |e| {
         if (std.mem.eql(u8, name, e[0])) return e[1];
@@ -145,6 +146,7 @@ pub fn helperFnName(id: HelperId) []const u8 {
         .saturate => "_hull_saturate", .inverse_sqrt => "_hull_inverse_sqrt",
         .radians => "_hull_radians", .degrees => "_hull_degrees",
         .hash_u32 => "_hull_hash_u32", .rand_f32 => "_hull_rand_f32",
+        .f32_to_f16 => "_hull_f32_to_f16", .f16_to_f32 => "_hull_f16_to_f32",
     };
 }
 
@@ -192,6 +194,8 @@ fn helperDef(id: HelperId) []const u8 {
         .degrees => "#[inline] fn _hull_degrees(x: f32) -> f32 { x.to_degrees() }\n",
         .hash_u32 => "#[inline] fn _hull_hash_u32(x: u32) -> u32 { let s = x.wrapping_mul(747796405).wrapping_add(2891336453); let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277803737); (w >> 22) ^ w }\n",
         .rand_f32 => "#[inline] fn _hull_rand_f32(seed: u32) -> f32 { ((_hull_hash_u32(seed) >> 8) as f32) * (1.0 / 16777216.0) }\n",
+        .f32_to_f16 => "#[inline] fn _hull_f32_to_f16(x: f32) -> u32 { let b = x.to_bits(); let s = (b >> 16) & 0x8000; let e = (b >> 23) & 0xFF; let m = b & 0x007F_FFFF; if e == 0xFF { return if m == 0 { s | 0x7C00 } else { s | 0x7E00 | (m >> 13) }; } if e > 142 { return s | 0x7C00; } if e < 113 { if e < 102 { return s; } let full = m | 0x0080_0000; let sh = 126 - e; let mid = 1u32 << (sh - 1); let rm = full & ((1u32 << sh) - 1); let mut q = full >> sh; if rm > mid || (rm == mid && (q & 1) != 0) { q += 1; } return s | q; } let mut raw = ((e - 112) << 10) | (m >> 13); let rm = m & 0x1FFF; if rm > 0x1000 || (rm == 0x1000 && (raw & 1) != 0) { raw += 1; } s | raw }\n",
+        .f16_to_f32 => "#[inline] fn _hull_f16_to_f32(h: u32) -> f32 { let b = h & 0xFFFF; let s = (b & 0x8000) << 16; let e = (b >> 10) & 0x1F; let m = b & 0x03FF; if e == 0 { if m == 0 { return f32::from_bits(s); } let v = (m as f32) * 5.9604644775390625e-8; return f32::from_bits(s | v.to_bits()); } if e == 31 { return if m == 0 { f32::from_bits(s | 0x7F80_0000) } else { f32::from_bits(s | 0x7FC0_0000 | (m << 13)) }; } f32::from_bits(s | ((e + 112) << 23) | (m << 13)) }\n",
     };
 }
 
@@ -224,11 +228,15 @@ fn lowerPolyMath(arena: std.mem.Allocator, name: []const u8, args: []const ExprO
     {
         const it = resolveIntOpType(args[0].ty, args[1].ty, expected) orelse .i32_t;
         const op = if (name[1] == 'i') "min" else "max";
-        const a0 = if (args[0].ty == .int_lit and args[1].ty == .int_lit)
+        const a0 = if ((args[0].ty == .int_lit and args[1].ty == .int_lit) or (isIntType(args[0].ty) and args[0].ty != it))
             try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, rustIntName(it) })
         else
             args[0].text;
-        return .{ .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::{s}({s}, {s})", .{ op, a0, args[1].text }), .prec = 20, .ty = it };
+        const a1 = if (isIntType(args[1].ty) and args[1].ty != it)
+            try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[1].text, rustIntName(it) })
+        else
+            args[1].text;
+        return .{ .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::{s}({s}, {s})", .{ op, a0, a1 }), .prec = 20, .ty = it };
     }
     if (std.mem.eql(u8, name, "clamp") and args.len == 3 and
         isIntOrLit(args[0].ty) and isIntOrLit(args[1].ty) and isIntOrLit(args[2].ty))
@@ -236,12 +244,20 @@ fn lowerPolyMath(arena: std.mem.Allocator, name: []const u8, args: []const ExprO
         const it = resolveIntOpType(args[0].ty, args[1].ty, expected) orelse
             resolveIntOpType(args[0].ty, args[2].ty, expected) orelse .i32_t;
         const all_lit = args[0].ty == .int_lit and args[1].ty == .int_lit and args[2].ty == .int_lit;
-        const a0 = if (all_lit)
+        const a0 = if (all_lit or (isIntType(args[0].ty) and args[0].ty != it))
             try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, rustIntName(it) })
         else
             args[0].text;
+        const a1 = if (isIntType(args[1].ty) and args[1].ty != it)
+            try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[1].text, rustIntName(it) })
+        else
+            args[1].text;
+        const a2 = if (isIntType(args[2].ty) and args[2].ty != it)
+            try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[2].text, rustIntName(it) })
+        else
+            args[2].text;
         return .{
-            .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::min(core::cmp::Ord::max({s}, {s}), {s})", .{ a0, args[1].text, args[2].text }),
+            .text = try std.fmt.allocPrint(arena, "core::cmp::Ord::min(core::cmp::Ord::max({s}, {s}), {s})", .{ a0, a1, a2 }),
             .prec = 20,
             .ty = it,
         };
@@ -277,6 +293,20 @@ pub fn lowerCallExpr(
     if (args.len == 1) {
         if (std.mem.eql(u8, name, "f32") or std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "u32")) {
             return .{ .text = try std.fmt.allocPrint(arena, "(({s}) as {s})", .{ args[0].text, name }), .prec = 20, .ty = parseExprType(name) };
+        }
+        if (std.mem.eql(u8, name, "bitcast_u32")) {
+            const txt = if (isIntOrLit(args[0].ty))
+                try std.fmt.allocPrint(arena, "(({s}) as u32)", .{args[0].text})
+            else
+                try std.fmt.allocPrint(arena, "f32::to_bits({s})", .{args[0].text});
+            return .{ .text = txt, .prec = 20, .ty = .u32_t };
+        }
+        if (std.mem.eql(u8, name, "bitcast_f32")) {
+            const txt = if (args[0].ty == .f32_t)
+                try std.fmt.allocPrint(arena, "({s})", .{args[0].text})
+            else
+                try std.fmt.allocPrint(arena, "f32::from_bits(({s}) as u32)", .{args[0].text});
+            return .{ .text = txt, .prec = 20, .ty = .f32_t };
         }
         if (std.mem.eql(u8, name, "bool")) {
             const txt = if (args[0].ty == .f32_t)
@@ -339,7 +369,7 @@ pub fn lowerCallExpr(
     try buf.append(arena, '(');
     for (args, 0..) |a, ai| {
         if (ai > 0) try buf.appendSlice(arena, ", ");
-        if (hid_opt == .hash_u32 or hid_opt == .rand_f32) {
+        if (hid_opt == .hash_u32 or hid_opt == .rand_f32 or hid_opt == .f16_to_f32) {
             // Rust rejects unary `-` on a literal that the cast types as `u32`.
             const is_negative = a.ty == .int_lit and a.text[0] == '-';
             try buf.print(arena, "(({s}) as u32)", .{if (is_negative) try typedLiteral(arena, a.text, .i32_t) else a.text});
@@ -352,7 +382,7 @@ pub fn lowerCallExpr(
     try buf.append(arena, ')');
     const ret_ty: ExprType = if (hid_opt) |hid| switch (hid) {
         .cross => .vec3_t,
-        .hash_u32 => .u32_t,
+        .hash_u32, .f32_to_f16 => .u32_t,
         .normalize, .reflect => if (args.len > 0) args[0].ty else .unknown,
         else => .f32_t,
     } else fn_ret_types.get(name) orelse .unknown;

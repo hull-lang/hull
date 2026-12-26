@@ -8,9 +8,7 @@ const std = @import("std");
 const syntax = @import("hull_syntax");
 const ir = @import("hull_ir");
 const enc = @import("wasm_enc.zig");
-const math_helpers = @import("wasm_math_helpers.zig");
-const rng = @import("wasm_rng.zig");
-const math_pow = @import("wasm_math_pow.zig");
+const prog_math = @import("wasm_prog_math.zig");
 const pir = @import("wasm_prog_ir.zig");
 const ctx_mod = @import("wasm_compile_ctx.zig");
 const diag_text = @import("wasm_diag_text.zig");
@@ -54,16 +52,6 @@ pub const ProgramWasmBundle = struct {
         for (self.tune_spaces) |*sp| sp.deinit(gpa);
         if (self.tune_spaces.len > 0) gpa.free(self.tune_spaces);
     }
-};
-
-const MathUsage = struct {
-    uses_sin: bool = false,
-    uses_cos: bool = false,
-    uses_exp: bool = false,
-    uses_atan2: bool = false,
-    uses_pow: bool = false,
-    uses_hash_u32: bool = false,
-    uses_rand_f32: bool = false,
 };
 
 fn validateFunctionNames(
@@ -135,40 +123,6 @@ fn dropGpuOnlyKernels(
     funcs.shrinkRetainingCapacity(kept);
 }
 
-fn scanMathUsage(source: []const u8, unit: *const syntax.ParsedUnit, funcs: []const pir.ProgFunc) MathUsage {
-    const tokens = &unit.tokens;
-    const tags = tokens.items(.tag);
-    var u: MathUsage = .{};
-    for (funcs) |*f| {
-        var i: usize = f.body_start_tok + 1;
-        const limit: usize = f.end_tok -| 1;
-        while (i < limit) : (i += 1) {
-            if (tags[i] != .ident) continue;
-            const nxt = pir.skipComments(tags, i + 1, limit);
-            if (nxt >= limit or tags[nxt] != .l_paren) continue;
-            const w = lexer.sliceOf(source, tokens, i);
-            if (std.mem.eql(u8, w, "sin")) {
-                u.uses_sin = true;
-            } else if (std.mem.eql(u8, w, "cos")) {
-                u.uses_sin = true;
-                u.uses_cos = true;
-            } else if (std.mem.eql(u8, w, "exp")) {
-                u.uses_exp = true;
-            } else if (std.mem.eql(u8, w, "atan2")) {
-                u.uses_atan2 = true;
-            } else if (std.mem.eql(u8, w, "pow")) {
-                u.uses_pow = true;
-            } else if (std.mem.eql(u8, w, "hash_u32")) {
-                u.uses_hash_u32 = true;
-            } else if (std.mem.eql(u8, w, "rand_f32")) {
-                u.uses_hash_u32 = true;
-                u.uses_rand_f32 = true;
-            }
-        }
-    }
-    return u;
-}
-
 /// Compiles all top-level `.hull` `action` and `fn` declarations + SoA `slab` tables
 /// directly to a spec-valid WebAssembly 2.0 binary module + zero-dep ESM JS bridge.
 pub fn compileProgramWasm(
@@ -235,37 +189,8 @@ pub fn compileProgramWasmWithOptions(
 
     const state_helpers = try prune.resolveExports(gpa, source, unit, &layout, &funcs, opts.keep_exports, opts.tune_enabled, diag_out);
 
-    const math_usage = scanMathUsage(source, unit, funcs.items);
-    var helper_ids: ctx_mod.MathHelperIndices = .{};
-    var next_helper_idx: u32 = @intCast(funcs.items.len);
-    if (math_usage.uses_sin) {
-        helper_ids.sin = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_cos) {
-        helper_ids.cos = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_exp) {
-        helper_ids.exp = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_atan2) {
-        helper_ids.atan2 = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_pow) {
-        helper_ids.pow = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_hash_u32) {
-        helper_ids.hash_u32 = next_helper_idx;
-        next_helper_idx += 1;
-    }
-    if (math_usage.uses_rand_f32) {
-        helper_ids.rand_f32 = next_helper_idx;
-        next_helper_idx += 1;
-    }
+    const math_usage = prog_math.scanMathUsage(source, unit, funcs.items);
+    const helper_ids = prog_math.assignHelperIndices(math_usage, @intCast(funcs.items.len));
 
     var mod = enc.ModuleBuilder.init(gpa);
     defer mod.deinit();
@@ -336,49 +261,8 @@ pub fn compileProgramWasmWithOptions(
         }
     }
 
-    // Tree-shaken pure deterministic internal math helpers (ZERO JS Math imports!)
-    if (math_usage.uses_sin or math_usage.uses_cos or math_usage.uses_exp) {
-        const t_f32_f32 = try mod.addType(.{ .params = &.{.f32}, .results = &.{.f32} });
-        if (math_usage.uses_sin) {
-            const sin_body = try math_helpers.emitDetSinBody(gpa);
-            const actual_sin = try mod.addFunction(t_f32_f32, sin_body);
-            std.debug.assert(actual_sin == helper_ids.sin.?);
-        }
-        if (math_usage.uses_cos) {
-            const cos_body = try math_helpers.emitDetCosBody(gpa, helper_ids.sin.?);
-            const actual_cos = try mod.addFunction(t_f32_f32, cos_body);
-            std.debug.assert(actual_cos == helper_ids.cos.?);
-        }
-        if (math_usage.uses_exp) {
-            const exp_body = try math_helpers.emitDetExpBody(gpa);
-            const actual_exp = try mod.addFunction(t_f32_f32, exp_body);
-            std.debug.assert(actual_exp == helper_ids.exp.?);
-        }
-    }
-    if (math_usage.uses_atan2 or math_usage.uses_pow) {
-        const t_f32_f32_f32 = try mod.addType(.{ .params = &.{ .f32, .f32 }, .results = &.{.f32} });
-        if (math_usage.uses_atan2) {
-            const atan2_body = try math_helpers.emitDetAtan2Body(gpa);
-            const actual_atan2 = try mod.addFunction(t_f32_f32_f32, atan2_body);
-            std.debug.assert(actual_atan2 == helper_ids.atan2.?);
-        }
-        if (math_usage.uses_pow) {
-            const pow_body = try math_pow.emitDetPowBody(gpa);
-            const actual_pow = try mod.addFunction(t_f32_f32_f32, pow_body);
-            std.debug.assert(actual_pow == helper_ids.pow.?);
-        }
-    }
-
-    if (helper_ids.hash_u32) |want| {
-        const t_u32_u32 = try mod.addType(.{ .params = &.{.i32}, .results = &.{.i32} });
-        const got = try mod.addFunction(t_u32_u32, try rng.emitHashBody(gpa));
-        std.debug.assert(got == want);
-    }
-    if (helper_ids.rand_f32) |want| {
-        const t_u32_f32 = try mod.addType(.{ .params = &.{.i32}, .results = &.{.f32} });
-        const got = try mod.addFunction(t_u32_f32, try rng.emitRandBody(gpa, helper_ids.hash_u32.?));
-        std.debug.assert(got == want);
-    }
+    // Tree-shaken pure deterministic internal math, RNG & f16 helpers (ZERO JS Math imports!)
+    try prog_math.emitMathHelpers(gpa, &mod, math_usage, helper_ids);
 
     try compute_dispatch.emitComputeDispatchWrappers(gpa, &mod, &layout, funcs.items);
     try hash_mod.emitStateHelpersFiltered(gpa, &mod, &layout, state_helpers.emit_slab_hash, state_helpers.emit_reset_authoritative);

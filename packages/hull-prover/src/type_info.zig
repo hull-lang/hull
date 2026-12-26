@@ -74,7 +74,7 @@ pub fn isFloatBuiltinCall(name: []const u8) bool {
         "fwidth", "fwidthCoarse", "fwidthFine",
         "dpdx", "dpdxCoarse", "dpdxFine",
         "dpdy", "dpdyCoarse", "dpdyFine",
-        "bitcast_f32", "bitcast_f64",
+        "bitcast_f32", "bitcast_f64", "f16_to_f32",
     };
     for (fns) |f| if (std.mem.eql(u8, name, f)) return true;
     return false;
