@@ -14,9 +14,12 @@ const WGSL =
 ;
 
 const SPIN_WGSL =
+    \\const WG: u32 = 64u;
     \\@group(0) @binding(0) var<storage, read_write> flags: array<atomic<u32>>;
     \\fn is_ready(i: u32) -> bool { return atomicLoad(&flags[i]) != 0u; }
     \\@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\  { const S: u32 = 2u; for (var p: u32 = 0u; p < 128u; p += S) { _ = atomicLoad(&flags[p]); } }
+    \\  for (var p: u32 = id.x; p < 256u; p += WG) { _ = atomicLoad(&flags[p]); }
     \\  while (!is_ready(id.x)) {}
     \\}
 ;
