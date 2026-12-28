@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,20 +15,37 @@ execFileSync(HULL_BIN, ["build", "src/nn.hull", "--target=wasm", "--out=dist/was
   encoding: "utf8",
 });
 
-// Verify emitted WGSL + fused_mlp_train.wgsl with offline hull check --wgsl --json
+// Verify emitted WGSL + both fused micro-MLP shaders (portable & subgroups) with offline hull check --wgsl --json
 const wgslJson = execFileSync(
   HULL_BIN,
-  ["check", "--wgsl", "--json", "dist/wasm/structs.wgsl", "dist/wasm/compute.wgsl", "src/fused_mlp_train.wgsl"],
+  [
+    "check",
+    "--wgsl",
+    "--json",
+    "dist/wasm/structs.wgsl",
+    "dist/wasm/compute.wgsl",
+    "src/fused_mlp_train.wgsl",
+    "src/fused_mlp_train_subgroups.wgsl",
+  ],
   { cwd: ROOT, encoding: "utf8" },
 );
 const wgslReports = JSON.parse(wgslJson);
-assert.equal(wgslReports.length, 3);
+assert.equal(wgslReports.length, 4);
 for (const rep of wgslReports) {
-  assert.equal(rep.ok, true, `WGSL check failed for ${rep.path}: ${JSON.stringify(rep.diagnostics)}`);
+  assert.equal(rep.ok, true, `WGSL check failed for ${rep.file}: ${JSON.stringify(rep.diagnostics)}`);
 }
+
 const fusedRep = wgslReports[2];
 assert.equal(fusedRep.enable_f16, true, "fused_mlp_train.wgsl must declare enable f16;");
+assert.equal(fusedRep.enable_subgroups, false, "fused_mlp_train.wgsl must stay Core-portable without enable subgroups;");
+assert.equal(fusedRep.diagnostics.length, 0, `expected 0 diagnostics on fused_mlp_train.wgsl, got ${JSON.stringify(fusedRep.diagnostics)}`);
 assert(fusedRep.workgroup_bytes > 0 && fusedRep.workgroup_bytes <= 16384, `expected workgroup_bytes <= 16384, got ${fusedRep.workgroup_bytes}`);
+
+const sgRep = wgslReports[3];
+assert.equal(sgRep.enable_f16, true, "fused_mlp_train_subgroups.wgsl must declare enable f16;");
+assert.equal(sgRep.enable_subgroups, true, "fused_mlp_train_subgroups.wgsl must declare enable subgroups;");
+assert.equal(sgRep.diagnostics.length, 0, `expected 0 diagnostics on fused_mlp_train_subgroups.wgsl, got ${JSON.stringify(sgRep.diagnostics)}`);
+assert(sgRep.workgroup_bytes > 0 && sgRep.workgroup_bytes <= 16384, `expected workgroup_bytes <= 16384, got ${sgRep.workgroup_bytes}`);
 
 const { createProgram } = await import(PROG_JS_PATH);
 
@@ -53,12 +71,11 @@ test("@shared @diff activation gradients match central finite differences", () =
     approx(a.eval_grad_sigmoid(x), (a.eval_sigmoid(x + h) - a.eval_sigmoid(x - h)) / (2 * h));
     approx(a.eval_grad_softplus(x), (a.eval_softplus(x + h) - a.eval_softplus(x - h)) / (2 * h));
   }
-  // Huber loss across both quadratic (|e| <= delta) and linear (|e| > delta) regions
-  for (const [pred, target, delta] of [[0.4, 0.2, 0.5], [1.6, 0.2, 0.5], [-0.9, 0.3, 0.5]]) {
-    const fd0 = (a.eval_huber(pred + h, target, delta) - a.eval_huber(pred - h, target, delta)) / (2 * h);
-    const fd1 = (a.eval_huber(pred, target + h, delta) - a.eval_huber(pred, target - h, delta)) / (2 * h);
-    approx(a.eval_grad_huber(pred, target, delta, 0), fd0);
-    approx(a.eval_grad_huber(pred, target, delta, 1), fd1);
+  for (const [pred, goal, delta] of [[0.4, 0.2, 0.5], [1.6, 0.2, 0.5], [-0.9, 0.3, 0.5]]) {
+    const fd0 = (a.eval_huber(pred + h, goal, delta) - a.eval_huber(pred - h, goal, delta)) / (2 * h);
+    const fd1 = (a.eval_huber(pred, goal + h, delta) - a.eval_huber(pred, goal - h, delta)) / (2 * h);
+    approx(a.eval_grad_huber(pred, goal, delta, 0), fd0);
+    approx(a.eval_grad_huber(pred, goal, delta, 1), fd1);
   }
   prog.dispose();
 });
@@ -115,19 +132,219 @@ test("@compute cs_adamw_step matches CPU adamw_step bit-for-bit in Wasm", () => 
   gpu.dispose();
 });
 
-test("fused_mlp_train.wgsl fixed-point atomic gradient bound cannot wrap signed i32 across batch", () => {
-  const wgsl = readFileSync(join(ROOT, "src/fused_mlp_train.wgsl"), "utf8");
-  const wgMatch = wgsl.match(/const\s+WG:\s*u32\s*=\s*(\d+)u;/);
-  const repMatch = wgsl.match(/for\s*\(\s*var\s+rep:\s*u32\s*=\s*0u;\s*rep\s*<\s*(\d+)u;/);
-  const scaleMatch = wgsl.match(/const\s+GRAD_SCALE:\s*f32\s*=\s*([0-9.]+);/);
-  const clampMatch = wgsl.match(/clamp\(val,\s*-([0-9.]+),\s*([0-9.]+)\)/);
-  assert(wgMatch && repMatch && scaleMatch && clampMatch, "failed to parse atomic bound constants from fused_mlp_train.wgsl");
-  assert.equal(clampMatch[1], clampMatch[2], "clamp bounds must be symmetric");
-  const maxSamples = Number(wgMatch[1]) * Number(repMatch[1]);
-  const clampAbs = Number(clampMatch[2]);
-  const scale = Number(scaleMatch[1]);
-  const worstCaseSum = maxSamples * Math.trunc(clampAbs * scale);
-  assert(worstCaseSum > 0 && worstCaseSum < 0x7fffffff, `i32 atomic overflow: ${worstCaseSum}`);
+test("fused micro-MLP shaders use atomic-free f32 gradient accumulators and multi-workgroup indexing", () => {
+  for (const rel of ["src/fused_mlp_train.wgsl", "src/fused_mlp_train_subgroups.wgsl"]) {
+    const wgsl = readFileSync(join(ROOT, rel), "utf8");
+    assert(!wgsl.includes("atomicAdd(&wg_g"), `${rel} must not use fixed-point atomicAdd gradients`);
+    assert(wgsl.includes("var<workgroup> wg_g: array<f32, 1252>;"), `${rel} must accumulate gradients in f32`);
+    assert(wgsl.includes("@builtin(workgroup_id)"), `${rel} must support multi-workgroup parallel models`);
+  }
 });
 
-console.log(`hull-nn: ${passed} tests passed (fused WGSL SRAM=${fusedRep.workgroup_bytes}B, f16=${fusedRep.enable_f16})`);
+// Optional Dawn WebGPU 1-step GPU-vs-CPU analytical gradient parity across all 1,249 params (W1..B3)
+function tryLoadDawn() {
+  const require = createRequire(import.meta.url);
+  const spec = process.env.HULL_DAWN_WEBGPU_PATH || "webgpu";
+  try {
+    return require(spec);
+  } catch {
+    return null;
+  }
+}
+
+const dawn = tryLoadDawn();
+if (dawn) {
+  const { create, globals } = dawn;
+  Object.assign(globalThis, globals);
+  const gpu = create([]);
+  const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
+  if (adapter) {
+    const N = 1249;
+    const M = 4;
+    const hashU32 = (vIn) => {
+      let v = vIn >>> 0;
+      v = Math.imul(v ^ (v >>> 16), 0x7feb352d) >>> 0;
+      v = Math.imul(v ^ (v >>> 15), 0x846ca68b) >>> 0;
+      return (v ^ (v >>> 16)) >>> 0;
+    };
+    const randSigned = (seed) => (hashU32(seed) & 0x00ffffff) * (2.0 / 16777216.0) - 1.0;
+    const gelu = (x) => 0.5 * x * (1.0 + Math.tanh(Math.max(-10, Math.min(10, 0.79788456 * (x + 0.044715 * x * x * x)))));
+    const dgelu = (x) => {
+      const c = Math.max(-10, Math.min(10, 0.79788456 * (x + 0.044715 * x * x * x)));
+      const t = Math.tanh(c);
+      return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * 0.79788456 * (1.0 + 0.134145 * x * x);
+    };
+    const targetFn = (x0, x1, x2, x3) => {
+      const r = Math.sin(x0 * 2.4 + 0.3 * x1) * Math.cos(x1 * 1.9 - 0.4 * x2);
+      const ridge = 1.0 - Math.abs(Math.sin(x2 * 1.7 + x3 * 1.3));
+      return 0.55 * r + 0.45 * ridge * ridge;
+    };
+    const initW = new Float32Array(N * M);
+    let s = 42;
+    for (let m = 0; m < M; m++) {
+      const off = m * N;
+      const rnd = () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return (s / 4294967296) * 2 - 1;
+      };
+      for (let i = 0; i < 128; i++) initW[off + i] = rnd() * 0.4;
+      for (let i = 160; i < 1184; i++) initW[off + i] = rnd() * 0.18;
+      for (let i = 1216; i < 1248; i++) initW[off + i] = rnd() * 0.18;
+    }
+
+    // Independent CPU reference gradient for all M models on step 1
+    const refGrad = new Float32Array(N * M);
+    const refLoss = new Float32Array(M);
+    for (let wid = 0; wid < M; wid++) {
+      const wOff = wid * N;
+      const batchKey = hashU32(1 * M + wid);
+      let lossSum = 0;
+      for (let si = 0; si < 256; si++) {
+        const sKey = hashU32((batchKey ^ si) >>> 0);
+        const x = [randSigned(sKey), randSigned((sKey + 1) >>> 0), randSigned((sKey + 2) >>> 0), randSigned((sKey + 3) >>> 0)];
+        const h1Pre = new Float64Array(32);
+        const h1 = new Float64Array(32);
+        for (let j = 0; j < 32; j++) {
+          const r = wOff + j * 4;
+          h1Pre[j] = initW[r] * x[0] + initW[r + 1] * x[1] + initW[r + 2] * x[2] + initW[r + 3] * x[3] + initW[wOff + 128 + j];
+          h1[j] = gelu(h1Pre[j]);
+        }
+        const h2Pre = new Float64Array(32);
+        const a2 = new Float64Array(32);
+        let pred = initW[wOff + 1248];
+        for (let j = 0; j < 32; j++) {
+          let acc = initW[wOff + 1184 + j];
+          const r = wOff + 160 + j * 32;
+          for (let k = 0; k < 32; k++) acc += initW[r + k] * h1[k];
+          h2Pre[j] = acc;
+          a2[j] = gelu(acc) + h1[j];
+          pred += initW[wOff + 1216 + j] * a2[j];
+        }
+        const err = pred - targetFn(x[0], x[1], x[2], x[3]);
+        lossSum += 0.5 * err * err;
+        refGrad[wOff + 1248] += err;
+        const dp2 = new Float64Array(32);
+        for (let j = 0; j < 32; j++) {
+          refGrad[wOff + 1216 + j] += err * a2[j];
+          dp2[j] = err * initW[wOff + 1216 + j] * dgelu(h2Pre[j]);
+          refGrad[wOff + 1184 + j] += dp2[j];
+          const r = wOff + 160 + j * 32;
+          for (let k = 0; k < 32; k++) refGrad[r + k] += dp2[j] * h1[k];
+        }
+        for (let k = 0; k < 32; k++) {
+          let dh1 = err * initW[wOff + 1216 + k];
+          for (let j = 0; j < 32; j++) dh1 += dp2[j] * initW[wOff + 160 + j * 32 + k];
+          const dp1 = dh1 * dgelu(h1Pre[k]);
+          refGrad[wOff + 128 + k] += dp1;
+          for (let c = 0; c < 4; c++) refGrad[wOff + k * 4 + c] += dp1 * x[c];
+        }
+      }
+      refLoss[wid] = lossSum / 256;
+      for (let p = 0; p < N; p++) refGrad[wOff + p] /= 256;
+    }
+
+    const variants = ["src/fused_mlp_train.wgsl"];
+    const hasF16 = adapter.features.has("shader-f16");
+    const hasSg = adapter.features.has("subgroups");
+    if (hasSg) variants.push("src/fused_mlp_train_subgroups.wgsl");
+    const reqF = [];
+    if (hasF16) reqF.push("shader-f16");
+    if (hasSg) reqF.push("subgroups");
+    const requiredLimits = {};
+    if (!hasF16 && (adapter.limits?.maxComputeWorkgroupStorageSize ?? 16384) >= 24576) {
+      requiredLimits.maxComputeWorkgroupStorageSize = 24576;
+    }
+    const canRunGpu = hasF16 || requiredLimits.maxComputeWorkgroupStorageSize === 24576;
+    if (canRunGpu) {
+      const dev = await adapter.requestDevice({ requiredFeatures: reqF, requiredLimits });
+      try {
+        const createdBuffers = [];
+        for (const rel of variants) {
+          const rawWgsl = readFileSync(join(ROOT, rel), "utf8");
+          const wgsl = hasF16
+            ? rawWgsl
+            : rawWgsl
+                .replace(/^enable f16;\r?\n?/m, "")
+                .replaceAll("vec4h(", "vec4f(")
+                .replaceAll("f16(", "f32(")
+                .replaceAll("array<f16,", "array<f32,")
+                .replaceAll("array<vec4h,", "array<vec4f,");
+        dev.pushErrorScope("validation");
+        const mod = dev.createShaderModule({ code: wgsl });
+        const pipe = dev.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint: "train_step" } });
+        const pipeErr = await dev.popErrorScope();
+        assert.equal(pipeErr, null, `${rel} pipeline validation failed: ${pipeErr?.message}`);
+
+        const cfgData = new ArrayBuffer(32);
+        const cf = new Float32Array(cfgData);
+        const cu = new Uint32Array(cfgData);
+        cf[0] = 0.01; cf[1] = 0.9; cf[2] = 0.999; cf[3] = 1e-8; cf[4] = 1e-4; cu[5] = 0; cu[6] = M;
+        const cfgBuf = dev.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        dev.queue.writeBuffer(cfgBuf, 0, cfgData);
+        const bytes = N * M * 4;
+        const wBuf = dev.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const mBuf = dev.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+        const vBuf = dev.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const metBuf = dev.createBuffer({ size: M * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+        const mRead = dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        const metRead = dev.createBuffer({ size: M * 8, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        createdBuffers.push(cfgBuf, wBuf, mBuf, vBuf, metBuf, mRead, metRead);
+        dev.queue.writeBuffer(wBuf, 0, initW);
+        dev.queue.writeBuffer(mBuf, 0, new Float32Array(N * M));
+        dev.queue.writeBuffer(vBuf, 0, new Float32Array(N * M));
+        dev.queue.writeBuffer(metBuf, 0, new Float32Array(M * 2));
+
+        const bg = dev.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: cfgBuf } },
+            { binding: 1, resource: { buffer: wBuf } },
+            { binding: 2, resource: { buffer: mBuf } },
+            { binding: 3, resource: { buffer: vBuf } },
+            { binding: 4, resource: { buffer: metBuf } },
+          ],
+        });
+        const enc = dev.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(M);
+        pass.end();
+        enc.copyBufferToBuffer(mBuf, 0, mRead, 0, bytes);
+        enc.copyBufferToBuffer(metBuf, 0, metRead, 0, M * 8);
+        dev.queue.submit([enc.finish()]);
+
+        await mRead.mapAsync(GPUMapMode.READ);
+        const mOut = new Float32Array(mRead.getMappedRange().slice(0));
+        mRead.unmap();
+        await metRead.mapAsync(GPUMapMode.READ);
+        const metOut = new Float32Array(metRead.getMappedRange().slice(0));
+        metRead.unmap();
+
+        // Recover exact GPU gradients from step-1 Adam m = (1 - beta1) * g = 0.1 * g
+        let maxGradErr = 0;
+        for (let i = 0; i < N * M; i++) {
+          const gGpu = mOut[i] / 0.1;
+          assert(Number.isFinite(gGpu), `${rel} non-finite GPU gradient at idx=${i}: ${gGpu}`);
+          const err = Math.abs(gGpu - refGrad[i]);
+          if (err > maxGradErr) maxGradErr = err;
+        }
+        assert(Number.isFinite(maxGradErr) && maxGradErr < 1e-3, `${rel} GPU-vs-CPU gradient max error ${maxGradErr} exceeds 1e-3`);
+        for (let wid = 0; wid < M; wid++) {
+          assert.equal(metOut[wid * 2 + 1], 1, `${rel} model ${wid} step mismatch`);
+          approx(metOut[wid * 2], refLoss[wid], 1e-3);
+        }
+        passed += 1;
+        console.log(`PASS [${passed}]: Dawn GPU 1-step gradient parity (${rel}, ${M} models, maxErr=${maxGradErr.toExponential(2)})`);
+      }
+      for (const b of createdBuffers) b.destroy();
+    } finally {
+      dev.destroy();
+    }
+    }
+  }
+}
+
+console.log(
+  `hull-nn: ${passed} tests passed (portable SRAM=${fusedRep.workgroup_bytes}B reg=${fusedRep.compute_costs[0].peak_live_scalars}, subgroups SRAM=${sgRep.workgroup_bytes}B reg=${sgRep.compute_costs[0].peak_live_scalars})`,
+);

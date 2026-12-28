@@ -11,34 +11,81 @@ const dawnSpec = process.env.HULL_DAWN_WEBGPU_PATH || "webgpu";
 const { create, globals } = require(dawnSpec);
 Object.assign(globalThis, globals);
 
+function parseArgInt(flag, fallback) {
+  const pref = `${flag}=`;
+  const hit = process.argv.find((a) => a.startsWith(pref));
+  if (!hit) return fallback;
+  const n = Number.parseInt(hit.slice(pref.length), 10);
+  return Number.isFinite(n) && n >= 1 ? n : fallback;
+}
+
+const numModels = parseArgInt("--models", 1);
+const totalSteps = parseArgInt("--steps", 2000);
+const forceNoSubgroups = process.argv.includes("--no-subgroups");
+const forceNoF16 = process.argv.includes("--no-f16");
+
 const gpu = create([]);
 const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
 if (!adapter) throw new Error("No WebGPU adapter available");
-const hasF16 = adapter.features.has("shader-f16");
-const device = await adapter.requestDevice({ requiredFeatures: hasF16 ? ["shader-f16"] : [] });
+const hasF16 = !forceNoF16 && adapter.features.has("shader-f16");
+const hasSubgroups = !forceNoSubgroups && adapter.features.has("subgroups");
+const reqFeatures = [];
+if (hasF16) reqFeatures.push("shader-f16");
+if (hasSubgroups) reqFeatures.push("subgroups");
 
-const wgsl = readFileSync(join(ROOT, "src/fused_mlp_train.wgsl"), "utf8");
+// When shader-f16 is unavailable, f32 workgroup arrays require 23,456B (> 16 KiB Core default).
+const F32_FALLBACK_SRAM = 24576;
+const requiredLimits = {};
+if (!hasF16) {
+  const maxWgStorage = adapter.limits?.maxComputeWorkgroupStorageSize ?? 16384;
+  if (maxWgStorage < F32_FALLBACK_SRAM) {
+    throw new Error(
+      `Adapter lacks shader-f16 and maxComputeWorkgroupStorageSize (${maxWgStorage}B) < ${F32_FALLBACK_SRAM}B needed for f32 fallback`,
+    );
+  }
+  requiredLimits.maxComputeWorkgroupStorageSize = F32_FALLBACK_SRAM;
+}
+
+const device = await adapter.requestDevice({ requiredFeatures: reqFeatures, requiredLimits });
+
+const shaderFile = hasSubgroups ? "src/fused_mlp_train_subgroups.wgsl" : "src/fused_mlp_train.wgsl";
+const wgsl = readFileSync(join(ROOT, shaderFile), "utf8");
 const code = hasF16
   ? wgsl
-  : wgsl.replace("enable f16;", "").replaceAll("f16(", "f32(").replaceAll("array<f16,", "array<f32,");
+  : wgsl
+      .replace(/^enable f16;\r?\n?/m, "")
+      .replaceAll("vec4h(", "vec4f(")
+      .replaceAll("f16(", "f32(")
+      .replaceAll("array<f16,", "array<f32,")
+      .replaceAll("array<vec4h,", "array<vec4f,");
+
+device.pushErrorScope("validation");
 const module = device.createShaderModule({ code });
 const info = await module.getCompilationInfo();
 for (const m of info.messages) {
   if (m.type === "error") throw new Error(`WGSL error L${m.lineNum}: ${m.message}`);
 }
-const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "train_step" } });
+const pipeline = await device.createComputePipelineAsync({
+  layout: "auto",
+  compute: { module, entryPoint: "train_step" },
+});
+const initErr = await device.popErrorScope();
+if (initErr) throw new Error(`WebGPU pipeline validation failed: ${initErr.message}`);
 
 const N_PARAMS = 1249;
-function makeInitWeights(seed = 42) {
+function makeInitWeights(models, seed = 42) {
   let s = seed >>> 0;
   const rand = () => {
     s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
     return (s / 4294967296) * 2 - 1;
   };
-  const w = new Float32Array(N_PARAMS);
-  for (let i = 0; i < 128; i++) w[i] = rand() * 0.4;
-  for (let i = 160; i < 1184; i++) w[i] = rand() * 0.18;
-  for (let i = 1216; i < 1248; i++) w[i] = rand() * 0.18;
+  const w = new Float32Array(N_PARAMS * models);
+  for (let m = 0; m < models; m++) {
+    const off = m * N_PARAMS;
+    for (let i = 0; i < 128; i++) w[off + i] = rand() * 0.4;
+    for (let i = 160; i < 1184; i++) w[off + i] = rand() * 0.18;
+    for (let i = 1216; i < 1248; i++) w[off + i] = rand() * 0.18;
+  }
   return w;
 }
 
@@ -52,14 +99,15 @@ cfgF[2] = 0.999;
 cfgF[3] = 1e-8;
 cfgF[4] = 1e-4;
 cfgU[5] = 0;
+cfgU[6] = numModels;
 device.queue.writeBuffer(cfgBuf, 0, cfgData);
 
-const bufBytes = N_PARAMS * 4;
+const bufBytes = N_PARAMS * numModels * 4;
 const wBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 const mBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 const vBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 const metricsBuf = device.createBuffer({
-  size: 16,
+  size: Math.max(16, numModels * 8),
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
 });
 const bindGroup = device.createBindGroup({
@@ -75,39 +123,68 @@ const bindGroup = device.createBindGroup({
 
 const runner = createComputeBatchRunner({
   device,
-  stages: [{ pipeline, bindGroups: [bindGroup], workgroups: [1] }],
-  readout: { buffer: metricsBuf, byteOffset: 0, floatCount: 2 },
+  stages: [{ pipeline, bindGroups: [bindGroup], workgroups: [numModels] }],
+  readout: { buffer: metricsBuf, byteOffset: 0, floatCount: numModels * 2 },
   label: "hull-nn-fused-mlp",
 });
 
 function resetState() {
-  device.queue.writeBuffer(wBuf, 0, makeInitWeights(42));
-  device.queue.writeBuffer(mBuf, 0, new Float32Array(N_PARAMS));
-  device.queue.writeBuffer(vBuf, 0, new Float32Array(N_PARAMS));
-  device.queue.writeBuffer(metricsBuf, 0, new Float32Array([0, 0, 0, 0]));
+  device.queue.writeBuffer(wBuf, 0, makeInitWeights(numModels, 42));
+  device.queue.writeBuffer(mBuf, 0, new Float32Array(N_PARAMS * numModels));
+  device.queue.writeBuffer(vBuf, 0, new Float32Array(N_PARAMS * numModels));
+  device.queue.writeBuffer(metricsBuf, 0, new Float32Array(Math.max(4, numModels * 2)));
 }
+
+device.pushErrorScope("validation");
 
 // Warmup 250 steps
 resetState();
-await runner.runBatch(250);
+await runner.runBatch(Math.min(250, totalSteps));
 
-// Timed 2,000 steps in 1 batched submit
+// Timed run in 1 batched submit
 resetState();
 const t0 = performance.now();
-const metrics = await runner.runBatch(2000);
+const metrics = await runner.runBatch(totalSteps);
 const elapsedMs = performance.now() - t0;
 
+const runErr = await device.popErrorScope();
+if (runErr) throw new Error(`WebGPU execution validation failed: ${runErr.message}`);
+if (!metrics) throw new Error("Missing metrics readout");
+
+let meanLoss = 0;
+let maxLoss = 0;
+for (let m = 0; m < numModels; m++) {
+  const l = metrics[m * 2];
+  const st = metrics[m * 2 + 1];
+  if (!Number.isFinite(l) || l <= 0) {
+    throw new Error(`Model ${m} produced invalid loss=${l}`);
+  }
+  if (st !== totalSteps) {
+    throw new Error(`Model ${m} completed step=${st}, expected ${totalSteps}`);
+  }
+  meanLoss += l;
+  if (l > maxLoss) maxLoss = l;
+}
+meanLoss /= numModels;
+
+const totalModelSteps = totalSteps * numModels;
 console.log(
   JSON.stringify({
     engine: "hull-dawn-webgpu",
+    shader: shaderFile,
     hasF16,
-    params: N_PARAMS,
-    totalSteps: 2000,
+    hasSubgroups,
+    numModels,
+    paramsPerModel: N_PARAMS,
+    totalSteps,
+    totalModelSteps,
     batchSize: 256,
     elapsedMs: Number(elapsedMs.toFixed(2)),
-    usPerStep: Number(((elapsedMs * 1000) / 2000).toFixed(2)),
-    finalLoss: Number((metrics?.[0] ?? Number.NaN).toFixed(6)),
-    finalStep: metrics?.[1] ?? 0,
+    usPerStep: Number(((elapsedMs * 1000) / totalSteps).toFixed(2)),
+    usPerModelStep: Number(((elapsedMs * 1000) / totalModelSteps).toFixed(2)),
+    meanFinalLoss: Number(meanLoss.toFixed(6)),
+    maxFinalLoss: Number(maxLoss.toFixed(6)),
+    finalStep: totalSteps,
   }),
 );
 
