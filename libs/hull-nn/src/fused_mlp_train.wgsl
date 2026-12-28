@@ -13,7 +13,7 @@ struct TrainCfg {
   eps: f32,
   wd: f32,
   step_offset: u32,
-  _pad0: u32,
+  num_models: u32,
   _pad1: u32,
 }
 
@@ -90,10 +90,12 @@ fn train_step(
   let j0 = lane * 8u;         // 8 neurons owned per lane
   let s_off = sid * 32u;
   let inv_batch: f32 = 1.0 / 256.0;
+  let stride_m = max(cfg.num_models, 1u);
+  let batch_seq = (step_u + cfg.step_offset) * stride_m + wid;
   var local_loss: f32 = 0.0;
 
   for (var tile: u32 = 0u; tile < TILES; tile += 1u) {
-    let base_seed = (step_u * 256u + tile * TILE_S + sid) * 4u + (cfg.step_offset + wid * 65537u) * 1024u;
+    let base_seed = (batch_seq * 256u + tile * TILE_S + sid) * 4u;
     let x = vec4f(
       rand_signed(base_seed + 0u),
       rand_signed(base_seed + 1u),

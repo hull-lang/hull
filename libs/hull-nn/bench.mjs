@@ -22,28 +22,55 @@ function parseArgInt(flag, fallback) {
 const numModels = parseArgInt("--models", 1);
 const totalSteps = parseArgInt("--steps", 2000);
 const forceNoSubgroups = process.argv.includes("--no-subgroups");
+const forceNoF16 = process.argv.includes("--no-f16");
 
 const gpu = create([]);
 const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
 if (!adapter) throw new Error("No WebGPU adapter available");
-const hasF16 = adapter.features.has("shader-f16");
+const hasF16 = !forceNoF16 && adapter.features.has("shader-f16");
 const hasSubgroups = !forceNoSubgroups && adapter.features.has("subgroups");
 const reqFeatures = [];
 if (hasF16) reqFeatures.push("shader-f16");
 if (hasSubgroups) reqFeatures.push("subgroups");
-const device = await adapter.requestDevice({ requiredFeatures: reqFeatures });
+
+// When shader-f16 is unavailable, f32 workgroup arrays require 23,456B (> 16 KiB Core default).
+const F32_FALLBACK_SRAM = 24576;
+const requiredLimits = {};
+if (!hasF16) {
+  const maxWgStorage = adapter.limits?.maxComputeWorkgroupStorageSize ?? 16384;
+  if (maxWgStorage < F32_FALLBACK_SRAM) {
+    throw new Error(
+      `Adapter lacks shader-f16 and maxComputeWorkgroupStorageSize (${maxWgStorage}B) < ${F32_FALLBACK_SRAM}B needed for f32 fallback`,
+    );
+  }
+  requiredLimits.maxComputeWorkgroupStorageSize = F32_FALLBACK_SRAM;
+}
+
+const device = await adapter.requestDevice({ requiredFeatures: reqFeatures, requiredLimits });
 
 const shaderFile = hasSubgroups ? "src/fused_mlp_train_subgroups.wgsl" : "src/fused_mlp_train.wgsl";
 const wgsl = readFileSync(join(ROOT, shaderFile), "utf8");
 const code = hasF16
   ? wgsl
-  : wgsl.replace("enable f16;", "").replaceAll("vec4h(", "vec4f(").replaceAll("f16(", "f32(").replaceAll("array<f16,", "array<f32,").replaceAll("array<vec4h,", "array<vec4f,");
+  : wgsl
+      .replace(/^enable f16;\r?\n?/m, "")
+      .replaceAll("vec4h(", "vec4f(")
+      .replaceAll("f16(", "f32(")
+      .replaceAll("array<f16,", "array<f32,")
+      .replaceAll("array<vec4h,", "array<vec4f,");
+
+device.pushErrorScope("validation");
 const module = device.createShaderModule({ code });
 const info = await module.getCompilationInfo();
 for (const m of info.messages) {
   if (m.type === "error") throw new Error(`WGSL error L${m.lineNum}: ${m.message}`);
 }
-const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "train_step" } });
+const pipeline = await device.createComputePipelineAsync({
+  layout: "auto",
+  compute: { module, entryPoint: "train_step" },
+});
+const initErr = await device.popErrorScope();
+if (initErr) throw new Error(`WebGPU pipeline validation failed: ${initErr.message}`);
 
 const N_PARAMS = 1249;
 function makeInitWeights(models, seed = 42) {
@@ -72,6 +99,7 @@ cfgF[2] = 0.999;
 cfgF[3] = 1e-8;
 cfgF[4] = 1e-4;
 cfgU[5] = 0;
+cfgU[6] = numModels;
 device.queue.writeBuffer(cfgBuf, 0, cfgData);
 
 const bufBytes = N_PARAMS * numModels * 4;
@@ -107,9 +135,11 @@ function resetState() {
   device.queue.writeBuffer(metricsBuf, 0, new Float32Array(Math.max(4, numModels * 2)));
 }
 
+device.pushErrorScope("validation");
+
 // Warmup 250 steps
 resetState();
-await runner.runBatch(250);
+await runner.runBatch(Math.min(250, totalSteps));
 
 // Timed run in 1 batched submit
 resetState();
@@ -117,10 +147,21 @@ const t0 = performance.now();
 const metrics = await runner.runBatch(totalSteps);
 const elapsedMs = performance.now() - t0;
 
+const runErr = await device.popErrorScope();
+if (runErr) throw new Error(`WebGPU execution validation failed: ${runErr.message}`);
+if (!metrics) throw new Error("Missing metrics readout");
+
 let meanLoss = 0;
 let maxLoss = 0;
 for (let m = 0; m < numModels; m++) {
-  const l = metrics?.[m * 2] ?? Number.NaN;
+  const l = metrics[m * 2];
+  const st = metrics[m * 2 + 1];
+  if (!Number.isFinite(l) || l <= 0) {
+    throw new Error(`Model ${m} produced invalid loss=${l}`);
+  }
+  if (st !== totalSteps) {
+    throw new Error(`Model ${m} completed step=${st}, expected ${totalSteps}`);
+  }
   meanLoss += l;
   if (l > maxLoss) maxLoss = l;
 }
@@ -143,7 +184,7 @@ console.log(
     usPerModelStep: Number(((elapsedMs * 1000) / totalModelSteps).toFixed(2)),
     meanFinalLoss: Number(meanLoss.toFixed(6)),
     maxFinalLoss: Number(maxLoss.toFixed(6)),
-    finalStep: metrics?.[1] ?? 0,
+    finalStep: totalSteps,
   }),
 );
 

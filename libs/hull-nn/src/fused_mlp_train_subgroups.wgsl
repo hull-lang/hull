@@ -1,7 +1,7 @@
-// Subgroup-shuffle accelerated variant of `fused_mlp_train.wgsl`
-// (`enable f16; enable subgroups;`). Replaces the per-tile pred reduction
-// barrier with 2 butterfly shuffles (`subgroupShuffleXor(..., 1u/2u)`) and
-// uses `subgroupAdd` for fast loss reduction (14,176B <= 16 KiB SRAM, 0 atomics).
+// Subgroup-accelerated variant of `fused_mlp_train.wgsl`
+// (`enable f16; enable subgroups;`). Keeps `lid`-indexed threadgroup tiles
+// invariant to WGSL §15.5 invocation-to-subgroup mapping, and uses
+// `subgroupAdd` + disjoint `wg_sg_counter` slots for final loss reduction.
 
 enable f16;
 enable subgroups;
@@ -13,7 +13,7 @@ struct TrainCfg {
   eps: f32,
   wd: f32,
   step_offset: u32,
-  _pad0: u32,
+  num_models: u32,
   _pad1: u32,
 }
 
@@ -28,7 +28,7 @@ const TILES: u32 = 8u;
 @group(0) @binding(3) var<storage, read_write> v_state: array<f32>;
 @group(0) @binding(4) var<storage, read_write> metrics: array<f32>;
 
-// 16B-aligned workgroup SRAM: 14,176B (<= 16,384B Core limit)
+// 16B-aligned workgroup SRAM: 14,576B (<= 16,384B Core limit)
 var<workgroup> wg_w: array<f16, 1252>;
 var<workgroup> wg_g: array<f32, 1252>;
 var<workgroup> wg_h1: array<f16, 1024>;
@@ -36,7 +36,8 @@ var<workgroup> wg_dp2: array<f16, 1024>;
 var<workgroup> wg_buf: array<f16, 1024>;
 var<workgroup> wg_x: array<vec4h, 32>;
 var<workgroup> wg_dout: array<f32, 32>;
-var<workgroup> wg_sg_loss: array<f32, 32>;
+var<workgroup> wg_part: array<f32, 128>; // reused: pred quad-sum -> subgroup loss slots [0..31]
+var<workgroup> wg_sg_counter: atomic<u32>;
 
 fn hash_u32(v_in: u32) -> u32 {
   var v = v_in;
@@ -72,14 +73,15 @@ fn dgelu_f32(x: f32) -> f32 {
 fn train_step(
   @builtin(local_invocation_index) lid: u32,
   @builtin(workgroup_id) wgid: vec3u,
-  @builtin(subgroup_invocation_id) sg_lane: u32,
-  @builtin(subgroup_size) sg_size: u32,
 ) {
   let wid = wgid.x;
   let p_base = wid * N_PARAMS;
   let m_base = wid * 2u;
   let step_u = u32(metrics[m_base + 1u]) + 1u;
 
+  if (lid == 0u) {
+    atomicStore(&wg_sg_counter, 0u);
+  }
   for (var p: u32 = lid; p < N_PARAMS; p += WG) {
     wg_w[p] = f16(w_master[p_base + p]);
     wg_g[p] = 0.0;
@@ -91,10 +93,12 @@ fn train_step(
   let j0 = lane * 8u;
   let s_off = sid * 32u;
   let inv_batch: f32 = 1.0 / 256.0;
+  let stride_m = max(cfg.num_models, 1u);
+  let batch_seq = (step_u + cfg.step_offset) * stride_m + wid;
   var local_loss: f32 = 0.0;
 
   for (var tile: u32 = 0u; tile < TILES; tile += 1u) {
-    let base_seed = (step_u * 256u + tile * TILE_S + sid) * 4u + (cfg.step_offset + wid * 65537u) * 1024u;
+    let base_seed = (batch_seq * 256u + tile * TILE_S + sid) * 4u;
     let x = vec4f(
       rand_signed(base_seed + 0u),
       rand_signed(base_seed + 1u),
@@ -131,10 +135,11 @@ fn train_step(
       wg_buf[s_off + j] = f16(a2);
       pred_part += f32(wg_w[1216u + j]) * a2;
     }
+    wg_part[lid] = pred_part;
+    workgroupBarrier();
 
-    // Barrier-free 4-lane butterfly reduction (eliminates 8 workgroupBarriers per step!)
-    let q2 = pred_part + subgroupShuffleXor(pred_part, 1u);
-    let pred = f32(wg_w[1248u]) + q2 + subgroupShuffleXor(q2, 2u);
+    let q_base = sid * 4u;
+    let pred = f32(wg_w[1248u]) + wg_part[q_base] + wg_part[q_base + 1u] + wg_part[q_base + 2u] + wg_part[q_base + 3u];
     let err = pred - target_fn(x);
     if (lane == 0u) {
       local_loss += 0.5 * err * err;
@@ -206,11 +211,12 @@ fn train_step(
     workgroupBarrier();
   }
 
-  // Subgroup-accelerated loss reduction across arbitrary subgroup sizes (4..128)
+  // WGSL §15.5-sound subgroup loss reduction: independent of lid-to-subgroup mapping
+  // and handles arbitrary/incomplete subgroups via `subgroupElect()`.
   let sg_sum = subgroupAdd(local_loss * inv_batch);
-  let num_sgs = (WG + sg_size - 1u) / sg_size;
-  if (sg_lane == 0u) {
-    wg_sg_loss[lid / sg_size] = sg_sum;
+  if (subgroupElect()) {
+    let slot = atomicAdd(&wg_sg_counter, 1u);
+    wg_part[slot] = sg_sum;
   }
   workgroupBarrier();
 
@@ -230,9 +236,10 @@ fn train_step(
   }
 
   if (lid == 0u) {
+    let n_sgs = atomicLoad(&wg_sg_counter);
     var total_loss: f32 = 0.0;
-    for (var s: u32 = 0u; s < num_sgs; s += 1u) {
-      total_loss += wg_sg_loss[s];
+    for (var s: u32 = 0u; s < n_sgs; s += 1u) {
+      total_loss += wg_part[s];
     }
     metrics[m_base + 0u] = total_loss;
     metrics[m_base + 1u] = f32(step_u);
