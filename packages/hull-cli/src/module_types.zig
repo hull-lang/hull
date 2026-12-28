@@ -34,6 +34,7 @@ pub const LinkedSource = struct {
     spans: []ModuleSpan = &.{},
     capacity_overrides_applied: u32 = 0,
     capacity_spans: []CapacitySpan = &.{},
+    diff_synthesized: u32 = 0,
     entry_is_external: bool = false,
     external_module_lines: []u32 = &.{},
 
@@ -61,7 +62,7 @@ pub const LinkedSource = struct {
     }
 
     pub fn canFixInPlace(self: *const LinkedSource) bool {
-        return self.module_count == 1 and self.embedded_files.len == 0 and self.capacity_overrides_applied == 0;
+        return self.module_count == 1 and self.embedded_files.len == 0 and self.capacity_overrides_applied == 0 and self.diff_synthesized == 0;
     }
 
     /// Maps diagnostic `byte_span` and `fix` byte offsets from capacity-rewritten

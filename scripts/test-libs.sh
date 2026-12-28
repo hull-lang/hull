@@ -25,3 +25,10 @@ echo "[test-libs] hull-charts"
   done
   "$HULL_BIN" lock --check --pkg=hull-charts --seal=charts --out=hull.lock ./*.hull
 )
+
+echo "[test-libs] hull-nn"
+(
+  cd libs/hull-nn
+  "$HULL_BIN" fmt --check src/nn.hull
+  node test.mjs
+)

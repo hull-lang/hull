@@ -157,7 +157,7 @@ pub fn format(gpa: std.mem.Allocator, source: []const u8, tokens: *const TokenLi
         try out.appendSlice(gpa, text);
 
         if (indent == 0 and paren_depth == 0 and tag == .annotation and prev_tag != .kw_pub and
-            std.mem.eql(u8, text, "@shared") and next_tag != .eof and next_tag != .comment)
+            std.mem.eql(u8, text, "@shared") and next_tag != .eof and next_tag != .comment and next_tag != .annotation)
         {
             try out.append(gpa, '\n');
             at_line_start = true;

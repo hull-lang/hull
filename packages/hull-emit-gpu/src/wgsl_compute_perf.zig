@@ -53,11 +53,13 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 fn isAluBuiltin(name: []const u8) bool {
     const fns = [_][]const u8{
-        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cross", "degrees",
+        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "cross", "degrees",
         "determinant", "distance", "dot", "exp", "exp2", "floor", "fma", "fract", "inverseSqrt",
         "length", "log", "log2", "max", "min", "mix", "normalize", "pow", "radians", "reflect",
-        "refract", "round", "saturate", "select", "sign", "sin", "smoothstep", "sqrt", "step",
-        "tan", "transpose", "trunc",
+        "refract", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step",
+        "tan", "tanh", "transpose", "trunc",
+        "subgroupAdd", "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupMul", "subgroupMin",
+        "subgroupMax", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle",
     };
     for (fns) |f| if (eql(name, f)) return true;
     return false;

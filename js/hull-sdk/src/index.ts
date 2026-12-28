@@ -33,6 +33,18 @@ export {
 } from "./compute";
 
 export {
+  createComputeBatchRunner,
+  type BatchCommandEncoderLike,
+  type BatchDeviceLike,
+  type BatchQueueLike,
+  type BatchReadbackBufferLike,
+  type ComputeBatchReadoutSpec,
+  type ComputeBatchRunnerHandle,
+  type ComputeBatchRunnerOptions,
+  type ComputeBatchRunSummary,
+} from "./compute_batch";
+
+export {
   createGpuPassTimer,
   type GpuPassTimerDeviceLike,
   type GpuPassTimerEncoderLike,

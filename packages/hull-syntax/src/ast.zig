@@ -108,6 +108,8 @@ pub const Decl = struct {
     persist: bool = false,
     is_optimistic: bool = false,
     is_shared: bool = false,
+    /// `@diff`: compile-time reverse-mode AD synthesizes `grad_<name>` alongside `@shared fn`.
+    is_diff: bool = false,
     is_compute: bool = false,
     /// `gpu hull`: the table has a WGSL layout and no bytes in Wasm linear memory.
     is_gpu_only: bool = false,

@@ -34,13 +34,19 @@ pub fn typeScalarWidth(raw: []const u8, aliases: *const StrMap, structs: *const 
     if (t.len == 0) return 1;
     if (aliases.get(t)) |target| return typeScalarWidth(target, aliases, structs, depth + 1);
     if (std.mem.startsWith(u8, t, "ptr<") or std.mem.startsWith(u8, t, "atomic<")) return 1;
+    // Packed f16 types occupy half as many 32-bit scalar registers (2x f16 per 32-bit lane)
+    if (eql(t, "f16") or eql(t, "vec2h") or eql(t, "vec2<f16>")) return 1;
+    if (eql(t, "vec3h") or eql(t, "vec4h") or eql(t, "vec3<f16>") or eql(t, "vec4<f16>")) return 2;
     if (std.mem.startsWith(u8, t, "vec2")) return 2;
     if (std.mem.startsWith(u8, t, "vec3")) return 3;
     if (std.mem.startsWith(u8, t, "vec4")) return 4;
     if (std.mem.startsWith(u8, t, "mat") and t.len >= 6 and t[4] == 'x') {
         const c: u32 = t[3] -| '0';
         const r: u32 = t[5] -| '0';
-        if (c >= 2 and c <= 4 and r >= 2 and r <= 4) return c * r;
+        if (c >= 2 and c <= 4 and r >= 2 and r <= 4) {
+            const is_half = (t.len == 7 and t[6] == 'h') or std.mem.endsWith(u8, t, "<f16>");
+            return if (is_half) (c * r + 1) / 2 else c * r;
+        }
     }
     if (std.mem.startsWith(u8, t, "array<") and t[t.len - 1] == '>') {
         const inner = t[6 .. t.len - 1];
@@ -104,10 +110,13 @@ pub fn parseFuncRetType(wgsl: []const u8, toks: []const Token, f: bnd.FuncSpan) 
 
 fn isTypePreservingBuiltin(name: []const u8) bool {
     const fns = [_][]const u8{
-        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cross", "degrees",
+        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "cross", "degrees",
         "exp", "exp2", "floor", "fma", "fract", "inverseSqrt", "log", "log2", "max", "min",
         "mix", "normalize", "pow", "radians", "reflect", "refract", "round", "saturate",
-        "select", "sign", "sin", "smoothstep", "sqrt", "step", "tan", "transpose", "trunc",
+        "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step", "tan", "tanh", "transpose", "trunc",
+        "subgroupAdd", "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupMul", "subgroupMin",
+        "subgroupMax", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle", "subgroupShuffleXor",
+        "subgroupShuffleUp", "subgroupShuffleDown", "quadBroadcast", "quadSwapX", "quadSwapY", "quadSwapDiagonal",
     };
     for (fns) |f| if (eql(name, f)) return true;
     return false;
