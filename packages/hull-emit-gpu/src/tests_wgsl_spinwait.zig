@@ -388,39 +388,43 @@ test "wgsl_spinwait: round-2 fixes (#1 nested for header, #2 dynamic step, #4 ma
     , 0);
 }
 
-test "wgsl_spinwait: bounded for-loops with const strides and shrinking shifts/divs" {
-    // Positive module/local const strides, const expressions, scalar casts, and shrinking >>=/`/=`
+test "wgsl_spinwait: bounded for-loops with const strides, lexical scope, wrap & precedence safety" {
+    // Positive module/block/local const strides, expired inner shadow, 18-deep forward chain, shrinking >>=/`/=`
     try expectSpinCount(
-        \\const WG: u32 = 128u;
-        \\const A: u32 = 2u;
-        \\const B: u32 = 4u;
+        \\const WG: u32 = 128u; const A: u32 = 2u; const B: u32 = 4u;
+        \\const C1=C2;const C2=C3;const C3=C4;const C4=C5;const C5=C6;const C6=C7;const C7=C8;const C8=C9;const C9=C10;
+        \\const C10=C11;const C11=C12;const C12=C13;const C13=C14;const C14=C15;const C15=C16;const C16=C17;const C17=C18;const C18=1u;
         \\@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
         \\@compute @workgroup_size(128) fn cs(@builtin(local_invocation_index) lid: u32) {
         \\  const LOCAL_STEP: u32 = 8u;
+        \\  { let WG: u32 = atomicLoad(&a[0]); }
+        \\  { const BLK: u32 = 2u; for (var p: u32 = 0u; p < 16u; p += BLK) { _ = atomicLoad(&a[p]); } }
         \\  for (var p: u32 = lid; p < 1024u; p += WG) { _ = atomicLoad(&a[p]); }
         \\  for (var p: u32 = 0u; p < 1024u; p = p + A * B) { _ = atomicLoad(&a[p]); }
         \\  for (var p: u32 = 0u; p < 1024u; p += u32(LOCAL_STEP)) { _ = atomicLoad(&a[p]); }
-        \\  for (var p: u32 = 0u; p < 1024u; p += FWD) { _ = atomicLoad(&a[p]); }
+        \\  for (var p: u32 = 0u; p < 1024u; p += C1) { _ = atomicLoad(&a[p]); }
         \\  for (var s: u32 = 64u; s > 0u; s >>= 1u) { _ = atomicLoad(&a[s]); }
         \\  for (var s: u32 = 64u; s >= 1u; s /= 2u) { _ = atomicLoad(&a[s]); }
+        \\  for (var s: u32 = 10u; s > 1u; s -= A) { _ = atomicLoad(&a[s]); }
         \\}
-        \\const FWD: u32 = 16u;
     , 0);
 
-    // Zero const, shadowed runtime `let`, invalid shift (>=32 or 0), `/= 1u`, and negative/!= shrink MUST flag
+    // Trailing local const, active shadow, zero const, precedence bug, wraparound strides, bad shifts MUST flag
     try expectSpinCount(
-        \\const WG: u32 = 128u;
-        \\const ZERO: u32 = 0u;
+        \\const S: u32 = 0u; const D: u32 = 2u; const BIG: u32 = 0x80000000u; const WG: u32 = 128u;
         \\@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
         \\@compute @workgroup_size(128) fn cs() {
-        \\  let WG: u32 = atomicLoad(&a[0]);
-        \\  for (var p: u32 = 0u; p < 1024u; p += WG) { _ = atomicLoad(&a[p]); }
-        \\  for (var p: u32 = 0u; p < 1024u; p += ZERO) { _ = atomicLoad(&a[p]); }
+        \\  for (var i: u32 = 0u; i < 8u; i += S) { _ = atomicLoad(&a[i]); }
+        \\  const S: u32 = 1u;
+        \\  var k: u32 = 0u; while (k < 8u) { let WG: u32 = atomicLoad(&a[0]); k += WG; }
+        \\  for (var i: u32 = 2u; i > 0u; i = i / 2u + 1u) { _ = atomicLoad(&a[i]); }
+        \\  for (var i: u32 = 1u; i > 0u; i -= D) { _ = atomicLoad(&a[i]); }
+        \\  for (var i: u32 = 0u; i < 0xffffffffu; i += BIG) { _ = atomicLoad(&a[i]); }
         \\  for (var s: u32 = 64u; s > 0u; s >>= 0u) { _ = atomicLoad(&a[s]); }
         \\  for (var s: u32 = 64u; s > 0u; s >>= 32u) { _ = atomicLoad(&a[s]); }
         \\  for (var s: u32 = 64u; s > 0u; s /= 1u) { _ = atomicLoad(&a[s]); }
         \\  for (var s: i32 = -1; s > -5; s >>= 1u) { _ = atomicLoad(&a[0]); }
         \\  for (var s: u32 = 64u; s != 0u; s >>= 1u) { _ = atomicLoad(&a[s]); }
         \\}
-    , 7);
+    , 10);
 }

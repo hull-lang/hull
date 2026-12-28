@@ -1,8 +1,8 @@
 // Low-M latency-optimized (WG=256, TILE_S=64, TILES=4) vectorized vec4<f16>
 // SRAM-resident micro-MLP trainer (4 -> 32 -> 32 -> 1, 1,249 params).
 // Zero wg_g / wg_buf / wg_dout: all gradients accumulate in f32 registers
-// (14,288B <= 16,384B Core limit, <= 64 live scalar regs, 0 atomics).
-// Wins M <= SM_COUNT latency; use `fused_mlp_train.wgsl` (WG=128) for high M.
+// (15,312B <= 16,384B Core limit, <= 64 live scalar regs, 0 atomics).
+// Empirical low-M winner (e.g. M <= 40 on M4 Max); use `fused_mlp_train.wgsl` (WG=128) for high M.
 
 enable f16;
 

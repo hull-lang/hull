@@ -91,75 +91,103 @@ fn sliceHasAtomicPoll(
     return false;
 }
 
-fn buildFuncConsts(
+const ScopeEntry = struct { name: []const u8, prev: ?i64, depth: usize };
+
+fn buildLoopConsts(
     gpa: std.mem.Allocator,
     wgsl: []const u8,
     toks: []const Token,
     f: bnd.FuncSpan,
+    lp: LoopInfo,
     mod_consts: *const ext_chk.ConstMap,
-    out: *ext_chk.ConstMap,
+    hdr_out: *ext_chk.ConstMap,
+    body_out: *ext_chk.ConstMap,
 ) !void {
-    out.clearRetainingCapacity();
+    hdr_out.clearRetainingCapacity();
     var it = mod_consts.iterator();
-    while (it.next()) |e| try out.put(gpa, e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| try hdr_out.put(gpa, e.key_ptr.*, e.value_ptr.*);
 
-    var shadowed: std.StringHashMapUnmanaged(void) = .empty;
-    defer shadowed.deinit(gpa);
+    var stack: std.ArrayList(ScopeEntry) = .empty;
+    defer stack.deinit(gpa);
 
     if (f.fn_kw + 2 < f.body_l and toks[f.fn_kw + 2].kind == .l_paren) {
         const rp = layout.findClose(toks, f.fn_kw + 2, .l_paren, .r_paren) orelse f.body_l;
         var p = f.fn_kw + 3;
         while (p + 1 < rp) : (p += 1) {
-            if (toks[p].kind == .ident and toks[p + 1].kind == .colon) {
-                try shadowed.put(gpa, toks[p].text, {});
-                _ = out.remove(toks[p].text);
-            }
+            if (toks[p].kind == .ident and toks[p + 1].kind == .colon) _ = hdr_out.remove(toks[p].text);
         }
     }
 
     var depth: usize = 0;
+    var for_hdr_end: usize = 0;
     var i = f.body_l + 1;
-    while (i < f.body_r) : (i += 1) {
+    while (i < lp.kw and i < f.body_r) : (i += 1) {
         const t = toks[i];
         if (t.kind == .l_brace) { depth += 1; continue; }
-        if (t.kind == .r_brace) { depth -|= 1; continue; }
+        if (t.kind == .r_brace) {
+            while (stack.items.len > 0 and stack.items[stack.items.len - 1].depth >= depth) {
+                const popped = stack.pop().?;
+                if (popped.prev) |pv| try hdr_out.put(gpa, popped.name, pv) else _ = hdr_out.remove(popped.name);
+            }
+            depth -|= 1;
+            continue;
+        }
         if (t.kind != .ident) continue;
-        const is_mut = eql(t.text, "var") or eql(t.text, "let");
-        const is_nested_const = depth > 0 and eql(t.text, "const");
-        if (is_mut or is_nested_const) {
+        if (eql(t.text, "for") and i + 1 < f.body_r and toks[i + 1].kind == .l_paren) {
+            for_hdr_end = layout.findClose(toks, i + 1, .l_paren, .r_paren) orelse i + 1;
+            continue;
+        }
+        const is_const = eql(t.text, "const");
+        if (is_const or eql(t.text, "var") or eql(t.text, "let")) {
             var ni = i + 1;
             if (ni < f.body_r and toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
-            if (ni < f.body_r and toks[ni].kind == .ident) {
-                try shadowed.put(gpa, toks[ni].text, {});
-                _ = out.remove(toks[ni].text);
+            if (ni >= f.body_r or toks[ni].kind != .ident) continue;
+            const name = toks[ni].text;
+            const scope_d = if (i < for_hdr_end) depth + 1 else depth;
+            try stack.append(gpa, .{ .name = name, .prev = hdr_out.get(name), .depth = scope_d });
+            if (is_const) {
+                var j = ni + 1;
+                while (j < f.body_r and toks[j].kind != .eq and toks[j].kind != .semi) : (j += 1) {}
+                if (j < f.body_r and toks[j].kind == .eq) {
+                    const rs = j + 1;
+                    var re = rs;
+                    while (re < f.body_r and toks[re].kind != .semi) : (re += 1) {}
+                    if (rs < re) {
+                        const expr_txt = wgsl[toks[rs].offset .. toks[re - 1].offset + toks[re - 1].text.len];
+                        if (ext_chk.evalConstExpr(expr_txt, hdr_out)) |val| try hdr_out.put(gpa, name, val) else _ = hdr_out.remove(name);
+                    }
+                    i = re;
+                    continue;
+                }
+            }
+            _ = hdr_out.remove(name);
+            i = ni;
+        }
+    }
+
+    // Any `for`-init declaration shadows module/outer consts for both the header and body.
+    if (eql(toks[lp.kw].text, "for") and lp.cond_s > lp.kw + 2) {
+        var k = lp.kw + 2;
+        while (k < lp.cond_s) : (k += 1) {
+            if (toks[k].kind == .ident and (eql(toks[k].text, "var") or eql(toks[k].text, "let") or eql(toks[k].text, "const"))) {
+                var ni = k + 1;
+                if (ni < lp.cond_s and toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
+                if (ni < lp.cond_s and toks[ni].kind == .ident) _ = hdr_out.remove(toks[ni].text);
             }
         }
     }
 
-    depth = 0;
-    i = f.body_l + 1;
-    while (i < f.body_r) : (i += 1) {
-        const t = toks[i];
-        if (t.kind == .l_brace) { depth += 1; continue; }
-        if (t.kind == .r_brace) { depth -|= 1; continue; }
-        if (depth == 0 and t.kind == .ident and eql(t.text, "const") and i + 1 < f.body_r and toks[i + 1].kind == .ident) {
-            const cname = toks[i + 1].text;
-            if (shadowed.contains(cname)) continue;
-            var j = i + 2;
-            while (j < f.body_r and toks[j].kind != .eq and toks[j].kind != .semi) : (j += 1) {}
-            if (j < f.body_r and toks[j].kind == .eq) {
-                const rs = j + 1;
-                var re = rs;
-                while (re < f.body_r and toks[re].kind != .semi) : (re += 1) {}
-                if (rs < re) {
-                    const expr_txt = wgsl[toks[rs].offset .. toks[re - 1].offset + toks[re - 1].text.len];
-                    if (ext_chk.evalConstExpr(expr_txt, out)) |val| {
-                        try out.put(gpa, cname, val);
-                    } else {
-                        _ = out.remove(cname);
-                    }
-                }
-            }
+    // Body const map conservatively drops any name redeclared inside the loop body.
+    body_out.clearRetainingCapacity();
+    var hit = hdr_out.iterator();
+    while (hit.next()) |e| try body_out.put(gpa, e.key_ptr.*, e.value_ptr.*);
+    var bk = lp.body_l + 1;
+    while (bk < lp.body_r) : (bk += 1) {
+        const bt = toks[bk];
+        if (bt.kind == .ident and (eql(bt.text, "var") or eql(bt.text, "let") or eql(bt.text, "const"))) {
+            var ni = bk + 1;
+            if (ni < lp.body_r and toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
+            if (ni < lp.body_r and toks[ni].kind == .ident) _ = body_out.remove(toks[ni].text);
         }
     }
 }
@@ -171,7 +199,7 @@ fn checkFuncSpinWaits(
     f: bnd.FuncSpan,
     fn_index: *const std.StringHashMapUnmanaged(usize),
     fn_polls: []const bool,
-    fn_consts: *const ext_chk.ConstMap,
+    mod_consts: *const ext_chk.ConstMap,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
@@ -218,6 +246,11 @@ fn checkFuncSpinWaits(
 
     // Evaluate innermost loops first (reverse token order) so already-flagged inner loops
     // are skipped by outer loops, while bounded inner loops remain visible to outer loops.
+    var hdr_consts: ext_chk.ConstMap = .empty;
+    defer hdr_consts.deinit(gpa);
+    var body_consts: ext_chk.ConstMap = .empty;
+    defer body_consts.deinit(gpa);
+
     var li = loops.items.len;
     while (li > 0) {
         li -= 1;
@@ -228,7 +261,8 @@ fn checkFuncSpinWaits(
             sliceHasAtomicPoll(toks, lp.body_l + 1, lp.body_r, fn_index, fn_polls, flagged_spans.items);
         if (!polls) continue;
 
-        const ctx: bound.StepCtx = .{ .wgsl = wgsl, .consts = fn_consts };
+        try buildLoopConsts(gpa, wgsl, toks, f, lp.*, mod_consts, &hdr_consts, &body_consts);
+        const ctx: bound.StepCtx = .{ .wgsl = wgsl, .hdr_consts = &hdr_consts, .body_consts = &body_consts };
         const lb: bound.LoopBody = .{ .body_s = lp.body_l + 1, .body_e = lp.body_r, .upd_s = lp.upd_s, .upd_e = lp.upd_e };
         const bounded =
             (lp.cond_s < lp.cond_e and bound.condHasBound(ctx, toks, lp.cond_s, lp.cond_e, .continue_cond, lb)) or
@@ -331,13 +365,9 @@ pub fn checkComputeSpinWaits(
     defer mod_consts.deinit(gpa);
     try ext_chk.collectTopConsts(gpa, wgsl, toks, &mod_consts);
 
-    var fn_consts: ext_chk.ConstMap = .empty;
-    defer fn_consts.deinit(gpa);
-
     for (funcs, 0..) |f, fi| {
         if (reachable[fi]) {
-            try buildFuncConsts(gpa, wgsl, toks, f, &mod_consts, &fn_consts);
-            try checkFuncSpinWaits(gpa, wgsl, toks, f, &fn_index, fn_polls, &fn_consts, rep, addDiagFn);
+            try checkFuncSpinWaits(gpa, wgsl, toks, f, &fn_index, fn_polls, &mod_consts, rep, addDiagFn);
         }
     }
 }

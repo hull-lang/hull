@@ -1,7 +1,8 @@
 // Subgroup-accelerated variant of `fused_mlp_train.wgsl`
-// (`enable f16; enable subgroups;`). Keeps `lid`-indexed vec4<f16> tiles
-// invariant to WGSL §15.5 invocation-to-subgroup mapping, and uses
-// `subgroupAdd` + disjoint `wg_sg_counter` slots for B3 gradient & loss reduction.
+// (`enable f16; enable subgroups;`). Keeps `lid`-indexed vec4<f16> tiles and
+// deterministic `sid`-ordered B3 gradient reduction invariant to WGSL §15.5
+// invocation-to-subgroup mapping, and uses `subgroupAdd` + disjoint
+// `wg_sg_counter` slots `[0..WG-1]` for MSE loss reduction.
 
 enable f16;
 enable subgroups;
@@ -312,26 +313,31 @@ fn train_step(
       workgroupBarrier();
     }
 
-    // WGSL §15.5-sound subgroup reduction for B3 gradient and MSE loss
+    // Deterministic `sid`-ordered B3 gradient reduction at [WG..WG+TILE_S-1]
+    // (guarantees bit-exact multi-step parity) + WGSL §15.5-sound subgroup loss
+    // reduction in disjoint slots [0..WG-1] (safe even for 1-lane incomplete subgroups).
     if (lid == 0u) {
       atomicStore(&wg_sg_counter, 0u);
     }
+    if (lane == 0u) {
+      wg_part[WG + sid] = local_gb3;
+    }
     workgroupBarrier();
     let sg_loss = subgroupAdd(local_loss * INV_BATCH);
-    let sg_gb3 = subgroupAdd(local_gb3);
     if (subgroupElect()) {
       let slot = atomicAdd(&wg_sg_counter, 1u);
       wg_part[slot] = sg_loss;
-      wg_part[32u + slot] = sg_gb3;
     }
     workgroupBarrier();
     if (lid == 0u) {
       let n_sgs = atomicLoad(&wg_sg_counter);
       var loss_sum: f32 = 0.0;
-      var gb3_sum: f32 = 0.0;
       for (var s: u32 = 0u; s < n_sgs; s += 1u) {
         loss_sum += wg_part[s];
-        gb3_sum += wg_part[32u + s];
+      }
+      var gb3_sum: f32 = 0.0;
+      for (var s: u32 = 0u; s < TILE_S; s += 1u) {
+        gb3_sum += wg_part[WG + s];
       }
       wg_b3 = adamw_update(p_base + 1248u, gb3_sum * INV_BATCH, corr1, corr2);
       last_loss = loss_sum;

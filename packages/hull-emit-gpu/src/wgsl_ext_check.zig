@@ -159,9 +159,9 @@ fn resolveWgTypeLayout(raw: []const u8, aliases: *const StrMap, structs: *const 
 }
 
 pub fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Token, consts: *ConstMap) !void {
-    // Iterate until fixed point (capped at 16 passes) so arbitrarily chained forward constants resolve.
-    var pass: u8 = 0;
-    while (pass < 16) : (pass += 1) {
+    // Fixed-point loop: every pass that sets `changed` inserts at least one new top-level const,
+    // so termination is bounded by the number of const declarations with no arbitrary pass cap.
+    while (true) {
         var changed = false;
         var depth: usize = 0;
         var i: usize = 0;

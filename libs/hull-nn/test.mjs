@@ -140,6 +140,10 @@ test("fused micro-MLP shaders use vec4<f16> dot, transposed W2, single-tanh GELU
     assert(!wgsl.includes("atomicAdd(&wg_g"), `${rel} must not use fixed-point atomicAdd gradients`);
     assert(!wgsl.includes("var<workgroup> wg_g"), `${rel} must keep f32 gradients in registers`);
     assert(wgsl.includes("var<workgroup> wg_w2t: array<vec4h, 256>;"), `${rel} must cache transposed W2 as vec4h`);
+    assert(wgsl.includes("dot(wg_w2["), `${rel} must use vectorized dot() on wg_w2`);
+    assert(wgsl.includes("dot(wg_dp2["), `${rel} must use vectorized dot() on wg_dp2 x wg_w2t`);
+    assert(/var gw2(?:_0)?\s*=\s*vec4f\(0\.0\)/.test(wgsl), `${rel} must accumulate W2 gradients in f32 vec4f registers`);
+    assert.equal(wgsl.split("tanh(").length - 1, 1, `${rel} must evaluate tanh() in exactly one shared helper`);
     assert(wgsl.includes("fn gelu_and_deriv("), `${rel} must use single-tanh gelu_and_deriv`);
     assert(wgsl.includes("@builtin(workgroup_id)"), `${rel} must support multi-workgroup parallel models`);
   }
@@ -356,22 +360,22 @@ if (dawn) {
           passed += 1;
           console.log(`PASS [${passed}]: Dawn GPU 1-step gradient parity (${rel}, ${M} models, maxErr=${maxGradErr.toExponential(2)})`);
 
-          // Persistent multi-step parity: 1 dispatch x 4 steps == 4 dispatches x 1 step
-          const seq4 = await runShader(pipe, 1, 4);
-          const fused4 = await runShader(pipe, 4, 1);
+          // Persistent multi-step parity: 1 dispatch x 16 steps == 16 dispatches x 1 step
+          const seq16 = await runShader(pipe, 1, 16);
+          const fused16 = await runShader(pipe, 16, 1);
           let maxMultiErr = 0;
           for (let i = 0; i < N * M; i++) {
-            const err = Math.abs(fused4.wOut[i] - seq4.wOut[i]);
-            assert(Number.isFinite(fused4.wOut[i]), `${rel} non-finite weight in multi-step`);
+            const err = Math.abs(fused16.wOut[i] - seq16.wOut[i]);
+            assert(Number.isFinite(fused16.wOut[i]), `${rel} non-finite weight in multi-step`);
             if (err > maxMultiErr) maxMultiErr = err;
           }
-          assert(maxMultiErr <= 1e-6, `${rel} multi-step (4x1 vs 1x4) weight divergence ${maxMultiErr}`);
+          assert(maxMultiErr <= 1e-6, `${rel} multi-step (16x1 vs 1x16) weight divergence ${maxMultiErr}`);
           for (let wid = 0; wid < M; wid++) {
-            assert.equal(fused4.metOut[wid * 2 + 1], 4, `${rel} multi-step count mismatch`);
-            approx(fused4.metOut[wid * 2], seq4.metOut[wid * 2], 1e-6);
+            assert.equal(fused16.metOut[wid * 2 + 1], 16, `${rel} multi-step count mismatch`);
+            approx(fused16.metOut[wid * 2], seq16.metOut[wid * 2], 1e-6);
           }
           passed += 1;
-          console.log(`PASS [${passed}]: Dawn GPU multi-step parity (${rel}, 1x4 vs 4x1, maxWeightDiff=${maxMultiErr.toExponential(2)})`);
+          console.log(`PASS [${passed}]: Dawn GPU multi-step parity (${rel}, 1x16 vs 16x1, maxWeightDiff=${maxMultiErr.toExponential(2)})`);
         }
         for (const b of createdBuffers) b.destroy();
       } finally {

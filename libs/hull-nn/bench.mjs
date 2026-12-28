@@ -45,7 +45,9 @@ if (!adapter) throw new Error("No WebGPU adapter available");
 const hasF16 = !forceNoF16 && adapter.features.has("shader-f16");
 const maxWgStorage = adapter.limits?.maxComputeWorkgroupStorageSize ?? 16384;
 
-// Regime crossover: WG=256 (TILE_S=64) wins M <= 40 latency; WG=128 (TILE_S=32) wins high concurrency.
+// Empirical default heuristic (measured on Apple M4 Max 40-core GPU for 4->32->32->1):
+// WG=256 (TILE_S=64) wins low-M latency (<= 40 models); WG=128 (TILE_S=32) wins high concurrency.
+// Override explicitly per adapter with `--wg=128` or `--wg=256`.
 let useWg256 = wgMode === "256" || (wgMode === "auto" && numModels <= 40);
 if (useWg256 && !hasF16 && maxWgStorage < 28672 && wgMode === "auto") {
   useWg256 = false;

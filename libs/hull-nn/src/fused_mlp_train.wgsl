@@ -1,7 +1,7 @@
 // Atomic-free, register-gradient, vectorized vec4<f16> SRAM-resident micro-MLP
 // (4 -> 32 -> 32 -> 1, 1,249 params) fusing forward + single-tanh analytical
 // backward + exact f32 register gradient accumulation + AdamW in ONE dispatch.
-// WG=128 = 32 samples x 4 lanes/sample (high-concurrency regime, 9,424B SRAM
+// WG=128 = 32 samples x 4 lanes/sample (high-concurrency regime, 10,960B SRAM
 // <= 16 KiB Core limit, <= 64 live scalar regs, optional persistent multi-step).
 
 enable f16;
