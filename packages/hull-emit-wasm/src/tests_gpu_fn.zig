@@ -200,3 +200,71 @@ test "@gpu_fn negative cases fail closed even without hull check" {
     };
     for (cases) |c| try expectCompileFails(gpa, c);
 }
+
+test "@gpu_fn mut table parameters in compute: writes, atomics, transitive read_write, and compact gpu hull layout" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\gpu hull Counters[64] {
+        \\  acc: [64]i32
+        \\  out: [64]f32
+        \\  short: u32
+        \\}
+        \\@workgroup hull Scratch[64] {
+        \\  tmp: [64]f32
+        \\}
+        \\@gpu_fn fn scatter_leaf(idx: u32, delta: i32, g: mut Counters, s: mut Scratch) {
+        \\  s.tmp[idx] = f32(delta)
+        \\  let _old = atomic_add(g.acc[idx], delta)
+        \\  g.out[idx] = s.tmp[idx]
+        \\  g.short[idx] = idx
+        \\}
+        \\@gpu_fn fn scatter_wrap(idx: u32, g: mut Counters, s: mut Scratch) {
+        \\  scatter_leaf(idx, 1i, g, s)
+        \\}
+        \\@compute(64)
+        \\fn run_scatter(@builtin(local_invocation_index) lid: u32, g: mut Counters, s: mut Scratch) {
+        \\  scatter_wrap(lid, g, s)
+        \\}
+        \\// Unreachable atomic @gpu_fn must NOT promote Buf.w to atomic<u32>
+        \\gpu hull Plain[64] { w: [64]u32 }
+        \\@gpu_fn fn unused_atomic(p: mut Plain) { let _o = atomic_add(p.w[0], 1u) }
+        \\@compute(64) fn mul_plain(i: u32, p: mut Plain) { p.w[i] *= 2u }
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+    var ir = try ir_mod.lower(gpa, src, &unit);
+    defer ir.deinit(gpa);
+    var prog = try root.compileProgramWasm(gpa, src, &unit, &ir);
+    defer prog.deinit(gpa);
+
+    const cw = prog.compute_wgsl orelse return error.MissingComputeWgsl;
+    try expectContains(cw, &.{
+        "struct CountersSlab {",
+        "acc: array<atomic<i32>, 64>,",
+        "out: array<f32, 64>,",
+        "short: array<u32, 64>,",
+        "var<storage, read_write> _tbl_Counters: CountersSlab;",
+        "var<workgroup> _wg_Scratch_tmp: array<f32, 64>;",
+        "fn scatter_leaf(idx: u32, delta: i32) {",
+        "atomicAdd(&_tbl_Counters.acc[idx], delta);",
+        "fn scatter_wrap(idx: u32) {",
+    });
+    // Compact gpu hull header: NO `_pad0` emitted in WGSL or HULL_LAYOUT
+    try std.testing.expect(std.mem.indexOf(u8, cw, "_pad0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prog.wgsl_structs, "_pad0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, prog.bridge_js, "acc: Object.freeze({ offset: 8, relOffset: 8,") != null);
+
+    // Negative compute cases: read-only caller, mut uniform, non-mut write, direct @workgroup in @fragment,
+    // effectful @gpu_fn in inline `if` expression, @tune calling mut @gpu_fn, bare table arg to mut @gpu_fn
+    const bad_cases = [_][]const u8{
+        "gpu hull T[16] { x: [16]f32 }\n@gpu_fn fn w(i: u32, t: mut T) { t.x[i] = 1.0 }\n@compute(16) fn k(i: u32, t: T) { w(i, t) }\n",
+        "uniform hull U[1] { x: f32 }\n@gpu_fn fn w(u: mut U) { }\n@compute(16) fn k(i: u32, u: U) { w(u) }\n",
+        "gpu hull T[16] { x: [16]f32 }\n@gpu_fn fn w(i: u32, t: T) { t.x[i] = 1.0 }\n@compute(16) fn k(i: u32, t: mut T) { w(i, t) }\n",
+        "@workgroup hull W[16] { x: [16]f32 }\n@gpu_fn fn read_w() -> f32 { return W.x[0] }\n@fragment fn fs() -> Vec4 { return Vec4(read_w()) }\n",
+        "gpu hull T[16] { x: [16]u32 }\n@gpu_fn fn inc(t: mut T) -> u32 { return atomic_add(t.x[0], 1u) }\n@compute(16) fn k(i: u32, t: mut T) { let n = if i == 0u { inc(t) } else { 0u }\n if i < 16u { t.x[i] = n } }\n",
+        "gpu hull T[64] { x: [64]u32 }\n@gpu_fn fn put(i: u32, t: mut T) { t.x[0] = i }\n@tune\n@compute(64) fn k(i: u32, t: mut T) { put(i, t) }\n",
+        "gpu hull T[16] { x: [16]f32 }\n@gpu_fn fn w(i: u32, t: mut T) { t.x[i] = 1.0 }\n@compute(16) fn k(i: u32) { w(i, T) }\n",
+    };
+    for (bad_cases) |c| try expectCompileFails(gpa, c);
+}

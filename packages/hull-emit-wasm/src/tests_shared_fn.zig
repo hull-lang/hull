@@ -283,3 +283,59 @@ test "det pow(x, y) is trap-free across all IEEE-754 edge cases and preserves -0
         \\assert.equal(Object.is(test_pow(-2, -Infinity), 0), true);
     );
 }
+
+test "@shared fn supports u/i suffixed decimal, hex, and binary literals in Wasm and WGSL" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub @shared fn hash_mix(x: u32) -> u32 {
+        \\  let mut v: u32 = x
+        \\  v = wrapping_mul(v ^ (v >> 16u), 2146121005u)
+        \\  v = wrapping_mul(v ^ (v >> 15u), 0x85EBCA6Bu)
+        \\  return (v ^ (v >> 16u)) & (0xFFFFFFFFu ^ 0b0u)
+        \\}
+        \\
+        \\pub @shared fn signed_add(x: i32) -> i32 {
+        \\  return x + 16i - 0x10i + 0b101i
+        \\}
+        \\
+        \\hull Buf[4] { val: [4]u32 }
+        \\pub action fill_hash(b: mut Buf, seed: u32) {
+        \\  b.val[0u] = hash_mix(seed)
+        \\}
+    ;
+    var prog = try compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, prog.wgsl_structs, "fn hash_mix(x: u32) -> u32 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog.wgsl_structs, "2146121005u") != null);
+    try runNodeTest(gpa, prog.bridge_js,
+        \\assert.equal(WebAssembly.validate(WASM_BYTES), true);
+        \\const prog = createProgram();
+        \\function jsHash(x) {
+        \\  let v = x >>> 0;
+        \\  v = Math.imul(v ^ (v >>> 16), 2146121005) >>> 0;
+        \\  v = Math.imul(v ^ (v >>> 15), 0x85EBCA6B) >>> 0;
+        \\  return (v ^ (v >>> 16)) >>> 0;
+        \\}
+        \\for (const s of [0, 1, 42, 0x12345678, 0xFFFFFFFF]) {
+        \\  assert.equal(prog.exports.hash_mix(s) >>> 0, jsHash(s));
+        \\}
+        \\assert.equal(prog.exports.signed_add(10), 15);
+        \\prog.actions.fill_hash(42);
+        \\assert.equal(prog.tables.Buf.val[0] >>> 0, jsHash(42));
+    );
+
+    // Negative oracles: `-1u`, `-1i`->`u32`, `4294967295u`->`i32`, and `let x: u32 = 1i` fail closed
+    for ([_][]const u8{
+        "pub @shared fn bad_neg_u() -> u32 { return -1u }\n",
+        "pub @shared fn bad_neg_i_to_u() -> u32 { return -1i }\n",
+        "pub @shared fn bad_u_to_i() -> i32 { return 4294967295u }\n",
+        "pub @shared fn bad_let_i_to_u() -> u32 { let x: u32 = 1i\n return x }\n",
+    }) |bad| {
+        var unit = try syntax.parseUnit(gpa, bad);
+        defer unit.deinit(gpa);
+        var ir = try ir_mod.lower(gpa, bad, &unit);
+        defer ir.deinit(gpa);
+        try std.testing.expectError(error.TypeMismatch, root.compileProgramWasm(gpa, bad, &unit, &ir));
+    }
+}

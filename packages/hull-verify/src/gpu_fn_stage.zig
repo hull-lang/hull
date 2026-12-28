@@ -14,6 +14,7 @@ const SlabLayout = layout.SlabLayout;
 
 const DERIV_BUILTINS = [_][]const u8{ "dpdx", "dpdy", "fwidth" };
 const BARRIER_BUILTINS = [_][]const u8{ "workgroup_barrier", "storage_barrier" };
+const ATOMIC_BUILTINS = [_][]const u8{ "atomic_add", "atomic_exchange" };
 const SUBGROUP_BUILTINS = [_][]const u8{ "subgroup_add", "subgroup_min", "subgroup_max", "subgroup_elect", "subgroup_broadcast" };
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -99,6 +100,7 @@ pub fn checkStageConstraints(
     gpa: std.mem.Allocator,
     source: []const u8,
     unit: *const syntax.ParsedUnit,
+    slabs: []const SlabLayout,
     gpu_fn_decls: []const usize,
     gpu_fn_names: []const []const u8,
     varying_names: []const []const u8,
@@ -140,6 +142,22 @@ pub fn checkStageConstraints(
         const end: usize = @min(@as(usize, decls.items(.end_tok)[di]), tags.len);
 
         if (from_vertex[gi] or from_frag[gi]) {
+            var pit = compute_sig.params(unit, di);
+            while (pit.next()) |p| {
+                const ti = compute_sig.findTable(slabs, lexer.sliceOf(source, &unit.tokens, p.type_tok)) orelse continue;
+                if (p.is_mut) {
+                    const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' takes `mut` table '{s}' and is reachable from a render stage", .{ fn_name, slabs[ti].name });
+                    try emitErr(gpa, source, &unit.tokens, p.type_tok, "E_GPU_FN_STAGE", "`@gpu_fn` with `mut` table parameter requires `@compute`", ce, "Use `mut` table parameters only in `@compute fn` or compute-only `@gpu_fn` helpers.", sink);
+                } else if (slabs[ti].is_workgroup) {
+                    const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' binds `@workgroup hull` '{s}' and is reachable from a render stage", .{ fn_name, slabs[ti].name });
+                    try emitErr(gpa, source, &unit.tokens, p.type_tok, "E_GPU_FN_STAGE", "`@workgroup hull` cannot be referenced from `@vertex` or `@fragment` shaders", ce, "Workgroup SRAM (`var<workgroup>`) is valid only in `@compute fn`.", sink);
+                }
+            }
+            var rit = compute_sig.directRefs(slabs, source, unit, di);
+            while (rit.next()) |r| if (slabs[r.table_idx].is_workgroup) {
+                const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' references `@workgroup hull` '{s}' and is reachable from a render stage", .{ fn_name, slabs[r.table_idx].name });
+                try emitErr(gpa, source, &unit.tokens, r.name_tok, "E_GPU_FN_STAGE", "`@workgroup hull` cannot be referenced from `@vertex` or `@fragment` shaders", ce, "Workgroup SRAM (`var<workgroup>`) is valid only in `@compute fn`.", sink);
+            };
             for (start..end) |tok| {
                 if (!scan.isWordTag(tags[tok])) continue;
                 if (scan.prevNonComment(tags, tok, start)) |prev| if (tags[prev] == .dot) continue;
@@ -149,6 +167,9 @@ pub fn checkStageConstraints(
                 if (inList(&BARRIER_BUILTINS, word)) {
                     const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' calls `{s}` and is reachable from a render stage", .{ fn_name, word });
                     try emitErr(gpa, source, &unit.tokens, tok, "E_GPU_FN_STAGE", "barrier builtins (`workgroup_barrier`, `storage_barrier`) require `@compute`", ce, "Call barriers only inside `@compute fn` or compute-only `@gpu_fn` helpers.", sink);
+                } else if (inList(&ATOMIC_BUILTINS, word)) {
+                    const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' calls `{s}` and is reachable from a render stage", .{ fn_name, word });
+                    try emitErr(gpa, source, &unit.tokens, tok, "E_GPU_FN_STAGE", "atomic builtins (`atomic_add`, `atomic_exchange`) require `@compute`", ce, "Call atomics only inside `@compute fn` or compute-only `@gpu_fn` helpers.", sink);
                 } else if (from_vertex[gi] and inList(&SUBGROUP_BUILTINS, word)) {
                     const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' calls `{s}` and is reachable from `@vertex`", .{ fn_name, word });
                     try emitErr(gpa, source, &unit.tokens, tok, "E_GPU_FN_STAGE", "subgroup builtins are not available in `@vertex` shaders", ce, "Call subgroup builtins only in `@compute` or `@fragment` shaders.", sink);
@@ -269,4 +290,125 @@ pub fn checkShaderReservedColumns(
             pos = col_tok + 1;
         }
     }
+}
+
+/// Verifies that every table parameter of `callee_di` receives a matching table type at `call_tok`,
+/// and every `mut` table parameter receives an explicit `mut` table parameter from the caller.
+pub fn checkMutTableCallArgs(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    slabs: []const SlabLayout,
+    caller_di: usize,
+    callee_di: usize,
+    call_tok: usize,
+    _: bool,
+    err_code: []const u8,
+    sink: DiagSink,
+) !void {
+    const tags = unit.tokens.items(.tag);
+    const limit: usize = @min(@as(usize, unit.parse.decls.items(.end_tok)[caller_di]), tags.len);
+    const open = scan.skipComments(tags, call_tok + 1, limit);
+    if (open >= limit or tags[open] != .l_paren) return;
+    const close = scan.findMatchingParen(tags, open, limit) orelse return;
+    var pit = compute_sig.params(unit, callee_di);
+    var pos = scan.skipComments(tags, open + 1, close);
+    while (pit.next()) |p| {
+        if (pos >= close) break;
+        const arg_start = pos;
+        var depth: usize = 0;
+        while (pos < close) : (pos += 1) {
+            if (tags[pos] == .l_paren or tags[pos] == .l_bracket or tags[pos] == .l_brace) depth += 1 else if (tags[pos] == .r_paren or tags[pos] == .r_bracket or tags[pos] == .r_brace) depth -|= 1 else if (depth == 0 and tags[pos] == .comma) break;
+        }
+        const next_pos = if (pos < close and tags[pos] == .comma) scan.skipComments(tags, pos + 1, close) else close;
+        const expected_tbl = lexer.sliceOf(source, &unit.tokens, p.type_tok);
+        if (compute_sig.findTable(slabs, expected_tbl) != null and scan.isWordTag(tags[arg_start])) {
+            const arg_name = lexer.sliceOf(source, &unit.tokens, arg_start);
+            var found_param = false;
+            var writable = false;
+            var actual_tbl: ?[]const u8 = null;
+            var cit = compute_sig.params(unit, caller_di);
+            while (cit.next()) |cp| {
+                if (eql(lexer.sliceOf(source, &unit.tokens, cp.name_tok), arg_name)) {
+                    found_param = true;
+                    writable = cp.is_mut;
+                    actual_tbl = lexer.sliceOf(source, &unit.tokens, cp.type_tok);
+                    break;
+                }
+            }
+            if (!found_param and compute_sig.findTable(slabs, arg_name) != null) actual_tbl = arg_name;
+            if (actual_tbl == null or !eql(actual_tbl.?, expected_tbl)) {
+                const ce = try sink.allocPrint(gpa, "argument '{s}' passed to table parameter '{s}' of '{s}'", .{ arg_name, expected_tbl, unit.pool.slice(unit.parse.decls.items(.name_id)[callee_di]) });
+                try emitErr(gpa, source, &unit.tokens, arg_start, "E_GPU_FN_SIGNATURE", "table argument does not match `@gpu_fn` parameter table type", ce, "Pass a table parameter matching the expected table type.", sink);
+            } else if (p.is_mut and !writable) {
+                const ce = try sink.allocPrint(gpa, "argument '{s}' passed to `mut` table parameter of '{s}'", .{ arg_name, unit.pool.slice(unit.parse.decls.items(.name_id)[callee_di]) });
+                try emitErr(gpa, source, &unit.tokens, arg_start, err_code, "cannot pass a read-only or direct table to a `mut` table parameter", ce, "Declare a `mut` table parameter on the caller and pass that parameter.", sink);
+            }
+        }
+        pos = next_pos;
+    }
+}
+
+fn fieldScalarType(type_name: []const u8) ir.schema.ScalarType {
+    if (ir.schema.scalarFromName(type_name)) |t| return t;
+    if (std.mem.endsWith(u8, type_name, "Handle")) return .handle_t;
+    if (eql(type_name, "Utf8")) return .utf8_t;
+    if (eql(type_name, "Arena")) return .arena_t;
+    return if (inList(&.{ "index", "Result", "" }, type_name)) .unit_t else .enum_t;
+}
+
+/// Validates a table column access (`word.field`) inside a `@gpu_fn`: mutability, `len`/`order`,
+/// atomic operator compatibility, and supported 32-bit/f16/vector WGSL column types.
+pub fn checkGpuFnTableRef(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    slabs: []const SlabLayout,
+    di: usize,
+    fn_name: []const u8,
+    tok: usize,
+    dot: usize,
+    end: usize,
+    is_mut_param: bool,
+    sink: DiagSink,
+) !void {
+    const tokens = &unit.tokens;
+    const tags = tokens.items(.tag);
+    const starts = tokens.items(.start);
+    const word = lexer.sliceOf(source, tokens, tok);
+    const field_tok = scan.skipComments(tags, dot + 1, end);
+    if (field_tok >= end) return;
+    const field_name = lexer.sliceOf(source, tokens, field_tok);
+    var tname = word;
+    var pit = compute_sig.params(unit, di);
+    while (pit.next()) |p| if (eql(lexer.sliceOf(source, tokens, p.name_tok), word)) {
+        tname = lexer.sliceOf(source, tokens, p.type_tok);
+    };
+    const slab_opt: ?*const SlabLayout = if (compute_sig.findTable(slabs, tname)) |ti| &slabs[ti] else null;
+    if (eql(field_name, "order")) {
+        const ce = try sink.allocPrint(gpa, "`{s}.order` in @gpu_fn '{s}'", .{ word, fn_name });
+        return emitErr(gpa, source, tokens, field_tok, "E_COMPUTE_FN_COLUMN_TYPE", "`order` is not available in `@gpu_fn`", ce, "Copy the order into a u32 column from an `action`.", sink);
+    }
+    if (compute_sig.isWrite(tags, starts, dot, end)) {
+        if (!is_mut_param) {
+            const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' writes to non-`mut` table '{s}'", .{ fn_name, word });
+            try emitErr(gpa, source, tokens, tok, "E_GPU_FN_MUT_TABLE", "`@gpu_fn` cannot write to a table parameter that is not `mut`", ce, "Declare the table parameter as `mut` (e.g. `t: mut Table`) for compute-only helpers.", sink);
+        } else if (eql(field_name, "len") or eql(field_name, "count")) {
+            const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' writes to `{s}.{s}`", .{ fn_name, word, field_name });
+            try emitErr(gpa, source, tokens, field_tok, "E_GPU_FN_MUT_TABLE", "`@gpu_fn` cannot change the length of a table", ce, "Change `len` in an `action`.", sink);
+        } else if (compute_sig.writeOpTok(tags, starts, dot, end)) |op_tok| {
+            const op = ir.tok_util.assignOpAt(tags, starts, op_tok, end).?.op;
+            if ((op == .mul or op == .div or op == .shl or op == .shr) and slab_opt != null and compute_sig.isAtomicColumn(source, unit, slab_opt.?.name, field_name)) {
+                const ce = try sink.allocPrint(gpa, "`{s}.{s}` in @gpu_fn '{s}'", .{ word, field_name, fn_name });
+                try emitErr(gpa, source, tokens, field_tok, "E_COMPUTE_FN_ATOMIC", "operator has no atomic form in WGSL", ce, "Use `=`, `+=`, `-=`, `&=`, `|=`, or `^=` on atomic columns.", sink);
+            }
+        }
+    }
+    if (slab_opt) |slab| if (slab.findField(field_name)) |f| {
+        const st = fieldScalarType(f.type_name);
+        if (st != .mat4_t) if (compute_sig.unsupportedColumn(st)) |issue| {
+            const ce = try sink.allocPrint(gpa, "`{s}.{s}` in @gpu_fn '{s}'", .{ word, field_name, fn_name });
+            try emitErr(gpa, source, tokens, field_tok, "E_COMPUTE_FN_COLUMN_TYPE", issue.message, ce, issue.hint, sink);
+        };
+    };
 }

@@ -159,11 +159,21 @@ fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!
         if (param.table_name) |expected_tbl| {
             const arg_tok = try low.expectWord("expected table parameter argument");
             const arg_name = low.sliceAt(arg_tok);
-            const matches = if (low.findTable(arg_name)) |alias|
-                std.mem.eql(u8, alias.table.name, expected_tbl)
-            else
-                low.findLocal(arg_name) == null and std.mem.eql(u8, arg_name, expected_tbl);
-            if (!matches) {
+            if (low.findLocal(arg_name) != null) {
+                return low.failWith(arg_tok, error.TypeMismatch, "table argument is shadowed by a local variable", "Rename the local variable or pass the unshadowed table parameter.");
+            }
+            if (low.findTable(arg_name)) |alias| {
+                if (!std.mem.eql(u8, alias.table.name, expected_tbl)) {
+                    return low.failWith(arg_tok, error.TypeMismatch, "table argument does not match `@gpu_fn` parameter table type", "Pass the matching table parameter or table name.");
+                }
+                if (param.table_is_mut and !alias.is_writable) {
+                    return low.failWith(arg_tok, error.InvalidAssignTarget, "cannot pass a read-only table to a `mut` table parameter", "Declare the caller's table parameter as `mut`.");
+                }
+            } else if (!param.table_is_mut and std.mem.eql(u8, arg_name, expected_tbl)) {
+                // Read-only table passed by direct global table name.
+            } else if (param.table_is_mut and std.mem.eql(u8, arg_name, expected_tbl)) {
+                return low.failWith(arg_tok, error.InvalidAssignTarget, "cannot pass a table directly by name to a `mut` table parameter", "Declare a `mut` table parameter on the caller and pass that parameter.");
+            } else {
                 return low.failWith(arg_tok, error.TypeMismatch, "table argument does not match `@gpu_fn` parameter table type", "Pass the matching table parameter or table name.");
             }
             continue;
@@ -175,6 +185,7 @@ fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!
         try args.append(low.arena, arg);
     }
     try closeCall(low, f.params.len > 0);
+    if (f.has_side_effects) low.atomic_add_count += 1;
     low.inlined_bytes +|= f.inlined_bytes;
     var call = try finish(low, name_tok, f.name, f.ret, args.items);
     call.struct_idx = f.ret_struct;

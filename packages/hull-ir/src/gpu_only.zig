@@ -239,3 +239,46 @@ pub fn cpuGpuFnCallTok(source: []const u8, unit: *const syntax.ParsedUnit, decl_
     }
     return null;
 }
+
+/// Returns true if `@gpu_fn` declaration `target_di` is transitively called by any `@compute fn`.
+pub fn isComputeReachableGpuFn(source: []const u8, unit: *const syntax.ParsedUnit, target_di: usize) bool {
+    const decls = &unit.parse.decls;
+    if (decls.len > 16384) return true;
+    var reach: [256]u64 = .{0} ** 256;
+    const setBit = struct {
+        inline fn get(bits: *const [256]u64, idx: usize) bool {
+            return (bits[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63))) != 0;
+        }
+        inline fn set(bits: *[256]u64, idx: usize) void {
+            bits[idx >> 6] |= (@as(u64, 1) << @intCast(idx & 63));
+        }
+    };
+    for (decls.items(.is_compute), 0..) |is_c, di| if (is_c) setBit.set(&reach, di);
+    const tags = unit.tokens.items(.tag);
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..decls.len) |di| {
+            if (!setBit.get(&reach, di)) continue;
+            const start: usize = decls.items(.body_start_tok)[di];
+            const end: usize = decls.items(.end_tok)[di];
+            var after_dot = false;
+            for (start..end) |i| {
+                if (tags[i] == .comment) continue;
+                defer after_dot = tags[i] == .dot;
+                if (after_dot or !tu.isWordTag(tags[i])) continue;
+                const open = tu.skipComments(tags, i + 1, end);
+                if (open >= end or tags[open] != .l_paren) continue;
+                const callee = lexer.sliceOf(source, &unit.tokens, i);
+                for (decls.items(.is_gpu_fn), decls.items(.name_id), 0..) |is_gf, nid, ndi| {
+                    if (is_gf and !setBit.get(&reach, ndi) and std.mem.eql(u8, unit.pool.slice(nid), callee)) {
+                        setBit.set(&reach, ndi);
+                        if (ndi == target_di) return true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return setBit.get(&reach, target_di);
+}

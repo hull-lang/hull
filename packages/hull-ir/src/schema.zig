@@ -234,6 +234,15 @@ pub fn isStaggerColumn(c: *const ColumnSpec) bool {
     return c.kind == .array and isStaggerSize(c.byte_size);
 }
 
+pub fn hasCompactGpuHeader(tbl: *const SlabTable) bool {
+    if (!tbl.is_gpu_only or tbl.is_uniform or tbl.is_workgroup) return false;
+    if (tbl.policy != .reject and tbl.policy != .drop_newest) return false;
+    for (tbl.columns.items) |*c| {
+        if (c.elem_type == .handle_t) return false;
+    }
+    return true;
+}
+
 /// Returns true when a CPU SoA table has >= `STAGGER_MIN_COLS` page-multiple array columns
 /// (>= 4 KiB each) that would otherwise alias into the same L1d cache sets.
 pub fn shouldStaggerTable(tbl: *const SlabTable) bool {
@@ -309,13 +318,18 @@ fn extractTable(
 }
 
 fn layoutTable(tbl: *SlabTable) void {
-    const policy_bytes: u32 = switch (tbl.policy) {
-        .reject, .drop_newest => 0,
-        .ring => 4,
-        .lru => (4 *| tbl.capacity) +| 4,
+    var cursor: u32 = if (hasCompactGpuHeader(tbl))
+        8
+    else blk: {
+        const policy_bytes: u32 = switch (tbl.policy) {
+            .reject, .drop_newest => 0,
+            .ring => 4,
+            .lru => (4 *| tbl.capacity) +| 4,
+        };
+        var c: u32 = 8 +| (4 *| tbl.capacity);
+        if (policy_bytes > 0) c = tu.alignUp(c, if (tbl.policy == .ring) 4 else 2) +| policy_bytes;
+        break :blk c;
     };
-    var cursor: u32 = 8 +| (4 *| tbl.capacity);
-    if (policy_bytes > 0) cursor = tu.alignUp(cursor, if (tbl.policy == .ring) 4 else 2) +| policy_bytes;
     tbl.header_bytes = cursor;
 
     std.mem.sort(ColumnSpec, tbl.columns.items, {}, colOrderLess);

@@ -113,18 +113,22 @@ pub const Env = struct {
     float_mask: FloatMask = ZERO_FLOAT_MASK,
     decl_float_mask: FloatMask = ZERO_FLOAT_MASK,
     decl_int_mask: FloatMask = ZERO_FLOAT_MASK,
+    vec3u_mask: FloatMask = ZERO_FLOAT_MASK,
+    vec3u_param_mask: FloatMask = ZERO_FLOAT_MASK,
     int_tys: [MAX_VARS]?iv.IntType,
     len: u16,
     reachable: bool,
 
     // `Env` is about 12 KB. Each method writes through `self`: a by-value result copies all of it.
 
-    pub fn reset(self: *Env, var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, int_tys: *const [MAX_VARS]?iv.IntType, float_mask: FloatMask) void {
+    pub fn reset(self: *Env, var_count: u16, inits: *const [MAX_VARS]iv.AbsVal, int_tys: *const [MAX_VARS]?iv.IntType, float_mask: FloatMask, vec3u_mask: FloatMask) void {
         @memcpy(self.vars[0..var_count], inits[0..var_count]);
         @memcpy(self.int_tys[0..var_count], int_tys[0..var_count]);
         self.float_mask = float_mask;
         self.decl_float_mask = float_mask;
         self.decl_int_mask = ZERO_FLOAT_MASK;
+        self.vec3u_mask = vec3u_mask;
+        self.vec3u_param_mask = vec3u_mask;
         for (0..var_count) |vi| if (int_tys[vi] != null) self.setDeclInt(@intCast(vi), true);
         self.len = var_count;
         self.reachable = true;
@@ -157,6 +161,24 @@ pub const Env = struct {
         if (is_decl) self.decl_int_mask[vid >> 6] |= bit else self.decl_int_mask[vid >> 6] &= ~bit;
     }
 
+    pub inline fn isVec3u(self: *const Env, vid: VarId) bool {
+        return (self.vec3u_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
+    }
+
+    pub inline fn setVec3u(self: *Env, vid: VarId, v: bool) void {
+        const bit = @as(u64, 1) << @intCast(vid & 63);
+        if (v) self.vec3u_mask[vid >> 6] |= bit else self.vec3u_mask[vid >> 6] &= ~bit;
+    }
+
+    pub inline fn isVec3uParam(self: *const Env, vid: VarId) bool {
+        return (self.vec3u_param_mask[vid >> 6] & (@as(u64, 1) << @intCast(vid & 63))) != 0;
+    }
+
+    pub inline fn setVec3uParam(self: *Env, vid: VarId, v: bool) void {
+        const bit = @as(u64, 1) << @intCast(vid & 63);
+        if (v) self.vec3u_param_mask[vid >> 6] |= bit else self.vec3u_param_mask[vid >> 6] &= ~bit;
+    }
+
     pub inline fn setType(self: *Env, vid: VarId, flt: bool, int_ty: ?iv.IntType) void {
         self.setFloat(vid, flt);
         self.int_tys[vid] = int_ty;
@@ -166,6 +188,8 @@ pub const Env = struct {
         self.float_mask = ZERO_FLOAT_MASK;
         self.decl_float_mask = ZERO_FLOAT_MASK;
         self.decl_int_mask = ZERO_FLOAT_MASK;
+        self.vec3u_mask = ZERO_FLOAT_MASK;
+        self.vec3u_param_mask = ZERO_FLOAT_MASK;
         self.len = var_count;
         self.reachable = false;
     }
@@ -178,6 +202,8 @@ pub const Env = struct {
         self.float_mask = src.float_mask;
         self.decl_float_mask = src.decl_float_mask;
         self.decl_int_mask = src.decl_int_mask;
+        self.vec3u_mask = src.vec3u_mask;
+        self.vec3u_param_mask = src.vec3u_param_mask;
         self.len = src.len;
         self.reachable = src.reachable;
     }
@@ -224,6 +250,16 @@ pub const Env = struct {
             changed = changed or next != mask.*;
             mask.* = next;
         }
+        for (&self.vec3u_mask, other.vec3u_mask) |*mask, other_mask| {
+            const next = mask.* & other_mask;
+            changed = changed or next != mask.*;
+            mask.* = next;
+        }
+        for (&self.vec3u_param_mask, other.vec3u_param_mask) |*mask, other_mask| {
+            const next = mask.* & other_mask;
+            changed = changed or next != mask.*;
+            mask.* = next;
+        }
         for (self.int_tys[0..self.len], other.int_tys[0..self.len]) |*ty, other_ty| {
             if (ty.* == null or ty.* == other_ty) continue;
             ty.* = null;
@@ -245,6 +281,8 @@ pub const ScopeEntry = struct {
     is_float: bool,
     decl_float: bool,
     decl_int: bool,
+    is_vec3u: bool,
+    is_vec3u_param: bool,
     int_ty: ?iv.IntType,
 
     pub fn capture(env: *const Env, vid: VarId) ScopeEntry {
@@ -254,6 +292,8 @@ pub const ScopeEntry = struct {
             .is_float = env.isFloat(vid),
             .decl_float = env.isDeclFloat(vid),
             .decl_int = env.isDeclInt(vid),
+            .is_vec3u = env.isVec3u(vid),
+            .is_vec3u_param = env.isVec3uParam(vid),
             .int_ty = env.int_tys[vid],
         };
     }
@@ -263,6 +303,8 @@ pub const ScopeEntry = struct {
         env.setFloat(self.vid, self.is_float);
         env.setDeclFloat(self.vid, self.decl_float);
         env.setDeclInt(self.vid, self.decl_int);
+        env.setVec3u(self.vid, self.is_vec3u);
+        env.setVec3uParam(self.vid, self.is_vec3u_param);
         env.int_tys[self.vid] = self.int_ty;
     }
 };

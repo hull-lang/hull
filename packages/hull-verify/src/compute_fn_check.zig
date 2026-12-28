@@ -15,6 +15,7 @@ const syntax = @import("hull_syntax");
 const ir = @import("hull_ir");
 const layout = @import("layout.zig");
 const scan = @import("scan.zig");
+const gpu_stage = @import("gpu_fn_stage.zig");
 
 const compute_sig = ir.compute_sig;
 const lexer = syntax.lexer;
@@ -195,6 +196,9 @@ const Checker = struct {
             if ((!is_shared and !is_gpu_fn) or !std.mem.eql(u8, self.unit.pool.slice(name_id), callee)) continue;
             if (is_shared and !gpu_only and self.hasVectorSignature(di)) {
                 try self.emit(tok, "E_COMPUTE_FN_CALL", "`@compute fn` calls a `@shared fn` that has a vector signature", "Pass and return scalars. The Wasm action has no vector parameters.");
+            }
+            if (is_gpu_fn) {
+                try gpu_stage.checkMutTableCallArgs(self.gpa, self.source, self.unit, self.slabs, self.decl_idx, di, tok, true, "E_COMPUTE_FN_WRITE", self.sink);
             }
             return;
         }

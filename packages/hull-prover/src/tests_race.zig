@@ -239,3 +239,139 @@ test "compute @builtin bounds: local_invocation_index proves workgroup SRAM boun
         try std.testing.expect(gid_rep.hasCode("W_PROVER_COMPUTE_RACE"));
     }
 }
+
+test "strided cross-workgroup overlap, mul-by-1 XOR, missing wid, 2D scalar lid, and racy mut @gpu_fn all warn" {
+    const gpa = std.testing.allocator;
+    const racy_cases = [_][]const u8{
+        // P1 #1: wid stride 128 < loop limit 512 overlaps across workgroups
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128) fn overlap_wg(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[wid * 128u + p] = f32(lid)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // P1 #2: `(lid ^ 64u) * 1u` preserves bit_permuted so non-pow2 @compute(96) still warns
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(96) fn xor_mul1(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = (lid ^ 64u) * 1u
+        \\  while p < 512u {
+        \\    b.w[wid * 512u + p] = f32(lid)
+        \\    p += 96u
+        \\  }
+        \\}
+        ,
+        // P1 #3a: local_invocation_index without workgroup_id races on global storage across workgroups
+        \\gpu hull Buf[512] { w: [512]f32 }
+        \\@compute(128) fn lid_no_wid(@builtin(local_invocation_index) lid: u32, b: mut Buf) {
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[p] = f32(lid)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // P1 #3b: scalar local_invocation_id on 2D @compute(8, 16) shares .x across 16 Y lanes
+        \\gpu hull Buf[512] { w: [512]f32 }
+        \\@compute(8, 16) fn lid_2d_scalar(@builtin(local_invocation_id) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 128u {
+        \\    b.w[wid * 128u + p] = f32(lid)
+        \\    p += 8u
+        \\  }
+        \\}
+        ,
+        // P1 #6: mut @gpu_fn writing constant slot 0 warns W_PROVER_COMPUTE_RACE at caller
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn put_zero(i: u32, b: mut Buf) { b.w[0] = i }
+        \\@compute(64) fn call_racy_helper(i: u32, b: mut Buf) { put_zero(i, b) }
+        ,
+        // R2 #4: XOR on strided induction var expands range past strided_limit
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128) fn strided_xor_post(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 384u {
+        \\    b.w[wid * 384u + (p ^ 256u)] = f32(p)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // R2 #5: mut @gpu_fn call inside `let` initializer still emits W_PROVER_COMPUTE_RACE
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn put_ret(i: u32, b: mut Buf) -> u32 { b.w[0] = i
+        \\  return i }
+        \\@compute(64) fn call_in_let(i: u32, b: mut Buf) { let _x = put_ret(i, b) }
+        ,
+        // R2 #6: nested @gpu_fn wrapper resolves args in wrapper's scope (NOT kernel's `i`)
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn put_at(i: u32, b: mut Buf) { if i < 64u { b.w[i] = 1u } }
+        \\@gpu_fn fn wrap_zero(i: u32, b: mut Buf) { put_at(i, b) }
+        \\@compute(64) fn call_wrap_zero(i: u32, b: mut Buf) { wrap_zero(0u, b) }
+        ,
+        // R2 #7: >16 params on mut @gpu_fn fails closed with W_PROVER_COMPUTE_RACE
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn wide_mut(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u32, a7: u32, a8: u32, a9: u32, a10: u32, a11: u32, a12: u32, a13: u32, a14: u32, a15: u32, b: mut Buf) { b.w[0] = a0 }
+        \\@compute(64) fn call_wide(i: u32, b: mut Buf) { wide_mut(i,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u, b) }
+        ,
+        // R3 #5: wrapper shadowing param `i` with `let i = 0u` inside block still warns
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn wrap_shadow(i: u32, b: mut Buf) { if i < 64u { let i = 0u
+        \\  b.w[i] = 1u } }
+        \\@compute(64) fn call_wrap_shadow(i: u32, b: mut Buf) { wrap_shadow(i, b) }
+        ,
+        // R3 #6 & R4 #3: mut @gpu_fn call inside `while` condition checked with converged loop deps
+        \\gpu hull Buf[64] { w: [64]u32 }
+        \\@gpu_fn fn put_cond(p: u32, b: mut Buf) -> u32 { if p < 64u { b.w[p] = 1u }
+        \\  return 0u }
+        \\@compute(64) fn call_while_cond(i: u32, b: mut Buf) {
+        \\  let mut p = i
+        \\  let mut j = 0u
+        \\  while put_cond(p, b) < 1u {
+        \\    p = 0u
+        \\    j += 1u
+        \\    if j >= 2u { break }
+        \\  }
+        \\}
+        ,
+        // R3 #7: XOR on scaled workgroup base clears min_stride so `((wid * 384u) ^ 256u) + p` warns
+        \\gpu hull Buf[4096] { w: [4096]f32 }
+        \\@compute(128) fn xor_wg_base(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 384u {
+        \\    b.w[((wid * 384u) ^ 256u) + p] = f32(p)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+    };
+    for (racy_cases, 0..) |src, idx| {
+        var rep = try root.verifySource(gpa, src);
+        defer rep.deinit(gpa);
+        errdefer for (rep.diagnostics.items) |d| std.debug.print("codex_racy[{d}] {s}: {s}\n", .{ idx, d.code, d.message });
+        try std.testing.expect(rep.isAllSafe());
+        try std.testing.expect(rep.hasCode("W_PROVER_COMPUTE_RACE"));
+    }
+
+    // Safe @gpu_fn helpers (injective write & atomic_add) emit zero race warnings
+    const safe_helper =
+        \\gpu hull Buf[64] { w: [64]u32, c: [64]i32 }
+        \\@gpu_fn fn put_row(i: u32, b: mut Buf) {
+        \\  if i < 64u {
+        \\    b.w[i] = i
+        \\    let _o = atomic_add(b.c[0], 1i)
+        \\  }
+        \\}
+        \\@compute(64) fn call_safe_helper(i: u32, b: mut Buf) { put_row(i, b) }
+    ;
+    var ok_rep = try root.verifySource(gpa, safe_helper);
+    defer ok_rep.deinit(gpa);
+    try std.testing.expect(ok_rep.isAllSafe());
+    try std.testing.expect(!ok_rep.hasCode("W_PROVER_COMPUTE_RACE"));
+}

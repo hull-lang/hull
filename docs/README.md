@@ -77,7 +77,7 @@ Hull supports a thin, typed `.hull -> WGSL` render shader subset (`--target=wasm
 
 - `uniform hull Name[1] { ... }` emits std140-aligned `<Name>Uniform` structs bound as `var<uniform>`.
 - `@varying struct Name { ... }` declares vertex-to-fragment interpolants (`@builtin(position)` + `@location(k)`).
-- `@gpu_fn` declares GPU-only read-only WGSL helpers that read `hull`, `gpu hull`, and `uniform hull` tables without duplicating helper code across passes (never emitted to Wasm; direct/mutual recursion fails with `E_GPU_FN_RECURSION`).
+- `@gpu_fn` declares GPU-only WGSL helpers that share `hull`, `gpu hull`, `uniform hull`, and (in compute) `mut` / `@workgroup hull` table logic across passes without duplicating code (never emitted to Wasm; direct/mutual recursion fails with `E_GPU_FN_RECURSION`; render stages reject `mut` tables with `E_GPU_FN_STAGE`).
 - `@vertex fn` and `@fragment fn` read `uniform hull` and `hull` / `gpu hull` tables, call `@shared fn` and `@gpu_fn` math, and support `fwidth`, `dpdx`, `dpdy`, and `discard`.
 - Unused CPU tables are stripped from `render.wgsl` and `compute.wgsl`; shader-referenced tables with WGSL §15.2/§15.3 reserved column names fail closed at `hull check` (`E_WGSL_RESERVED_COLUMN`).
 - Keep `.hull` render shaders focused on typed procedural/uniform/storage pipelines; complex texture/sampler/MRT shaders remain explicit `.wgsl` with `// @hull-structs`.

@@ -31,7 +31,7 @@ pub fn runLoopBody(ctx: anytype, body_env: *Env, body_r: aw.TokRange, out_break:
 pub fn execFor(ctx: anytype, env: *Env, pos: *usize, limit: usize, emit_checks: bool) anyerror!void {
     const tags, const starts = .{ ctx.tokens.items(.tag), ctx.tokens.items(.start) };
     pos.* = ts.skipComments(tags, pos.* + 1, limit);
-    if (pos.* >= limit or tags[pos.*] != .ident) return;
+    if (pos.* >= limit or !syntax.isContextualIdent(tags[pos.*])) return;
     const iter_name = lexer.sliceOf(ctx.source, ctx.tokens, pos.*);
     pos.* = ts.skipComments(tags, pos.* + 1, limit);
     if (pos.* >= limit or tags[pos.*] != .kw_in) return;
@@ -70,6 +70,8 @@ pub fn execFor(ctx: anytype, env: *Env, pos: *usize, limit: usize, emit_checks: 
             body_env.vars[iter_vid] = iter_abs;
             body_env.setDeclFloat(iter_vid, false);
             body_env.setDeclInt(iter_vid, false);
+            body_env.setVec3u(iter_vid, false);
+            body_env.setVec3uParam(iter_vid, false);
             body_env.setType(iter_vid, false, null);
             try runLoopBody(ctx, &body_env, body_r, &ib, &ic, false);
             body_env.joinWith(&ic);
@@ -82,6 +84,7 @@ pub fn execFor(ctx: anytype, env: *Env, pos: *usize, limit: usize, emit_checks: 
     body_env.vars[iter_vid] = iter_abs;
     body_env.setDeclFloat(iter_vid, false);
     body_env.setDeclInt(iter_vid, false);
+    body_env.setVec3u(iter_vid, false);
     body_env.setType(iter_vid, false, null);
     try runLoopBody(ctx, &body_env, body_r, &ib, &ic, emit_checks);
     env.reachable = env.reachable and may_skip;

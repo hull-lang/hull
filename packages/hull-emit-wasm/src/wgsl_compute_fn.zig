@@ -84,7 +84,7 @@ pub fn emitComputeWgsl(
         try entry_decls.append(arena, di);
     }
 
-    var gpu_fn_tables: std.ArrayList(*const pir.TableLayout) = .empty;
+    var gpu_fn_tables: std.ArrayList(gpu_fn.TableUse) = .empty;
     var reachable = try gpu_fn.collectReachable(
         arena,
         layout,
@@ -97,11 +97,11 @@ pub fn emitComputeWgsl(
         &gpu_fn_tables,
         diag_out,
     );
-    for (gpu_fn_tables.items) |tbl| {
-        if (tbl.is_workgroup) {
-            try gpu_fn.addUniqueTable(arena, &wg_tables, tbl);
+    for (gpu_fn_tables.items) |u| {
+        if (u.table.is_workgroup) {
+            try gpu_fn.addUniqueTable(arena, &wg_tables, u.table);
         } else {
-            try bind(arena, &bindings, tbl, false);
+            try bind(arena, &bindings, u.table, u.is_written);
         }
     }
 

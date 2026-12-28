@@ -36,6 +36,12 @@ pub const Dep = struct {
     scaled_key_pow2: bool = false,
     /// Direct reference to a local variable (used to match `batch` in `batch * stride` or `args[batch]`).
     src_var: ?aw.VarId = null,
+    /// True when lanes were permuted by bitwise XOR (only preserves mod-domain congruence when domain is pow2).
+    bit_permuted: bool = false,
+    /// Constant scale factor on a scaled axis (`wid * 512u` -> `512`), or `0` when unknown/unscaled.
+    min_stride: u32 = 0,
+    /// Upper bound `L` on a `lid`-strided `while` induction var (`p < L`), requiring `wid * S` with `S >= L` for global writes.
+    strided_limit: u32 = 0,
 
     pub const INV: Dep = .{};
     pub const COLLAPSED: Dep = .{ .collapsed = true };
@@ -88,6 +94,9 @@ pub fn joinDep(a: Dep, b: Dep) Dep {
             .atomic_key = atomic_key,
             .scaled_key = scaled_key,
             .scaled_key_pow2 = sk_pow2,
+            .bit_permuted = a.bit_permuted or b.bit_permuted,
+            .min_stride = @min(a.min_stride, b.min_stride),
+            .strided_limit = @max(a.strided_limit, b.strided_limit),
         };
     }
     return .{ .collapsed = true, .scaled_key = scaled_key, .scaled_key_pow2 = sk_pow2 };
@@ -150,17 +159,24 @@ pub fn combineAdd(a: Dep, b: Dep, allow_key_merge: bool) Dep {
         return d;
     }
     if ((a.axes & b.axes) != 0) return Dep.COLLAPSED;
+    if (a.strided_limit > 0 and b.strided_limit > 0) return Dep.COLLAPSED;
+    if (a.strided_limit > 0 and (b.scaled != b.axes or b.min_stride < a.strided_limit)) return Dep.COLLAPSED;
+    if (b.strided_limit > 0 and (a.scaled != a.axes or a.min_stride < b.strided_limit)) return Dep.COLLAPSED;
     const axes = a.axes | b.axes;
     const scaled = a.scaled | b.scaled;
     const unscaled = axes & ~scaled;
     if (@popCount(unscaled) > 1) return Dep.COLLAPSED;
-    return .{ .axes = axes, .scaled = scaled };
+    return .{ .axes = axes, .scaled = scaled, .bit_permuted = a.bit_permuted or b.bit_permuted };
 }
 
 /// Bitwise XOR (`a ^ b`): bijection with invariant, keyed-pair merge ONLY for power-of-two/shift stride.
 pub fn combineBitXor(a: Dep, b: Dep) Dep {
     if (matchesKeyedPair(a, b, true) or matchesKeyedPair(b, a, true)) return .{ .unique = true };
-    return combineAdd(a, b, false);
+    if (a.strided_limit > 0 or b.strided_limit > 0) return Dep.COLLAPSED;
+    var d = combineAdd(a, b, false);
+    if (d.axes != 0) d.bit_permuted = true;
+    d.min_stride = 0;
+    return d;
 }
 
 fn matchesKeyedPair(scaled_side: Dep, slot_side: Dep, require_pow2: bool) bool {
@@ -191,34 +207,69 @@ pub fn combineBitOr(a: Dep, b: Dep, l_is_zero: bool, r_is_zero: bool) Dep {
         const sk: ?aw.VarId = if (a.scaled_key != null and a.scaled_key == b.scaled_key) a.scaled_key else null;
         return .{ .loop_var = true, .scaled_key = sk, .scaled_key_pow2 = sk != null and a.scaled_key_pow2 and b.scaled_key_pow2 };
     }
+    if (a.strided_limit > 0 or b.strided_limit > 0) return Dep.COLLAPSED;
     if (a.axes != 0 and b.axes != 0 and (a.axes & b.axes) == 0) {
         const axes = a.axes | b.axes;
         const scaled = a.scaled | b.scaled;
-        if (@popCount(axes & ~scaled) <= 1) return .{ .axes = axes, .scaled = scaled };
+        if (@popCount(axes & ~scaled) <= 1) return .{ .axes = axes, .scaled = scaled, .bit_permuted = a.bit_permuted or b.bit_permuted };
     }
     if (a.isLaneUniform() and b.isLaneUniform()) return .{ .loop_var = true };
     return Dep.COLLAPSED;
 }
 
-pub fn combineMul(a: Dep, b: Dep, l_is_one: bool, r_is_one: bool, l_pow2: bool, r_pow2: bool) Dep {
+fn constStride(c: ?i128) u32 {
+    const v = c orelse return 0;
+    const mag: i128 = if (v < 0) -v else v;
+    if (mag < 2) return 0;
+    return @intCast(@min(mag, std.math.maxInt(u32)));
+}
+
+fn isPow2Const(c: ?i128) bool {
+    const v = c orelse return false;
+    return v >= 2 and (v & (v - 1)) == 0;
+}
+
+fn scaleAxisByConst(base: Dep, c: ?i128, is_one: bool, is_pow2: bool) Dep {
+    if (is_one) return base.withoutSrc();
+    const sk = base.scaled_key orelse base.src_var;
+    const p2 = sk != null and is_pow2 and (base.scaled_key == null or base.scaled_key_pow2);
+    const k = constStride(c);
+    const ms: u32 = if (k == 0) 0 else if (base.scaled == 0) k else base.min_stride *| k;
+    const sl: u32 = if (base.strided_limit > 0 and k > 0) base.strided_limit *| k else if (base.strided_limit > 0) std.math.maxInt(u32) else 0;
+    return .{
+        .axes = base.axes,
+        .scaled = base.axes,
+        .scaled_key = sk,
+        .scaled_key_pow2 = p2,
+        .bit_permuted = base.bit_permuted,
+        .min_stride = ms,
+        .strided_limit = sl,
+    };
+}
+
+pub fn combineMul(a: Dep, b: Dep, l_const: ?i128, r_const: ?i128) Dep {
+    const l_is_one = l_const != null and l_const.? == 1;
+    const r_is_one = r_const != null and r_const.? == 1;
+    const l_pow2 = isPow2Const(l_const);
+    const r_pow2 = isPow2Const(r_const);
     if (b.isInvariant()) {
+        if (a.axes != 0) return scaleAxisByConst(a, r_const, r_is_one, r_pow2);
         const sk = if (r_is_one) a.scaled_key else (a.scaled_key orelse a.src_var);
         const p2 = sk != null and ((r_is_one and a.scaled_key_pow2) or (!r_is_one and r_pow2 and (a.scaled_key == null or a.scaled_key_pow2)));
         if (a.collapsed) return .{ .collapsed = true, .scaled_key = sk, .scaled_key_pow2 = p2 };
         if (a.loop_var) return .{ .loop_var = true, .scaled_key = sk, .scaled_key_pow2 = p2 };
         if (a.unique) return .{ .unique = true, .unique_scaled = a.unique_scaled or !r_is_one };
         if (a.atomic_key != null) return .{ .atomic_key = a.atomic_key };
-        if (a.axes != 0) return .{ .axes = a.axes, .scaled = if (r_is_one) a.scaled else a.axes, .scaled_key = sk, .scaled_key_pow2 = p2 };
         return Dep.INV;
     }
     if (a.isInvariant()) {
+        if (b.axes != 0) return scaleAxisByConst(b, l_const, l_is_one, l_pow2);
         const sk = if (l_is_one) b.scaled_key else (b.scaled_key orelse b.src_var);
         const p2 = sk != null and ((l_is_one and b.scaled_key_pow2) or (!l_is_one and l_pow2 and (b.scaled_key == null or b.scaled_key_pow2)));
         if (b.collapsed) return .{ .collapsed = true, .scaled_key = sk, .scaled_key_pow2 = p2 };
         if (b.loop_var) return .{ .loop_var = true, .scaled_key = sk, .scaled_key_pow2 = p2 };
         if (b.unique) return .{ .unique = true, .unique_scaled = b.unique_scaled or !l_is_one };
         if (b.atomic_key != null) return .{ .atomic_key = b.atomic_key };
-        if (b.axes != 0) return .{ .axes = b.axes, .scaled = if (l_is_one) b.scaled else b.axes, .scaled_key = sk, .scaled_key_pow2 = p2 };
         return Dep.INV;
     }
     if (a.isLaneUniform() and b.isLaneUniform()) return .{ .loop_var = true };
@@ -281,7 +332,7 @@ pub fn isPreservingCast(name: []const u8) bool {
 
 pub fn sameIdent(source: []const u8, tokens: *const TokenList, a: aw.TokRange, b: aw.TokRange) bool {
     const tags = tokens.items(.tag);
-    return a.start + 1 == a.end and b.start + 1 == b.end and tags[a.start] == .ident and tags[b.start] == .ident and
+    return a.start + 1 == a.end and b.start + 1 == b.end and syntax.isContextualIdent(tags[a.start]) and syntax.isContextualIdent(tags[b.start]) and
         std.mem.eql(u8, lexer.sliceOf(source, tokens, a.start), lexer.sliceOf(source, tokens, b.start));
 }
 
@@ -354,13 +405,19 @@ pub fn applyCompoundAssign(
         .bit_xor => combineBitXor(cur, rd_val),
         .bit_or => combineBitOr(cur, rd_val, false, isLit(source, tokens, rhs_r, 0)),
         .sub => combineAdd(cur, rd_val, false),
-        .mul => if (isLit(source, tokens, rhs_r, 0)) Dep.INV else combineMul(cur, rd_val, false, isLit(source, tokens, rhs_r, 1), false, isPow2Lit(source, tokens, rhs_r)),
+        .mul => if (isLit(source, tokens, rhs_r, 0)) Dep.INV else combineMul(cur, rd_val, null, parseConstInt(source, tokens, rhs_r)),
         .div => if (cur.isInvariant() and rd_val.isInvariant()) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else if (cur.collapsed or !rd_val.isInvariant() or (cur.hasLaneInfo() and !isLit(source, tokens, rhs_r, 1))) Dep.COLLAPSED else cur,
         .rem => if (isLit(source, tokens, rhs_r, 1) or (cur.isInvariant() and rd_val.isInvariant())) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else Dep.COLLAPSED,
         .bit_and => if (isLit(source, tokens, rhs_r, 0) or (cur.isInvariant() and rd_val.isInvariant())) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else Dep.COLLAPSED,
         .shr => if (cur.isInvariant() and rd_val.isInvariant()) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else if (cur.collapsed or !rd_val.isInvariant() or (cur.hasLaneInfo() and !isLit(source, tokens, rhs_r, 0))) Dep.COLLAPSED else cur,
-        .shl => if (cur.isInvariant() and rd_val.isInvariant()) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else if (cur.collapsed or !rd_val.isInvariant()) Dep.COLLAPSED else if (cur.unique) Dep{ .unique = true, .unique_scaled = cur.unique_scaled or !isLit(source, tokens, rhs_r, 0) } else if (cur.axes != 0 and !isLit(source, tokens, rhs_r, 0)) Dep{ .axes = cur.axes, .scaled = cur.axes } else cur,
+        .shl => if (cur.isInvariant() and rd_val.isInvariant()) Dep.INV else if (cur.isLaneUniform() and rd_val.isLaneUniform()) Dep{ .loop_var = true } else if (cur.collapsed or !rd_val.isInvariant()) Dep.COLLAPSED else if (cur.unique) Dep{ .unique = true, .unique_scaled = cur.unique_scaled or !isLit(source, tokens, rhs_r, 0) } else if (cur.axes != 0 and !isLit(source, tokens, rhs_r, 0)) scaleAxisByConst(cur, shiftStride(parseConstInt(source, tokens, rhs_r)), false, true) else cur,
     }).withoutSrc();
+}
+
+pub fn shiftStride(k_opt: ?i128) ?i128 {
+    const k = k_opt orelse return null;
+    if (k <= 0 or k >= 31) return null;
+    return @as(i128, 1) << @intCast(k);
 }
 
 pub const OpHit = struct { idx: usize, tag: Tag };

@@ -41,8 +41,10 @@ const RaceCtx = struct {
     proof: *report_mod.ActionProof,
     report: *report_mod.ProofReport,
     deps: [aw.MAX_VARS]Dep,
+    axis_domain: [3]u32 = .{ 0, 0, 0 },
     required_axes: u3 = 0,
     fixed_axes: u3 = 0,
+    unbounded_wg: bool = false,
     written_mask: ?*FloatMask = null,
     emit_warnings: bool = true,
     scope_stack: [aw.MAX_VARS * 2]ScopeEntry = undefined,
@@ -60,7 +62,11 @@ const RaceCtx = struct {
     loop_cont_deps: ?*[aw.MAX_VARS]Dep = null,
     loop_cont_has: bool = false,
 
-    fn isInjectiveForScope(self: *const RaceCtx, dep: Dep) bool {
+    pub fn isInjectiveForScope(self: *const RaceCtx, dep: Dep, is_workgroup_tbl: bool) bool {
+        if (!is_workgroup_tbl) {
+            if (self.unbounded_wg) return dep.unique and !dep.collapsed;
+            if (dep.strided_limit > 0) return false;
+        }
         const req = self.required_axes & ~self.fixed_axes;
         if (req == 0) return true;
         if (dep.unique and !dep.collapsed) return true;
@@ -137,25 +143,28 @@ const RaceCtx = struct {
             pos = ts.skipComments(tags, pos, range.end);
             if (pos >= range.end) break;
             switch (tags[pos]) {
-                .kw_let, .kw_mut => pos = self.scanLet(pos, range.end),
+                .kw_let, .kw_mut => pos = try self.scanLet(pos, range.end),
                 .kw_for => pos = try self.scanFor(pos, range.end),
                 .kw_if => pos = try self.scanIf(pos, range.end),
-                .ident => pos = try self.scanIdent(pos, range.end),
                 .l_brace => {
                     const rb = tu.findMatchingBrace(tags, pos, range.end) orelse { pos += 1; continue; };
                     try self.walkScopedRange(.{ .start = pos + 1, .end = rb });
                     pos = rb + 1;
                 },
-                else => pos += 1,
+                else => if (syntax.isContextualIdent(tags[pos])) {
+                    pos = try self.scanIdent(pos, range.end);
+                } else {
+                    pos += 1;
+                },
             }
         }
     }
 
-    fn scanLet(self: *RaceCtx, start: usize, limit: usize) usize {
+    fn scanLet(self: *RaceCtx, start: usize, limit: usize) Err!usize {
         const tags = self.tokens.items(.tag);
         var p = ts.skipComments(tags, start + 1, limit);
         if (tags[start] == .kw_let and p < limit and tags[p] == .kw_mut) p = ts.skipComments(tags, p + 1, limit);
-        if (p >= limit or tags[p] != .ident) return p;
+        if (p >= limit or !syntax.isContextualIdent(tags[p])) return p;
         const vname = lexer.sliceOf(self.source, self.tokens, p);
         p = ts.skipComments(tags, p + 1, limit);
         if (p < limit and tags[p] == .colon) {
@@ -165,6 +174,7 @@ const RaceCtx = struct {
         if (p >= limit or tags[p] != .eq) return p;
         const rhs = ts.skipComments(tags, p + 1, limit);
         const end = ts.findLineEnd(self.source, self.tokens, rhs, limit);
+        try rl.checkExprGpuFnCalls(self, .{ .start = rhs, .end = end });
         if (self.act.findVar(vname)) |vid| {
             const rhs_dep = re.evalDep(self, .{ .start = rhs, .end = end }).withoutSrc();
             if (self.scope_depth > 0) self.saveShadowedDep(vid) else self.markWritten(vid);
@@ -183,7 +193,7 @@ const RaceCtx = struct {
         var iter_dep: Dep = .{ .loop_var = true };
         var range_cond: ?aw.TokRange = null;
         var init_uniform = false;
-        if (iv_tok < lb and tags[iv_tok] == .ident) {
+        if (iv_tok < lb and syntax.isContextualIdent(tags[iv_tok])) {
             iter_vid = self.act.findVar(lexer.sliceOf(self.source, self.tokens, iv_tok));
             const in_tok = ts.skipComments(tags, iv_tok + 1, lb);
             const rng_start = if (in_tok < lb and tags[in_tok] == .kw_in) in_tok + 1 else iv_tok + 1;
@@ -208,6 +218,7 @@ const RaceCtx = struct {
         const lb = ts.findBraceAtDepth0(tags, start + 1, limit) orelse return limit;
         const rb = tu.findMatchingBrace(tags, lb, limit) orelse return limit;
         const cond_r: aw.TokRange = .{ .start = start + 1, .end = lb };
+        try rl.checkExprGpuFnCalls(self, cond_r);
         const cond_dep = re.evalDep(self, cond_r);
         const cond_uniform = cond_dep.isLaneUniform();
         const cond_fixed = re.extractFixedAxes(self, cond_r);
@@ -278,7 +289,14 @@ const RaceCtx = struct {
                 return rb + 1;
             }
         }
+        if (n1 < limit and tags[n1] == .l_paren) {
+            const end = ts.findLineEnd(self.source, self.tokens, tok + 1, limit);
+            try rl.checkExprGpuFnCalls(self, .{ .start = tok, .end = end });
+            return end;
+        }
         if (n1 < limit and tags[n1] == .dot) {
+            const tbl_opt = self.act.findTableParam(name);
+            const is_wg = if (tbl_opt) |t| t.is_workgroup else false;
             const n2 = ts.skipComments(tags, n1 + 1, limit);
             if (n2 < limit and tu.isWordTag(tags[n2])) {
                 const col_name = lexer.sliceOf(self.source, self.tokens, n2);
@@ -289,17 +307,19 @@ const RaceCtx = struct {
                         if (aw.skipVecField(tags, op_i, limit)) |vf| op_i = ts.skipComments(tags, vf + 1, limit);
                         if (ts.matchAssignOp(self.source, self.tokens, op_i, limit)) |am| {
                             const idx_r: aw.TokRange = .{ .start = n3 + 1, .end = rb };
+                            const end = ts.findLineEnd(self.source, self.tokens, am.next_tok, limit);
+                            try rl.checkExprGpuFnCalls(self, .{ .start = am.next_tok, .end = end });
                             const dep = re.evalDep(self, idx_r);
-                            if (self.emit_warnings and !self.isInjectiveForScope(dep)) {
+                            if (self.emit_warnings and !self.isInjectiveForScope(dep, is_wg)) {
                                 try rd.emitRace(self.gpa, self.source, self.act, self.proof, self.report, name, col_name, ts.spanOfRange(self.source, self.tokens, idx_r), false, dep);
                             }
-                            return ts.findLineEnd(self.source, self.tokens, am.next_tok, limit);
+                            return end;
                         }
                     }
                 } else {
                     const op_i = if (aw.skipVecField(tags, n3, limit)) |vf| ts.skipComments(tags, vf + 1, limit) else n3;
                     if (ts.matchAssignOp(self.source, self.tokens, op_i, limit)) |am| {
-                        if (self.emit_warnings and (self.required_axes & ~self.fixed_axes) != 0) {
+                        if (self.emit_warnings and ((!is_wg and self.unbounded_wg) or (self.required_axes & ~self.fixed_axes) != 0)) {
                             try rd.emitRace(self.gpa, self.source, self.act, self.proof, self.report, name, col_name, ts.spanOfTok(self.source, self.tokens, n2), true, Dep.INV);
                         }
                         return ts.findLineEnd(self.source, self.tokens, am.next_tok, limit);
@@ -309,6 +329,7 @@ const RaceCtx = struct {
         }
         if (ts.matchAssignOp(self.source, self.tokens, n1, limit)) |am| {
             const end = ts.findLineEnd(self.source, self.tokens, am.next_tok, limit);
+            try rl.checkExprGpuFnCalls(self, .{ .start = am.next_tok, .end = end });
             if (self.act.findVar(name)) |vid| {
                 const rhs_r: aw.TokRange = .{ .start = am.next_tok, .end = end };
                 var cur = self.deps[vid];
@@ -334,11 +355,13 @@ pub fn checkComputeRaces(gpa: std.mem.Allocator, source: []const u8, unit: *cons
         .proof = proof,
         .report = report,
         .deps = [_]Dep{Dep.INV} ** aw.MAX_VARS,
+        .unbounded_wg = act.unbounded_wg,
     };
     var gid_bit: u3 = 1;
     for (0..act.var_count) |vi| {
         if (!act.isGidVar(@intCast(vi))) continue;
         ctx.deps[vi] = .{ .axes = gid_bit };
+        ctx.axis_domain[@ctz(gid_bit)] = act.var_domain[vi];
         ctx.required_axes |= gid_bit;
         if (gid_bit == 4) break;
         gid_bit <<= 1;

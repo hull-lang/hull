@@ -392,13 +392,13 @@ fn prevToken(tags: []const lexer.Tag, tok: usize) ?usize {
     return null;
 }
 
-/// Returns true if a `@compute fn` calls `atomic_add` on `table_name.column`. WGSL then declares the
-/// column as `atomic<T>` for the complete module, and every other access must be an atomic operation.
+/// Returns true if a `@compute fn` or `@gpu_fn` calls `atomic_add`/`atomic_exchange` on `table_name.column`.
+/// WGSL then declares the column as `atomic<T>` for the complete module, and every other access must be atomic.
 pub fn isAtomicColumn(source: []const u8, unit: *const syntax.ParsedUnit, table_name: []const u8, column: []const u8) bool {
     const tags = unit.tokens.items(.tag);
     const decls = &unit.parse.decls;
-    for (decls.items(.is_compute), decls.items(.body_start_tok), decls.items(.end_tok), 0..) |is_compute, start, end, di| {
-        if (!is_compute) continue;
+    for (decls.items(.is_compute), decls.items(.is_gpu_fn), decls.items(.body_start_tok), decls.items(.end_tok), 0..) |is_compute, is_gpu_fn, start, end, di| {
+        if (!is_compute and !(is_gpu_fn and @import("gpu_only.zig").isComputeReachableGpuFn(source, unit, di))) continue;
         for (start..end) |i| {
             if (!tu.isWordTag(tags[i]) or !isAtomicTarget(source, unit, i)) continue;
             const dot = tu.skipComments(tags, i + 1, end);

@@ -55,57 +55,8 @@ pub fn solveLayouts(
         const policy = policies[di];
 
         const cap64: u64 = cap;
-        const order_bytes: u64 = 2 * cap64;
-        const gen_bytes: u64 = 2 * cap64;
-        const header_bytes: u64 = 8 + order_bytes + gen_bytes;
-
         var slab_overflow = false;
         const name_tok = name_toks[di];
-        var header: layout.HeaderLayout = .{
-            .state_rev_off = 0,
-            .count_off = 4,
-            .free_head_off = 6,
-            .order_off = 8,
-            .gen_off = 8 + order_bytes,
-            .header_bytes = header_bytes,
-            .policy_off = header_bytes,
-            .policy_bytes = 0,
-        };
-
-        var cursor: u64 = header_bytes;
-        var max_align: u32 = 4; // state_rev is u32
-
-        switch (policy) {
-            .reject, .drop_newest => {},
-            .ring => {
-                if (!layout.isPowerOfTwo(cap64)) {
-                    const next_p2 = layout.nextPowerOfTwo(cap64);
-                    const cap_tok = findCapacityNumTok(tags, name_toks[di], body_starts[di]);
-                    const tok_idx = cap_tok orelse name_toks[di];
-                    const byte_start = starts[tok_idx];
-                    const byte_end: u32 = @intCast(lexer.tokenEnd(source, tags[tok_idx], byte_start));
-                    const ce = try sink.allocPrint(gpa, "hull {s}[{d}, ring] has non-power-of-2 capacity {d}", .{ name, cap, cap });
-                    const tip = try sink.allocPrint(gpa, "Change capacity to a power of 2 such as {d} for mask-based ring wraparound.", .{next_p2});
-                    const fix: ?syntax.ast.Fix = if (cap_tok != null) .{
-                        .start_byte = byte_start,
-                        .end_byte = byte_end,
-                        .replacement = try sink.allocPrint(gpa, "{d}", .{next_p2}),
-                    } else null;
-                    try sink.emit(gpa, source, byte_start, byte_end, "E_RING_NOT_POW2", "ring buffer capacity must be a power of 2", ce, tip, fix);
-                }
-                cursor = layout.alignUp(cursor, 4);
-                header.policy_off = cursor;
-                header.policy_bytes = 4; // write_head: u32
-                cursor += 4;
-            },
-            .lru => {
-                cursor = layout.alignUp(cursor, 2);
-                header.policy_off = cursor;
-                header.policy_bytes = 4 * cap64 + 4; // lru_prev[Cap]u16 + lru_next[Cap]u16 + head/tail u16
-                cursor += header.policy_bytes;
-            },
-        }
-
         const is_uniform = decls.items(.is_uniform)[di];
         const layout_kind = decls.items(.layout_kind)[di];
         var slab: layout.SlabLayout = .{
@@ -116,7 +67,7 @@ pub fn solveLayouts(
             .is_gpu_only = decls.items(.is_gpu_only)[di],
             .is_workgroup = decls.items(.is_workgroup)[di],
             .layout_kind = layout_kind,
-            .header = header,
+            .header = .{},
         };
         errdefer slab.deinit(gpa);
 
@@ -215,6 +166,56 @@ pub fn solveLayouts(
             ti += 1;
         }
 
+        // `gpu hull` slabs with no `Handle` columns omit unused CPU `order`/`gens` arrays (8B header).
+        const compact_gpu = slab.is_gpu_only and !is_uniform and !slab.is_workgroup and
+            (policy == .reject or policy == .drop_newest) and !hasHandleField(slab.fields.items);
+        const order_bytes: u64 = if (compact_gpu) 0 else 2 * cap64;
+        const gen_bytes: u64 = if (compact_gpu) 0 else 2 * cap64;
+        const header_bytes: u64 = 8 + order_bytes + gen_bytes;
+        var header: layout.HeaderLayout = .{
+            .state_rev_off = 0,
+            .count_off = 4,
+            .free_head_off = 6,
+            .order_off = if (compact_gpu) 0 else 8,
+            .gen_off = if (compact_gpu) 0 else 8 + order_bytes,
+            .header_bytes = header_bytes,
+            .policy_off = header_bytes,
+            .policy_bytes = 0,
+        };
+        var cursor: u64 = header_bytes;
+        var max_align: u32 = 4; // state_rev is u32
+        switch (policy) {
+            .reject, .drop_newest => {},
+            .ring => {
+                if (!layout.isPowerOfTwo(cap64)) {
+                    const next_p2 = layout.nextPowerOfTwo(cap64);
+                    const cap_tok = findCapacityNumTok(tags, name_toks[di], body_starts[di]);
+                    const tok_idx = cap_tok orelse name_toks[di];
+                    const byte_start = starts[tok_idx];
+                    const byte_end: u32 = @intCast(lexer.tokenEnd(source, tags[tok_idx], byte_start));
+                    const ce = try sink.allocPrint(gpa, "hull {s}[{d}, ring] has non-power-of-2 capacity {d}", .{ name, cap, cap });
+                    const tip = try sink.allocPrint(gpa, "Change capacity to a power of 2 such as {d} for mask-based ring wraparound.", .{next_p2});
+                    const fix: ?syntax.ast.Fix = if (cap_tok != null) .{
+                        .start_byte = byte_start,
+                        .end_byte = byte_end,
+                        .replacement = try sink.allocPrint(gpa, "{d}", .{next_p2}),
+                    } else null;
+                    try sink.emit(gpa, source, byte_start, byte_end, "E_RING_NOT_POW2", "ring buffer capacity must be a power of 2", ce, tip, fix);
+                }
+                cursor = layout.alignUp(cursor, 4);
+                header.policy_off = cursor;
+                header.policy_bytes = 4; // write_head: u32
+                cursor += 4;
+            },
+            .lru => {
+                cursor = layout.alignUp(cursor, 2);
+                header.policy_off = cursor;
+                header.policy_bytes = 4 * cap64 + 4; // lru_prev[Cap]u16 + lru_next[Cap]u16 + head/tail u16
+                cursor += header.policy_bytes;
+            },
+        }
+        slab.header = header;
+
         // WASM SoA sizing parity: when `cap > 1` and any shorthand scalar column is indexed
         // via `t.col[i]` in an action/fn/view/test body, expand indexed scalar columns to
         // `cap * elem_size` with 16-byte aligned SoA offsets (matching `wasm_prog_ir.buildSlabLayout`).
@@ -307,6 +308,13 @@ pub fn solveLayouts(
     }
 
     return total_bytes;
+}
+
+fn hasHandleField(fields: []const layout.FieldLayout) bool {
+    for (fields) |*f| {
+        if (std.mem.eql(u8, f.type_name, "Handle") or std.mem.eql(u8, f.type_name, "?Handle")) return true;
+    }
+    return false;
 }
 
 fn checkedAlign(ovf: *bool, val: u64, alignment: u32) u64 {

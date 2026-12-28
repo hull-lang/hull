@@ -294,3 +294,120 @@ test "race_check loops & scopes: warns on pow2+offset OR, scoped key leaks/write
         try std.testing.expect(rep.hasCode("W_PROVER_COMPUTE_RACE"));
     }
 }
+
+test "lid-strided while loops prove race-free for exact WG_SIZE multiples while non-disjoint strides still warn" {
+    const gpa = std.testing.allocator;
+    const safe_kernels = [_][]const u8{
+        // 1. Classic `p = lid; while p < N { buf.w[wid * 512 + p] = ...; p += 128u }`
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128)
+        \\fn lid_strided_add_eq(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[wid * 512u + p] = f32(p)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // 2. Multiple of WG_SIZE (`p += 256u`) and `p = p + 128u`
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128)
+        \\fn lid_strided_2x(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[wid * 512u + p] = f32(p)
+        \\    p = p + 256u
+        \\  }
+        \\}
+        ,
+        // 3. 2D workgroup `@compute(8, 8, 1)` (`domain = 64`) strided by `64u`
+        \\gpu hull Buf[1024] { w: [1024]f32 }
+        \\@compute(8, 8, 1)
+        \\fn lid_strided_2d(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 256u {
+        \\    b.w[wid * 256u + p] = f32(p)
+        \\    p += 64u
+        \\  }
+        \\}
+        ,
+    };
+    for (safe_kernels, 0..) |src, idx| {
+        var rep = try root.verifySource(gpa, src);
+        defer rep.deinit(gpa);
+        errdefer for (rep.diagnostics.items) |d| std.debug.print("strided_safe[{d}] {s}: {s} ({s})\n", .{ idx, d.code, d.message, d.counterexample });
+        try std.testing.expect(rep.isAllSafe());
+        try std.testing.expect(!rep.hasCode("W_PROVER_COMPUTE_RACE"));
+    }
+
+    const racy_kernels = [_][]const u8{
+        // 1. Half-workgroup stride (`p += 64u` in `@compute(128)`) collides lane 0 iter 1 with lane 64 iter 0!
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128)
+        \\fn strided_half_wg(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[wid * 512u + p] = f32(p)
+        \\    p += 64u
+        \\  }
+        \\}
+        ,
+        // 2. Unit stride (`p += 1u`) collides across lanes!
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128)
+        \\fn strided_unit(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[wid * 512u + p] = f32(p)
+        \\    p += 1u
+        \\  }
+        \\}
+        ,
+        // 3. Unbounded `gid` strided by `128u` collides across workgroups!
+        \\gpu hull Buf[2048] { w: [2048]f32 }
+        \\@compute(128)
+        \\fn gid_strided_race(gid: u32, b: mut Buf) {
+        \\  let mut p: u32 = gid
+        \\  while p < 2048u {
+        \\    b.w[p] = f32(p)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // 4. Missing `wid` axis (`b.w[p]` collides across workgroups!)
+        \\gpu hull Buf[512] { w: [512]f32 }
+        \\@compute(128)
+        \\fn strided_missing_wid(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  let mut p: u32 = lid
+        \\  while p < 512u {
+        \\    b.w[p] = f32(wid)
+        \\    p += 128u
+        \\  }
+        \\}
+        ,
+        // 5. Non-pow2 workgroup (`@compute(96)`) with XOR-permuted `lid ^ 64u` collides mod 96!
+        \\gpu hull Buf[1024] { w: [1024]f32 }
+        \\@compute(96)
+        \\fn strided_nonpow2_xor(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wid: u32, b: mut Buf) {
+        \\  if wid >= 4u { return }
+        \\  let mut p: u32 = lid ^ 64u
+        \\  while p < 256u {
+        \\    b.w[wid * 256u + p] = f32(p)
+        \\    p += 96u
+        \\  }
+        \\}
+        ,
+    };
+    for (racy_kernels, 0..) |src, idx| {
+        var rep = try root.verifySource(gpa, src);
+        defer rep.deinit(gpa);
+        errdefer for (rep.diagnostics.items) |d| std.debug.print("strided_racy[{d}] {s}: {s} ({s})\n", .{ idx, d.code, d.message, d.counterexample });
+        try std.testing.expect(rep.isAllSafe());
+        try std.testing.expect(rep.hasCode("W_PROVER_COMPUTE_RACE"));
+    }
+}

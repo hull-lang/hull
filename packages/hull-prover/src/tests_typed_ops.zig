@@ -267,3 +267,165 @@ test "soundness: wrapped unsigned modulo divisor/dividend and mutable i32 reassi
     errdefer for (ok_rep.diagnostics.items) |d| std.debug.print("{s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
     try std.testing.expect(ok_rep.isAllSafe());
 }
+
+test "Vec3u component reads seed non-negative u32 bounds and direct gid.x refinement" {
+    const gpa = std.testing.allocator;
+    const safe_src =
+        \\gpu hull Out[4096] { val: [4096]f32 }
+        \\@compute(16, 16, 1)
+        \\fn vec3u_bounds(
+        \\  @builtin(global_invocation_id) gid: Vec3u,
+        \\  @builtin(local_invocation_id) lid3: Vec3u,
+        \\  @builtin(workgroup_id) wid3: Vec3u,
+        \\  out: mut Out,
+        \\) {
+        \\  let gx: u32 = gid.x
+        \\  let gy: u32 = gid.y
+        \\  let gz: u32 = wid3.z
+        \\  let v = Vec3u(1u, 2u, 3u)
+        \\  let vx = v.x
+        \\  if gx < 64u and gy < 64u {
+        \\    out.val[gy * 64u + gx] = f32(lid3.x + lid3.y + gz)
+        \\  }
+        \\  if gid.x < 4096u {
+        \\    out.val[gid.x] = f32(vx)
+        \\  }
+        \\  if vx < 4096u {
+        \\    out.val[vx] = 1.0
+        \\  }
+        \\}
+    ;
+    var ok_rep = try root.verifySource(gpa, safe_src);
+    defer ok_rep.deinit(gpa);
+    errdefer for (ok_rep.diagnostics.items) |d| std.debug.print("vec3u_ok: {s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
+    try std.testing.expect(ok_rep.isAllSafe());
+
+    // Negative oracles: unguarded, off-by-one, shadowed, wrapping, or OOB bracket Vec3u accesses must fail closed
+    for ([_][]const u8{
+        "gpu hull Out[64] { val: [64]f32 }\n@compute(64) fn bad1(@builtin(global_invocation_id) gid: Vec3u, out: mut Out) {\n  if gid.x <= 64u { out.val[gid.x] = 1.0 }\n}\n",
+        "gpu hull Out[16] { val: [16]f32 }\n@compute(32, 1, 1) fn bad2(@builtin(local_invocation_id) lid3: Vec3u, out: mut Out) {\n  out.val[lid3.x] = 1.0\n}\n",
+        // Shadowed Vec3u param must NOT inherit outer param's [0, 7] bounds
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_shadow(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  if lid.x < 8u {\n    let lid = Vec3u(42u, 0u, 0u)\n    let _x = out.val[lid.x]\n  }\n}\n",
+        // Unsigned wraparound in condition must NOT mark reachable OOB branch dead
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_wrap(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  if lid.x + 0xffffffffu < 8u {\n    let _x = out.val[lid.x + 8u]\n  }\n}\n",
+        // Vec3u bracket OOB (`lid[3]` and `lid[lid.x]` where lid.x in [0, 7])
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_br1(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let _x = lid[3]\n}\n",
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_br2(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let _x = lid[lid.x]\n}\n",
+        // Guarded shadowed Vec3u must NOT back-propagate onto outer param component
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_shadow_guard(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  if lid.x < 8u {\n    let lid = Vec3u(42u, 0u, 0u)\n    if lid.x >= 8u { let _x = out.val[lid.x] }\n  }\n}\n",
+        // Wrapped arithmetic inside min() must NOT mark reachable OOB branch unreachable
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_min_wrap(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  if min(lid.x + 0xffffffffu, 15u) < 8u { let _x = out.val[lid.x + 8u] }\n}\n",
+        // Vec3u preserved across select(), inline if, min(), add, swizzle, and direct postfix index
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_sel_v3u(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let v = select(lid, lid, lid.x == 1u)\n  let _x = v[lid.x]\n}\n",
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_if_v3u(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let v = if lid.x == 1u { lid } else { lid }\n  let _x = v[lid.x]\n}\n",
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_sel_direct(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let _x = select(lid, lid, lid.x == 1u)[lid.x]\n  let _y = select(lid, lid, (lid.x == 1u))[lid.x]\n  let _z = select(lid, lid, lid.x == out.val[9u])[0u]\n  let _w = min(if lid.x == 1u { out.val[9u] } else { 0u }, 1u)\n  let _q = select(0u, 1u, lid.x == if lid.x == 1u { out.val[10u] } else { 0u })\n  let _r = select(0u, 1u, lid.x == (lid)[lid.x])\n}\n",
+        "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_v3u_ops(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {\n  let _a = min(lid, lid)[lid.x]\n  let _b = (lid + lid)[lid.x]\n  let _c = lid.xyz[lid.x]\n}\n",
+    }) |bad| {
+        var r = try root.verifySource(gpa, bad);
+        defer r.deinit(gpa);
+        try std.testing.expect(!r.isAllSafe());
+        try std.testing.expect(r.hasCode("E_PROVER_OOB"));
+    }
+
+    // Valid Vec3u constant bracket indexing preserves exact workgroup bound (`lid[0]` in [0, 7])
+    const br_ok =
+        \\gpu hull Out[8] { val: [8]u32 }
+        \\@compute(8) fn ok_br(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {
+        \\  let _x = out.val[lid[0]]
+        \\}
+    ;
+    var br_rep = try root.verifySource(gpa, br_ok);
+    defer br_rep.deinit(gpa);
+    try std.testing.expect(br_rep.isAllSafe());
+
+    // Vec3u division by possibly-zero scalar still emits E_PROVER_DIV_ZERO
+    const div_bad = "gpu hull Out[8] { val: [8]u32 }\n@compute(8) fn bad_v3u_div(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) { let _v = lid / lid.x }\n";
+    var div_rep = try root.verifySource(gpa, div_bad);
+    defer div_rep.deinit(gpa);
+    try std.testing.expect(div_rep.hasCode("E_PROVER_DIV_ZERO"));
+}
+
+test "contextual identifier `op` preserves bounds across compound range guard, shift, and linear combo" {
+    const gpa = std.testing.allocator;
+    const safe_src =
+        \\@workgroup hull Wg[128] { do_v: [128]Vec4 }
+        \\@compute(128)
+        \\fn wg_range_shift(@builtin(local_invocation_index) lid: u32, wg: mut Wg) {
+        \\  if lid >= 64u and lid < 72u {
+        \\    let oi = lid - 64u
+        \\    let op = oi >> 1u
+        \\    let ob = oi & 1u
+        \\    for b in 0..32 {
+        \\      let do_idx = u32(b) * 4u + op
+        \\      wg.do_v[do_idx][ob] = f32(ob)
+        \\    }
+        \\  }
+        \\}
+    ;
+    var ok_rep = try root.verifySource(gpa, safe_src);
+    defer ok_rep.deinit(gpa);
+    errdefer for (ok_rep.diagnostics.items) |d| std.debug.print("ctx_ok: {s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
+    try std.testing.expect(ok_rep.isAllSafe());
+
+    // Negative oracle: `lid < 73u` -> `op` reaches 4 -> `31 * 4 + 4 = 128` OOB on Wg[128]
+    const bad_src =
+        \\@workgroup hull Wg[128] { do_v: [128]Vec4 }
+        \\@compute(128)
+        \\fn wg_range_oob(@builtin(local_invocation_index) lid: u32, wg: mut Wg) {
+        \\  if lid >= 64u and lid < 73u {
+        \\    let oi = lid - 64u
+        \\    let op = oi >> 1u
+        \\    let ob = oi & 1u
+        \\    for b in 0..32 {
+        \\      let do_idx = u32(b) * 4u + op
+        \\      wg.do_v[do_idx][ob] = f32(ob)
+        \\    }
+        \\  }
+        \\}
+    ;
+    var bad_rep = try root.verifySource(gpa, bad_src);
+    defer bad_rep.deinit(gpa);
+    try std.testing.expect(!bad_rep.isAllSafe());
+    try std.testing.expect(bad_rep.hasCode("E_PROVER_OOB"));
+}
+
+test "boolean if arms check OOB and short-circuit call args refine RHS" {
+    const gpa = std.testing.allocator;
+    const oob_src =
+        \\gpu hull Out[8] { val: u32 }
+        \\@compute(8)
+        \\fn bool_if_oob(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {
+        \\  out.val[lid.x] = select(0u, 1u, if lid.x == 1u { lid.x == out.val[9u] } else { false })
+        \\}
+        \\@compute(8)
+        \\fn nested_if_cond_oob(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {
+        \\  out.val[lid.x] = select(0u, 1u, if if lid.x == 1u { true } else { false } { lid.x == out.val[9u] } else { false })
+        \\}
+        \\@compute(8)
+        \\fn negated_if_cmp_oob(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {
+        \\  out.val[lid.x] = select(0u, 1u, (if lid.x < 3u { true } else { false } == false) and (lid)[lid.x] == 0u)
+        \\}
+    ;
+    var oob_rep = try root.verifySource(gpa, oob_src);
+    defer oob_rep.deinit(gpa);
+    try std.testing.expect(!oob_rep.isAllSafe());
+    var oob_count: usize = 0;
+    for (oob_rep.diagnostics.items) |d| if (std.mem.eql(u8, d.code, "E_PROVER_OOB")) { oob_count += 1; };
+    try std.testing.expectEqual(@as(usize, 3), oob_count);
+
+    const safe_src =
+        \\gpu hull Out[8] { val: u32 }
+        \\@compute(8)
+        \\fn short_circuit_arg(@builtin(local_invocation_id) lid: Vec3u, out: mut Out) {
+        \\  let a = select(0u, 1u, (lid.x < 3u and (lid)[lid.x] == 0u))
+        \\  let b = select(0u, 1u, false and (lid)[lid.x] == 0u)
+        \\  let c = select(0u, 1u, true or (lid)[lid.x] == 0u)
+        \\  let d = select(0u, 1u, (if lid.x < 3u { true } else { false }) and (lid)[lid.x] == 0u)
+        \\  out.val[lid.x] = a + b + c + d
+        \\}
+    ;
+    var safe_rep = try root.verifySource(gpa, safe_src);
+    defer safe_rep.deinit(gpa);
+    errdefer for (safe_rep.diagnostics.items) |d| std.debug.print("sc_ok: {s}: {s} ({s})\n", .{ d.code, d.message, d.counterexample });
+    try std.testing.expect(safe_rep.isAllSafe());
+}

@@ -41,6 +41,16 @@ pub fn skipVecField(tags: []const lexer.Tag, pos: usize, limit: usize) ?usize {
     return if (f < limit and tu.isWordTag(tags[f])) f else null;
 }
 
+pub fn isVec3uComponent(name: []const u8) ?u2 {
+    if (name.len != 1) return null;
+    return switch (name[0]) {
+        'x', 'r' => 0,
+        'y', 'g' => 1,
+        'z', 'b' => 2,
+        else => null,
+    };
+}
+
 /// True for 2..4-char pure vector swizzles (`.xy`, `.xyz`, `.xyzw`, `.rgb`, `.rgba`, `.xz`, ...).
 /// Hull only has float vectors (never integer vectors), so a multi-char swizzle is always float.
 pub fn isMultiCharVecSwizzle(name: []const u8) bool {

@@ -121,3 +121,50 @@ test "negative oracles: E_LAYOUT_INVALID for disallowed modifiers, capacities, c
         try std.testing.expect(rep.hasCode("E_LAYOUT_INVALID"));
     }
 }
+
+test "gpu hull without Handle columns uses compact 8B header across verify and ir; Handle/CPU hulls keep gens" {
+    const src =
+        \\gpu hull Compact[256] {
+        \\  val: [256]f32
+        \\}
+        \\gpu hull WithHandle[16] {
+        \\  ref: [16]Handle(CpuTbl)
+        \\  val: [16]f32
+        \\}
+        \\hull CpuTbl[16] {
+        \\  val: [16]f32
+        \\}
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    var rep = try root.verify(gpa, src, &unit);
+    defer rep.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), rep.diagnostics.items.len);
+
+    var ir = try ir_mod.lower(gpa, src, &unit);
+    defer ir.deinit(gpa);
+
+    // Compact gpu hull: 8B header (`_len` + `_gen`), zero `_pad0`, first column at offset 8
+    const c_ir = ir.findTable("Compact").?;
+    const c_v = &rep.slabs.items[0];
+    try std.testing.expect(ir_mod.schema.hasCompactGpuHeader(c_ir));
+    try std.testing.expectEqual(@as(u32, 8), c_ir.columns.items[0].byte_offset);
+    try std.testing.expectEqual(@as(u64, 8), c_v.fields.items[0].offset);
+    try std.testing.expectEqual(@as(u64, c_ir.total_bytes), c_v.hull_bytes);
+
+    // gpu hull with Handle column: keeps 8 + 4*16 = 72B header
+    const h_ir = ir.findTable("WithHandle").?;
+    const h_v = &rep.slabs.items[1];
+    try std.testing.expect(!ir_mod.schema.hasCompactGpuHeader(h_ir));
+    try std.testing.expectEqual(@as(u32, 72), h_ir.columns.items[0].byte_offset);
+    try std.testing.expectEqual(@as(u64, 72), h_v.fields.items[0].offset);
+    try std.testing.expectEqual(@as(u64, h_ir.total_bytes), h_v.hull_bytes);
+
+    // CPU hull: keeps 8 + 4*16 = 72B header (order + gens)
+    const u_ir = ir.findTable("CpuTbl").?;
+    const u_v = &rep.slabs.items[2];
+    try std.testing.expect(!ir_mod.schema.hasCompactGpuHeader(u_ir));
+    try std.testing.expectEqual(@as(u32, 72), u_ir.columns.items[0].byte_offset);
+    try std.testing.expectEqual(@as(u64, 72), u_v.fields.items[0].offset);
+    try std.testing.expectEqual(@as(u64, u_ir.total_bytes), u_v.hull_bytes);
+}
