@@ -2,10 +2,10 @@
 //! Proves across `hull-syntax`, `hull-ir`, `hull-verify`, `hull-prover`, `hull-emit-wasm`,
 //! `hull-emit-gpu` (`wgsl_check` 0 diagnostics), `hull-emit-rust`, and `hull-wasm-vm`:
 //! 1. Synthesized `grad_*` analytical gradients match central finite differences `(f(x+h)-f(x-h))/(2h)`
-//!    across 1D (`f32`), 2D (`Vec2`), 3D (`Vec3`), 4D (`Vec4`), and 5D (`wrt: u32`) functions.
-//! 2. Covers unary/binary/ternary math (`sin`, `cos`, `tanh`, `exp`, `log`, `pow`, `sqrt`,
-//!    `abs`, `min`, `max`, `clamp`, `mix`, `fma`, `smoothstep`, `select`).
-//! 3. Callable directly inside `@compute` kernels and Wasm actions with 0 WGSL diagnostics.
+//!    across 1D (`f32`), 2D (`Vec2`), 3D (`Vec3`), 4D (`Vec4`), and 5D (`_had_wrt: u32`) functions.
+//! 2. Covers edge cases (`fract`, tiny `sqrt`/`atan2`/`x/x`, inactive `select(x, 1/x, ...)`, `pow(0, 0)`,
+//!    colliding parameter names `_d0`/`_v1`/`wrt`, zero `W_FILE_TOO_LARGE` on generated appendix).
+//! 3. Preserves `pub @shared @diff fn` Wasm exports AND emits zero duplicate Rust `fn` definitions.
 
 const std = @import("std");
 const syntax = @import("hull_syntax");
@@ -50,41 +50,26 @@ const DIFF_SRC =
     \\  return a * b + c * d + exp(e * 0.5) - max(a, e)
     \\}
     \\
-    \\pub action eval_gelu(x: f32) -> f32 {
-    \\  return gelu_like(x)
+    \\pub @shared @diff fn edge_fract(x: f32) -> f32 {
+    \\  return fract(x)
     \\}
-    \\pub action eval_gelu_g(x: f32) -> f32 {
-    \\  return grad_gelu_like(x)
+    \\pub @shared @diff fn edge_sqrt(x: f32) -> f32 {
+    \\  return sqrt(x)
     \\}
-    \\pub action eval_poly5(a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
-    \\  return poly_5d(a, b, c, d, e)
+    \\pub @shared @diff fn edge_atan2(x: f32) -> f32 {
+    \\  return atan2(x, 0.00000001)
     \\}
-    \\pub action eval_poly5_g(a: f32, b: f32, c: f32, d: f32, e: f32, axis: u32) -> f32 {
-    \\  return grad_poly_5d(a, b, c, d, e, axis)
+    \\pub @shared @diff fn edge_div_self(x: f32) -> f32 {
+    \\  return x / x
     \\}
-    \\
-    \\pub action eval_ridge(x: f32, y: f32) -> f32 {
-    \\  return ridge_2d(x, y)
+    \\pub @shared @diff fn edge_select_div(x: f32) -> f32 {
+    \\  return select(x, 1.0 / x, x > 1.0)
     \\}
-    \\pub action eval_ridge_gx(x: f32, y: f32) -> f32 {
-    \\  return grad_ridge_2d(x, y, 0)
+    \\pub @shared @diff fn edge_pow0(x: f32) -> f32 {
+    \\  return pow(x, 0.0)
     \\}
-    \\pub action eval_ridge_gy(x: f32, y: f32) -> f32 {
-    \\  return grad_ridge_2d(x, y, 1)
-    \\}
-    \\
-    \\pub action eval_sdf(x: f32, y: f32, z: f32) -> f32 {
-    \\  return sdf_3d(x, y, z)
-    \\}
-    \\pub action eval_sdf_g(x: f32, y: f32, z: f32, axis: u32) -> f32 {
-    \\  return grad_sdf_3d(x, y, z, axis)
-    \\}
-    \\
-    \\pub action eval_neuron(w0: f32, w1: f32, b: f32, x: f32) -> f32 {
-    \\  return neuron_4d(w0, w1, b, x)
-    \\}
-    \\pub action eval_neuron_g(w0: f32, w1: f32, b: f32, x: f32, axis: u32) -> f32 {
-    \\  return grad_neuron_4d(w0, w1, b, x, axis)
+    \\pub @shared @diff fn edge_collide(_d0: f32, _v1: f32, wrt: f32) -> f32 {
+    \\  return _d0 * _v1 + wrt * 2.0
     \\}
     \\
     \\@compute(64) fn cs_use_grads(i: u32) {
@@ -106,18 +91,28 @@ fn callF32(inst: *vm.Instance, name: []const u8, args: []const vm.Value) !f32 {
 
 fn expectNear(expected: f32, actual: f32, tol: f32) !void {
     const diff = @abs(expected - actual);
-    if (diff > tol or std.math.isNan(actual)) {
+    if (diff > tol or std.math.isNan(actual) or std.math.isInf(actual)) {
         std.debug.print("gradient mismatch: expected={d:.6} actual={d:.6} diff={d:.6} tol={d:.6}\n", .{ expected, actual, diff, tol });
         return error.TestExpectedApproxEqAbs;
     }
 }
 
-test "@shared @diff reverse-mode AD matches central finite differences across Wasm VM, WGSL, and Rust" {
+fn countSubstr(haystack: []const u8, needle: []const u8) usize {
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        n += 1;
+        pos = idx + needle.len;
+    }
+    return n;
+}
+
+test "@shared @diff reverse-mode AD matches finite differences, preserves exports, and compiles clean Rust/WGSL" {
     const gpa = std.testing.allocator;
     var derr: ir.diff_synth.DiffError = .{};
     const expanded = try ir.diff_synth.expandDiffSource(gpa, DIFF_SRC, &derr);
     defer if (expanded.source) |s| gpa.free(s);
-    try std.testing.expectEqual(@as(u32, 5), expanded.count);
+    try std.testing.expectEqual(@as(u32, 12), expanded.count);
     const src = expanded.source.?;
 
     var unit = try syntax.parseUnit(gpa, src);
@@ -127,6 +122,8 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
     var vrep = try verify_mod.verify(gpa, src, &unit);
     defer vrep.deinit(gpa);
     for (vrep.diagnostics.items) |d| {
+        // Generated appendix must NEVER trigger W_FILE_TOO_LARGE on a short source file
+        try std.testing.expect(!std.mem.eql(u8, d.code, "W_FILE_TOO_LARGE"));
         if (!d.isWarning()) {
             std.debug.print("unexpected verify error [{s}] L{d}: {s}\n", .{ d.code, d.line, d.message });
             return error.VerifyFailed;
@@ -143,10 +140,13 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
     var prog = try emit_wasm.compileProgramWasm(gpa, src, &unit, &module);
     defer prog.deinit(gpa);
 
+    // Rust bundle must define each `pub @shared @diff fn` ONCE (no duplicate E0428)
     var rust = try emit_rust.emitRustBundle(gpa, src, &unit, &module, .{}, null);
     defer rust.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), countSubstr(rust.layout_rs, "pub fn gelu_like("));
+    try std.testing.expectEqual(@as(usize, 1), countSubstr(rust.layout_rs, "pub fn grad_gelu_like("));
 
-    // Emitted WGSL (both structs.wgsl and compute.wgsl) must pass wgsl_check with 0 diagnostics
+    // Emitted WGSL (both structs.wgsl and compute.wgsl) must pass wgsl_check with 0 errors
     var wrep1 = try emit_gpu.wgsl_check.check(gpa, prog.wgsl_structs);
     defer wrep1.deinit(gpa);
     try std.testing.expect(wrep1.isOk());
@@ -156,11 +156,8 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
     var wrep2 = try emit_gpu.wgsl_check.check(gpa, cw);
     defer wrep2.deinit(gpa);
     try std.testing.expect(wrep2.isOk());
-    for (wrep2.diagnostics.items) |d| {
-        if (d.severity == .err) return error.WgslCheckFailed;
-    }
 
-    // Execute in hull-wasm-vm and compare every analytical gradient against central finite differences
+    // Execute directly on exported `pub @shared @diff fn` AND `grad_*` in hull-wasm-vm
     var mod = try vm.Module.parse(gpa, prog.wasm_bytes);
     defer mod.deinit(gpa);
     var inst = try vm.Instance.init(gpa, &mod);
@@ -168,24 +165,23 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
 
     const h: f32 = 1e-3;
 
-    // 1D: gelu_like
+    // 1D: gelu_like (direct export of original pub @shared @diff fn!)
     for ([_]f32{ -1.2, -0.3, 0.0, 0.7, 1.5 }) |x| {
-        const fd = (try callF32(&inst, "eval_gelu", &.{.{ .f32 = x + h }}) - try callF32(&inst, "eval_gelu", &.{.{ .f32 = x - h }})) / (2.0 * h);
-        const ad = try callF32(&inst, "eval_gelu_g", &.{.{ .f32 = x }});
-        try expectNear(fd, ad, 2e-3);
+        const fd = (try callF32(&inst, "gelu_like", &.{.{ .f32 = x + h }}) - try callF32(&inst, "gelu_like", &.{.{ .f32 = x - h }})) / (2.0 * h);
+        try expectNear(fd, try callF32(&inst, "grad_gelu_like", &.{.{ .f32 = x }}), 2e-3);
     }
 
-    // 2D: ridge_2d (Vec2)
+    // 2D: ridge_2d
     {
         const x: f32 = 0.65;
         const y: f32 = -0.45;
-        const fdx = (try callF32(&inst, "eval_ridge", &.{ .{ .f32 = x + h }, .{ .f32 = y } }) - try callF32(&inst, "eval_ridge", &.{ .{ .f32 = x - h }, .{ .f32 = y } })) / (2.0 * h);
-        const fdy = (try callF32(&inst, "eval_ridge", &.{ .{ .f32 = x }, .{ .f32 = y + h } }) - try callF32(&inst, "eval_ridge", &.{ .{ .f32 = x }, .{ .f32 = y - h } })) / (2.0 * h);
-        try expectNear(fdx, try callF32(&inst, "eval_ridge_gx", &.{ .{ .f32 = x }, .{ .f32 = y } }), 2e-3);
-        try expectNear(fdy, try callF32(&inst, "eval_ridge_gy", &.{ .{ .f32 = x }, .{ .f32 = y } }), 2e-3);
+        const fdx = (try callF32(&inst, "ridge_2d", &.{ .{ .f32 = x + h }, .{ .f32 = y } }) - try callF32(&inst, "ridge_2d", &.{ .{ .f32 = x - h }, .{ .f32 = y } })) / (2.0 * h);
+        const fdy = (try callF32(&inst, "ridge_2d", &.{ .{ .f32 = x }, .{ .f32 = y + h } }) - try callF32(&inst, "ridge_2d", &.{ .{ .f32 = x }, .{ .f32 = y - h } })) / (2.0 * h);
+        try expectNear(fdx, try callF32(&inst, "grad_ridge_2d", &.{ .{ .f32 = x }, .{ .f32 = y }, .{ .i32 = 0 } }), 2e-3);
+        try expectNear(fdy, try callF32(&inst, "grad_ridge_2d", &.{ .{ .f32 = x }, .{ .f32 = y }, .{ .i32 = 1 } }), 2e-3);
     }
 
-    // 3D: sdf_3d (Vec3: sqrt + smoothstep + fma + mix + clamp)
+    // 3D: sdf_3d
     {
         const pts = [3]f32{ 0.45, 0.60, 0.55 };
         for (0..3) |axis| {
@@ -193,28 +189,26 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
             var p_lo = pts;
             p_hi[axis] += h;
             p_lo[axis] -= h;
-            const fd = (try callF32(&inst, "eval_sdf", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] } }) -
-                try callF32(&inst, "eval_sdf", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] } })) / (2.0 * h);
-            const ad = try callF32(&inst, "eval_sdf_g", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .i32 = @intCast(axis) } });
-            try expectNear(fd, ad, 3e-3);
+            const fd = (try callF32(&inst, "sdf_3d", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] } }) -
+                try callF32(&inst, "sdf_3d", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] } })) / (2.0 * h);
+            try expectNear(fd, try callF32(&inst, "grad_sdf_3d", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .i32 = @intCast(axis) } }), 3e-3);
         }
     }
 
-    // 4D: neuron_4d (Vec4: select + pow + min, tested on both pre > 0 and pre < 0 branches)
+    // 4D: neuron_4d
     for ([_][4]f32{ .{ 0.8, 0.3, 0.25, 0.6 }, .{ -0.7, -0.2, -0.35, 0.5 } }) |pts| {
         for (0..4) |axis| {
             var p_hi = pts;
             var p_lo = pts;
             p_hi[axis] += h;
             p_lo[axis] -= h;
-            const fd = (try callF32(&inst, "eval_neuron", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] }, .{ .f32 = p_hi[3] } }) -
-                try callF32(&inst, "eval_neuron", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] }, .{ .f32 = p_lo[3] } })) / (2.0 * h);
-            const ad = try callF32(&inst, "eval_neuron_g", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .f32 = pts[3] }, .{ .i32 = @intCast(axis) } });
-            try expectNear(fd, ad, 3e-3);
+            const fd = (try callF32(&inst, "neuron_4d", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] }, .{ .f32 = p_hi[3] } }) -
+                try callF32(&inst, "neuron_4d", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] }, .{ .f32 = p_lo[3] } })) / (2.0 * h);
+            try expectNear(fd, try callF32(&inst, "grad_neuron_4d", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .f32 = pts[3] }, .{ .i32 = @intCast(axis) } }), 3e-3);
         }
     }
 
-    // 5D: poly_5d (wrt: u32 selector across all 5 params)
+    // 5D: poly_5d
     {
         const pts = [5]f32{ 0.3, -0.6, 1.1, 0.4, 0.8 };
         for (0..5) |axis| {
@@ -222,10 +216,19 @@ test "@shared @diff reverse-mode AD matches central finite differences across Wa
             var p_lo = pts;
             p_hi[axis] += h;
             p_lo[axis] -= h;
-            const fd = (try callF32(&inst, "eval_poly5", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] }, .{ .f32 = p_hi[3] }, .{ .f32 = p_hi[4] } }) -
-                try callF32(&inst, "eval_poly5", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] }, .{ .f32 = p_lo[3] }, .{ .f32 = p_lo[4] } })) / (2.0 * h);
-            const ad = try callF32(&inst, "eval_poly5_g", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .f32 = pts[3] }, .{ .f32 = pts[4] }, .{ .i32 = @intCast(axis) } });
-            try expectNear(fd, ad, 3e-3);
+            const fd = (try callF32(&inst, "poly_5d", &.{ .{ .f32 = p_hi[0] }, .{ .f32 = p_hi[1] }, .{ .f32 = p_hi[2] }, .{ .f32 = p_hi[3] }, .{ .f32 = p_hi[4] } }) -
+                try callF32(&inst, "poly_5d", &.{ .{ .f32 = p_lo[0] }, .{ .f32 = p_lo[1] }, .{ .f32 = p_lo[2] }, .{ .f32 = p_lo[3] }, .{ .f32 = p_lo[4] } })) / (2.0 * h);
+            try expectNear(fd, try callF32(&inst, "grad_poly_5d", &.{ .{ .f32 = pts[0] }, .{ .f32 = pts[1] }, .{ .f32 = pts[2] }, .{ .f32 = pts[3] }, .{ .f32 = pts[4] }, .{ .i32 = @intCast(axis) } }), 3e-3);
         }
     }
+
+    // Edge-case derivative regressions
+    try expectNear(1.0, try callF32(&inst, "grad_edge_fract", &.{.{ .f32 = 0.25 }}), 1e-6);
+    try expectNear(5.0e14, try callF32(&inst, "grad_edge_sqrt", &.{.{ .f32 = 1.0e-30 }}), 1.0e11);
+    try expectNear(1.0e8, try callF32(&inst, "grad_edge_atan2", &.{.{ .f32 = 0.0 }}), 1.0e4);
+    try expectNear(0.0, try callF32(&inst, "grad_edge_div_self", &.{.{ .f32 = 1.0e-25 }}), 1e-6);
+    try expectNear(1.0, try callF32(&inst, "grad_edge_select_div", &.{.{ .f32 = 1.0e-25 }}), 1e-6);
+    try expectNear(0.0, try callF32(&inst, "grad_edge_pow0", &.{.{ .f32 = 0.0 }}), 1e-6);
+    try expectNear(3.0, try callF32(&inst, "grad_edge_collide", &.{ .{ .f32 = 4.0 }, .{ .f32 = 3.0 }, .{ .f32 = 5.0 }, .{ .i32 = 0 } }), 1e-6);
+    try expectNear(2.0, try callF32(&inst, "grad_edge_collide", &.{ .{ .f32 = 4.0 }, .{ .f32 = 3.0 }, .{ .f32 = 5.0 }, .{ .i32 = 2 } }), 1e-6);
 }

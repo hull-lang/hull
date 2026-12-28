@@ -36,26 +36,39 @@ test "expandDiffSource synthesizes 1..4 param f32/Vec2/Vec3/Vec4 gradients and p
     try std.testing.expectEqual(@as(u32, 4), res.count);
     const out = res.source.?;
 
+    try std.testing.expect(std.mem.indexOf(u8, out, "// @hull-diff-generated\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f1(x: f32) -> f32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f2(x: f32, y: f32, seed: u32, wrt: u32) -> f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f2(x: f32, y: f32, seed: u32, _had_wrt: u32) -> f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_vec_f2(x: f32, y: f32, seed: u32) -> Vec2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "@shared fn grad_f3(x: f32, y: f32, z: f32, wrt: u32) -> f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@shared fn grad_f3(x: f32, y: f32, z: f32, _had_wrt: u32) -> f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "@shared fn grad_vec_f3(x: f32, y: f32, z: f32) -> Vec3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f4(a: f32, b: f32, c: f32, d: f32, wrt: u32) -> f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f4(a: f32, b: f32, c: f32, d: f32, _had_wrt: u32) -> f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_vec_f4(a: f32, b: f32, c: f32, d: f32) -> Vec4") != null);
 
-    // Synthesized source must parse with zero syntax diagnostics (4 orig + 4 grad + 3 grad_vec = 11)
     var unit = try syntax.parseUnit(gpa, out);
     defer unit.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
     try std.testing.expectEqual(@as(usize, 11), unit.parse.decls.len);
 }
 
-test "expandDiffSource supports 5+ f32 params via wrt: u32 selector" {
+test "expandDiffSource supports 5+ f32 params, multiline exprs, trailing commas, and linear bool SSA" {
     const gpa = std.testing.allocator;
     const src =
         \\pub @shared @diff fn mlp5(x0: f32, x1: f32, x2: f32, x3: f32, x4: f32) -> f32 {
-        \\  return x0 * x1 + x2 * x3 + exp(x4)
+        \\  let b0 = x0 > 0.0
+        \\  let b1 = b0 and b0
+        \\  let b2 = b1 and b1
+        \\  let b3 = b2 and b2
+        \\  let b4 = b3 and b3
+        \\  let b5 = b4 and b4
+        \\  let b6 = b5 and b5
+        \\  let b7 = b6 and b6
+        \\  let b8 = b7 and b7
+        \\  let b9 = b8 and b8
+        \\  let b10 = not b9
+        \\  let s = sin(x0,) + (x1
+        \\    - 1.0)
+        \\  return select(s * x2, x3 * x4, b10)
         \\}
         \\
     ;
@@ -63,12 +76,43 @@ test "expandDiffSource supports 5+ f32 params via wrt: u32 selector" {
     defer if (res.source) |s| gpa.free(s);
     try std.testing.expectEqual(@as(u32, 1), res.count);
     const out = res.source.?;
-    try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_mlp5(x0: f32, x1: f32, x2: f32, x3: f32, x4: f32, wrt: u32) -> f32") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "wrt == 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "_had_wrt == 4") != null);
+    // Linear SSA bool representation must stay small (not exponential 2^10 blowup)
+    try std.testing.expect(out.len < 4096);
 
     var unit = try syntax.parseUnit(gpa, out);
     defer unit.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
+}
+
+test "expandDiffSource avoids identifier collisions and has zero double-free on OOM" {
+    const gpa = std.testing.allocator;
+    const col_src =
+        \\pub @shared @diff fn tricky(_d0: f32, _v1: f32, _had_d0: f32, wrt: f32) -> f32 {
+        \\  let c = not (_d0 > _v1)
+        \\  return select(_had_d0 * wrt, _d0 + _v1, c)
+        \\}
+        \\
+    ;
+    const res = try diff_synth.expandDiffSource(gpa, col_src, null);
+    defer if (res.source) |s| gpa.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, res.source.?, "_had1_wrt: u32") != null);
+
+    // Exhaustive OOM injection across comparisons, `not`, and integer-to-float literals
+    const oom_src =
+        \\@shared @diff fn oom_fn(x: f32) -> f32 {
+        \\  let c = not (x > 1 and x < 2)
+        \\  return select(x, x * 3, c)
+        \\}
+        \\
+    ;
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, s: []const u8) !void {
+            const r = try diff_synth.expandDiffSource(alloc, s, null);
+            if (r.source) |buf| alloc.free(buf);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Check.run, .{oom_src});
 }
 
 test "expandDiffSource fails closed on non-f32 return, let mut, zero f32 params, and collision" {

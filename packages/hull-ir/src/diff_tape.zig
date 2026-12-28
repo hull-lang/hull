@@ -13,10 +13,10 @@ const TokenList = lexer.TokenList;
 pub const NONE: u32 = std.math.maxInt(u32);
 
 pub const OpKind = enum(u8) {
-    param, literal, raw_bool, neg, add, sub, mul, div,
+    param, literal, bool_lit, bool_not, bool_bin, neg, add, sub, mul, div,
     b_sin, b_cos, b_tan, b_asin, b_acos, b_atan, b_sinh, b_cosh, b_tanh,
     b_sqrt, b_inv_sqrt, b_abs, b_exp, b_exp2, b_log, b_log2, b_saturate,
-    b_radians, b_degrees, b_const_unary,
+    b_radians, b_degrees, b_fract, b_const_unary,
     b_min, b_max, b_pow, b_atan2, b_const_binary,
     b_clamp, b_mix, b_fma, b_smoothstep, b_select,
 };
@@ -63,6 +63,17 @@ pub const Tape = struct {
         try self.nodes.append(gpa, node);
         return id;
     }
+
+    /// Formats a string and transfers ownership atomically to `owned_strs`
+    /// so subsequent fallible calls (like `push`) can never double-free it.
+    pub fn ownPrint(self: *Tape, gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        const s = try std.fmt.allocPrint(gpa, fmt, args);
+        self.owned_strs.append(gpa, s) catch |err| {
+            gpa.free(s);
+            return err;
+        };
+        return s;
+    }
 };
 
 const Binding = struct { name: []const u8, id: u32 };
@@ -75,6 +86,7 @@ const Parser = struct {
     starts: []const u32,
     pos: usize,
     limit: usize,
+    paren_depth: u32 = 0,
     tape: *Tape,
     env: std.ArrayList(Binding) = .empty,
     err: ?*DiffError,
@@ -187,18 +199,12 @@ const Parser = struct {
             const tag = self.tags[op_tok];
             const prec = binPrec(tag);
             if (prec == 0 or prec < min_prec) break;
-            // Do not consume unary `-` on a new line as binary subtraction when it starts a new statement
-            if (tag == .minus and op_tok > 0 and lexer.hasNewlineBetween(self.source, self.tokens, op_tok - 1, op_tok)) break;
+            // Outside parentheses, do not consume a leading `-` on a new line as binary subtraction.
+            if (self.paren_depth == 0 and tag == .minus and op_tok > 0 and lexer.hasNewlineBetween(self.source, self.tokens, op_tok - 1, op_tok)) break;
             self.pos += 1;
             const rhs = try self.parseExpr(prec + 1);
             if (prec <= 3) {
-                const op_str = self.sliceAt(op_tok);
-                const ls = try self.nodeExprText(lhs);
-                const rs = try self.nodeExprText(rhs);
-                const txt = try std.fmt.allocPrint(self.gpa, "({s} {s} {s})", .{ ls, op_str, rs });
-                errdefer self.gpa.free(txt);
-                try self.tape.owned_strs.append(self.gpa, txt);
-                lhs = try self.tape.push(self.gpa, .{ .op = .raw_bool, .text = txt, .active = false });
+                lhs = try self.tape.push(self.gpa, .{ .op = .bool_bin, .a = lhs, .b = rhs, .text = self.sliceAt(op_tok), .active = false });
                 continue;
             }
             const op: OpKind = switch (tag) {
@@ -212,15 +218,6 @@ const Parser = struct {
             lhs = try self.tape.push(self.gpa, .{ .op = op, .a = lhs, .b = rhs, .active = act });
         }
         return lhs;
-    }
-
-    fn nodeExprText(self: *Parser, id: u32) ![]const u8 {
-        const n = self.tape.nodes.items[id];
-        if (n.op == .literal or n.op == .raw_bool or n.op == .param) return n.text;
-        const s = try std.fmt.allocPrint(self.gpa, "_v{d}", .{id});
-        errdefer self.gpa.free(s);
-        try self.tape.owned_strs.append(self.gpa, s);
-        return s;
     }
 
     fn parseUnary(self: *Parser) anyerror!u32 {
@@ -237,11 +234,7 @@ const Parser = struct {
         if (self.tags[self.pos] == .kw_not) {
             self.pos += 1;
             const inner = try self.parseUnary();
-            const is = try self.nodeExprText(inner);
-            const txt = try std.fmt.allocPrint(self.gpa, "(not {s})", .{is});
-            errdefer self.gpa.free(txt);
-            try self.tape.owned_strs.append(self.gpa, txt);
-            return self.tape.push(self.gpa, .{ .op = .raw_bool, .text = txt, .active = false });
+            return self.tape.push(self.gpa, .{ .op = .bool_not, .a = inner, .active = false });
         }
         return self.parsePrimary();
     }
@@ -252,6 +245,8 @@ const Parser = struct {
         const tag = self.tags[tok];
         if (tag == .l_paren) {
             self.pos += 1;
+            self.paren_depth += 1;
+            defer self.paren_depth -= 1;
             const inner = try self.parseExpr(0);
             self.skipComments();
             if (self.pos >= self.limit or self.tags[self.pos] != .r_paren) {
@@ -264,17 +259,12 @@ const Parser = struct {
             self.pos += 1;
             const raw = self.sliceAt(tok);
             const has_dot = std.mem.indexOfScalar(u8, raw, '.') != null or std.mem.indexOfAny(u8, raw, "eE") != null;
-            const lit = if (has_dot) raw else blk: {
-                const s = try std.fmt.allocPrint(self.gpa, "{s}.0", .{raw});
-                errdefer self.gpa.free(s);
-                try self.tape.owned_strs.append(self.gpa, s);
-                break :blk s;
-            };
+            const lit = if (has_dot) raw else try self.tape.ownPrint(self.gpa, "{s}.0", .{raw});
             return self.tape.push(self.gpa, .{ .op = .literal, .text = lit, .active = false });
         }
         if (tag == .kw_true or tag == .kw_false) {
             self.pos += 1;
-            return self.tape.push(self.gpa, .{ .op = .raw_bool, .text = self.sliceAt(tok), .active = false });
+            return self.tape.push(self.gpa, .{ .op = .bool_lit, .text = self.sliceAt(tok), .active = false });
         }
         if (tag == .ident) {
             const name = self.sliceAt(tok);
@@ -291,6 +281,8 @@ const Parser = struct {
 
     fn parseCall(self: *Parser, name_tok: usize, name: []const u8) anyerror!u32 {
         self.pos += 1; // consume '('
+        self.paren_depth += 1;
+        defer self.paren_depth -= 1;
         var args: [4]u32 = .{ NONE, NONE, NONE, NONE };
         var argc: usize = 0;
         self.skipComments();
@@ -304,6 +296,8 @@ const Parser = struct {
                 self.skipComments();
                 if (self.pos < self.limit and self.tags[self.pos] == .comma) {
                     self.pos += 1;
+                    self.skipComments();
+                    if (self.pos < self.limit and self.tags[self.pos] == .r_paren) break;
                     continue;
                 }
                 break;
@@ -317,17 +311,15 @@ const Parser = struct {
         if (argc == 1) {
             const a = args[0];
             const act = self.tape.nodes.items[a].active;
-            if (unaryOp(name)) |op| {
-                const is_const = op == .b_const_unary;
-                return self.tape.push(self.gpa, .{ .op = op, .a = a, .text = name, .active = act and !is_const });
+            if (unary_ops.get(name)) |op| {
+                return self.tape.push(self.gpa, .{ .op = op, .a = a, .text = name, .active = act and op != .b_const_unary });
             }
         } else if (argc == 2) {
             const a = args[0];
             const b = args[1];
             const act = self.tape.nodes.items[a].active or self.tape.nodes.items[b].active;
-            if (binaryOp(name)) |op| {
-                const is_const = op == .b_const_binary;
-                return self.tape.push(self.gpa, .{ .op = op, .a = a, .b = b, .text = name, .active = act and !is_const });
+            if (binary_ops.get(name)) |op| {
+                return self.tape.push(self.gpa, .{ .op = op, .a = a, .b = b, .text = name, .active = act and op != .b_const_binary });
             }
         } else if (argc == 3) {
             const a = args[0];
@@ -337,7 +329,7 @@ const Parser = struct {
                 const act = self.tape.nodes.items[a].active or self.tape.nodes.items[b].active;
                 return self.tape.push(self.gpa, .{ .op = .b_select, .a = a, .b = b, .c = c, .text = name, .active = act });
             }
-            if (ternaryOp(name)) |op| {
+            if (ternary_ops.get(name)) |op| {
                 const act = self.tape.nodes.items[a].active or self.tape.nodes.items[b].active or self.tape.nodes.items[c].active;
                 return self.tape.push(self.gpa, .{ .op = op, .a = a, .b = b, .c = c, .text = name, .active = act });
             }
@@ -347,18 +339,18 @@ const Parser = struct {
 };
 
 const unary_ops = std.StaticStringMap(OpKind).initComptime(.{
-    .{ "sin", .b_sin },           .{ "cos", .b_cos },
-    .{ "tan", .b_tan },           .{ "asin", .b_asin },
-    .{ "acos", .b_acos },         .{ "atan", .b_atan },
-    .{ "sinh", .b_sinh },         .{ "cosh", .b_cosh },
-    .{ "tanh", .b_tanh },         .{ "sqrt", .b_sqrt },
-    .{ "inverseSqrt", .b_inv_sqrt }, .{ "abs", .b_abs },
-    .{ "exp", .b_exp },           .{ "exp2", .b_exp2 },
-    .{ "log", .b_log },           .{ "log2", .b_log2 },
-    .{ "saturate", .b_saturate }, .{ "radians", .b_radians },
-    .{ "degrees", .b_degrees },   .{ "floor", .b_const_unary },
-    .{ "ceil", .b_const_unary },  .{ "round", .b_const_unary },
-    .{ "trunc", .b_const_unary }, .{ "fract", .b_const_unary },
+    .{ "sin", .b_sin },               .{ "cos", .b_cos },
+    .{ "tan", .b_tan },               .{ "asin", .b_asin },
+    .{ "acos", .b_acos },             .{ "atan", .b_atan },
+    .{ "sinh", .b_sinh },             .{ "cosh", .b_cosh },
+    .{ "tanh", .b_tanh },             .{ "sqrt", .b_sqrt },
+    .{ "inverseSqrt", .b_inv_sqrt },  .{ "abs", .b_abs },
+    .{ "exp", .b_exp },               .{ "exp2", .b_exp2 },
+    .{ "log", .b_log },               .{ "log2", .b_log2 },
+    .{ "saturate", .b_saturate },     .{ "radians", .b_radians },
+    .{ "degrees", .b_degrees },       .{ "fract", .b_fract },
+    .{ "floor", .b_const_unary },     .{ "ceil", .b_const_unary },
+    .{ "round", .b_const_unary },     .{ "trunc", .b_const_unary },
     .{ "sign", .b_const_unary },
 });
 
@@ -372,18 +364,6 @@ const ternary_ops = std.StaticStringMap(OpKind).initComptime(.{
     .{ "clamp", .b_clamp }, .{ "mix", .b_mix },
     .{ "fma", .b_fma },     .{ "smoothstep", .b_smoothstep },
 });
-
-fn unaryOp(name: []const u8) ?OpKind {
-    return unary_ops.get(name);
-}
-
-fn binaryOp(name: []const u8) ?OpKind {
-    return binary_ops.get(name);
-}
-
-fn ternaryOp(name: []const u8) ?OpKind {
-    return ternary_ops.get(name);
-}
 
 pub fn buildTape(
     gpa: std.mem.Allocator,

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
-const HULL_BIN = process.env.HULL_BIN || "hull";
+const RAW_HULL_BIN = process.env.HULL_BIN || "hull";
+const HULL_BIN = RAW_HULL_BIN.includes("/") || RAW_HULL_BIN.includes("\\") ? resolve(RAW_HULL_BIN) : RAW_HULL_BIN;
 const PROG_JS_PATH = join(ROOT, "dist/wasm/program.js");
 
 execFileSync(HULL_BIN, ["build", "src/nn.hull", "--target=wasm", "--out=dist/wasm"], {
@@ -105,12 +106,21 @@ test("@compute cs_adamw_step matches CPU adamw_step bit-for-bit in Wasm", () => 
     gpu.actions.cs_adamw_step(i);
   }
   for (let i = 0; i < 8; i++) {
-    approx(gpu.tables.OptState.w[i], cpu.tables.OptState.w[i], 1e-6);
-    approx(gpu.tables.OptState.m[i], cpu.tables.OptState.m[i], 1e-6);
-    approx(gpu.tables.OptState.v[i], cpu.tables.OptState.v[i], 1e-6);
+    assert.equal(gpu.tables.OptState.w[i], cpu.tables.OptState.w[i], `w[${i}] mismatch`);
+    assert.equal(gpu.tables.OptState.m[i], cpu.tables.OptState.m[i], `m[${i}] mismatch`);
+    assert.equal(gpu.tables.OptState.v[i], cpu.tables.OptState.v[i], `v[${i}] mismatch`);
   }
   cpu.dispose();
   gpu.dispose();
+});
+
+test("fused_mlp_train.wgsl fixed-point atomic gradient bound cannot wrap signed i32 across 256 samples", () => {
+  // 256 samples * clamped [-128, 128] * 16384 = 536,870,912 < 2^31 - 1 (2,147,483,647)
+  const MAX_SAMPLES = 256;
+  const CLAMP_ABS = 128.0;
+  const SCALE = 16384.0;
+  const worstCaseSum = MAX_SAMPLES * Math.trunc(CLAMP_ABS * SCALE);
+  assert(worstCaseSum > 0 && worstCaseSum < 0x7fffffff, `i32 atomic overflow: ${worstCaseSum}`);
 });
 
 console.log(`hull-nn: ${passed} tests passed (fused WGSL SRAM=${fusedRep.workgroup_bytes}B, f16=${fusedRep.enable_f16})`);

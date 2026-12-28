@@ -1,150 +1,221 @@
 import { describe, expect, test } from "bun:test";
 import {
   createComputeBatchRunner,
-  type BatchCommandEncoderLike,
   type BatchDeviceLike,
   type BatchReadbackBufferLike,
 } from "../src/compute_batch";
 
-function createFakeBatchDevice(metricsSeq: readonly number[][]) {
-  let submitCount = 0;
-  let dispatchCount = 0;
+function createFakeDevice(opts?: {
+  failSubmit?: boolean;
+  deferMap?: boolean;
+}) {
   let buffersCreated = 0;
   let buffersDestroyed = 0;
-  let mapCount = 0;
-  let unmapCount = 0;
-  let lastCopiedOffset = -1;
+  let submits = 0;
+  let dispatches = 0;
+  let copies = 0;
+  let workDoneCalls = 0;
+  let unmaps = 0;
+  let pendingMap = false;
+  let resolveMap: (() => void) | null = null;
+  const readoutBacking = new Float32Array([0.0, 0.0]);
 
-  const stagingBufs: BatchReadbackBufferLike[] = [];
-
-  const device: BatchDeviceLike<string, string, { label: string }, { id: string }> = {
+  const device: BatchDeviceLike<string, string, string, string, string> = {
     queue: {
-      submit(cbs) {
-        expect(cbs.length).toBe(1);
-        submitCount += 1;
+      submit(commandBuffers) {
+        const list = Array.from(commandBuffers);
+        if (opts?.failSubmit) throw new Error("synthetic submit failure");
+        submits += list.length;
       },
-      async onSubmittedWorkDone() {},
+      async onSubmittedWorkDone() {
+        workDoneCalls += 1;
+      },
     },
-    createCommandEncoder(): BatchCommandEncoderLike<string, string, { label: string }, { id: string }> {
+    createCommandEncoder() {
       return {
         beginComputePass() {
           return {
             setPipeline() {},
             setBindGroup() {},
             dispatchWorkgroups() {
-              dispatchCount += 1;
+              dispatches += 1;
+              readoutBacking[0] = Math.max(0.001, 1.0 / (dispatches + 1));
+              readoutBacking[1] = dispatches;
+            },
+            dispatchWorkgroupsIndirect() {
+              dispatches += 1;
             },
             end() {},
           };
         },
-        copyBufferToBuffer(_src, srcOffset) {
-          lastCopiedOffset = srcOffset;
+        copyBufferToBuffer() {
+          copies += 1;
         },
         finish() {
-          return { ok: true };
+          return `cmd-${submits + 1}`;
         },
       };
     },
-    createBuffer(desc) {
+    createBuffer(desc): BatchReadbackBufferLike {
       buffersCreated += 1;
-      const raw = new ArrayBuffer(desc.size);
-      const view = new Float32Array(raw);
-      const buf: BatchReadbackBufferLike = {
+      let destroyed = false;
+      return {
         size: desc.size,
         async mapAsync() {
-          mapCount += 1;
-          const seq = metricsSeq[Math.min(submitCount - 1, metricsSeq.length - 1)] ?? [0];
-          for (let i = 0; i < view.length; i++) view[i] = seq[i] ?? 0;
+          if (pendingMap) throw new Error("buffer already has a pending mapAsync");
+          if (destroyed) throw new Error("buffer already destroyed");
+          pendingMap = true;
+          if (opts?.deferMap) {
+            await new Promise<void>((res) => {
+              resolveMap = res;
+            });
+          }
         },
-        getMappedRange() {
-          return raw;
+        getMappedRange(offset = 0, size = desc.size) {
+          return readoutBacking.buffer.slice(offset, offset + size);
         },
         unmap() {
-          unmapCount += 1;
+          pendingMap = false;
+          unmaps += 1;
         },
         destroy() {
+          destroyed = true;
           buffersDestroyed += 1;
         },
       };
-      stagingBufs.push(buf);
-      return buf;
     },
   };
 
   return {
     device,
-    stats: () => ({ submitCount, dispatchCount, buffersCreated, buffersDestroyed, mapCount, unmapCount, lastCopiedOffset }),
+    releaseMap() {
+      const fn = resolveMap;
+      resolveMap = null;
+      fn?.();
+    },
+    stats: () => ({
+      buffersCreated,
+      buffersDestroyed,
+      submits,
+      dispatches,
+      copies,
+      workDoneCalls,
+      unmaps,
+      pendingMap,
+    }),
   };
 }
 
+// Compile-time type check ensuring real WebGPU `@webgpu/types` `GPUDevice` is accepted cleanly.
+export function _typeCheckRealGpuDevice(
+  device: GPUDevice,
+  pipeline: GPUComputePipeline,
+  bindGroup: GPUBindGroup,
+  metricsBuf: GPUBuffer,
+) {
+  return createComputeBatchRunner({
+    device,
+    stages: [{ pipeline, bindGroups: [bindGroup], workgroups: [1] }],
+    readout: { buffer: metricsBuf, floatCount: 2 },
+    label: "real-gpu-check",
+  });
+}
+
 describe("createComputeBatchRunner", () => {
-  test("batches N steps into 1 submit, reuses 1 staging buffer, tracks parity, and supports early stop", async () => {
-    const fake = createFakeBatchDevice([[1.0, 0.5], [0.25, 0.1], [0.01, 0.005]]);
+  test("batches N steps per submit with a single reusable staging buffer and early stop", async () => {
+    const fake = createFakeDevice();
     const runner = createComputeBatchRunner({
       device: fake.device,
-      label: "train-mlp",
+      label: "mlp-train",
       stages: [
-        { pipeline: "fwd_bwd", bindGroupsByParity: [["bg_even"], ["bg_odd"]], workgroups: [16] },
-        { pipeline: "adamw", bindGroups: ["bg_opt"], workgroups: [4] },
+        {
+          pipeline: "train_step",
+          bindGroupsByParity: [["bg-even"], ["bg-odd"]],
+          workgroups: [1],
+        },
       ],
-      readout: { buffer: { id: "loss" }, byteOffset: 8, floatCount: 2 },
+      readout: { buffer: "metrics-buf", byteOffset: 0, floatCount: 2 },
     });
 
-    const seen: Array<{ step: number; loss: number }> = [];
-    const summary = await runner.runBatches(192, 64, (metrics, step) => {
-      if (metrics === null) throw new Error("expected readout metrics");
-      const loss = metrics[0] ?? Number.NaN;
-      seen.push({ step, loss });
-      if (loss <= 0.25) return false;
+    const first = await runner.runBatch(50);
+    expect(first).not.toBeNull();
+    expect(first?.[1]).toBe(50);
+    expect(runner.totalSteps).toBe(50);
+    expect(runner.parity).toBe(0);
+
+    const seen: number[] = [];
+    const summary = await runner.runBatches(500, 100, (metrics, completed) => {
+      expect(metrics).toBe(first);
+      seen.push(completed);
+      if (completed >= 200) return false;
       return true;
     });
 
-    expect(summary.totalSteps).toBe(128);
+    expect(seen).toEqual([100, 200]);
+    expect(summary.totalSteps).toBe(200);
     expect(summary.submits).toBe(2);
     expect(summary.stoppedEarly).toBe(true);
-    expect(summary.endParity).toBe(0);
-    expect(runner.totalSteps).toBe(128);
-    expect(seen).toEqual([
-      { step: 64, loss: 1.0 },
-      { step: 128, loss: 0.25 },
-    ]);
+    expect(runner.totalSteps).toBe(250);
 
     const st = fake.stats();
-    expect(st.submitCount).toBe(2);
-    expect(st.dispatchCount).toBe(256); // 128 steps * 2 stages
-    expect(st.buffersCreated).toBe(1); // single pre-allocated staging buffer
-    expect(st.mapCount).toBe(2);
-    expect(st.unmapCount).toBe(2);
-    expect(st.lastCopiedOffset).toBe(8);
+    expect(st.buffersCreated).toBe(1);
+    expect(st.submits).toBe(3);
+    expect(st.dispatches).toBe(250);
+    expect(st.copies).toBe(3);
 
-    // Odd step flips parity cleanly
-    await runner.runBatch(3);
-    expect(runner.parity).toBe(1);
-    expect(runner.totalSteps).toBe(131);
-
-    // Idempotent dispose destroys staging buffer once and rejects subsequent calls
     runner.dispose();
     runner.dispose();
     expect(runner.disposed).toBe(true);
     expect(fake.stats().buffersDestroyed).toBe(1);
-    await expect(runner.runBatch(1)).rejects.toThrow(/dispose/);
+    await expect(runner.runBatch(10)).rejects.toThrow("dispose()");
   });
 
-  test("validates readout alignment and step counts fail-fast", () => {
-    const fake = createFakeBatchDevice([]);
+  test("works without readout, preserves parity on submit error, and rejects overlapping/mid-flight dispose", async () => {
+    const fake = createFakeDevice();
+    const runner = createComputeBatchRunner({
+      device: fake.device,
+      stages: [{ pipeline: "step", bindGroups: ["bg0"], workgroups: [4] }],
+    });
+
+    const out = await runner.runBatch(7);
+    expect(out).toBeNull();
+    expect(runner.parity).toBe(1);
+    expect(fake.stats().buffersCreated).toBe(0);
+    expect(fake.stats().workDoneCalls).toBe(1);
+    runner.dispose();
+
+    // Failed submit must not advance parity or totalSteps
+    const failFake = createFakeDevice({ failSubmit: true });
+    const failRunner = createComputeBatchRunner({
+      device: failFake.device,
+      stages: [{ pipeline: "step", bindGroupsByParity: [["e"], ["o"]], workgroups: [1] }],
+    });
+    await expect(failRunner.runBatch(1)).rejects.toThrow("synthetic submit failure");
+    expect(failRunner.parity).toBe(0);
+    expect(failRunner.totalSteps).toBe(0);
+    failRunner.dispose();
+
+    // Overlapping runBatch rejected and mid-flight dispose unmaps + destroys cleanly without null deref
+    const deferFake = createFakeDevice({ deferMap: true });
+    const deferRunner = createComputeBatchRunner({
+      device: deferFake.device,
+      stages: [{ pipeline: "step", bindGroups: ["bg0"], workgroups: [1] }],
+      readout: { buffer: "m", floatCount: 2 },
+    });
+    const p1 = deferRunner.runBatch(1);
+    await expect(deferRunner.runBatch(1)).rejects.toThrow("overlapping");
+    deferRunner.dispose();
+    deferFake.releaseMap();
+    await expect(p1).rejects.toThrow("disposed");
+    expect(deferFake.stats().unmaps).toBe(1);
+    expect(deferFake.stats().buffersDestroyed).toBe(1);
+
     expect(() =>
       createComputeBatchRunner({
         device: fake.device,
-        stages: [],
-        readout: { buffer: { id: "loss" }, byteOffset: 2, floatCount: 1 },
+        stages: [{ pipeline: "step", bindGroups: ["bg0"], workgroups: [1] }],
+        readout: { buffer: "m", byteOffset: 2, floatCount: 1 },
       }),
-    ).toThrow(/multiple of 4/);
-    expect(() =>
-      createComputeBatchRunner({
-        device: fake.device,
-        stages: [],
-        readout: { buffer: { id: "loss" }, floatCount: 0 },
-      }),
-    ).toThrow(/positive integer/);
+    ).toThrow("multiple of 4");
   });
 });

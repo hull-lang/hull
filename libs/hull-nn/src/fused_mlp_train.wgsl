@@ -68,8 +68,14 @@ fn dgelu_f32(x: f32) -> f32 {
   return 0.5 * (1.0 + t) + 0.5 * x * sech2 * di;
 }
 
+// Fixed-point atomic gradient accumulator: clamping each sample's contribution
+// to [-128.0, 128.0] at scale 16384 ensures 256 * 128 * 16384 = 536,870,912 < 2^31 - 1,
+// making signed 32-bit atomic wraparound mathematically impossible.
+const GRAD_SCALE: f32 = 16384.0;
+const INV_GRAD_SCALE: f32 = 1.0 / 16384.0;
+
 fn accum_grad(idx: u32, val: f32) {
-  let q = i32(clamp(val * 65536.0, -1000000000.0, 1000000000.0));
+  let q = i32(clamp(val, -128.0, 128.0) * GRAD_SCALE);
   atomicAdd(&wg_g[idx], q);
 }
 
@@ -174,7 +180,7 @@ fn train_step(@builtin(local_invocation_index) lid: u32) {
   let corr1 = max(1.0 - pow(cfg.beta1, tf), 1e-7);
   let corr2 = max(1.0 - pow(cfg.beta2, tf), 1e-7);
   for (var p: u32 = lid; p < N_PARAMS; p += WG) {
-    let g = f32(atomicLoad(&wg_g[p])) * (1.0 / 65536.0);
+    let g = f32(atomicLoad(&wg_g[p])) * INV_GRAD_SCALE;
     let m = cfg.beta1 * m_state[p] + (1.0 - cfg.beta1) * g;
     let v = cfg.beta2 * v_state[p] + (1.0 - cfg.beta2) * g * g;
     m_state[p] = m;

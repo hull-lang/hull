@@ -1,8 +1,9 @@
 //! Pure Layer 1 Compile-Time Reverse-Mode Automatic Differentiation Synthesizer.
 //! For every `@shared @diff fn <name>(...) -> f32`, synthesizes a zero-allocation,
 //! register-resident `@shared fn grad_<name>(...)` appended at the end of the source
-//! (preserving 100% of original line numbers for user diagnostics) so Wasm, WGSL,
-//! Rust, `hull-wasm-vm`, and `hull-prover` all get bit-identical analytical gradients.
+//! (after `// @hull-diff-generated`, preserving 100% of original line numbers and
+//! `W_FILE_TOO_LARGE` bounds) so Wasm, WGSL, Rust, `hull-wasm-vm`, and `hull-prover`
+//! all get bit-identical analytical gradients.
 //! Enforced by `build.zig`: imports ONLY `std`, `hull_syntax`, `compute_sig.zig`, `diff_tape.zig`.
 
 const std = @import("std");
@@ -28,16 +29,12 @@ pub fn hasDiffFunctions(unit: *const syntax.ParsedUnit) bool {
     return std.mem.indexOfScalar(bool, unit.parse.decls.items(.is_diff), true) != null;
 }
 
-/// Scans `source` for `@shared @diff fn` declarations and appends synthesized
-/// `@shared fn grad_<name>` definitions at the end of the buffer (zero line drift).
 pub fn expandDiffSource(
     gpa: std.mem.Allocator,
     source: []const u8,
     err_out: ?*DiffError,
 ) !ExpandResult {
-    // Fast path: skip parse completely when `@diff` does not appear in source.
     if (std.mem.indexOf(u8, source, "@diff") == null) return .{};
-
     var unit = try syntax.parseUnit(gpa, source);
     defer unit.deinit(gpa);
     return expandDiffFromUnit(gpa, source, &unit, err_out);
@@ -73,7 +70,6 @@ pub fn expandDiffFromUnit(
             return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_REQUIRES_SHARED", "`@diff` requires `@shared fn`", "Write `@shared @diff fn name(x: f32, ...) -> f32 { ... }`.");
         }
 
-        // Check return type is `f32`
         const bs: usize = body_starts[di];
         const et: usize = @min(@as(usize, end_toks[di]), tags.len);
         const ret_tok = findReturnTypeTok(tags, nt, @min(bs, et));
@@ -81,7 +77,6 @@ pub fn expandDiffFromUnit(
             return setErr(source, &unit.tokens, ret_tok orelse nt, err_out, "E_DIFF_UNSUPPORTED_RET", "`@diff` function must return `f32`", "Change the return type to `-> f32`.");
         }
 
-        // Check grad_<name> (and grad_vec_<name> for 2..4 f32 params) do not collide
         const grad_name = try std.fmt.allocPrint(gpa, "grad_{s}", .{fn_name});
         defer gpa.free(grad_name);
         const grad_vec_name = try std.fmt.allocPrint(gpa, "grad_vec_{s}", .{fn_name});
@@ -94,7 +89,6 @@ pub fn expandDiffFromUnit(
             }
         }
 
-        // Collect parameters
         var params: std.ArrayList(ParamInfo) = .empty;
         defer params.deinit(gpa);
         var f32_count: usize = 0;
@@ -119,7 +113,6 @@ pub fn expandDiffFromUnit(
         if (f32_count > MAX_DIFF_PARAMS) {
             return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_PARAM_LIMIT", "`@diff` supports at most 16 `f32` parameters", "Split the function into smaller composable `@diff` blocks (<= 16 `f32` params).");
         }
-
         if (bs >= et or tags[bs] != .l_brace or et < bs + 2) {
             return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_UNSUPPORTED_CONSTRUCT", "`@diff` function body is empty or malformed", "Provide a `{ ... return <expr> }` body.");
         }
@@ -127,21 +120,42 @@ pub fn expandDiffFromUnit(
         var tape = try tape_mod.buildTape(gpa, source, &unit.tokens, bs + 1, et - 1, params.items, err_out);
         defer tape.deinit(gpa);
 
-        try emitGradFn(gpa, &synth, grad_name, is_pub[di], params.items, f32_count, &tape, false);
+        var pfx_buf: [24]u8 = undefined;
+        const pfx = pickTempPrefix(&pfx_buf, params.items);
+        try emitGradFn(gpa, &synth, grad_name, is_pub[di], params.items, f32_count, &tape, false, pfx);
         if (f32_count >= 2 and f32_count <= 4) {
-            try emitGradFn(gpa, &synth, grad_vec_name, is_pub[di], params.items, f32_count, &tape, true);
+            try emitGradFn(gpa, &synth, grad_vec_name, is_pub[di], params.items, f32_count, &tape, true, pfx);
         }
         count += 1;
     }
 
     if (count == 0) return .{};
+    const marker = "// @hull-diff-generated\n";
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, source.len + synth.items.len + 2);
+    try out.ensureTotalCapacity(gpa, source.len + marker.len + synth.items.len + 2);
     try out.appendSlice(gpa, source);
     if (source.len > 0 and source[source.len - 1] != '\n') try out.append(gpa, '\n');
+    try out.appendSlice(gpa, marker);
     try out.appendSlice(gpa, synth.items);
     return .{ .source = try out.toOwnedSlice(gpa), .count = count };
+}
+
+/// Picks a temporary identifier prefix guaranteed not to collide with any user parameter name.
+fn pickTempPrefix(buf: *[24]u8, params: []const ParamInfo) []const u8 {
+    var n: u32 = 0;
+    while (n < 1000) : (n += 1) {
+        const cand = if (n == 0) "_had" else std.fmt.bufPrint(buf, "_had{d}", .{n}) catch "_hadx";
+        var hit = false;
+        for (params) |pm| {
+            if (std.mem.startsWith(u8, pm.name, cand)) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) return cand;
+    }
+    return "_hadz";
 }
 
 fn findReturnTypeTok(tags: []const lexer.Tag, start: usize, limit: usize) ?usize {
@@ -178,24 +192,26 @@ fn setErr(
     return error.DiffCompileFailed;
 }
 
-fn refBuf(buf: *[32]u8, nodes: []const TapeNode, id: u32) []const u8 {
+fn refBuf(buf: *[48]u8, pfx: []const u8, nodes: []const TapeNode, id: u32) []const u8 {
     const n = nodes[id];
-    if (n.op == .param or n.op == .literal or n.op == .raw_bool) return n.text;
-    return std.fmt.bufPrint(buf, "_v{d}", .{id}) catch unreachable;
+    if (n.op == .param or n.op == .literal or n.op == .bool_lit) return n.text;
+    return std.fmt.bufPrint(buf, "{s}_v{d}", .{ pfx, id }) catch unreachable;
 }
 
-fn emitForwardNode(gpa: std.mem.Allocator, out: *std.ArrayList(u8), nodes: []const TapeNode, id: u32) !void {
+fn emitForwardNode(gpa: std.mem.Allocator, out: *std.ArrayList(u8), pfx: []const u8, nodes: []const TapeNode, id: u32) !void {
     const n = nodes[id];
-    if (n.op == .param or n.op == .literal or n.op == .raw_bool) return;
-    var ba: [32]u8 = undefined;
-    var bb: [32]u8 = undefined;
-    var bc: [32]u8 = undefined;
-    const sa = if (n.a != tape_mod.NONE) refBuf(&ba, nodes, n.a) else "";
-    const sb = if (n.b != tape_mod.NONE) refBuf(&bb, nodes, n.b) else "";
-    const sc = if (n.c != tape_mod.NONE) refBuf(&bc, nodes, n.c) else "";
+    if (n.op == .param or n.op == .literal or n.op == .bool_lit) return;
+    var ba: [48]u8 = undefined;
+    var bb: [48]u8 = undefined;
+    var bc: [48]u8 = undefined;
+    const sa = if (n.a != tape_mod.NONE) refBuf(&ba, pfx, nodes, n.a) else "";
+    const sb = if (n.b != tape_mod.NONE) refBuf(&bb, pfx, nodes, n.b) else "";
+    const sc = if (n.c != tape_mod.NONE) refBuf(&bc, pfx, nodes, n.c) else "";
 
-    try out.print(gpa, "  let _v{d} = ", .{id});
+    try out.print(gpa, "  let {s}_v{d} = ", .{ pfx, id });
     switch (n.op) {
+        .bool_not => try out.print(gpa, "(not {s})\n", .{sa}),
+        .bool_bin => try out.print(gpa, "({s} {s} {s})\n", .{ sa, n.text, sb }),
         .neg => try out.print(gpa, "(-{s})\n", .{sa}),
         .add => try out.print(gpa, "({s} + {s})\n", .{ sa, sb }),
         .sub => try out.print(gpa, "({s} - {s})\n", .{ sa, sb }),
@@ -203,10 +219,10 @@ fn emitForwardNode(gpa: std.mem.Allocator, out: *std.ArrayList(u8), nodes: []con
         .div => try out.print(gpa, "({s} / {s})\n", .{ sa, sb }),
         .b_sin, .b_cos, .b_tan, .b_asin, .b_acos, .b_atan, .b_sinh, .b_cosh, .b_tanh,
         .b_sqrt, .b_inv_sqrt, .b_abs, .b_exp, .b_exp2, .b_log, .b_log2, .b_saturate,
-        .b_radians, .b_degrees, .b_const_unary => try out.print(gpa, "{s}({s})\n", .{ n.text, sa }),
+        .b_radians, .b_degrees, .b_fract, .b_const_unary => try out.print(gpa, "{s}({s})\n", .{ n.text, sa }),
         .b_min, .b_max, .b_pow, .b_atan2, .b_const_binary => try out.print(gpa, "{s}({s}, {s})\n", .{ n.text, sa, sb }),
         .b_clamp, .b_mix, .b_fma, .b_smoothstep, .b_select => try out.print(gpa, "{s}({s}, {s}, {s})\n", .{ n.text, sa, sb, sc }),
-        .param, .literal, .raw_bool => unreachable,
+        .param, .literal, .bool_lit => unreachable,
     }
 }
 
@@ -219,6 +235,7 @@ fn emitGradFn(
     f32_count: usize,
     tape: *const Tape,
     as_vec: bool,
+    pfx: []const u8,
 ) !void {
     const nodes = tape.nodes.items;
     const ret_ty: []const u8 = if (as_vec) switch (f32_count) {
@@ -235,30 +252,24 @@ fn emitGradFn(
         if (i > 0) try out.appendSlice(gpa, ", ");
         try out.print(gpa, "{s}: {s}", .{ pm.name, pm.type_name });
     }
-    if (!as_vec and f32_count >= 2) try out.appendSlice(gpa, ", wrt: u32");
+    if (!as_vec and f32_count >= 2) try out.print(gpa, ", {s}_wrt: u32", .{pfx});
     try out.print(gpa, ") -> {s} {{\n", .{ret_ty});
 
-    // Forward pass (SSA temporaries)
-    for (0..nodes.len) |i| {
-        try emitForwardNode(gpa, out, nodes, @intCast(i));
-    }
+    for (0..nodes.len) |i| try emitForwardNode(gpa, out, pfx, nodes, @intCast(i));
 
-    // Reverse-mode adjoints: allocate mutable adjoints only for active nodes
     for (nodes, 0..) |n, i| {
         if (!n.active) continue;
         const init_val: []const u8 = if (i == tape.ret_node) "1.0" else "0.0";
-        try out.print(gpa, "  let mut _d{d} = {s}\n", .{ i, init_val });
+        try out.print(gpa, "  let mut {s}_d{d} = {s}\n", .{ pfx, i, init_val });
     }
 
     var idx = nodes.len;
     while (idx > 0) {
         idx -= 1;
-        const n = nodes[idx];
-        if (!n.active) continue;
-        try emitAdjointStep(gpa, out, nodes, @intCast(idx));
+        if (!nodes[idx].active) continue;
+        try emitAdjointStep(gpa, out, pfx, nodes, @intCast(idx));
     }
 
-    // Collect f32 param tape ids
     var p_ids: [MAX_DIFF_PARAMS]u32 = undefined;
     var p_len: usize = 0;
     for (params) |pm| if (pm.is_f32) {
@@ -268,119 +279,155 @@ fn emitGradFn(
 
     if (as_vec) {
         switch (f32_count) {
-            2 => try out.print(gpa, "  return Vec2(_d{d}, _d{d})\n", .{ p_ids[0], p_ids[1] }),
-            3 => try out.print(gpa, "  return Vec3(_d{d}, _d{d}, _d{d})\n", .{ p_ids[0], p_ids[1], p_ids[2] }),
-            4 => try out.print(gpa, "  return Vec4(_d{d}, _d{d}, _d{d}, _d{d})\n", .{ p_ids[0], p_ids[1], p_ids[2], p_ids[3] }),
+            2 => try out.print(gpa, "  return Vec2({s}_d{d}, {s}_d{d})\n", .{ pfx, p_ids[0], pfx, p_ids[1] }),
+            3 => try out.print(gpa, "  return Vec3({s}_d{d}, {s}_d{d}, {s}_d{d})\n", .{ pfx, p_ids[0], pfx, p_ids[1], pfx, p_ids[2] }),
+            4 => try out.print(gpa, "  return Vec4({s}_d{d}, {s}_d{d}, {s}_d{d}, {s}_d{d})\n", .{ pfx, p_ids[0], pfx, p_ids[1], pfx, p_ids[2], pfx, p_ids[3] }),
             else => unreachable,
         }
     } else if (f32_count == 1) {
-        try out.print(gpa, "  return _d{d}\n", .{p_ids[0]});
+        try out.print(gpa, "  return {s}_d{d}\n", .{ pfx, p_ids[0] });
     } else {
-        try out.print(gpa, "  let mut _g = _d{d}\n", .{p_ids[0]});
+        try out.print(gpa, "  let mut {s}_g = {s}_d{d}\n", .{ pfx, pfx, p_ids[0] });
         for (1..p_len) |k| {
-            try out.print(gpa, "  _g = select(_g, _d{d}, wrt == {d})\n", .{ p_ids[k], k });
+            try out.print(gpa, "  {s}_g = select({s}_g, {s}_d{d}, {s}_wrt == {d})\n", .{ pfx, pfx, pfx, p_ids[k], pfx, k });
         }
-        try out.appendSlice(gpa, "  return _g\n");
+        try out.print(gpa, "  return {s}_g\n", .{pfx});
     }
     try out.appendSlice(gpa, "}\n");
 }
 
-fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), nodes: []const TapeNode, id: u32) !void {
+fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u8, nodes: []const TapeNode, id: u32) !void {
     const n = nodes[id];
-    if (n.op == .param or n.op == .literal or n.op == .raw_bool or n.op == .b_const_unary or n.op == .b_const_binary) return;
-    var ba: [32]u8 = undefined;
-    var bb: [32]u8 = undefined;
-    var bc: [32]u8 = undefined;
-    var bv: [32]u8 = undefined;
-    const sa = if (n.a != tape_mod.NONE) refBuf(&ba, nodes, n.a) else "";
-    const sb = if (n.b != tape_mod.NONE) refBuf(&bb, nodes, n.b) else "";
-    const sc = if (n.c != tape_mod.NONE) refBuf(&bc, nodes, n.c) else "";
-    const sv = refBuf(&bv, nodes, id);
+    if (n.op == .param or n.op == .literal or n.op == .bool_lit or n.op == .bool_not or n.op == .bool_bin or n.op == .b_const_unary or n.op == .b_const_binary) return;
+    var ba: [48]u8 = undefined;
+    var bb: [48]u8 = undefined;
+    var bc: [48]u8 = undefined;
+    var bv: [48]u8 = undefined;
+    const sa = if (n.a != tape_mod.NONE) refBuf(&ba, p, nodes, n.a) else "";
+    const sb = if (n.b != tape_mod.NONE) refBuf(&bb, p, nodes, n.b) else "";
+    const sc = if (n.c != tape_mod.NONE) refBuf(&bc, p, nodes, n.c) else "";
+    const sv = refBuf(&bv, p, nodes, id);
     const act_a = n.a != tape_mod.NONE and nodes[n.a].active;
     const act_b = n.b != tape_mod.NONE and nodes[n.b].active;
     const act_c = n.c != tape_mod.NONE and nodes[n.c].active;
 
     switch (n.op) {
-        .neg => if (act_a) try out.print(gpa, "  _d{d} -= _d{d}\n", .{ n.a, id }),
+        .neg => if (act_a) try out.print(gpa, "  {s}_d{d} -= {s}_d{d}\n", .{ p, n.a, p, id }),
         .add => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d}\n", .{ n.a, id });
-            if (act_b) try out.print(gpa, "  _d{d} += _d{d}\n", .{ n.b, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.a, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.b, p, id });
         },
         .sub => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d}\n", .{ n.a, id });
-            if (act_b) try out.print(gpa, "  _d{d} -= _d{d}\n", .{ n.b, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.a, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= {s}_d{d}\n", .{ p, n.b, p, id });
         },
         .mul => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.a, id, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.b, id, sa });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sb, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.b, p, id, sa, p, id });
         },
         .div => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} / {s}\n", .{ n.a, id, sb });
-            if (act_b) try out.print(gpa, "  _d{d} -= _d{d} * {s} / ({s} * {s})\n", .{ n.b, id, sa, sb, sb });
+            // Avoid b*b underflow (use q * (a/b)) and guard zero-adjoint branches from 0*Inf/NaN.
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} != 0.0)\n", .{ p, id, p, id, sb });
+            try out.print(gpa, "  let {s}_q{d} = select(0.0, {s}_d{d} / select(1.0, {s}, {s}_ok{d}), {s}_ok{d})\n", .{ p, id, p, id, sb, p, id, p, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_q{d}\n", .{ p, n.a, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_q{d} * {s}, {s}_ok{d})\n", .{ p, n.b, p, id, sv, p, id });
         },
-        .b_sin => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * cos({s})\n", .{ n.a, id, sa }),
-        .b_cos => if (act_a) try out.print(gpa, "  _d{d} -= _d{d} * sin({s})\n", .{ n.a, id, sa }),
-        .b_tan => if (act_a) try out.print(gpa, "  let _c{d} = cos({s})\n  _d{d} += _d{d} / (_c{d} * _c{d})\n", .{ id, sa, n.a, id, id, id }),
-        .b_asin => if (act_a) try out.print(gpa, "  _d{d} += _d{d} / sqrt(max(1.0 - {s} * {s}, 0.000000000001))\n", .{ n.a, id, sa, sa }),
-        .b_acos => if (act_a) try out.print(gpa, "  _d{d} -= _d{d} / sqrt(max(1.0 - {s} * {s}, 0.000000000001))\n", .{ n.a, id, sa, sa }),
-        .b_atan => if (act_a) try out.print(gpa, "  _d{d} += _d{d} / (1.0 + {s} * {s})\n", .{ n.a, id, sa, sa }),
-        .b_sinh => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * cosh({s})\n", .{ n.a, id, sa }),
-        .b_cosh => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * sinh({s})\n", .{ n.a, id, sa }),
-        .b_tanh => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * (1.0 - {s} * {s})\n", .{ n.a, id, sv, sv }),
-        .b_sqrt => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * 0.5 / max({s}, 0.000000000001)\n", .{ n.a, id, sv }),
-        .b_inv_sqrt => if (act_a) try out.print(gpa, "  _d{d} -= _d{d} * 0.5 * {s} * {s} * {s}\n", .{ n.a, id, sv, sv, sv }),
-        .b_abs => if (act_a) try out.print(gpa, "  _d{d} += select(-_d{d}, _d{d}, {s} >= 0.0)\n", .{ n.a, id, id, sa }),
-        .b_exp => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.a, id, sv }),
-        .b_exp2 => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s} * 0.69314718056\n", .{ n.a, id, sv }),
-        .b_log => if (act_a) try out.print(gpa, "  _d{d} += _d{d} / {s}\n", .{ n.a, id, sa }),
-        .b_log2 => if (act_a) try out.print(gpa, "  _d{d} += _d{d} / ({s} * 0.69314718056)\n", .{ n.a, id, sa }),
-        .b_saturate => if (act_a) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} >= 0.0 and {s} <= 1.0)\n", .{ n.a, id, sa, sa }),
-        .b_radians => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * 0.01745329252\n", .{ n.a, id }),
-        .b_degrees => if (act_a) try out.print(gpa, "  _d{d} += _d{d} * 57.295779513\n", .{ n.a, id }),
+        .b_sin => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * cos({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
+        .b_cos => if (act_a) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_d{d} * sin({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
+        .b_tan => if (act_a) {
+            try out.print(gpa, "  let {s}_c{d} = cos({s})\n", .{ p, id, sa });
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_c{d} != 0.0)\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  let {s}_cs{d} = select(1.0, {s}_c{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  {s}_d{d} += select(0.0, ({s}_d{d} / {s}_cs{d}) / {s}_cs{d}, {s}_ok{d})\n", .{ p, n.a, p, id, p, id, p, id, p, id });
+        },
+        .b_asin, .b_acos => if (act_a) {
+            const sign = if (n.op == .b_asin) "+=" else "-=";
+            try out.print(gpa, "  let {s}_r{d} = 1.0 - {s} * {s}\n", .{ p, id, sa, sa });
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_r{d} > 0.0)\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  {s}_d{d} {s} select(0.0, {s}_d{d} / sqrt(select(1.0, {s}_r{d}, {s}_ok{d})), {s}_ok{d})\n", .{ p, n.a, sign, p, id, p, id, p, id, p, id });
+        },
+        .b_atan => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} / (1.0 + {s} * {s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, sa, p, id }),
+        .b_sinh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * cosh({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
+        .b_cosh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * sinh({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
+        .b_tanh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * (1.0 - {s} * {s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, sv, p, id }),
+        .b_sqrt => if (act_a) {
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} > 0.0)\n", .{ p, id, p, id, sv });
+            try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * 0.5 / select(1.0, {s}, {s}_ok{d}), {s}_ok{d})\n", .{ p, n.a, p, id, sv, p, id, p, id });
+        },
+        .b_inv_sqrt => if (act_a) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_d{d} * 0.5 * {s} * {s} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, sv, sv, p, id }),
+        .b_abs => if (act_a) try out.print(gpa, "  {s}_d{d} += select(-{s}_d{d}, {s}_d{d}, {s} >= 0.0)\n", .{ p, n.a, p, id, p, id, sa }),
+        .b_fract => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.a, p, id }),
+        .b_exp => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, p, id }),
+        .b_exp2 => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s} * 0.69314718056, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, p, id }),
+        .b_log => if (act_a) {
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} != 0.0)\n", .{ p, id, p, id, sa });
+            try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} / select(1.0, {s}, {s}_ok{d}), {s}_ok{d})\n", .{ p, n.a, p, id, sa, p, id, p, id });
+        },
+        .b_log2 => if (act_a) {
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} != 0.0)\n", .{ p, id, p, id, sa });
+            try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} / (select(1.0, {s}, {s}_ok{d}) * 0.69314718056), {s}_ok{d})\n", .{ p, n.a, p, id, sa, p, id, p, id });
+        },
+        .b_saturate => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} >= 0.0 and {s} <= 1.0)\n", .{ p, n.a, p, id, sa, sa }),
+        .b_radians => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * 0.01745329252\n", .{ p, n.a, p, id }),
+        .b_degrees => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * 57.295779513\n", .{ p, n.a, p, id }),
         .b_min => {
-            if (act_a) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} <= {s})\n", .{ n.a, id, sa, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += select(_d{d}, 0.0, {s} <= {s})\n", .{ n.b, id, sa, sb });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} <= {s})\n", .{ p, n.a, p, id, sa, sb });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select({s}_d{d}, 0.0, {s} <= {s})\n", .{ p, n.b, p, id, sa, sb });
         },
         .b_max => {
-            if (act_a) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} >= {s})\n", .{ n.a, id, sa, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += select(_d{d}, 0.0, {s} >= {s})\n", .{ n.b, id, sa, sb });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} >= {s})\n", .{ p, n.a, p, id, sa, sb });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select({s}_d{d}, 0.0, {s} >= {s})\n", .{ p, n.b, p, id, sa, sb });
         },
         .b_pow => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s} * pow({s}, {s} - 1.0)\n", .{ n.a, id, sb, sa, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += _d{d} * {s} * log(max({s}, 0.000000000001))\n", .{ n.b, id, sv, sa });
+            if (act_a) {
+                try out.print(gpa, "  let {s}_pa{d} = ({s}_d{d} != 0.0 and {s} != 0.0)\n", .{ p, id, p, id, sb });
+                try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s} * pow(select(1.0, {s}, {s}_pa{d}), {s} - 1.0), {s}_pa{d})\n", .{ p, n.a, p, id, sb, sa, p, id, sb, p, id });
+            }
+            if (act_b) {
+                try out.print(gpa, "  let {s}_pb{d} = ({s}_d{d} != 0.0 and {s} > 0.0)\n", .{ p, id, p, id, sa });
+                try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s} * log(select(1.0, {s}, {s}_pb{d})), {s}_pb{d})\n", .{ p, n.b, p, id, sv, sa, p, id, p, id });
+            }
         },
         .b_atan2 => {
-            try out.print(gpa, "  let _r{d} = max({s} * {s} + {s} * {s}, 0.000000000001)\n", .{ id, sb, sb, sa, sa });
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s} / _r{d}\n", .{ n.a, id, sb, id });
-            if (act_b) try out.print(gpa, "  _d{d} -= _d{d} * {s} / _r{d}\n", .{ n.b, id, sa, id });
+            // Scale by max(|a|, |b|) so small/large magnitudes never underflow or overflow a*a + b*b.
+            try out.print(gpa, "  let {s}_m{d} = max(abs({s}), abs({s}))\n", .{ p, id, sa, sb });
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_m{d} > 0.0)\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  let {s}_ms{d} = select(1.0, {s}_m{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  let {s}_na{d} = {s} / {s}_ms{d}\n", .{ p, id, sa, p, id });
+            try out.print(gpa, "  let {s}_nb{d} = {s} / {s}_ms{d}\n", .{ p, id, sb, p, id });
+            try out.print(gpa, "  let {s}_sc{d} = select(0.0, ({s}_d{d} / {s}_ms{d}) / ({s}_na{d} * {s}_na{d} + {s}_nb{d} * {s}_nb{d}), {s}_ok{d})\n", .{ p, id, p, id, p, id, p, id, p, id, p, id, p, id, p, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_sc{d} * {s}_nb{d}\n", .{ p, n.a, p, id, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= {s}_sc{d} * {s}_na{d}\n", .{ p, n.b, p, id, p, id });
         },
         .b_clamp => {
-            if (act_a) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} >= {s} and {s} <= {s})\n", .{ n.a, id, sa, sb, sa, sc });
-            if (act_b) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} < {s})\n", .{ n.b, id, sa, sb });
-            if (act_c) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s} > {s})\n", .{ n.c, id, sa, sc });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} >= {s} and {s} <= {s})\n", .{ p, n.a, p, id, sa, sb, sa, sc });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} < {s})\n", .{ p, n.b, p, id, sa, sb });
+            if (act_c) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} > {s})\n", .{ p, n.c, p, id, sa, sc });
         },
         .b_mix => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} * (1.0 - {s})\n", .{ n.a, id, sc });
-            if (act_b) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.b, id, sc });
-            if (act_c) try out.print(gpa, "  _d{d} += _d{d} * ({s} - {s})\n", .{ n.c, id, sb, sa });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * (1.0 - {s})\n", .{ p, n.a, p, id, sc });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.b, p, id, sc });
+            if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * ({s} - {s})\n", .{ p, n.c, p, id, sb, sa });
         },
         .b_fma => {
-            if (act_a) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.a, id, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += _d{d} * {s}\n", .{ n.b, id, sa });
-            if (act_c) try out.print(gpa, "  _d{d} += _d{d}\n", .{ n.c, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.a, p, id, sb });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.b, p, id, sa });
+            if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.c, p, id });
         },
         .b_smoothstep => {
-            try out.print(gpa, "  let _span{d} = {s} - {s}\n", .{ id, sb, sa });
-            try out.print(gpa, "  let _st{d} = clamp(({s} - {s}) / _span{d}, 0.0, 1.0)\n", .{ id, sc, sa, id });
-            try out.print(gpa, "  let _ds{d} = _d{d} * 6.0 * _st{d} * (1.0 - _st{d})\n", .{ id, id, id, id });
-            if (act_c) try out.print(gpa, "  _d{d} += select(0.0, _ds{d} / _span{d}, {s} > {s} and {s} < {s})\n", .{ n.c, id, id, sc, sa, sc, sb });
-            if (act_a) try out.print(gpa, "  _d{d} += select(0.0, _ds{d} * (_st{d} - 1.0) / _span{d}, {s} > {s} and {s} < {s})\n", .{ n.a, id, id, id, sc, sa, sc, sb });
-            if (act_b) try out.print(gpa, "  _d{d} += select(0.0, -_ds{d} * _st{d} / _span{d}, {s} > {s} and {s} < {s})\n", .{ n.b, id, id, id, sc, sa, sc, sb });
+            try out.print(gpa, "  let {s}_sp{d} = {s} - {s}\n", .{ p, id, sb, sa });
+            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} > {s} and {s} < {s} and {s}_sp{d} != 0.0)\n", .{ p, id, p, id, sc, sa, sc, sb, p, id });
+            try out.print(gpa, "  let {s}_sd{d} = select(1.0, {s}_sp{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  let {s}_st{d} = clamp(({s} - {s}) / {s}_sd{d}, 0.0, 1.0)\n", .{ p, id, sc, sa, p, id });
+            try out.print(gpa, "  let {s}_ds{d} = select(0.0, {s}_d{d} * 6.0 * {s}_st{d} * (1.0 - {s}_st{d}) / {s}_sd{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id, p, id, p, id, p, id });
+            if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_ds{d}\n", .{ p, n.c, p, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_ds{d} * ({s}_st{d} - 1.0)\n", .{ p, n.a, p, id, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= {s}_ds{d} * {s}_st{d}\n", .{ p, n.b, p, id, p, id });
         },
         .b_select => {
-            if (act_a) try out.print(gpa, "  _d{d} += select(_d{d}, 0.0, {s})\n", .{ n.a, id, sc });
-            if (act_b) try out.print(gpa, "  _d{d} += select(0.0, _d{d}, {s})\n", .{ n.b, id, sc });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select({s}_d{d}, 0.0, {s})\n", .{ p, n.a, p, id, sc });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s})\n", .{ p, n.b, p, id, sc });
         },
-        .param, .literal, .raw_bool, .b_const_unary, .b_const_binary => unreachable,
+        .param, .literal, .bool_lit, .bool_not, .bool_bin, .b_const_unary, .b_const_binary => unreachable,
     }
 }

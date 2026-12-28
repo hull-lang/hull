@@ -13,6 +13,7 @@ const DiagSink = layout.DiagSink;
 
 pub const DEFAULT_MAX_FILE_LINES: u32 = 500;
 const MODULE_PREFIX = "// @module ";
+const DIFF_GEN_PREFIX = "// @hull-diff-generated";
 
 pub fn countSourceLines(slice: []const u8) u32 {
     if (slice.len == 0) return 0;
@@ -42,12 +43,17 @@ pub fn check(
     var cur_path: ?[]const u8 = null;
     var cur_body_start: usize = 0;
 
+    var effective_end: usize = source.len;
     for (tags, 0..) |tag, i| {
         if (tag != .comment) continue;
         const pos: usize = starts[i];
         if (pos > 0 and source[pos - 1] != '\n') continue;
         const tok_end = lexer.tokenEnd(source, .comment, starts[i]);
         const comment = source[pos..tok_end];
+        if (std.mem.startsWith(u8, comment, DIFF_GEN_PREFIX)) {
+            effective_end = pos;
+            break;
+        }
         if (!std.mem.startsWith(u8, comment, MODULE_PREFIX)) continue;
 
         if (!found_marker) {
@@ -62,9 +68,9 @@ pub fn check(
     }
 
     if (!found_marker) {
-        try checkModuleSlice(gpa, source, 0, source.len, null, max_file_lines, entry_is_external, external_module_lines, sink);
+        try checkModuleSlice(gpa, source, 0, effective_end, null, max_file_lines, entry_is_external, external_module_lines, sink);
     } else {
-        try checkModuleSlice(gpa, source, cur_body_start, source.len, cur_path, max_file_lines, false, external_module_lines, sink);
+        try checkModuleSlice(gpa, source, cur_body_start, effective_end, cur_path, max_file_lines, false, external_module_lines, sink);
     }
 }
 

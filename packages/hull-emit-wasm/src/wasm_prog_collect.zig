@@ -43,7 +43,7 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
     var res: FnPrefix = .{};
     var i = pos;
     var steps: usize = 0;
-    while (i > 0 and steps < 4) {
+    while (i > 0 and steps < 6) {
         i -= 1;
         if (tags[i] == .comment) continue;
         if (tags[i] == .kw_pub) {
@@ -71,6 +71,8 @@ fn scanFnPrefix(source: []const u8, tokens: *const TokenList, pos: usize) FnPref
             const ann = lexer.sliceOf(source, tokens, i);
             if (std.mem.eql(u8, ann, "@shared")) {
                 res.is_shared = true;
+                steps += 1;
+            } else if (std.mem.eql(u8, ann, "@diff")) {
                 steps += 1;
             } else if (std.mem.eql(u8, ann, "@compute")) {
                 res.is_compute = true;

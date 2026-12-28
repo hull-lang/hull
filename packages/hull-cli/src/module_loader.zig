@@ -375,6 +375,7 @@ pub fn loadLinkedSourceWithCaps(
 
     var applied_caps: u32 = 0;
     var capacity_spans: []mt.CapacitySpan = &.{};
+    errdefer if (capacity_spans.len > 0) gpa.free(capacity_spans);
     if (cfg.capacities.count() > 0) {
         const res = try capacity_override.applyOverrides(gpa, final_src, &cfg.capacities, spans, entry_path, err_info);
         applied_caps = res.applied_count;

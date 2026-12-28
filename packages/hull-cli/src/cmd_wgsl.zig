@@ -360,37 +360,25 @@ pub fn runWgslCheck(
             }
             try writeTuneSpacesJson(stdout, rep.tune_spaces.items);
             try stdout.print("],\"workgroup_bytes\":{d},\"enable_f16\":{s},\"enable_subgroups\":{s},\"diagnostics\":[", .{
-                rep.workgroup_bytes,
-                if (rep.enable_f16) "true" else "false",
-                if (rep.enable_subgroups) "true" else "false",
+                rep.workgroup_bytes, if (rep.enable_f16) "true" else "false", if (rep.enable_subgroups) "true" else "false",
             });
             var diag_emitted: usize = 0;
             for (rep.diagnostics.items) |d| {
                 if (diag_emitted > 0) try stdout.writeByte(',');
                 try json_out.writeJsonKv(stdout, "{\"code\":", wgslCodeName(d.code));
-                try stdout.print(",\"severity\":\"{s}\",\"line\":{d},\"col\":{d},\"message\":", .{
-                    if (d.severity == .err) "error" else "warning", d.line, d.col,
-                });
+                try stdout.print(",\"severity\":\"{s}\",\"line\":{d},\"col\":{d},\"message\":", .{ if (d.severity == .err) "error" else "warning", d.line, d.col });
                 try json_out.writeJsonStr(stdout, d.message);
                 try stdout.writeByte('}');
                 diag_emitted += 1;
             }
             for (layer_diags.items) |ld| {
                 if (diag_emitted > 0) try stdout.writeByte(',');
-                try json_out.writeJsonKv(stdout, "{\"code\":", ld.code);
-                try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ ld.line, ld.col });
-                try json_out.writeJsonStr(stdout, ld.message);
-                try json_out.writeJsonKv(stdout, ",\"tip\":", ld.tip);
-                try stdout.writeByte('}');
+                try writeSimpleDiagJson(stdout, ld.code, ld.line, ld.col, ld.message, ld.tip);
                 diag_emitted += 1;
             }
             for (expand_diags.items) |ed| {
                 if (diag_emitted > 0) try stdout.writeByte(',');
-                try json_out.writeJsonKv(stdout, "{\"code\":", ed.code);
-                try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ ed.line, ed.col });
-                try json_out.writeJsonStr(stdout, ed.message);
-                try json_out.writeJsonKv(stdout, ",\"tip\":", ed.tip);
-                try stdout.writeByte('}');
+                try writeSimpleDiagJson(stdout, ed.code, ed.line, ed.col, ed.message, ed.tip);
                 diag_emitted += 1;
             }
             if (rust_collision) {
@@ -447,4 +435,12 @@ fn remapExpandedReport(gpa: std.mem.Allocator, ex: *const wgsl_expand.ExpandedWg
             }
         }
     }
+}
+
+fn writeSimpleDiagJson(stdout: anytype, code: []const u8, line: u32, col: u32, message: []const u8, tip: []const u8) !void {
+    try json_out.writeJsonKv(stdout, "{\"code\":", code);
+    try stdout.print(",\"severity\":\"error\",\"line\":{d},\"col\":{d},\"message\":", .{ line, col });
+    try json_out.writeJsonStr(stdout, message);
+    try json_out.writeJsonKv(stdout, ",\"tip\":", tip);
+    try stdout.writeByte('}');
 }
