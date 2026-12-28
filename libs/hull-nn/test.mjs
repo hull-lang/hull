@@ -197,11 +197,11 @@ if (dawn) {
     const refLoss = new Float32Array(M);
     for (let wid = 0; wid < M; wid++) {
       const wOff = wid * N;
-      const batchSeq = 1 * M + wid;
+      const batchKey = hashU32(1 * M + wid);
       let lossSum = 0;
       for (let si = 0; si < 256; si++) {
-        const bs = (batchSeq * 256 + si) * 4;
-        const x = [randSigned(bs), randSigned(bs + 1), randSigned(bs + 2), randSigned(bs + 3)];
+        const sKey = hashU32((batchKey ^ si) >>> 0);
+        const x = [randSigned(sKey), randSigned((sKey + 1) >>> 0), randSigned((sKey + 2) >>> 0), randSigned((sKey + 3) >>> 0)];
         const h1Pre = new Float64Array(32);
         const h1 = new Float64Array(32);
         for (let j = 0; j < 32; j++) {
@@ -250,11 +250,25 @@ if (dawn) {
     const reqF = [];
     if (hasF16) reqF.push("shader-f16");
     if (hasSg) reqF.push("subgroups");
-    const dev = await adapter.requestDevice({ requiredFeatures: reqF });
-    try {
-      const createdBuffers = [];
-      for (const rel of variants) {
-        const wgsl = readFileSync(join(ROOT, rel), "utf8");
+    const requiredLimits = {};
+    if (!hasF16 && (adapter.limits?.maxComputeWorkgroupStorageSize ?? 16384) >= 24576) {
+      requiredLimits.maxComputeWorkgroupStorageSize = 24576;
+    }
+    const canRunGpu = hasF16 || requiredLimits.maxComputeWorkgroupStorageSize === 24576;
+    if (canRunGpu) {
+      const dev = await adapter.requestDevice({ requiredFeatures: reqF, requiredLimits });
+      try {
+        const createdBuffers = [];
+        for (const rel of variants) {
+          const rawWgsl = readFileSync(join(ROOT, rel), "utf8");
+          const wgsl = hasF16
+            ? rawWgsl
+            : rawWgsl
+                .replace(/^enable f16;\r?\n?/m, "")
+                .replaceAll("vec4h(", "vec4f(")
+                .replaceAll("f16(", "f32(")
+                .replaceAll("array<f16,", "array<f32,")
+                .replaceAll("array<vec4h,", "array<vec4f,");
         dev.pushErrorScope("validation");
         const mod = dev.createShaderModule({ code: wgsl });
         const pipe = dev.createComputePipeline({ layout: "auto", compute: { module: mod, entryPoint: "train_step" } });
@@ -311,10 +325,11 @@ if (dawn) {
         let maxGradErr = 0;
         for (let i = 0; i < N * M; i++) {
           const gGpu = mOut[i] / 0.1;
+          assert(Number.isFinite(gGpu), `${rel} non-finite GPU gradient at idx=${i}: ${gGpu}`);
           const err = Math.abs(gGpu - refGrad[i]);
           if (err > maxGradErr) maxGradErr = err;
         }
-        assert(maxGradErr < 1e-3, `${rel} GPU-vs-CPU gradient max error ${maxGradErr} exceeds 1e-3`);
+        assert(Number.isFinite(maxGradErr) && maxGradErr < 1e-3, `${rel} GPU-vs-CPU gradient max error ${maxGradErr} exceeds 1e-3`);
         for (let wid = 0; wid < M; wid++) {
           assert.equal(metOut[wid * 2 + 1], 1, `${rel} model ${wid} step mismatch`);
           approx(metOut[wid * 2], refLoss[wid], 1e-3);
@@ -325,6 +340,7 @@ if (dawn) {
       for (const b of createdBuffers) b.destroy();
     } finally {
       dev.destroy();
+    }
     }
   }
 }

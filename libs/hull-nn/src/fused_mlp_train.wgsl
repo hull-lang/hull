@@ -91,16 +91,16 @@ fn train_step(
   let s_off = sid * 32u;
   let inv_batch: f32 = 1.0 / 256.0;
   let stride_m = max(cfg.num_models, 1u);
-  let batch_seq = (step_u + cfg.step_offset) * stride_m + wid;
+  let batch_key = hash_u32((step_u + cfg.step_offset) * stride_m + wid);
   var local_loss: f32 = 0.0;
 
   for (var tile: u32 = 0u; tile < TILES; tile += 1u) {
-    let base_seed = (batch_seq * 256u + tile * TILE_S + sid) * 4u;
+    let s_key = hash_u32(batch_key ^ (tile * TILE_S + sid));
     let x = vec4f(
-      rand_signed(base_seed + 0u),
-      rand_signed(base_seed + 1u),
-      rand_signed(base_seed + 2u),
-      rand_signed(base_seed + 3u),
+      rand_signed(s_key + 0u),
+      rand_signed(s_key + 1u),
+      rand_signed(s_key + 2u),
+      rand_signed(s_key + 3u),
     );
     if (lane == 0u) {
       wg_x[sid] = vec4h(x);
