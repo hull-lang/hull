@@ -135,6 +135,7 @@ const UpdateState = struct {
     binfo: BoundInfo,
     has_uncond: bool = false,
     uncond_unit: bool = false,
+    total_step: u64 = 0,
     seen_dir: ?enum { inc, dec } = null,
 
     fn apply(self: *UpdateState, mut: Mut, is_uncond: bool) bool {
@@ -143,14 +144,16 @@ const UpdateState = struct {
             .bad => return false,
             .inc_unit, .inc_step => {
                 if (self.want == .dec or self.seen_dir == .dec) return false;
-                if (mut.step > self.binfo.max_inc_step) return false;
+                self.total_step +|= mut.step;
+                if (self.total_step > self.binfo.max_inc_step) return false;
                 self.seen_dir = .inc;
                 if (is_uncond) { self.has_uncond = true; if (mut.kind == .inc_unit) self.uncond_unit = true; }
                 return true;
             },
             .dec_unit, .dec_step => {
                 if (self.want == .inc or self.seen_dir == .inc) return false;
-                if (mut.step > self.binfo.max_dec_step) return false;
+                self.total_step +|= mut.step;
+                if (self.total_step > self.binfo.max_dec_step) return false;
                 self.seen_dir = .dec;
                 if (is_uncond) { self.has_uncond = true; if (mut.kind == .dec_unit) self.uncond_unit = true; }
                 return true;

@@ -16,6 +16,7 @@ const spinwait_chk = @import("wgsl_spinwait.zig");
 const uniformity = @import("wgsl_uniformity.zig");
 const scopes_chk = @import("wgsl_scopes.zig");
 const tune_meta = @import("wgsl_tune_meta.zig");
+const wconsts = @import("wgsl_consts.zig");
 const ext_chk = @import("wgsl_ext_check.zig");
 
 pub const TypeLayout = layout.TypeLayout;
@@ -381,9 +382,12 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
     try bnd_chk.checkBindingsAndLimits(gpa, toks, bnd_decls.items, fn_spans.items, rep.entry_points, &rep, addDiag);
     try perf_chk.checkFragmentPerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
     try compute_perf.checkComputePerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
-    try spinwait_chk.checkComputeSpinWaits(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
+    var mod_consts: wconsts.ConstMap = .empty;
+    defer mod_consts.deinit(gpa);
+    try wconsts.collectTopConsts(gpa, wgsl, toks, &mod_consts);
+    try spinwait_chk.checkComputeSpinWaits(gpa, wgsl, toks, fn_spans.items, &mod_consts, &rep, addDiag);
     try tune_meta.extractTuneMeta(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
-    const ext = try ext_chk.checkExtensionsAndWorkgroup(gpa, wgsl, toks, &aliases, &structs, &rep, addDiag);
+    const ext = try ext_chk.checkExtensionsAndWorkgroup(gpa, wgsl, toks, &aliases, &structs, &mod_consts, &rep, addDiag);
     rep.enable_f16 = ext.has_f16;
     rep.enable_subgroups = ext.has_subgroups;
     rep.workgroup_bytes = ext.workgroup_bytes;

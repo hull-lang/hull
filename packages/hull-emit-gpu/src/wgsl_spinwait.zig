@@ -10,7 +10,7 @@ const std = @import("std");
 const layout = @import("wgsl_layout.zig");
 const bnd = @import("wgsl_bindings.zig");
 const bound = @import("wgsl_spinwait_bound.zig");
-const ext_chk = @import("wgsl_ext_check.zig");
+const wconsts = @import("wgsl_consts.zig");
 
 const Token = layout.Token;
 const eql = bound.eql;
@@ -99,9 +99,9 @@ fn buildLoopConsts(
     toks: []const Token,
     f: bnd.FuncSpan,
     lp: LoopInfo,
-    mod_consts: *const ext_chk.ConstMap,
-    hdr_out: *ext_chk.ConstMap,
-    body_out: *ext_chk.ConstMap,
+    mod_consts: *const wconsts.ConstMap,
+    hdr_out: *wconsts.ConstMap,
+    body_out: *wconsts.ConstMap,
 ) !void {
     hdr_out.clearRetainingCapacity();
     var it = mod_consts.iterator();
@@ -154,7 +154,7 @@ fn buildLoopConsts(
                     while (re < f.body_r and toks[re].kind != .semi) : (re += 1) {}
                     if (rs < re) {
                         const expr_txt = wgsl[toks[rs].offset .. toks[re - 1].offset + toks[re - 1].text.len];
-                        if (ext_chk.evalConstExpr(expr_txt, hdr_out)) |val| try hdr_out.put(gpa, name, val) else _ = hdr_out.remove(name);
+                        if (wconsts.evalConstExpr(expr_txt, hdr_out)) |val| try hdr_out.put(gpa, name, val) else _ = hdr_out.remove(name);
                     }
                     i = re;
                     continue;
@@ -199,7 +199,7 @@ fn checkFuncSpinWaits(
     f: bnd.FuncSpan,
     fn_index: *const std.StringHashMapUnmanaged(usize),
     fn_polls: []const bool,
-    mod_consts: *const ext_chk.ConstMap,
+    mod_consts: *const wconsts.ConstMap,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
@@ -246,9 +246,9 @@ fn checkFuncSpinWaits(
 
     // Evaluate innermost loops first (reverse token order) so already-flagged inner loops
     // are skipped by outer loops, while bounded inner loops remain visible to outer loops.
-    var hdr_consts: ext_chk.ConstMap = .empty;
+    var hdr_consts: wconsts.ConstMap = .empty;
     defer hdr_consts.deinit(gpa);
-    var body_consts: ext_chk.ConstMap = .empty;
+    var body_consts: wconsts.ConstMap = .empty;
     defer body_consts.deinit(gpa);
 
     var li = loops.items.len;
@@ -292,6 +292,7 @@ pub fn checkComputeSpinWaits(
     wgsl: []const u8,
     toks: []const Token,
     funcs: []const bnd.FuncSpan,
+    mod_consts: *const wconsts.ConstMap,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
@@ -361,13 +362,9 @@ pub fn checkComputeSpinWaits(
         }
     }
 
-    var mod_consts: ext_chk.ConstMap = .empty;
-    defer mod_consts.deinit(gpa);
-    try ext_chk.collectTopConsts(gpa, wgsl, toks, &mod_consts);
-
     for (funcs, 0..) |f, fi| {
         if (reachable[fi]) {
-            try checkFuncSpinWaits(gpa, wgsl, toks, f, &fn_index, fn_polls, &mod_consts, rep, addDiagFn);
+            try checkFuncSpinWaits(gpa, wgsl, toks, f, &fn_index, fn_polls, mod_consts, rep, addDiagFn);
         }
     }
 }

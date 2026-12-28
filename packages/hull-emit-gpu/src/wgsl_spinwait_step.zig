@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const layout = @import("wgsl_layout.zig");
-const ext_chk = @import("wgsl_ext_check.zig");
+const wconsts = @import("wgsl_consts.zig");
 
 const Token = layout.Token;
 
@@ -17,8 +17,8 @@ pub const Mut = struct { kind: MutKind, step: u64 = 0 };
 pub const BoundInfo = struct { allow_shrink: bool = false, max_inc_step: u64 = 1, max_dec_step: u64 = 1 };
 pub const StepCtx = struct {
     wgsl: []const u8,
-    hdr_consts: *const ext_chk.ConstMap,
-    body_consts: *const ext_chk.ConstMap,
+    hdr_consts: *const wconsts.ConstMap,
+    body_consts: *const wconsts.ConstMap,
 };
 
 pub fn eql(a: []const u8, b: []const u8) bool { return std.mem.eql(u8, a, b); }
@@ -59,22 +59,30 @@ pub fn stmtEnd(toks: []const Token, start: usize, end: usize) usize {
     return end;
 }
 
-pub fn evalConstVal(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks: []const Token, raw_s: usize, raw_e: usize) ?i64 {
-    var sp = stripOuterParens(toks, raw_s, raw_e);
+pub fn evalConstVal(wgsl: []const u8, consts: *const wconsts.ConstMap, toks: []const Token, raw_s: usize, raw_e: usize) ?i64 {
+    const sp = stripOuterParens(toks, raw_s, raw_e);
     if (sp.s >= sp.e) return null;
     if (parseIntLit(toks, sp.s, sp.e)) |v| return std.math.cast(i64, v);
-    while (sp.s + 3 <= sp.e and toks[sp.s].kind == .ident and
-        (eql(toks[sp.s].text, "u32") or eql(toks[sp.s].text, "i32")) and
+    if (sp.s + 3 <= sp.e and toks[sp.s].kind == .ident and
         toks[sp.s + 1].kind == .l_paren and (layout.findClose(toks, sp.s + 1, .l_paren, .r_paren) orelse 0) == sp.e - 1)
     {
-        sp = stripOuterParens(toks, sp.s + 2, sp.e - 1);
+        if (eql(toks[sp.s].text, "i32")) {
+            const inner = evalConstVal(wgsl, consts, toks, sp.s + 2, sp.e - 1) orelse return null;
+            const bits: u32 = @truncate(@as(u64, @bitCast(inner)));
+            return @as(i32, @bitCast(bits));
+        }
+        if (eql(toks[sp.s].text, "u32")) {
+            const inner = evalConstVal(wgsl, consts, toks, sp.s + 2, sp.e - 1) orelse return null;
+            if (inner < 0 or inner > std.math.maxInt(u32)) return null;
+            return inner;
+        }
     }
-    if (sp.s >= sp.e or isPunct(toks[sp.s], "-")) return null;
+    if (isPunct(toks[sp.s], "-")) return null;
     const expr_txt = wgsl[toks[sp.s].offset .. toks[sp.e - 1].offset + toks[sp.e - 1].text.len];
-    return ext_chk.evalConstExpr(expr_txt, consts);
+    return wconsts.evalConstExpr(expr_txt, consts);
 }
 
-fn evalPosConst(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks: []const Token, raw_s: usize, raw_e: usize) ?u64 {
+fn evalPosConst(wgsl: []const u8, consts: *const wconsts.ConstMap, toks: []const Token, raw_s: usize, raw_e: usize) ?u64 {
     const val = evalConstVal(wgsl, consts, toks, raw_s, raw_e) orelse return null;
     return if (val > 0) @intCast(val) else null;
 }
@@ -95,13 +103,13 @@ fn hasTopLevelOp(toks: []const Token, s: usize, e: usize, allow_mul_div: bool) b
     return false;
 }
 
-fn stepMut(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks: []const Token, ds: usize, de: usize, is_inc: bool) Mut {
+fn stepMut(wgsl: []const u8, consts: *const wconsts.ConstMap, toks: []const Token, ds: usize, de: usize, is_inc: bool) Mut {
     const v = evalPosConst(wgsl, consts, toks, ds, de) orelse return .{ .kind = .bad };
     if (v == 1) return .{ .kind = if (is_inc) .inc_unit else .dec_unit, .step = 1 };
     return .{ .kind = if (is_inc) .inc_step else .dec_step, .step = v };
 }
 
-fn shrinkMut(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks: []const Token, ds: usize, de: usize, is_shr: bool) Mut {
+fn shrinkMut(wgsl: []const u8, consts: *const wconsts.ConstMap, toks: []const Token, ds: usize, de: usize, is_shr: bool) Mut {
     const v = evalPosConst(wgsl, consts, toks, ds, de) orelse return .{ .kind = .bad };
     if (is_shr) return .{ .kind = if (v >= 1 and v < 32) .dec_shrink else .bad };
     return .{ .kind = if (v >= 2) .dec_shrink else .bad };
@@ -118,7 +126,7 @@ fn isUnaryAddrOf(toks: []const Token, k: usize, start: usize) bool {
     };
 }
 
-pub fn classifyMutation(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks: []const Token, k: usize, start: usize, end: usize, name: []const u8) Mut {
+pub fn classifyMutation(wgsl: []const u8, consts: *const wconsts.ConstMap, toks: []const Token, k: usize, start: usize, end: usize, name: []const u8) Mut {
     if (isUnaryAddrOf(toks, k, start)) return .{ .kind = .bad };
     if (k + 2 < end) {
         const p1 = toks[k + 1];
@@ -155,22 +163,26 @@ pub fn classifyMutation(wgsl: []const u8, consts: *const ext_chk.ConstMap, toks:
 
 pub fn computeBoundInfo(ctx: StepCtx, toks: []const Token, mode: CondMode, op: CmpOp, bound_sp: Span) BoundInfo {
     var info: BoundInfo = .{};
-    const v = evalConstVal(ctx.wgsl, ctx.hdr_consts, toks, bound_sp.s, bound_sp.e) orelse return info;
+    const cmap = if (mode == .exit_cond) ctx.body_consts else ctx.hdr_consts;
+    const v = evalConstVal(ctx.wgsl, cmap, toks, bound_sp.s, bound_sp.e) orelse return info;
     if (v < 0) return info;
     const uv: u64 = @intCast(v);
-    // Inc wrap-safety: guarantee `limit + step <= 0x7fffffff` (safe for both i32 and u32).
+    // Inc wrap-safety: guarantee `limit + total_step <= 0x7fffffff` (safe for both i32 and u32).
     if ((mode == .continue_cond and (op == .lt or op == .le)) or (mode == .exit_cond and (op == .ge or op == .gt))) {
         const limit = uv + @intFromBool((mode == .continue_cond and op == .le) or (mode == .exit_cond and op == .gt));
         if (limit < 0x7fffffff) info.max_inc_step = 0x7fffffff - limit;
     }
-    // Dec wrap-safety & shrink safety: smallest continuing value is `min_cont >= step` (>= 1 for shrink).
+    // Dec wrap-safety & shrink safety: smallest continuing value is `min_cont >= total_step` (>= 1 for shrink).
+    // If `min_cont == 0` (e.g. `i >= 0u` or `if (i < 0u) break`), unsigned termination is impossible.
     const strict_pos = (mode == .continue_cond and op == .ge) or (mode == .exit_cond and op == .lt);
     const nonneg = (mode == .continue_cond and op == .gt) or (mode == .exit_cond and op == .le);
     if (strict_pos or nonneg) {
         const min_cont = uv + @intFromBool(nonneg);
-        if (min_cont >= 1) {
+        if (min_cont == 0) {
+            info.max_dec_step = 0;
+        } else {
             info.allow_shrink = true;
-            info.max_dec_step = @max(info.max_dec_step, min_cont);
+            info.max_dec_step = min_cont;
         }
     }
     return info;
