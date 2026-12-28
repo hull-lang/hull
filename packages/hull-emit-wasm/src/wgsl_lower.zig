@@ -103,6 +103,12 @@ pub const Lowerer = struct {
     loop_bound_count: u32 = 0,
     /// Number of `atomic_add` calls that are lowered so far.
     atomic_add_count: u32 = 0,
+    /// True when lowered WGSL references `f16` / `vec*<f16>` (`enable f16;`).
+    uses_f16: bool = false,
+    /// True when lowered WGSL references subgroup builtins (`enable subgroups;`).
+    uses_subgroups: bool = false,
+    /// True for GPU-only `@compute fn` kernels (allows whole-vector columns & workgroup SRAM).
+    is_gpu_only_compute: bool = false,
     failure: ?Failure = null,
 
     // Token cursor
@@ -203,6 +209,7 @@ pub const Lowerer = struct {
     }
 
     pub fn declareLocalStruct(self: *Lowerer, name_tok: usize, ty: Ty, struct_idx: ?u16, is_mut: bool) CompileError!void {
+        if (ty.isHalf()) self.uses_f16 = true;
         const name = self.sliceAt(name_tok);
         try self.checkName(name_tok);
         if (self.findLocal(name)) |prev| if (prev.depth == self.scope_depth) {
@@ -222,7 +229,7 @@ pub const Lowerer = struct {
 
     /// True when whole-vector and `Mat4` table columns can be read directly in WGSL.
     pub fn allowsRichColumns(self: *const Lowerer) bool {
-        return self.isRenderStage() or self.stage == .gpu_fn_compute;
+        return self.isRenderStage() or self.stage == .gpu_fn_compute or self.is_gpu_only_compute;
     }
 
     /// Rejects names that WGSL reserves or that would shadow names in emitted code.
@@ -272,6 +279,7 @@ pub const Lowerer = struct {
 
     /// Implicit scalar conversion with the semantics of `FuncCompiler.coerce`.
     pub fn coerce(self: *Lowerer, tok: usize, e: Expr, to: Ty) CompileError!Expr {
+        if (to.isHalf() or e.ty.isHalf()) self.uses_f16 = true;
         if (e.ty == to) return e;
         const scalars = e.ty != .void_t and to != .void_t and e.ty != .struct_t and to != .struct_t and
             e.ty.lanes() == 0 and to.lanes() == 0 and e.ty != .mat4_t and to != .mat4_t;
@@ -281,7 +289,10 @@ pub const Lowerer = struct {
         const converted = if (to != .bool_t)
             try self.text("{s}({s})", .{ to.wgsl(), e.text })
         else
-            try self.text("{s} != {s}", .{ try self.operand(e, 9), if (e.ty == .f32_t) "0.0" else if (e.ty == .u32_t) "0u" else "0" });
+            try self.text("{s} != {s}", .{
+                try self.operand(e, 9),
+                if (e.ty == .f32_t) "0.0" else if (e.ty == .f16_t) "f16(0.0)" else if (e.ty == .u32_t) "0u" else "0",
+            });
         return .{
             .text = converted,
             .ty = to,
@@ -291,6 +302,10 @@ pub const Lowerer = struct {
     }
 
     fn coerceConst(self: *Lowerer, tok: usize, v: val.Const, from: Ty, to: Ty) CompileError!Expr {
+        if (to == .f16_t or from == .f16_t) {
+            const inner = try self.constant(v, from);
+            return .{ .text = try self.text("{s}({s})", .{ to.wgsl(), inner.text }), .ty = to, .prec = val.PREC_PRIMARY, .stable = true };
+        }
         const converted: val.Const = switch (to) {
             .f32_t => .{ .float = switch (v) {
                 .int => |bits| if (from == .i32_t) @floatFromInt(@as(i32, @bitCast(bits))) else @floatFromInt(bits),

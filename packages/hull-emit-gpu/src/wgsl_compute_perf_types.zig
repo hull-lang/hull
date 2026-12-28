@@ -28,6 +28,46 @@ pub fn isDot(t: Token) bool {
     return t.kind == .punct and eql(t.text, ".");
 }
 
+pub fn isAluBuiltin(name: []const u8) bool {
+    const fns = [_][]const u8{
+        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "cross", "degrees",
+        "determinant", "distance", "dot", "exp", "exp2", "floor", "fma", "fract", "inverseSqrt",
+        "length", "log", "log2", "max", "min", "mix", "normalize", "pow", "radians", "reflect",
+        "refract", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step",
+        "tan", "tanh", "transpose", "trunc",
+        "subgroupAdd", "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupMul", "subgroupMin",
+        "subgroupMax", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle",
+    };
+    for (fns) |f| if (eql(name, f)) return true;
+    return false;
+}
+
+pub fn isMemBuiltin(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "textureLoad") or
+        std.mem.startsWith(u8, name, "textureStore") or
+        std.mem.startsWith(u8, name, "textureSample") or
+        std.mem.startsWith(u8, name, "atomic");
+}
+
+pub fn isAluPunct(txt: []const u8) bool {
+    const ops = [_][]const u8{ "+", "-", "*", "/", "%", "&", "|", "^", "<", ">" };
+    for (ops) |op| if (eql(txt, op)) return true;
+    return false;
+}
+
+pub fn findLoopBodyL(toks: []const Token, kw_tok: usize, limit: usize) ?usize {
+    var p = kw_tok + 1;
+    while (p < limit) : (p += 1) {
+        if (toks[p].kind == .l_paren) {
+            p = layout.findClose(toks, p, .l_paren, .r_paren) orelse return null;
+            continue;
+        }
+        if (toks[p].kind == .l_brace) return p;
+        if (toks[p].kind == .semi or toks[p].kind == .r_brace) return null;
+    }
+    return null;
+}
+
 pub fn typeScalarWidth(raw: []const u8, aliases: *const StrMap, structs: *const StructMap, depth: u8) u32 {
     if (depth > 8) return 1;
     const t = std.mem.trim(u8, raw, " \t\r\n");

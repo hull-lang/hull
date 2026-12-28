@@ -192,6 +192,8 @@ pub fn scalarFromName(w: []const u8) ?schema.ScalarType {
         .{ "Bytes", schema.ScalarType.u32_t },   .{ "i32", schema.ScalarType.i32_t },     .{ "f32", schema.ScalarType.f32_t },
         .{ "u64", schema.ScalarType.u64_t },     .{ "i64", schema.ScalarType.i64_t },     .{ "f64", schema.ScalarType.f64_t },
         .{ "Vec2", schema.ScalarType.vec2_t },   .{ "Vec3", schema.ScalarType.vec3_t },   .{ "Vec4", schema.ScalarType.vec4_t },
+        .{ "f16", schema.ScalarType.f16_t },     .{ "Vec2h", schema.ScalarType.vec2h_t }, .{ "Vec3h", schema.ScalarType.vec3h_t },
+        .{ "Vec4h", schema.ScalarType.vec4h_t },
         .{ "Quat", schema.ScalarType.quat_t },   .{ "Mat4", schema.ScalarType.mat4_t },   .{ "Aabb", schema.ScalarType.aabb_t },
         .{ "unit", schema.ScalarType.unit_t },
     };

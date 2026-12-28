@@ -36,12 +36,13 @@ pub fn buildSlabLayout(
             .capacity = cap,
             .policy = tbl.policy,
             .base_offset = base,
-            .header_bytes = if (tbl.is_uniform) 0 else tbl.header_bytes,
-            .order_offset = if (tbl.is_uniform) 0 else base + 8,
-            .gens_offset = if (tbl.is_uniform) 0 else base + 8 + (2 *| cap),
+            .header_bytes = if (tbl.is_uniform or tbl.is_workgroup) 0 else tbl.header_bytes,
+            .order_offset = if (tbl.is_uniform or tbl.is_workgroup) 0 else base + 8,
+            .gens_offset = if (tbl.is_uniform or tbl.is_workgroup) 0 else base + 8 + (2 *| cap),
             .total_bytes = 0,
-            .is_gpu_only = tbl.is_gpu_only or tbl.is_uniform,
+            .is_gpu_only = tbl.is_gpu_only or tbl.is_uniform or tbl.is_workgroup,
             .is_uniform = tbl.is_uniform,
+            .is_workgroup = tbl.is_workgroup,
             .is_ephemeral = tbl.is_ephemeral,
             .layout_kind = tbl.layout_kind,
         };
@@ -72,12 +73,12 @@ pub fn buildSlabLayout(
             }
             const data_bytes: u32 = (cap / 4) *| stride;
             tlay.total_bytes = pir.alignUp(@max(tbl.total_bytes, data_off +| data_bytes +| 4), 16);
-        } else if (tbl.is_uniform) {
+        } else if (tbl.is_uniform or tbl.is_workgroup) {
             var rel: u32 = 0;
             for (tbl.columns.items) |*c| {
                 const is_arr = c.kind == .array;
                 const eff_len: u32 = if (is_arr) @max(@as(u32, 1), c.len) else 1;
-                const eff_align = @max(c.alignment, 4);
+                const eff_align = if (tbl.is_workgroup) @max(c.alignment, 2) else @max(c.alignment, 4);
                 const col_off = pir.alignUp(rel, eff_align);
                 const bsize: u32 = if (is_arr) eff_len *| c.elem_size else c.elem_size;
                 try tlay.columns.append(gpa, .{
@@ -93,7 +94,7 @@ pub fn buildSlabLayout(
                     .handle_target = c.handle_target,
                     .enum_name = if (c.elem_type == .enum_t) c.type_name else null,
                 });
-                rel = col_off +| bsize;
+                rel = if (tbl.is_workgroup) col_off +| pir.alignUp(bsize, 16) else col_off +| bsize;
             }
             tlay.total_bytes = pir.alignUp(@max(rel, 16), 16);
         } else if (!need_expand) {

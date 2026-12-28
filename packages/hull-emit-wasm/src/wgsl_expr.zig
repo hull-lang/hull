@@ -38,6 +38,8 @@ fn scalarHint(ty: Ty) ?Ty {
     return switch (ty) {
         .void_t => null,
         .vec2_t, .vec3_t, .vec4_t, .mat4_t => .f32_t,
+        .vec2h_t, .vec3h_t, .vec4h_t => .f16_t,
+        .vec3u_t => .u32_t,
         else => ty,
     };
 }
@@ -69,6 +71,13 @@ fn emitBinary(low: *Lowerer, tok: usize, op: BinOp, lhs: Expr, rhs: Expr) Compil
         return emitVectorOp(low, tok, op, lhs, rhs);
     }
     if (lhs.ty == .bool_t and rhs.ty == .bool_t) return emitBoolOp(low, tok, op, lhs, rhs);
+    if (lhs.ty == .f16_t or rhs.ty == .f16_t) {
+        if (val.isBitwise(op)) return low.fail(tok, error.TypeMismatch, "bitwise and shift operators need integer operands");
+        if ((lhs.ty == .f32_t and lhs.value == null) or (rhs.ty == .f32_t and rhs.value == null)) {
+            return low.failWith(tok, error.TypeMismatch, "operator mixes `f16` and `f32` operands", "Cast explicitly with `f32(x)` or `f16(x)`.");
+        }
+        return finishBinary(low, tok, op, .f16_t, try low.coerce(tok, lhs, .f16_t), try low.coerce(tok, rhs, .f16_t));
+    }
     if (lhs.ty == .f32_t or rhs.ty == .f32_t) {
         if (val.isBitwise(op)) return low.fail(tok, error.TypeMismatch, "bitwise and shift operators need integer operands");
         return finishBinary(low, tok, op, .f32_t, try low.coerce(tok, lhs, .f32_t), try low.coerce(tok, rhs, .f32_t));
@@ -101,8 +110,8 @@ pub fn resolveIntPair(low: *Lowerer, tok: usize, lhs: Expr, rhs: Expr) CompileEr
 
 pub fn finishBinary(low: *Lowerer, tok: usize, op: BinOp, ty: Ty, lhs: Expr, rhs: Expr) CompileError!Expr {
     const res_ty: Ty = if (val.isComparison(op)) .bool_t else ty;
-    if (lhs.value) |a| if (rhs.value) |b| {
-        const folded = if (ty == .f32_t) val.foldFloat(op, a.float, b.float) else val.foldInt(op, ty, a.int, b.int);
+    if (ty != .f16_t) if (lhs.value) |a| if (rhs.value) |b| {
+        const folded = if (ty.isFloat()) val.foldFloat(op, a.float, b.float) else val.foldInt(op, ty, a.int, b.int);
         return low.constant(folded catch |err| return failFold(low, tok, err), res_ty);
     };
     if (ty.isInt()) {
@@ -144,11 +153,12 @@ fn emitVectorOp(low: *Lowerer, tok: usize, op: BinOp, a: Expr, b: Expr) CompileE
     if (val.isComparison(op) or val.isBitwise(op)) {
         return low.unsupported(tok, "operator does not accept vector or matrix operands", "Apply it to single components, for example `a.x < b.x`.");
     }
-    const lhs = if (a.ty.isInt() or a.ty == .bool_t) try low.coerce(tok, a, .f32_t) else a;
-    const rhs = if (b.ty.isInt() or b.ty == .bool_t) try low.coerce(tok, b, .f32_t) else b;
+    const s_ty: Ty = if (a.ty.lanes() > 0) a.ty.elemTy() else if (b.ty.lanes() > 0) b.ty.elemTy() else .f32_t;
+    const lhs = if (a.ty.lanes() == 0 and a.ty != .mat4_t and a.ty != s_ty and (a.ty.isInt() or a.ty == .bool_t or (s_ty == .f16_t and a.ty == .f32_t and a.value != null))) try low.coerce(tok, a, s_ty) else a;
+    const rhs = if (b.ty.lanes() == 0 and b.ty != .mat4_t and b.ty != s_ty and (b.ty.isInt() or b.ty == .bool_t or (s_ty == .f16_t and b.ty == .f32_t and b.value != null))) try low.coerce(tok, b, s_ty) else b;
     const has_mat = lhs.ty == .mat4_t or rhs.ty == .mat4_t;
     const res_ty: ?Ty = if (!has_mat)
-        (if (lhs.ty == rhs.ty or rhs.ty == .f32_t) lhs.ty else if (lhs.ty == .f32_t) rhs.ty else null)
+        (if (lhs.ty == rhs.ty or rhs.ty == s_ty) lhs.ty else if (lhs.ty == s_ty) rhs.ty else null)
     else if (lhs.ty == rhs.ty)
         (if (op == .add or op == .sub or op == .mul) .mat4_t else null)
     else if (op != .mul)
@@ -204,7 +214,7 @@ fn negate(low: *Lowerer, tok: usize, operand: Expr) CompileError!Expr {
     };
     const e = if (operand.ty == .u32_t) try low.coerce(tok, operand, .i32_t) else operand;
     switch (e.ty) {
-        .i32_t, .f32_t, .vec2_t, .vec3_t, .vec4_t => {},
+        .i32_t, .f16_t, .f32_t, .vec2_t, .vec3_t, .vec4_t, .vec2h_t, .vec3h_t, .vec4h_t => {},
         else => return low.fail(tok, error.TypeMismatch, "unary `-` needs a number or a vector"),
     }
     const inner = try low.operand(e, val.PREC_PRIMARY);
@@ -230,7 +240,7 @@ pub fn parsePostfix(low: *Lowerer, hint: ?Ty) CompileError!Expr {
             const index = try access_mod.parseIndex(low, len);
             e = .{
                 .text = try low.text("{s}[{s}]", .{ try low.operand(e, val.PREC_PRIMARY), index.text }),
-                .ty = if (e.ty == .mat4_t) .vec4_t else .f32_t,
+                .ty = if (e.ty == .mat4_t) .vec4_t else e.ty.elemTy(),
                 .stable = e.stable and index.stable,
                 .place = e.place,
             };

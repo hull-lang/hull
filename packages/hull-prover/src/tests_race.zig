@@ -178,3 +178,64 @@ test "race_check: emits advisory W_PROVER_COMPUTE_RACE for constant, scalar, mod
         }
     }
 }
+
+test "compute @builtin bounds: local_invocation_index proves workgroup SRAM bounds and catches OOB" {
+    const gpa = std.testing.allocator;
+    const safe_src =
+        \\gpu hull Out[128] { v: [128]f32 }
+        \\@workgroup hull Scratch { tile: [128]Vec4h, part: [32]f32 }
+        \\@compute(128)
+        \\fn tiled_safe(
+        \\  @builtin(local_invocation_index) lid: u32,
+        \\  @builtin(workgroup_id) wid: u32,
+        \\  o: mut Out,
+        \\  wg: mut Scratch,
+        \\) {
+        \\  if wid >= 1u { return }
+        \\  let sid = lid >> 2u
+        \\  wg.tile[lid] = Vec4h(f16(1.0))
+        \\  wg.part[sid] = f32(wg.tile[lid].x)
+        \\  o.v[lid] = wg.part[sid]
+        \\}
+    ;
+    var safe_rep = try root.verifySource(gpa, safe_src);
+    defer safe_rep.deinit(gpa);
+    try std.testing.expect(safe_rep.isAllSafe());
+    try std.testing.expectEqual(@as(usize, 0), safe_rep.diagnostics.items.len);
+
+    const oob_src =
+        \\gpu hull Out[128] { v: [128]f32 }
+        \\@workgroup hull Scratch { tile: [128]f32 }
+        \\@compute(128)
+        \\fn tiled_oob(
+        \\  @builtin(local_invocation_index) lid: u32,
+        \\  o: mut Out,
+        \\  wg: mut Scratch,
+        \\) {
+        \\  wg.tile[lid + 1u] = 1.0
+        \\  o.v[lid] = wg.tile[lid]
+        \\}
+    ;
+    var oob_rep = try root.verifySource(gpa, oob_src);
+    defer oob_rep.deinit(gpa);
+    try std.testing.expect(!oob_rep.isAllSafe());
+    try std.testing.expect(oob_rep.hasCode("E_PROVER_OOB"));
+
+    // `@builtin(global_invocation_id)` (scalar, Vec3u, or with unused local_invocation_index) still runs race detection.
+    const gid_racy_cases = [_][]const u8{
+        \\gpu hull Out[16] { v: [16]f32 }
+        \\@compute(16) fn racy_gid(@builtin(global_invocation_id) i: u32, o: mut Out) { o.v[0] = f32(i) }
+        ,
+        \\gpu hull Out[16] { v: [16]f32 }
+        \\@compute(16) fn racy_gid_lid(@builtin(global_invocation_id) i: u32, @builtin(local_invocation_index) lid: u32, o: mut Out) { o.v[0] = f32(i) }
+        ,
+        \\gpu hull Out[16] { v: [16]f32 }
+        \\@compute(16) fn racy_gid_vec(@builtin(global_invocation_id) id: Vec3u, o: mut Out) { o.v[0] = f32(id.x) }
+        ,
+    };
+    for (gid_racy_cases) |src| {
+        var gid_rep = try root.verifySource(gpa, src);
+        defer gid_rep.deinit(gpa);
+        try std.testing.expect(gid_rep.hasCode("W_PROVER_COMPUTE_RACE"));
+    }
+}

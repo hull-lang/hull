@@ -114,8 +114,11 @@ pub fn emitProgramBridgeJsWithOptions(
     }
     try out.appendSlice(gpa, "}),\n  tables: Object.freeze({\n");
 
-    for (layout.tables.items, 0..) |*tbl, ti| {
-        if (ti > 0) try out.appendSlice(gpa, ",\n");
+    var emitted_tbl: usize = 0;
+    for (layout.tables.items) |*tbl| {
+        if (tbl.is_workgroup) continue;
+        if (emitted_tbl > 0) try out.appendSlice(gpa, ",\n");
+        emitted_tbl += 1;
         try appendFmt(
             gpa,
             &out,

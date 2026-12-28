@@ -30,7 +30,7 @@ pub fn colTypedArrayName(elem_type: ir.schema.ScalarType) []const u8 {
         .i32_t => "Int32Array",
         .u32_t, .handle_t => "Uint32Array",
         .i16_t => "Int16Array",
-        .u16_t => "Uint16Array",
+        .u16_t, .f16_t, .vec2h_t, .vec3h_t, .vec4h_t => "Uint16Array",
         .i8_t => "Int8Array",
         .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => "Uint8Array",
         .u64_t => "BigUint64Array",
@@ -112,6 +112,7 @@ pub fn emitProgramDtsWithOptions(
     );
 
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_workgroup) continue;
         try appendFmt(gpa, &out, "\nexport interface {s}TableLayout {{\n", .{tbl.name});
         try out.appendSlice(gpa,
             \\  readonly baseOffset: number;
@@ -165,6 +166,7 @@ pub fn emitProgramDtsWithOptions(
         \\
     );
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_workgroup) continue;
         try appendFmt(gpa, &out, "    readonly {s}: {s}TableLayout;\n", .{ tbl.name, tbl.name });
     }
     try out.appendSlice(gpa, "  };\n}\n");

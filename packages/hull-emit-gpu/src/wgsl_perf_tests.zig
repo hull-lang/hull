@@ -422,3 +422,25 @@ test "wgsl_compute_perf: 512 locals + 512 helper calls stays strictly O(N) memor
     // O(N) peak allocation must stay well below 2 MB (was >6 MB / 26.7 MB at N=1024 before fix).
     try std.testing.expect(tracker.peak < 2 * 1024 * 1024);
 }
+
+test "wgsl_compute_perf: sequential dead bindings inside a loop do not accumulate across phases" {
+    const wgsl =
+        \\@group(0) @binding(0) var<storage, read_write> buf: array<vec4<f32>>;
+        \\@compute @workgroup_size(64)
+        \\fn sequential_phases(@builtin(global_invocation_id) gid: vec3<u32>) {
+        \\  var acc: vec4<f32> = vec4<f32>(0.0);
+        \\  for (var st = 0u; st < 8u; st += 1u) {
+        \\    let p0: mat4x4<f32> = mat4x4<f32>(buf[0], buf[1], buf[2], buf[3]); let p1: mat4x4<f32> = p0 * 2.0; acc += p1[0];
+        \\    let q0: mat4x4<f32> = mat4x4<f32>(buf[4], buf[5], buf[6], buf[7]); let q1: mat4x4<f32> = q0 * 3.0; acc += q1[0];
+        \\    let r0: mat4x4<f32> = mat4x4<f32>(buf[8], buf[9], buf[10], buf[11]); let r1: mat4x4<f32> = r0 * 4.0; acc += r1[0];
+        \\  }
+        \\  buf[gid.x] = acc;
+        \\}
+    ;
+    var rep = try wchk.check(std.testing.allocator, wgsl);
+    defer rep.deinit(std.testing.allocator);
+    try std.testing.expect(rep.isOk() and !rep.hasCode(.compute_reg_pressure));
+    try std.testing.expectEqual(@as(usize, 1), rep.compute_costs.items.len);
+    const peak = rep.compute_costs.items[0].peak_live_scalars;
+    try std.testing.expect(peak >= 36 and peak <= 44);
+}

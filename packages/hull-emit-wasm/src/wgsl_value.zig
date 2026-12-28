@@ -11,18 +11,24 @@ pub const Ty = enum {
     bool_t,
     i32_t,
     u32_t,
+    f16_t,
     f32_t,
     vec2_t,
     vec3_t,
     vec4_t,
+    vec2h_t,
+    vec3h_t,
+    vec4h_t,
+    vec3u_t,
     mat4_t,
     struct_t,
 
     pub fn fromHull(name: []const u8) ?Ty {
         const map = std.StaticStringMap(Ty).initComptime(.{
-            .{ "f32", .f32_t },   .{ "i32", .i32_t },   .{ "u32", .u32_t },
-            .{ "bool", .bool_t }, .{ "Vec2", .vec2_t }, .{ "Vec3", .vec3_t },
-            .{ "Vec4", .vec4_t }, .{ "Quat", .vec4_t }, .{ "Mat4", .mat4_t },
+            .{ "f16", .f16_t },     .{ "f32", .f32_t },     .{ "i32", .i32_t },     .{ "u32", .u32_t },
+            .{ "bool", .bool_t },   .{ "Vec2", .vec2_t },   .{ "Vec3", .vec3_t },   .{ "Vec4", .vec4_t },
+            .{ "Vec2h", .vec2h_t }, .{ "Vec3h", .vec3h_t }, .{ "Vec4h", .vec4h_t }, .{ "Vec3u", .vec3u_t },
+            .{ "Quat", .vec4_t },   .{ "Mat4", .mat4_t },
         });
         return map.get(name);
     }
@@ -33,10 +39,15 @@ pub const Ty = enum {
             .bool_t => "bool",
             .i32_t => "i32",
             .u32_t => "u32",
+            .f16_t => "f16",
             .f32_t => "f32",
             .vec2_t => "vec2<f32>",
             .vec3_t => "vec3<f32>",
             .vec4_t => "vec4<f32>",
+            .vec2h_t => "vec2<f16>",
+            .vec3h_t => "vec3<f16>",
+            .vec4h_t => "vec4<f16>",
+            .vec3u_t => "vec3<u32>",
             .mat4_t => "mat4x4<f32>",
             .struct_t => "struct",
         };
@@ -46,22 +57,59 @@ pub const Ty = enum {
         return self == .i32_t or self == .u32_t;
     }
 
+    pub fn isFloat(self: Ty) bool {
+        return self == .f32_t or self == .f16_t;
+    }
+
+    pub fn isHalf(self: Ty) bool {
+        return self == .f16_t or self == .vec2h_t or self == .vec3h_t or self == .vec4h_t;
+    }
+
+    /// Element scalar type of a vector type (or self for scalars).
+    pub fn elemTy(self: Ty) Ty {
+        return switch (self) {
+            .vec2_t, .vec3_t, .vec4_t => .f32_t,
+            .vec2h_t, .vec3h_t, .vec4h_t => .f16_t,
+            .vec3u_t => .u32_t,
+            else => self,
+        };
+    }
+
     /// Component count of a vector type, or 0 for every other type.
     pub fn lanes(self: Ty) u32 {
         return switch (self) {
-            .vec2_t => 2,
-            .vec3_t => 3,
-            .vec4_t => 4,
+            .vec2_t, .vec2h_t => 2,
+            .vec3_t, .vec3h_t, .vec3u_t => 3,
+            .vec4_t, .vec4h_t => 4,
             else => 0,
         };
     }
 
     pub fn ofLanes(n: usize) ?Ty {
-        return switch (n) {
-            1 => .f32_t,
-            2 => .vec2_t,
-            3 => .vec3_t,
-            4 => .vec4_t,
+        return ofElemLanes(.f32_t, n);
+    }
+
+    pub fn ofElemLanes(elem: Ty, n: usize) ?Ty {
+        return switch (elem) {
+            .f32_t => switch (n) {
+                1 => .f32_t,
+                2 => .vec2_t,
+                3 => .vec3_t,
+                4 => .vec4_t,
+                else => null,
+            },
+            .f16_t => switch (n) {
+                1 => .f16_t,
+                2 => .vec2h_t,
+                3 => .vec3h_t,
+                4 => .vec4h_t,
+                else => null,
+            },
+            .u32_t => switch (n) {
+                1 => .u32_t,
+                3 => .vec3u_t,
+                else => null,
+            },
             else => null,
         };
     }
@@ -109,7 +157,10 @@ pub fn constExpr(arena: std.mem.Allocator, value: Const, ty: Ty) Oom!Expr {
             try std.fmt.allocPrint(arena, "{d}u", .{bits})
         else
             try std.fmt.allocPrint(arena, "{d}", .{@as(i32, @bitCast(bits))}),
-        .float => |v| try floatText(arena, v),
+        .float => |v| if (ty == .f16_t)
+            try std.fmt.allocPrint(arena, "f16({s})", .{try floatText(arena, v)})
+        else
+            try floatText(arena, v),
         .boolean => |b| if (b) "true" else "false",
     };
     return .{

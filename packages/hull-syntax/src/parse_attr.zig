@@ -25,6 +25,7 @@ pub const DeclPrefix = struct {
     is_compute: bool = false,
     is_gpu_only: bool = false,
     is_uniform: bool = false,
+    is_workgroup: bool = false,
     is_ephemeral: bool = false,
     is_varying: bool = false,
     is_vertex: bool = false,
@@ -40,6 +41,7 @@ pub const DeclPrefix = struct {
     tune_tok: u32 = 0,
     layout_tok: u32 = 0,
     gpu_tok: u32 = 0,
+    workgroup_tok: u32 = 0,
     ephemeral_tok: u32 = 0,
     varying_tok: u32 = 0,
     stage_tok: u32 = 0,
@@ -61,6 +63,10 @@ pub fn isComputeAnnotation(source: []const u8, tokens: *const TokenList, idx: us
 
 pub fn isEphemeralAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return isAnn(source, tokens, idx, "@ephemeral");
+}
+
+pub fn isWorkgroupAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@workgroup");
 }
 
 pub fn isVaryingAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
@@ -224,6 +230,11 @@ pub fn parsePrefix(
             pref.is_gpu_only = true;
             pref.gpu_tok = @intCast(idx);
             idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_workgroup and isWorkgroupAnnotation(source, tokens, idx)) {
+            pref.is_workgroup = true;
+            pref.is_gpu_only = true;
+            pref.workgroup_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
         } else if (!pref.is_ephemeral and isEphemeralAnnotation(source, tokens, idx)) {
             pref.is_ephemeral = true;
             pref.ephemeral_tok = @intCast(idx);
@@ -329,6 +340,8 @@ pub fn validatePrefixTarget(
             try emitDiag(gpa, result, source, starts[pref.gpu_fn_tok], starts[pref.gpu_fn_tok] + 7, "E_SYNTAX_GPU_FN", "dangling `@gpu_fn` annotation with no `fn` declaration", "", "Follow `@gpu_fn` with `fn name(...) -> Ret { ... }`.");
         } else if (pref.is_varying) {
             try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "dangling `@varying` annotation with no `struct` declaration", "", "Follow `@varying` with `struct Name { @builtin(position) ... }`.");
+        } else if (pref.is_workgroup) {
+            try emitDiag(gpa, result, source, starts[pref.workgroup_tok], starts[pref.workgroup_tok] + 10, "E_SYNTAX_WORKGROUP", "dangling `@workgroup` annotation with no `hull` declaration", "", "Follow `@workgroup` with `hull Name { ... }`.");
         } else if (pref.is_ephemeral) {
             try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "dangling `@ephemeral` annotation with no `hull` declaration", "", "Follow `@ephemeral` with `hull Name[Cap] { ... }`.");
         } else if (pref.has_layout) {
@@ -381,6 +394,16 @@ pub fn validatePrefixTarget(
     if (pref.is_varying and !is_struct) {
         try emitDiag(gpa, result, source, starts[pref.varying_tok], starts[pref.varying_tok] + 8, "E_SYNTAX_VARYING", "`@varying` can only annotate a `struct` declaration", "", "Write `@varying struct VsOut { @builtin(position) clip_pos: Vec4 }`.");
         pref.is_varying = false;
+    }
+    if (pref.is_workgroup and tags[idx] != .kw_hull) {
+        try emitDiag(gpa, result, source, starts[pref.workgroup_tok], starts[pref.workgroup_tok] + 10, "E_SYNTAX_WORKGROUP", "`@workgroup` can only annotate a `hull` declaration", "", "Write `@workgroup hull Name { ... }`.");
+        pref.is_workgroup = false;
+    }
+    if (pref.is_workgroup and (pref.is_uniform or pref.is_ephemeral or pref.has_layout)) {
+        try emitDiag(gpa, result, source, starts[pref.workgroup_tok], starts[pref.workgroup_tok] + 10, "E_SYNTAX_WORKGROUP", "`@workgroup hull` cannot combine with `uniform`, `@ephemeral`, or `@layout`", "", "Declare workgroup SRAM tables simply as `@workgroup hull Name { ... }`.");
+        pref.is_uniform = false;
+        pref.is_ephemeral = false;
+        pref.has_layout = false;
     }
     if (pref.is_ephemeral and tags[idx] != .kw_hull) {
         try emitDiag(gpa, result, source, starts[pref.ephemeral_tok], starts[pref.ephemeral_tok] + 10, "E_SYNTAX_EPHEMERAL", "`@ephemeral` can only annotate a `hull` declaration", "", "Write `@ephemeral hull Name[Cap] { ... }`.");

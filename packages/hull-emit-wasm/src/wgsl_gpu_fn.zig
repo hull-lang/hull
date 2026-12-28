@@ -312,6 +312,11 @@ fn parseGpuFn(
     };
 }
 
+pub const ExtFlags = struct {
+    uses_f16: bool = false,
+    uses_subgroups: bool = false,
+};
+
 /// Emits all reachable `@gpu_fn` definitions into `out` in callee-first order,
 /// stripping table parameters from each WGSL function signature.
 pub fn emitGpuFns(
@@ -323,6 +328,7 @@ pub fn emitGpuFns(
     varyings: []const VaryingStruct,
     reachable: *ReachableSet,
     is_render: bool,
+    ext_flags: ?*ExtFlags,
     diag_out: ?*CompileDiag,
 ) CompileError!void {
     for (reachable.fns) |info| {
@@ -334,8 +340,13 @@ pub fn emitGpuFns(
         low.stage = if (!is_render) .gpu_fn_compute else if (info.non_frag_reachable) .gpu_fn_vertex else .gpu_fn_fragment;
         low.ret_ty = sig.ret;
         low.ret_struct = sig.ret_struct;
+        if (sig.ret.isHalf()) low.uses_f16 = true;
         emitOne(&low, unit, info.decl_idx, sig) catch |err|
             return low.report(diag_out, err, sig.name);
+        if (ext_flags) |ef| {
+            if (low.uses_f16) ef.uses_f16 = true;
+            if (low.uses_subgroups) ef.uses_subgroups = true;
+        }
         reachable.all_sigs[info.sig_idx].inlined_bytes = low.inlined_bytes +| (out.items.len - start);
     }
 }

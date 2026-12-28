@@ -114,6 +114,7 @@ pub fn solveLayouts(
             .capacity = cap,
             .policy = policy,
             .is_gpu_only = decls.items(.is_gpu_only)[di],
+            .is_workgroup = decls.items(.is_workgroup)[di],
             .layout_kind = layout_kind,
             .header = header,
         };

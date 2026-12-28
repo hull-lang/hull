@@ -10,15 +10,20 @@ const syntax = @import("hull_syntax");
 const schema = @import("schema.zig");
 const tu = @import("tok_util.zig");
 const wgsl_names = @import("wgsl_names.zig");
+const barrier = @import("compute_barrier.zig");
 
 const lexer = syntax.lexer;
 
-/// One `name: [mut] Type` header parameter.
+/// One `[@builtin(attr)] name: [mut] Type` header parameter.
 pub const Param = struct {
     name_tok: usize,
     /// First token of the type. It is `?` or `[` for optional and array types.
     type_tok: usize,
     is_mut: bool,
+    /// Optional `@...` annotation token preceding this parameter.
+    builtin_ann_tok: ?usize = null,
+    /// Optional identifier inside `@builtin(<attr>)` preceding this parameter.
+    builtin_tok: ?usize = null,
 };
 
 pub const ParamIter = struct {
@@ -27,12 +32,43 @@ pub const ParamIter = struct {
     end: usize,
 
     pub fn next(self: *ParamIter) ?Param {
+        var pending_ann: ?usize = null;
+        var pending_builtin: ?usize = null;
         while (self.pos < self.end) {
-            const name_tok = self.pos;
+            const tok = self.pos;
+            if (self.tags[tok] == .comment or self.tags[tok] == .comma) {
+                self.pos += 1;
+                continue;
+            }
+            if (self.tags[tok] == .annotation) {
+                pending_ann = tok;
+                const after_ann = tu.skipComments(self.tags, tok + 1, self.end);
+                if (after_ann < self.end and self.tags[after_ann] == .l_paren) {
+                    const inner = tu.skipComments(self.tags, after_ann + 1, self.end);
+                    const rp = tu.findMatchingParen(self.tags, after_ann, self.end) orelse {
+                        self.pos = self.end;
+                        return null;
+                    };
+                    if (inner < rp and tu.isWordTag(self.tags[inner])) pending_builtin = inner;
+                    self.pos = rp + 1;
+                } else {
+                    self.pos = after_ann;
+                }
+                continue;
+            }
+            const name_tok = tok;
             self.pos += 1;
-            if (!tu.isWordTag(self.tags[name_tok])) continue;
+            if (!tu.isWordTag(self.tags[name_tok])) {
+                pending_ann = null;
+                pending_builtin = null;
+                continue;
+            }
             const colon = tu.skipComments(self.tags, name_tok + 1, self.end);
-            if (colon >= self.end or self.tags[colon] != .colon) continue;
+            if (colon >= self.end or self.tags[colon] != .colon) {
+                pending_ann = null;
+                pending_builtin = null;
+                continue;
+            }
 
             var type_tok = tu.skipComments(self.tags, colon + 1, self.end);
             const is_mut = type_tok < self.end and self.tags[type_tok] == .kw_mut;
@@ -40,7 +76,7 @@ pub const ParamIter = struct {
             if (type_tok >= self.end) return null;
 
             self.pos = tu.findPropValueEnd(self.tags, type_tok, self.end);
-            return .{ .name_tok = name_tok, .type_tok = type_tok, .is_mut = is_mut };
+            return .{ .name_tok = name_tok, .type_tok = type_tok, .is_mut = is_mut, .builtin_ann_tok = pending_ann, .builtin_tok = pending_builtin };
         }
         return null;
     }
@@ -60,6 +96,33 @@ pub fn isGidType(type_name: []const u8) bool {
     return std.mem.eql(u8, type_name, "u32") or std.mem.eql(u8, type_name, "i32");
 }
 
+pub fn isComputeBuiltin(name: []const u8) bool {
+    const names = [_][]const u8{
+        "local_invocation_index", "local_invocation_id", "global_invocation_id",
+        "workgroup_id",           "num_workgroups",      "subgroup_invocation_id",
+        "subgroup_size",
+    };
+    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+pub fn isVec3ComputeBuiltin(name: []const u8) bool {
+    return std.mem.eql(u8, name, "workgroup_id") or
+        std.mem.eql(u8, name, "local_invocation_id") or
+        std.mem.eql(u8, name, "global_invocation_id") or
+        std.mem.eql(u8, name, "num_workgroups");
+}
+
+pub fn isSubgroupBuiltinParam(name: []const u8) bool {
+    return std.mem.eql(u8, name, "subgroup_invocation_id") or std.mem.eql(u8, name, "subgroup_size");
+}
+
+pub fn hasComputeBuiltins(unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
+    var it = params(unit, decl_idx);
+    while (it.next()) |p| if (p.builtin_tok != null) return true;
+    return false;
+}
+
 /// Global-invocation-id parameters in `x`, `y`, `z` order. Extra parameters only add to `total`.
 pub const GidParams = struct {
     axes: [3]Param = undefined,
@@ -74,6 +137,7 @@ pub fn gidParams(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: u
     var res: GidParams = .{};
     var it = params(unit, decl_idx);
     while (it.next()) |p| {
+        if (p.builtin_tok != null) continue;
         if (!isGidType(lexer.sliceOf(source, &unit.tokens, p.type_tok))) continue;
         if (res.total < res.axes.len) res.axes[res.total] = p;
         res.total += 1;
@@ -81,15 +145,28 @@ pub fn gidParams(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: u
     return res;
 }
 
+pub fn hasBarrierOrWorkgroup(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
+    const T = @TypeOf(tables[0]);
+    if (@hasField(T, "is_workgroup")) {
+        var pit = params(unit, decl_idx);
+        while (pit.next()) |p| if (findTable(tables, lexer.sliceOf(source, &unit.tokens, p.type_tok))) |ti| if (tables[ti].is_workgroup) return true;
+        var rit = directRefs(tables, source, unit, decl_idx);
+        while (rit.next()) |r| if (tables[r.table_idx].is_workgroup) return true;
+    }
+    return barrier.callsBarrierTransitively(source, unit, decl_idx);
+}
+
 /// Returns the table of the automatic `if (gid >= table._len) { return; }` guard, or null.
-/// Only a 1D kernel has a guard: a table length does not bound one axis of a 2D or 3D grid.
+/// Only a 1D plain-gid kernel without barriers/workgroup memory has an automatic guard.
 pub fn guardTable(
     tables: anytype,
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     decl_idx: usize,
 ) ?usize {
+    if (hasComputeBuiltins(unit, decl_idx)) return null;
     if (gidParams(source, unit, decl_idx).total != 1) return null;
+    if (tables.len > 0 and hasBarrierOrWorkgroup(tables, source, unit, decl_idx)) return null;
     return primaryTable(tables, source, unit, decl_idx);
 }
 
@@ -168,15 +245,21 @@ pub fn primaryTable(
     unit: *const syntax.ParsedUnit,
     decl_idx: usize,
 ) ?usize {
+    if (tables.len == 0) return null;
+    const T = @TypeOf(tables[0]);
     var first: ?usize = null;
     var param_it = params(unit, decl_idx);
     while (param_it.next()) |p| {
         const ti = findTable(tables, lexer.sliceOf(source, &unit.tokens, p.type_tok)) orelse continue;
+        if (@hasField(T, "is_workgroup") and tables[ti].is_workgroup) continue;
+        if (@hasField(T, "is_uniform") and tables[ti].is_uniform) continue;
         if (p.is_mut) return ti;
         if (first == null) first = ti;
     }
     var ref_it = directRefs(tables, source, unit, decl_idx);
     while (ref_it.next()) |r| {
+        if (@hasField(T, "is_workgroup") and tables[r.table_idx].is_workgroup) continue;
+        if (@hasField(T, "is_uniform") and tables[r.table_idx].is_uniform) continue;
         if (r.is_write) return r.table_idx;
         if (first == null) first = r.table_idx;
     }
@@ -289,13 +372,15 @@ pub fn isCalledInGpuCode(source: []const u8, unit: *const syntax.ParsedUnit, nam
     return false;
 }
 
-/// Returns true if `ref_tok` starts the first argument of `atomic_add(...)`.
+/// Returns true if `ref_tok` starts the first argument of `atomic_add(...)` or `atomic_exchange(...)`.
 pub fn isAtomicTarget(source: []const u8, unit: *const syntax.ParsedUnit, ref_tok: usize) bool {
     const tags = unit.tokens.items(.tag);
     const open = prevToken(tags, ref_tok) orelse return false;
     if (tags[open] != .l_paren) return false;
     const callee = prevToken(tags, open) orelse return false;
-    return tags[callee] == .ident and std.mem.eql(u8, lexer.sliceOf(source, &unit.tokens, callee), "atomic_add");
+    if (tags[callee] != .ident) return false;
+    const name = lexer.sliceOf(source, &unit.tokens, callee);
+    return std.mem.eql(u8, name, "atomic_add") or std.mem.eql(u8, name, "atomic_exchange");
 }
 
 fn prevToken(tags: []const lexer.Tag, tok: usize) ?usize {
@@ -342,22 +427,10 @@ pub const ColumnIssue = struct { message: []const u8, hint: []const u8 };
 /// a word that other invocations share, which is a data race and does not match Wasm.
 pub fn unsupportedColumn(elem_type: schema.ScalarType) ?ColumnIssue {
     return switch (elem_type) {
-        .f32_t, .i32_t, .u32_t, .handle_t, .vec2_t, .vec3_t, .vec4_t, .quat_t => null,
-        .u8_t, .i8_t, .u16_t, .i16_t, .bool_t, .enum_t => .{
-            .message = "`@compute fn` cannot access a column that is narrower than 32 bits",
-            .hint = "Declare the column as u32 or i32. Neighboring rows share one GPU word, so parallel writes would race.",
-        },
-        .u64_t, .i64_t, .f64_t => .{
-            .message = "`@compute fn` cannot access a 64-bit column",
-            .hint = "Declare the column as f32, i32, or u32. WGSL has no 64-bit types.",
-        },
-        .mat4_t, .aabb_t => .{
-            .message = "`@compute fn` cannot access a Mat4 or Aabb column",
-            .hint = "Store the data in Vec4 or f32 columns.",
-        },
-        .utf8_t, .arena_t, .unit_t => .{
-            .message = "`@compute fn` cannot access a text, arena, or unit column",
-            .hint = "Read the column in an `action` and pass numbers to the kernel.",
-        },
+        .f32_t, .i32_t, .u32_t, .handle_t, .vec2_t, .vec3_t, .vec4_t, .quat_t, .f16_t, .vec2h_t, .vec3h_t, .vec4h_t => null,
+        .u8_t, .i8_t, .u16_t, .i16_t, .bool_t, .enum_t => .{ .message = "`@compute fn` cannot access a column that is narrower than 32 bits", .hint = "Declare the column as u32 or i32. Neighboring rows share one GPU word, so parallel writes would race." },
+        .u64_t, .i64_t, .f64_t => .{ .message = "`@compute fn` cannot access a 64-bit column", .hint = "Declare the column as f32, i32, or u32. WGSL has no 64-bit types." },
+        .mat4_t, .aabb_t => .{ .message = "`@compute fn` cannot access a Mat4 or Aabb column", .hint = "Store the data in Vec4 or f32 columns." },
+        .utf8_t, .arena_t, .unit_t => .{ .message = "`@compute fn` cannot access a text, arena, or unit column", .hint = "Read the column in an `action` and pass numbers to the kernel." },
     };
 }

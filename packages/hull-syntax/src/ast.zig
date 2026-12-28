@@ -115,6 +115,8 @@ pub const Decl = struct {
     is_gpu_only: bool = false,
     /// `uniform hull`: 16-byte std140 WGSL uniform struct with 0 B Wasm RAM.
     is_uniform: bool = false,
+    /// `@workgroup hull`: workgroup-shared SRAM table (`var<workgroup>`, 0 B Wasm RAM, 0 bindings).
+    is_workgroup: bool = false,
     /// `@ephemeral hull`: transient table excluded from canonical state hash/reset.
     is_ephemeral: bool = false,
     /// Table memory layout (`@layout(soa)` default or `@layout(aosoa4)`).

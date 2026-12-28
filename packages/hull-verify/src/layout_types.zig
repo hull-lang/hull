@@ -297,9 +297,11 @@ fn primitiveSizeAlign(word: []const u8) ?SizeAlign {
     if (std.mem.eql(u8, word, "bool") or std.mem.eql(u8, word, "u8") or std.mem.eql(u8, word, "i8")) {
         return .{ .size = 1, .align_bytes = 1 };
     }
-    if (std.mem.eql(u8, word, "u16") or std.mem.eql(u8, word, "i16") or std.mem.eql(u8, word, "Frames")) {
+    if (std.mem.eql(u8, word, "u16") or std.mem.eql(u8, word, "i16") or std.mem.eql(u8, word, "f16") or std.mem.eql(u8, word, "Frames")) {
         return .{ .size = 2, .align_bytes = 2 };
     }
+    if (std.mem.eql(u8, word, "Vec2h")) return .{ .size = 4, .align_bytes = 4 };
+    if (std.mem.eql(u8, word, "Vec3h") or std.mem.eql(u8, word, "Vec4h")) return .{ .size = 8, .align_bytes = 8 };
     if (std.mem.eql(u8, word, "u32") or std.mem.eql(u8, word, "i32") or std.mem.eql(u8, word, "f32") or
         std.mem.eql(u8, word, "Px") or std.mem.eql(u8, word, "Ms") or std.mem.eql(u8, word, "Bytes"))
     {
