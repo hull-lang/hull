@@ -21,6 +21,7 @@ const COMPUTE_FORMS = "Write `@compute`, `@compute(64)`, `@compute(8, 8)`, `@com
 pub const DeclPrefix = struct {
     is_pub: bool = false,
     is_shared: bool = false,
+    is_diff: bool = false,
     is_compute: bool = false,
     is_gpu_only: bool = false,
     is_uniform: bool = false,
@@ -34,6 +35,7 @@ pub const DeclPrefix = struct {
     workgroup_size: [3]u32 = ast.DEFAULT_WORKGROUP_SIZE,
     tune: ast.TuneSpec = .{},
     shared_tok: u32 = 0,
+    diff_tok: u32 = 0,
     compute_tok: u32 = 0,
     tune_tok: u32 = 0,
     layout_tok: u32 = 0,
@@ -47,6 +49,10 @@ pub const DeclPrefix = struct {
 
 pub fn isSharedAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
     return isAnn(source, tokens, idx, "@shared");
+}
+
+pub fn isDiffAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
+    return isAnn(source, tokens, idx, "@diff");
 }
 
 pub fn isComputeAnnotation(source: []const u8, tokens: *const TokenList, idx: usize) bool {
@@ -242,6 +248,10 @@ pub fn parsePrefix(
             pref.is_shared = true;
             pref.shared_tok = @intCast(idx);
             idx = skipComments(tags, idx + 1);
+        } else if (!pref.is_diff and isDiffAnnotation(source, tokens, idx)) {
+            pref.is_diff = true;
+            pref.diff_tok = @intCast(idx);
+            idx = skipComments(tags, idx + 1);
         } else if (!pref.is_compute and isComputeAnnotation(source, tokens, idx)) {
             pref.is_compute = true;
             pref.compute_tok = @intCast(idx);
@@ -310,6 +320,8 @@ pub fn validatePrefixTarget(
             try emitDiag(gpa, result, source, starts[pref.compute_tok], starts[pref.compute_tok] + 8, "E_SYNTAX_COMPUTE", "dangling `@compute` annotation with no `fn` declaration", "", "Follow `@compute` with `fn name(gid: u32, ...) { ... }`.");
         } else if (pref.is_shared) {
             try emitDiag(gpa, result, source, starts[pref.shared_tok], starts[pref.shared_tok] + 7, "E_SYNTAX_SHARED", "dangling `@shared` annotation with no `fn` declaration", "", "Follow `@shared` with `fn name(...) -> Ret { ... }`.");
+        } else if (pref.is_diff) {
+            try emitDiag(gpa, result, source, starts[pref.diff_tok], starts[pref.diff_tok] + 5, "E_SYNTAX_DIFF", "dangling `@diff` annotation with no `fn` declaration", "", "Follow `@shared @diff` with `fn name(x: f32, ...) -> f32 { ... }`.");
         } else if (pref.is_vertex or pref.is_fragment) {
             const len: u32 = if (pref.is_vertex) 7 else 9;
             try emitDiag(gpa, result, source, starts[pref.stage_tok], starts[pref.stage_tok] + len, "E_SYNTAX_RENDER", "dangling render stage annotation with no `fn` declaration", "", "Follow `@vertex` or `@fragment` with `fn name(...) -> Ret { ... }`.");
@@ -333,6 +345,10 @@ pub fn validatePrefixTarget(
     if (pref.is_shared and !is_fn) {
         try emitDiag(gpa, result, source, starts[pref.shared_tok], starts[pref.shared_tok] + 7, "E_SYNTAX_SHARED", "`@shared` can only annotate a `fn` declaration", "", "Place `@shared` directly before `fn name(...) -> Ret { ... }`.");
         pref.is_shared = false;
+    }
+    if (pref.is_diff and (!is_fn or !pref.is_shared)) {
+        try emitDiag(gpa, result, source, starts[pref.diff_tok], starts[pref.diff_tok] + 5, "E_SYNTAX_DIFF", "`@diff` can only annotate a `@shared fn` declaration", "", "Write `@shared @diff fn name(x: f32, ...) -> f32 { ... }`.");
+        pref.is_diff = false;
     }
     if (pref.is_compute and !is_fn) {
         try emitDiag(gpa, result, source, starts[pref.compute_tok], starts[pref.compute_tok] + 8, "E_SYNTAX_COMPUTE", "`@compute` can only annotate a `fn` declaration", "", "Place `@compute` directly before `fn name(gid: u32, ...) { ... }`.");

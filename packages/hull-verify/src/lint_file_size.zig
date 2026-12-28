@@ -31,12 +31,14 @@ pub fn check(
     max_file_lines: u32,
     entry_is_external: bool,
     external_module_lines: []const u32,
+    user_source_len: ?usize,
     sink: DiagSink,
 ) !void {
     if (max_file_lines == 0 or source.len == 0) return;
 
     const tags = unit.tokens.items(.tag);
     const starts = unit.tokens.items(.start);
+    const effective_end: usize = if (user_source_len) |ul| @min(ul, source.len) else source.len;
 
     var found_marker = false;
     var cur_path: ?[]const u8 = null;
@@ -45,6 +47,7 @@ pub fn check(
     for (tags, 0..) |tag, i| {
         if (tag != .comment) continue;
         const pos: usize = starts[i];
+        if (pos >= effective_end) break;
         if (pos > 0 and source[pos - 1] != '\n') continue;
         const tok_end = lexer.tokenEnd(source, .comment, starts[i]);
         const comment = source[pos..tok_end];
@@ -62,9 +65,9 @@ pub fn check(
     }
 
     if (!found_marker) {
-        try checkModuleSlice(gpa, source, 0, source.len, null, max_file_lines, entry_is_external, external_module_lines, sink);
+        try checkModuleSlice(gpa, source, 0, effective_end, null, max_file_lines, entry_is_external, external_module_lines, sink);
     } else {
-        try checkModuleSlice(gpa, source, cur_body_start, source.len, cur_path, max_file_lines, false, external_module_lines, sink);
+        try checkModuleSlice(gpa, source, cur_body_start, effective_end, cur_path, max_file_lines, false, external_module_lines, sink);
     }
 }
 

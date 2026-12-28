@@ -215,7 +215,7 @@ pub fn parseTypeSpan(src: []const u8, toks: []const Token, start: usize) struct 
     return .{ .text = src[off0 .. last.offset + last.text.len], .next = i };
 }
 
-fn splitTopComma(s: []const u8) struct { a: []const u8, b: ?[]const u8 } {
+pub fn splitTopComma(s: []const u8) struct { a: []const u8, b: ?[]const u8 } {
     var depth: usize = 0;
     for (s, 0..) |c, idx| {
         if (c == '<' or c == '(') {
@@ -268,11 +268,22 @@ pub fn resolveTypeLayoutDepth(
     if (std.mem.eql(u8, t, "mat2x2f")) return .{ .size = 16, .align_bytes = 8 };
     if (std.mem.eql(u8, t, "mat3x3f")) return .{ .size = 48, .align_bytes = 16 };
     if (std.mem.eql(u8, t, "mat4x4f")) return .{ .size = 64, .align_bytes = 16 };
+    if (t.len == 7 and std.mem.startsWith(u8, t, "mat") and t[4] == 'x' and (t[6] == 'f' or t[6] == 'h')) {
+        const cols: u32 = t[3] -| '0';
+        const rows: u32 = t[5] -| '0';
+        if (cols >= 2 and cols <= 4 and rows >= 2 and rows <= 4) {
+            const half = t[6] == 'h';
+            const ca: u32 = if (rows == 2) (if (half) 4 else 8) else (if (half) 8 else 16);
+            return .{ .size = cols * ca, .align_bytes = ca };
+        }
+    }
 
     if (std.mem.indexOfScalar(u8, t, '<')) |lt| {
         if (t[t.len - 1] != '>') return null;
         const head = std.mem.trim(u8, t[0..lt], " \t");
         const inner = std.mem.trim(u8, t[lt + 1 .. t.len - 1], " \t");
+        if (std.mem.eql(u8, head, "atomic") and (std.mem.eql(u8, inner, "i32") or std.mem.eql(u8, inner, "u32")))
+            return .{ .size = 4, .align_bytes = 4 };
         const half = std.mem.eql(u8, inner, "f16");
         if (std.mem.eql(u8, head, "vec2")) return if (half) .{ .size = 4, .align_bytes = 4 } else .{ .size = 8, .align_bytes = 8 };
         if (std.mem.eql(u8, head, "vec3")) return if (half) .{ .size = 6, .align_bytes = 8 } else .{ .size = 12, .align_bytes = 16 };

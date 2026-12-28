@@ -50,6 +50,7 @@ pub const VerifyOptions = struct {
     max_file_lines: u32 = lint_file_size.DEFAULT_MAX_FILE_LINES,
     entry_is_external: bool = false,
     external_module_lines: []const u32 = &.{},
+    user_source_len: ?usize = null,
 };
 
 pub const VerifyReport = struct {
@@ -169,7 +170,7 @@ pub fn verifyWithOptions(
         try lint_a11y_strict.check(gpa, source, unit, sink);
         try lint_perf_safety.check(gpa, source, unit, sink);
         try lint_data_safety.check(gpa, source, unit, sink);
-        try lint_file_size.check(gpa, source, unit, options.max_file_lines, options.entry_is_external, options.external_module_lines, sink);
+        try lint_file_size.check(gpa, source, unit, options.max_file_lines, options.entry_is_external, options.external_module_lines, options.user_source_len, sink);
         try typo_check.check(gpa, source, unit, report.slabs.items, sink);
     }
 

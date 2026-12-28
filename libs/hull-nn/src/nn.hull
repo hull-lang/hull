@@ -1,0 +1,178 @@
+// Pure `.hull` user-space neural primitives (`libs/hull-nn`):
+// - Compile-time `@shared @diff` activations & losses (exact Wasm + WGSL gradients)
+// - IEEE-754 `f16` quantization-aware rounding (`f32_to_f16` / `f16_to_f32`)
+// - Zero-dependency CPU + GPU AdamW optimizer over flat SoA `OptState`
+
+hull OptConfig[1] {
+  param_count: u32
+  step: u32
+  lr: f32
+  beta1: f32
+  beta2: f32
+  eps: f32
+  wd: f32
+}
+
+hull OptState[1024] {
+  w: [1024]f32
+  g: [1024]f32
+  m: [1024]f32
+  v: [1024]f32
+}
+
+pub @shared @diff fn nn_gelu(x: f32) -> f32 {
+  let k = 0.79788456 * (x + 0.044715 * x * x * x)
+  return 0.5 * x * (1.0 + tanh(k))
+}
+
+pub @shared @diff fn nn_sigmoid(x: f32) -> f32 {
+  let c = clamp(x, -18.0, 18.0)
+  return 1.0 / (1.0 + exp(-c))
+}
+
+pub @shared @diff fn nn_silu(x: f32) -> f32 {
+  let c = clamp(x, -18.0, 18.0)
+  return x / (1.0 + exp(-c))
+}
+
+pub @shared @diff fn nn_softplus(x: f32) -> f32 {
+  let c = clamp(x, -20.0, 20.0)
+  return select(log(1.0 + exp(c)), x, x > 20.0)
+}
+
+pub @shared @diff fn nn_mse_loss(pred: f32, goal: f32) -> f32 {
+  let d = pred - goal
+  return 0.5 * d * d
+}
+
+pub @shared @diff fn nn_huber_loss(pred: f32, goal: f32, delta: f32) -> f32 {
+  let a = abs(pred - goal)
+  let quad = 0.5 * a * a
+  let lin = delta * (a - 0.5 * delta)
+  return select(lin, quad, a <= delta)
+}
+
+pub @shared @diff fn nn_rosenbrock(x: f32, y: f32) -> f32 {
+  let a = 1.0 - x
+  let b = y - x * x
+  return a * a + 10.0 * b * b
+}
+
+pub @shared fn nn_qat_f16(x: f32) -> f32 {
+  return f16_to_f32(f32_to_f16(x))
+}
+
+pub action eval_gelu(x: f32) -> f32 {
+  return nn_gelu(x)
+}
+
+pub action eval_grad_gelu(x: f32) -> f32 {
+  return grad_nn_gelu(x)
+}
+
+pub action eval_silu(x: f32) -> f32 {
+  return nn_silu(x)
+}
+
+pub action eval_grad_silu(x: f32) -> f32 {
+  return grad_nn_silu(x)
+}
+
+pub action eval_sigmoid(x: f32) -> f32 {
+  return nn_sigmoid(x)
+}
+
+pub action eval_grad_sigmoid(x: f32) -> f32 {
+  return grad_nn_sigmoid(x)
+}
+
+pub action eval_softplus(x: f32) -> f32 {
+  return nn_softplus(x)
+}
+
+pub action eval_grad_softplus(x: f32) -> f32 {
+  return grad_nn_softplus(x)
+}
+
+pub action eval_huber(pred: f32, goal: f32, delta: f32) -> f32 {
+  return nn_huber_loss(pred, goal, delta)
+}
+
+pub action eval_grad_huber(pred: f32, goal: f32, delta: f32, wrt: u32) -> f32 {
+  return grad_nn_huber_loss(pred, goal, delta, wrt)
+}
+
+pub action eval_qat_f16(x: f32) -> f32 {
+  return nn_qat_f16(x)
+}
+
+pub action init_opt(param_count: u32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) {
+  OptConfig.param_count = min(param_count, 1024)
+  OptConfig.step = 0
+  OptConfig.lr = lr
+  OptConfig.beta1 = beta1
+  OptConfig.beta2 = beta2
+  OptConfig.eps = eps
+  OptConfig.wd = wd
+  let n = min(param_count, 1024)
+  for i in 0..n {
+    OptState.m[i] = 0.0
+    OptState.v[i] = 0.0
+    OptState.g[i] = 0.0
+  }
+}
+
+pub action adamw_step() {
+  let prev = min(OptConfig.step, 1000000000)
+  let t = prev + 1
+  OptConfig.step = t
+  let lr = OptConfig.lr
+  let b1 = OptConfig.beta1
+  let b2 = OptConfig.beta2
+  let eps = OptConfig.eps
+  let wd = OptConfig.wd
+  let tf = f32(t)
+  let corr1 = 1.0 - pow(b1, tf)
+  let corr2 = 1.0 - pow(b2, tf)
+  let n = min(OptConfig.param_count, 1024)
+  for i in 0..n {
+    let g = OptState.g[i]
+    let m = b1 * OptState.m[i] + (1.0 - b1) * g
+    let v = b2 * OptState.v[i] + (1.0 - b2) * g * g
+    OptState.m[i] = m
+    OptState.v[i] = v
+    let m_hat = m / max(corr1, 0.0000001)
+    let v_hat = v / max(corr2, 0.0000001)
+    let w = OptState.w[i] * (1.0 - lr * wd) - lr * m_hat / (sqrt(v_hat) + eps)
+    OptState.w[i] = w
+  }
+}
+
+pub action rosenbrock_step() -> f32 {
+  let x = OptState.w[0]
+  let y = OptState.w[1]
+  OptState.g[0] = grad_nn_rosenbrock(x, y, 0)
+  OptState.g[1] = grad_nn_rosenbrock(x, y, 1)
+  adamw_step()
+  return nn_rosenbrock(OptState.w[0], OptState.w[1])
+}
+
+@compute(64) fn cs_adamw_step(i: u32, s: mut OptState, cfg: OptConfig) {
+  let lr = cfg.lr
+  let b1 = cfg.beta1
+  let b2 = cfg.beta2
+  let eps = cfg.eps
+  let wd = cfg.wd
+  let step_i = max(i32(cfg.step), 1)
+  let tf = f32(step_i)
+  let corr1 = 1.0 - pow(b1, tf)
+  let corr2 = 1.0 - pow(b2, tf)
+  let g = s.g[i]
+  let m = b1 * s.m[i] + (1.0 - b1) * g
+  let v = b2 * s.v[i] + (1.0 - b2) * g * g
+  s.m[i] = m
+  s.v[i] = v
+  let m_hat = m / max(corr1, 0.0000001)
+  let v_hat = v / max(corr2, 0.0000001)
+  s.w[i] = s.w[i] * (1.0 - lr * wd) - lr * m_hat / (sqrt(v_hat) + eps)
+}

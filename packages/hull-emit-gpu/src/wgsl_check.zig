@@ -16,6 +16,7 @@ const spinwait_chk = @import("wgsl_spinwait.zig");
 const uniformity = @import("wgsl_uniformity.zig");
 const scopes_chk = @import("wgsl_scopes.zig");
 const tune_meta = @import("wgsl_tune_meta.zig");
+const ext_chk = @import("wgsl_ext_check.zig");
 
 pub const TypeLayout = layout.TypeLayout;
 pub const StructInfo = layout.StructInfo;
@@ -34,7 +35,8 @@ pub const Code = enum {
     invalid_align_attr, invalid_binding_attr, reserved_word, storage_buffer_limit,
     storage_texture_limit, uniform_buffer_limit, unsupported_storage_texture_access,
     frag_tap_budget, frag_loop_mat_mul, frag_loop_sample, compute_reg_pressure,
-    spin_wait_deadlock, invalid_tune_meta,
+    spin_wait_deadlock, invalid_tune_meta, missing_enable_f16, missing_enable_subgroups,
+    workgroup_storage_limit,
 };
 
 pub const EntryPointMeta = struct { name: []const u8, stage: []const u8 };
@@ -72,6 +74,9 @@ pub const CheckReport = struct {
     compute_eps: u32 = 0,
     bindings: u32 = 0,
     structs: u32 = 0,
+    workgroup_bytes: u32 = 0,
+    enable_f16: bool = false,
+    enable_subgroups: bool = false,
 
     pub fn deinit(self: *CheckReport, gpa: std.mem.Allocator) void {
         for (self.diagnostics.items) |d| gpa.free(d.message);
@@ -378,5 +383,9 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
     try compute_perf.checkComputePerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
     try spinwait_chk.checkComputeSpinWaits(gpa, toks, fn_spans.items, &rep, addDiag);
     try tune_meta.extractTuneMeta(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
+    const ext = try ext_chk.checkExtensionsAndWorkgroup(gpa, wgsl, toks, &aliases, &structs, &rep, addDiag);
+    rep.enable_f16 = ext.has_f16;
+    rep.enable_subgroups = ext.has_subgroups;
+    rep.workgroup_bytes = ext.workgroup_bytes;
     return rep;
 }

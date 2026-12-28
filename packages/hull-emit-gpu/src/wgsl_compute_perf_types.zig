@@ -34,13 +34,34 @@ pub fn typeScalarWidth(raw: []const u8, aliases: *const StrMap, structs: *const 
     if (t.len == 0) return 1;
     if (aliases.get(t)) |target| return typeScalarWidth(target, aliases, structs, depth + 1);
     if (std.mem.startsWith(u8, t, "ptr<") or std.mem.startsWith(u8, t, "atomic<")) return 1;
+    // Packed f16 types occupy half as many 32-bit scalar registers (2x f16 per 32-bit lane)
+    if (eql(t, "f16") or eql(t, "vec2h")) return 1;
+    if (eql(t, "vec3h") or eql(t, "vec4h")) return 2;
+    if (std.mem.indexOfScalar(u8, t, '<')) |lt| {
+        if (t[t.len - 1] == '>') {
+            const head = std.mem.trim(u8, t[0..lt], " \t\r\n");
+            const inner = std.mem.trim(u8, t[lt + 1 .. t.len - 1], " \t\r\n");
+            const is_half = eql(inner, "f16");
+            if (eql(head, "vec2")) return if (is_half) 1 else 2;
+            if (eql(head, "vec3")) return if (is_half) 2 else 3;
+            if (eql(head, "vec4")) return if (is_half) 2 else 4;
+            if (std.mem.startsWith(u8, head, "mat") and head.len == 6 and head[4] == 'x') {
+                const c: u32 = head[3] -| '0';
+                const r: u32 = head[5] -| '0';
+                if (c >= 2 and c <= 4 and r >= 2 and r <= 4) return if (is_half) (c * r + 1) / 2 else c * r;
+            }
+        }
+    }
     if (std.mem.startsWith(u8, t, "vec2")) return 2;
     if (std.mem.startsWith(u8, t, "vec3")) return 3;
     if (std.mem.startsWith(u8, t, "vec4")) return 4;
     if (std.mem.startsWith(u8, t, "mat") and t.len >= 6 and t[4] == 'x') {
         const c: u32 = t[3] -| '0';
         const r: u32 = t[5] -| '0';
-        if (c >= 2 and c <= 4 and r >= 2 and r <= 4) return c * r;
+        if (c >= 2 and c <= 4 and r >= 2 and r <= 4) {
+            const is_half = (t.len == 7 and t[6] == 'h');
+            return if (is_half) (c * r + 1) / 2 else c * r;
+        }
     }
     if (std.mem.startsWith(u8, t, "array<") and t[t.len - 1] == '>') {
         const inner = t[6 .. t.len - 1];
@@ -104,10 +125,13 @@ pub fn parseFuncRetType(wgsl: []const u8, toks: []const Token, f: bnd.FuncSpan) 
 
 fn isTypePreservingBuiltin(name: []const u8) bool {
     const fns = [_][]const u8{
-        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cross", "degrees",
+        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "cross", "degrees",
         "exp", "exp2", "floor", "fma", "fract", "inverseSqrt", "log", "log2", "max", "min",
         "mix", "normalize", "pow", "radians", "reflect", "refract", "round", "saturate",
-        "select", "sign", "sin", "smoothstep", "sqrt", "step", "tan", "transpose", "trunc",
+        "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step", "tan", "tanh", "transpose", "trunc",
+        "subgroupAdd", "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupMul", "subgroupMin",
+        "subgroupMax", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle", "subgroupShuffleXor",
+        "subgroupShuffleUp", "subgroupShuffleDown", "quadBroadcast", "quadSwapX", "quadSwapY", "quadSwapDiagonal",
     };
     for (fns) |f| if (eql(name, f)) return true;
     return false;

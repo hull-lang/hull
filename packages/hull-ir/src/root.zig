@@ -23,6 +23,8 @@ pub const view_plan = @import("view_plan.zig");
 pub const theme_ir = @import("theme_ir.zig");
 pub const gpu_scene = @import("gpu_scene.zig");
 pub const machine_ir = @import("machine_ir.zig");
+pub const diff_tape = @import("diff_tape.zig");
+pub const diff_synth = @import("diff_synth.zig");
 
 pub const IrModule = struct {
     enums: std.ArrayList(schema.EnumSpec) = .empty,
@@ -109,6 +111,7 @@ test {
     _ = @import("tests_ir_stress.zig");
     _ = @import("tests_math_types.zig");
     _ = @import("tests_alloc_failure.zig");
+    _ = @import("tests_diff_synth.zig");
 }
 
 test "lower lowers full-stack app syntax into exact IR with zero leaks" {

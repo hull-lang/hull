@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const sys = @import("hull_sys");
 const syntax = @import("hull_syntax");
+const ir_mod = @import("hull_ir");
 const verify_mod = @import("hull_verify");
 const config_loader = @import("config_loader.zig");
 const capacity_override = @import("capacity_override.zig");
@@ -374,6 +375,7 @@ pub fn loadLinkedSourceWithCaps(
 
     var applied_caps: u32 = 0;
     var capacity_spans: []mt.CapacitySpan = &.{};
+    errdefer if (capacity_spans.len > 0) gpa.free(capacity_spans);
     if (cfg.capacities.count() > 0) {
         const res = try capacity_override.applyOverrides(gpa, final_src, &cfg.capacities, spans, entry_path, err_info);
         applied_caps = res.applied_count;
@@ -383,6 +385,23 @@ pub fn loadLinkedSourceWithCaps(
             final_src = rewritten;
         }
     }
+    var diff_synthesized: u32 = 0;
+    var user_source_len: ?usize = null;
+    var diff_err: ir_mod.diff_synth.DiffError = .{};
+    const diff_res = ir_mod.diff_synth.expandDiffSource(gpa, final_src, &diff_err) catch |err| {
+        if (err == error.DiffCompileFailed) if (err_info) |info| {
+            var tmp_ls: LinkedSource = .{ .source = final_src, .module_count = loader.module_count, .spans = spans };
+            const loc = tmp_ls.mapLine(entry_path, diff_err.line);
+            info.setFull(gpa, diff_err.code, loc.file, loc.line, diff_err.col, diff_err.message, diff_err.tip);
+        };
+        return err;
+    };
+    if (diff_res.source) |expanded_diff| {
+        gpa.free(final_src);
+        final_src = expanded_diff;
+        diff_synthesized = diff_res.count;
+        user_source_len = diff_res.user_source_len;
+    }
     return .{
         .source = final_src,
         .module_count = loader.module_count,
@@ -390,6 +409,8 @@ pub fn loadLinkedSourceWithCaps(
         .spans = spans,
         .capacity_overrides_applied = applied_caps,
         .capacity_spans = capacity_spans,
+        .diff_synthesized = diff_synthesized,
+        .user_source_len = user_source_len,
         .entry_is_external = verify_mod.lint_file_size.isExternalDepPath(entry_canon),
         .external_module_lines = ext_lines,
     };
