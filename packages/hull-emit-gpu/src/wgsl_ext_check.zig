@@ -159,9 +159,10 @@ fn resolveWgTypeLayout(raw: []const u8, aliases: *const StrMap, structs: *const 
 }
 
 fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Token, consts: *ConstMap) !void {
-    // Up to 2 passes so forward-referenced constants resolve cleanly.
+    // Iterate until fixed point (capped at 16 passes) so arbitrarily chained forward constants resolve.
     var pass: u8 = 0;
-    while (pass < 2) : (pass += 1) {
+    while (pass < 16) : (pass += 1) {
+        var changed = false;
         var depth: usize = 0;
         var i: usize = 0;
         while (i < toks.len) {
@@ -186,7 +187,12 @@ fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Toke
                     while (rhs_end < toks.len and toks[rhs_end].kind != .semi) : (rhs_end += 1) {}
                     if (rhs_start < rhs_end) {
                         const expr_txt = wgsl[toks[rhs_start].offset .. toks[rhs_end - 1].offset + toks[rhs_end - 1].text.len];
-                        if (evalConstExpr(expr_txt, consts)) |val| try consts.put(gpa, cname, val);
+                        if (evalConstExpr(expr_txt, consts)) |val| {
+                            if (consts.get(cname) == null) {
+                                try consts.put(gpa, cname, val);
+                                changed = true;
+                            }
+                        }
                     }
                     i = if (rhs_end < toks.len) rhs_end + 1 else rhs_end;
                     continue;
@@ -194,6 +200,7 @@ fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Toke
             }
             i += 1;
         }
+        if (!changed) break;
     }
 }
 
@@ -317,6 +324,7 @@ pub fn checkExtensionsAndWorkgroup(
                 var shadowed: std.ArrayList(struct { name: []const u8, depth: usize }) = .empty;
                 defer shadowed.deinit(gpa);
                 var bdepth: usize = 0;
+                var for_hdr_end: usize = 0;
                 var ti = body.body_l;
                 while (ti <= body.body_r and ti < toks.len) : (ti += 1) {
                     if (toks[ti].kind == .l_brace) {
@@ -330,11 +338,16 @@ pub fn checkExtensionsAndWorkgroup(
                     }
                     if (toks[ti].kind != .ident) continue;
                     const id = toks[ti].text;
+                    if (eql(id, "for") and ti + 1 < toks.len and toks[ti + 1].kind == .l_paren) {
+                        for_hdr_end = layout.findClose(toks, ti + 1, .l_paren, .r_paren) orelse ti + 1;
+                        continue;
+                    }
                     if ((eql(id, "let") or eql(id, "var") or eql(id, "const")) and ti + 1 < toks.len) {
                         var ni = ti + 1;
                         if (toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
                         if (ni < toks.len and toks[ni].kind == .ident) {
-                            try shadowed.append(gpa, .{ .name = toks[ni].text, .depth = bdepth });
+                            const scope_d = if (ti < for_hdr_end) bdepth + 1 else bdepth;
+                            try shadowed.append(gpa, .{ .name = toks[ni].text, .depth = scope_d });
                             ti = ni;
                             continue;
                         }

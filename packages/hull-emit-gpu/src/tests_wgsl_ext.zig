@@ -196,4 +196,22 @@ test "wgsl_check resolves const exprs, mat*h, 16B rounding, and per-entry-point 
     defer r7.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 0), r7.workgroup_bytes);
     try std.testing.expect(!r7.hasCode(.workgroup_storage_limit));
+
+    // 7. Chained forward constants + workgroup var used after shadowing `for (var buf = 0u; ...)` loop
+    const chain_and_for =
+        \\var<workgroup> buf: array<f32, A>;
+        \\const A: u32 = B;
+        \\const B: u32 = C;
+        \\const C: u32 = 4097u;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+        \\@compute @workgroup_size(64)
+        \\fn main(@builtin(local_invocation_index) lid: u32) {
+        \\  for (var buf: u32 = 0u; buf < 2u; buf += 1u) { out[lid] = f32(buf); }
+        \\  out[lid] = buf[lid];
+        \\}
+    ;
+    var r8 = try wc.check(gpa, chain_and_for);
+    defer r8.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 16400), r8.workgroup_bytes);
+    try std.testing.expect(r8.hasCode(.workgroup_storage_limit));
 }

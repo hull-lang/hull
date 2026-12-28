@@ -348,7 +348,6 @@ const unary_ops = std.StaticStringMap(OpKind).initComptime(.{
 const binary_ops = std.StaticStringMap(OpKind).initComptime(.{
     .{ "min", .b_min },     .{ "max", .b_max },
     .{ "pow", .b_pow },     .{ "atan2", .b_atan2 },
-    .{ "step", .b_const_binary },
 });
 
 const ternary_ops = std.StaticStringMap(OpKind).initComptime(.{
