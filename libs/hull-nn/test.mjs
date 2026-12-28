@@ -14,20 +14,37 @@ execFileSync(HULL_BIN, ["build", "src/nn.hull", "--target=wasm", "--out=dist/was
   encoding: "utf8",
 });
 
-// Verify emitted WGSL + fused_mlp_train.wgsl with offline hull check --wgsl --json
+// Verify emitted WGSL + both fused micro-MLP shaders (portable & subgroups) with offline hull check --wgsl --json
 const wgslJson = execFileSync(
   HULL_BIN,
-  ["check", "--wgsl", "--json", "dist/wasm/structs.wgsl", "dist/wasm/compute.wgsl", "src/fused_mlp_train.wgsl"],
+  [
+    "check",
+    "--wgsl",
+    "--json",
+    "dist/wasm/structs.wgsl",
+    "dist/wasm/compute.wgsl",
+    "src/fused_mlp_train.wgsl",
+    "src/fused_mlp_train_subgroups.wgsl",
+  ],
   { cwd: ROOT, encoding: "utf8" },
 );
 const wgslReports = JSON.parse(wgslJson);
-assert.equal(wgslReports.length, 3);
+assert.equal(wgslReports.length, 4);
 for (const rep of wgslReports) {
-  assert.equal(rep.ok, true, `WGSL check failed for ${rep.path}: ${JSON.stringify(rep.diagnostics)}`);
+  assert.equal(rep.ok, true, `WGSL check failed for ${rep.file}: ${JSON.stringify(rep.diagnostics)}`);
 }
+
 const fusedRep = wgslReports[2];
 assert.equal(fusedRep.enable_f16, true, "fused_mlp_train.wgsl must declare enable f16;");
+assert.equal(fusedRep.enable_subgroups, false, "fused_mlp_train.wgsl must stay Core-portable without enable subgroups;");
+assert.equal(fusedRep.diagnostics.length, 0, `expected 0 diagnostics on fused_mlp_train.wgsl, got ${JSON.stringify(fusedRep.diagnostics)}`);
 assert(fusedRep.workgroup_bytes > 0 && fusedRep.workgroup_bytes <= 16384, `expected workgroup_bytes <= 16384, got ${fusedRep.workgroup_bytes}`);
+
+const sgRep = wgslReports[3];
+assert.equal(sgRep.enable_f16, true, "fused_mlp_train_subgroups.wgsl must declare enable f16;");
+assert.equal(sgRep.enable_subgroups, true, "fused_mlp_train_subgroups.wgsl must declare enable subgroups;");
+assert.equal(sgRep.diagnostics.length, 0, `expected 0 diagnostics on fused_mlp_train_subgroups.wgsl, got ${JSON.stringify(sgRep.diagnostics)}`);
+assert(sgRep.workgroup_bytes > 0 && sgRep.workgroup_bytes <= 16384, `expected workgroup_bytes <= 16384, got ${sgRep.workgroup_bytes}`);
 
 const { createProgram } = await import(PROG_JS_PATH);
 
@@ -53,12 +70,11 @@ test("@shared @diff activation gradients match central finite differences", () =
     approx(a.eval_grad_sigmoid(x), (a.eval_sigmoid(x + h) - a.eval_sigmoid(x - h)) / (2 * h));
     approx(a.eval_grad_softplus(x), (a.eval_softplus(x + h) - a.eval_softplus(x - h)) / (2 * h));
   }
-  // Huber loss across both quadratic (|e| <= delta) and linear (|e| > delta) regions
-  for (const [pred, target, delta] of [[0.4, 0.2, 0.5], [1.6, 0.2, 0.5], [-0.9, 0.3, 0.5]]) {
-    const fd0 = (a.eval_huber(pred + h, target, delta) - a.eval_huber(pred - h, target, delta)) / (2 * h);
-    const fd1 = (a.eval_huber(pred, target + h, delta) - a.eval_huber(pred, target - h, delta)) / (2 * h);
-    approx(a.eval_grad_huber(pred, target, delta, 0), fd0);
-    approx(a.eval_grad_huber(pred, target, delta, 1), fd1);
+  for (const [pred, goal, delta] of [[0.4, 0.2, 0.5], [1.6, 0.2, 0.5], [-0.9, 0.3, 0.5]]) {
+    const fd0 = (a.eval_huber(pred + h, goal, delta) - a.eval_huber(pred - h, goal, delta)) / (2 * h);
+    const fd1 = (a.eval_huber(pred, goal + h, delta) - a.eval_huber(pred, goal - h, delta)) / (2 * h);
+    approx(a.eval_grad_huber(pred, goal, delta, 0), fd0);
+    approx(a.eval_grad_huber(pred, goal, delta, 1), fd1);
   }
   prog.dispose();
 });
@@ -115,19 +131,15 @@ test("@compute cs_adamw_step matches CPU adamw_step bit-for-bit in Wasm", () => 
   gpu.dispose();
 });
 
-test("fused_mlp_train.wgsl fixed-point atomic gradient bound cannot wrap signed i32 across batch", () => {
-  const wgsl = readFileSync(join(ROOT, "src/fused_mlp_train.wgsl"), "utf8");
-  const wgMatch = wgsl.match(/const\s+WG:\s*u32\s*=\s*(\d+)u;/);
-  const repMatch = wgsl.match(/for\s*\(\s*var\s+rep:\s*u32\s*=\s*0u;\s*rep\s*<\s*(\d+)u;/);
-  const scaleMatch = wgsl.match(/const\s+GRAD_SCALE:\s*f32\s*=\s*([0-9.]+);/);
-  const clampMatch = wgsl.match(/clamp\(val,\s*-([0-9.]+),\s*([0-9.]+)\)/);
-  assert(wgMatch && repMatch && scaleMatch && clampMatch, "failed to parse atomic bound constants from fused_mlp_train.wgsl");
-  assert.equal(clampMatch[1], clampMatch[2], "clamp bounds must be symmetric");
-  const maxSamples = Number(wgMatch[1]) * Number(repMatch[1]);
-  const clampAbs = Number(clampMatch[2]);
-  const scale = Number(scaleMatch[1]);
-  const worstCaseSum = maxSamples * Math.trunc(clampAbs * scale);
-  assert(worstCaseSum > 0 && worstCaseSum < 0x7fffffff, `i32 atomic overflow: ${worstCaseSum}`);
+test("fused micro-MLP shaders use atomic-free f32 gradient accumulators and multi-workgroup indexing", () => {
+  for (const rel of ["src/fused_mlp_train.wgsl", "src/fused_mlp_train_subgroups.wgsl"]) {
+    const wgsl = readFileSync(join(ROOT, rel), "utf8");
+    assert(!wgsl.includes("atomicAdd"), `${rel} must not use fixed-point atomicAdd gradients`);
+    assert(wgsl.includes("var<workgroup> wg_g: array<f32, 1252>;"), `${rel} must accumulate gradients in exact f32`);
+    assert(wgsl.includes("@builtin(workgroup_id)"), `${rel} must support multi-workgroup parallel models`);
+  }
 });
 
-console.log(`hull-nn: ${passed} tests passed (fused WGSL SRAM=${fusedRep.workgroup_bytes}B, f16=${fusedRep.enable_f16})`);
+console.log(
+  `hull-nn: ${passed} tests passed (portable SRAM=${fusedRep.workgroup_bytes}B reg=${fusedRep.compute_costs[0].peak_live_scalars}, subgroups SRAM=${sgRep.workgroup_bytes}B reg=${sgRep.compute_costs[0].peak_live_scalars})`,
+);
