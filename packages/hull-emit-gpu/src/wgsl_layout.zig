@@ -282,6 +282,8 @@ pub fn resolveTypeLayoutDepth(
         if (t[t.len - 1] != '>') return null;
         const head = std.mem.trim(u8, t[0..lt], " \t");
         const inner = std.mem.trim(u8, t[lt + 1 .. t.len - 1], " \t");
+        if (std.mem.eql(u8, head, "atomic") and (std.mem.eql(u8, inner, "i32") or std.mem.eql(u8, inner, "u32")))
+            return .{ .size = 4, .align_bytes = 4 };
         const half = std.mem.eql(u8, inner, "f16");
         if (std.mem.eql(u8, head, "vec2")) return if (half) .{ .size = 4, .align_bytes = 4 } else .{ .size = 8, .align_bytes = 8 };
         if (std.mem.eql(u8, head, "vec3")) return if (half) .{ .size = 6, .align_bytes = 8 } else .{ .size = 12, .align_bytes = 16 };

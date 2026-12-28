@@ -386,6 +386,7 @@ pub fn loadLinkedSourceWithCaps(
         }
     }
     var diff_synthesized: u32 = 0;
+    var user_source_len: ?usize = null;
     var diff_err: ir_mod.diff_synth.DiffError = .{};
     const diff_res = ir_mod.diff_synth.expandDiffSource(gpa, final_src, &diff_err) catch |err| {
         if (err == error.DiffCompileFailed) if (err_info) |info| {
@@ -399,6 +400,7 @@ pub fn loadLinkedSourceWithCaps(
         gpa.free(final_src);
         final_src = expanded_diff;
         diff_synthesized = diff_res.count;
+        user_source_len = diff_res.user_source_len;
     }
     return .{
         .source = final_src,
@@ -408,6 +410,7 @@ pub fn loadLinkedSourceWithCaps(
         .capacity_overrides_applied = applied_caps,
         .capacity_spans = capacity_spans,
         .diff_synthesized = diff_synthesized,
+        .user_source_len = user_source_len,
         .entry_is_external = verify_mod.lint_file_size.isExternalDepPath(entry_canon),
         .external_module_lines = ext_lines,
     };

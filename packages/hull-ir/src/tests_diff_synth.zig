@@ -36,7 +36,7 @@ test "expandDiffSource synthesizes 1..4 param f32/Vec2/Vec3/Vec4 gradients and p
     try std.testing.expectEqual(@as(u32, 4), res.count);
     const out = res.source.?;
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "// @hull-diff-generated\n") != null);
+    try std.testing.expectEqual(@as(usize, src.len), res.user_source_len);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f1(x: f32) -> f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_f2(x: f32, y: f32, seed: u32, _had_wrt: u32) -> f32") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "pub @shared fn grad_vec_f2(x: f32, y: f32, seed: u32) -> Vec2") != null);
@@ -98,11 +98,11 @@ test "expandDiffSource avoids identifier collisions and has zero double-free on 
     defer if (res.source) |s| gpa.free(s);
     try std.testing.expect(std.mem.indexOf(u8, res.source.?, "_had1_wrt: u32") != null);
 
-    // Exhaustive OOM injection across comparisons, `not`, and integer-to-float literals
+    // Exhaustive OOM injection across comparisons, `not`, and literals
     const oom_src =
-        \\@shared @diff fn oom_fn(x: f32) -> f32 {
-        \\  let c = not (x > 1 and x < 2)
-        \\  return select(x, x * 3, c)
+        \\@shared @diff fn oom_fn(x: f32, mode: u32) -> f32 {
+        \\  let c = not (x > 1.0 and mode == 16777216)
+        \\  return select(x, x * 3.0, c)
         \\}
         \\
     ;
@@ -122,7 +122,9 @@ test "expandDiffSource fails closed on non-f32 return, let mut, zero f32 params,
         .{ .src = "@shared @diff fn bad_mut(x: f32) -> f32 {\n  let mut a = x\n  return a\n}\n", .code = "E_DIFF_UNSUPPORTED_CONSTRUCT" },
         .{ .src = "@shared @diff fn bad_noparam(n: u32) -> f32 {\n  return 1.0\n}\n", .code = "E_DIFF_NO_F32_PARAM" },
         .{ .src = "@shared @diff fn foo(x: f32) -> f32 {\n  return x * x\n}\n@shared fn grad_foo(x: f32) -> f32 {\n  return 2.0 * x\n}\n", .code = "E_DIFF_NAME_COLLISION" },
+        .{ .src = "@shared @diff fn foo(x: f32, y: f32) -> f32 {\n  return x * y\n}\n@shared @diff fn vec_foo(x: f32) -> f32 {\n  return x\n}\n", .code = "E_DIFF_NAME_COLLISION" },
         .{ .src = "@shared @diff fn bad_call(x: f32) -> f32 {\n  return mystery(x)\n}\n", .code = "E_DIFF_UNSUPPORTED_CALL" },
+        .{ .src = "@shared @diff fn bad_tan(x: f32) -> f32 {\n  return tan(x)\n}\n", .code = "E_DIFF_UNSUPPORTED_CALL" },
     };
     for (cases) |tc| {
         var err: diff_synth.DiffError = .{};

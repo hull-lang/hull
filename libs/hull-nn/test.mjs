@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -114,12 +115,18 @@ test("@compute cs_adamw_step matches CPU adamw_step bit-for-bit in Wasm", () => 
   gpu.dispose();
 });
 
-test("fused_mlp_train.wgsl fixed-point atomic gradient bound cannot wrap signed i32 across 256 samples", () => {
-  // 256 samples * clamped [-128, 128] * 16384 = 536,870,912 < 2^31 - 1 (2,147,483,647)
-  const MAX_SAMPLES = 256;
-  const CLAMP_ABS = 128.0;
-  const SCALE = 16384.0;
-  const worstCaseSum = MAX_SAMPLES * Math.trunc(CLAMP_ABS * SCALE);
+test("fused_mlp_train.wgsl fixed-point atomic gradient bound cannot wrap signed i32 across batch", () => {
+  const wgsl = readFileSync(join(ROOT, "src/fused_mlp_train.wgsl"), "utf8");
+  const wgMatch = wgsl.match(/const\s+WG:\s*u32\s*=\s*(\d+)u;/);
+  const repMatch = wgsl.match(/for\s*\(\s*var\s+rep:\s*u32\s*=\s*0u;\s*rep\s*<\s*(\d+)u;/);
+  const scaleMatch = wgsl.match(/const\s+GRAD_SCALE:\s*f32\s*=\s*([0-9.]+);/);
+  const clampMatch = wgsl.match(/clamp\(val,\s*-([0-9.]+),\s*([0-9.]+)\)/);
+  assert(wgMatch && repMatch && scaleMatch && clampMatch, "failed to parse atomic bound constants from fused_mlp_train.wgsl");
+  assert.equal(clampMatch[1], clampMatch[2], "clamp bounds must be symmetric");
+  const maxSamples = Number(wgMatch[1]) * Number(repMatch[1]);
+  const clampAbs = Number(clampMatch[2]);
+  const scale = Number(scaleMatch[1]);
+  const worstCaseSum = maxSamples * Math.trunc(clampAbs * scale);
   assert(worstCaseSum > 0 && worstCaseSum < 0x7fffffff, `i32 atomic overflow: ${worstCaseSum}`);
 });
 

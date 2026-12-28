@@ -159,4 +159,41 @@ test "wgsl_check resolves const exprs, mat*h, 16B rounding, and per-entry-point 
     defer r4.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 12000), r4.workgroup_bytes);
     try std.testing.expect(!r4.hasCode(.workgroup_storage_limit));
+
+    // 5. Struct containing array<f32, N>, const declared AFTER var<workgroup>, and spaced atomic< i32 >
+    const fwd_struct =
+        \\struct S { data: array<f32, N>, }
+        \\var<workgroup> ws: S;
+        \\const N: u32 = 4097u;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+        \\@compute @workgroup_size(64)
+        \\fn main(@builtin(local_invocation_index) lid: u32) { ws.data[lid] = 1.0; out[lid] = ws.data[lid]; }
+    ;
+    var r5 = try wc.check(gpa, fwd_struct);
+    defer r5.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 16400), r5.workgroup_bytes);
+    try std.testing.expect(r5.hasCode(.workgroup_storage_limit));
+
+    const spaced_atomic =
+        \\var<workgroup> a: array<atomic< i32 >, 4097>;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<i32>;
+        \\@compute @workgroup_size(64)
+        \\fn main(@builtin(local_invocation_index) lid: u32) { out[lid] = atomicLoad(&a[lid]); }
+    ;
+    var r6 = try wc.check(gpa, spaced_atomic);
+    defer r6.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 16400), r6.workgroup_bytes);
+    try std.testing.expect(r6.hasCode(.workgroup_storage_limit));
+
+    // 6. Unused workgroup var shadowed by local `let` must report 0B
+    const shadowed =
+        \\var<workgroup> buf: array<f32, 4097>;
+        \\@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+        \\@compute @workgroup_size(64)
+        \\fn main(@builtin(local_invocation_index) lid: u32) { let buf = 1.0; out[lid] = buf; }
+    ;
+    var r7 = try wc.check(gpa, shadowed);
+    defer r7.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 0), r7.workgroup_bytes);
+    try std.testing.expect(!r7.hasCode(.workgroup_storage_limit));
 }

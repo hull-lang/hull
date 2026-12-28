@@ -32,7 +32,7 @@ const WG: u32 = 128u;
 @group(0) @binding(3) var<storage, read_write> v_state: array<f32>;
 @group(0) @binding(4) var<storage, read_write> metrics: array<f32>; // [0]=mse_loss, [1]=step_count
 
-// 1,249 * 2B = 2,498B f16 weights + 1,249 * 4B = 4,996B grad accum + 512B loss scratch = 8,006B (< 16 KiB!)
+// 1,252 * 2B (2,504B -> 2,512B 16B-aligned) + 1,252 * 4B (5,008B) + 128 * 4B (512B) = 8,032B (< 16 KiB!)
 var<workgroup> wg_w: array<f16, 1252>;
 var<workgroup> wg_g: array<atomic<i32>, 1252>;
 var<workgroup> wg_loss: array<f32, 128>;

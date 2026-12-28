@@ -23,6 +23,7 @@ pub const ExpandResult = struct {
     /// Non-null when at least one `@diff` function was synthesized; caller frees with `gpa`.
     source: ?[]u8 = null,
     count: u32 = 0,
+    user_source_len: usize = 0,
 };
 
 pub fn hasDiffFunctions(unit: *const syntax.ParsedUnit) bool {
@@ -60,6 +61,11 @@ pub fn expandDiffFromUnit(
 
     var synth: std.ArrayList(u8) = .empty;
     defer synth.deinit(gpa);
+    var gen_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (gen_names.items) |gn| gpa.free(gn);
+        gen_names.deinit(gpa);
+    }
     var count: u32 = 0;
 
     for (is_diff, 0..) |diff_flag, di| {
@@ -81,13 +87,6 @@ pub fn expandDiffFromUnit(
         defer gpa.free(grad_name);
         const grad_vec_name = try std.fmt.allocPrint(gpa, "grad_vec_{s}", .{fn_name});
         defer gpa.free(grad_vec_name);
-        for (name_ids, 0..) |other_id, oi| {
-            if (oi == di) continue;
-            const oname = unit.pool.slice(other_id);
-            if (std.mem.eql(u8, oname, grad_name) or std.mem.eql(u8, oname, grad_vec_name)) {
-                return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_NAME_COLLISION", "`@diff` synthesized gradient name collides with an existing declaration", "Rename the conflicting `grad_*` function or the `@diff` function.");
-            }
-        }
 
         var params: std.ArrayList(ParamInfo) = .empty;
         defer params.deinit(gpa);
@@ -113,6 +112,31 @@ pub fn expandDiffFromUnit(
         if (f32_count > MAX_DIFF_PARAMS) {
             return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_PARAM_LIMIT", "`@diff` supports at most 16 `f32` parameters", "Split the function into smaller composable `@diff` blocks (<= 16 `f32` params).");
         }
+        const emits_vec = f32_count >= 2 and f32_count <= 4;
+        for (name_ids, 0..) |other_id, oi| {
+            if (oi == di) continue;
+            const oname = unit.pool.slice(other_id);
+            if (std.mem.eql(u8, oname, grad_name) or (emits_vec and std.mem.eql(u8, oname, grad_vec_name))) {
+                return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_NAME_COLLISION", "`@diff` synthesized gradient name collides with an existing declaration", "Rename the conflicting `grad_*` function or the `@diff` function.");
+            }
+        }
+        for (gen_names.items) |prev| {
+            if (std.mem.eql(u8, prev, grad_name) or (emits_vec and std.mem.eql(u8, prev, grad_vec_name))) {
+                return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_NAME_COLLISION", "`@diff` synthesized gradient name collides with another `@diff` function", "Rename one of the `@diff` functions so their `grad_*` / `grad_vec_*` names are distinct.");
+            }
+        }
+        const gn1 = try gpa.dupe(u8, grad_name);
+        gen_names.append(gpa, gn1) catch |err| {
+            gpa.free(gn1);
+            return err;
+        };
+        if (emits_vec) {
+            const gn2 = try gpa.dupe(u8, grad_vec_name);
+            gen_names.append(gpa, gn2) catch |err| {
+                gpa.free(gn2);
+                return err;
+            };
+        }
         if (bs >= et or tags[bs] != .l_brace or et < bs + 2) {
             return setErr(source, &unit.tokens, nt, err_out, "E_DIFF_UNSUPPORTED_CONSTRUCT", "`@diff` function body is empty or malformed", "Provide a `{ ... return <expr> }` body.");
         }
@@ -130,15 +154,13 @@ pub fn expandDiffFromUnit(
     }
 
     if (count == 0) return .{};
-    const marker = "// @hull-diff-generated\n";
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, source.len + marker.len + synth.items.len + 2);
+    try out.ensureTotalCapacity(gpa, source.len + synth.items.len + 2);
     try out.appendSlice(gpa, source);
     if (source.len > 0 and source[source.len - 1] != '\n') try out.append(gpa, '\n');
-    try out.appendSlice(gpa, marker);
     try out.appendSlice(gpa, synth.items);
-    return .{ .source = try out.toOwnedSlice(gpa), .count = count };
+    return .{ .source = try out.toOwnedSlice(gpa), .count = count, .user_source_len = source.len };
 }
 
 /// Picks a temporary identifier prefix guaranteed not to collide with any user parameter name.
@@ -217,9 +239,8 @@ fn emitForwardNode(gpa: std.mem.Allocator, out: *std.ArrayList(u8), pfx: []const
         .sub => try out.print(gpa, "({s} - {s})\n", .{ sa, sb }),
         .mul => try out.print(gpa, "({s} * {s})\n", .{ sa, sb }),
         .div => try out.print(gpa, "({s} / {s})\n", .{ sa, sb }),
-        .b_sin, .b_cos, .b_tan, .b_asin, .b_acos, .b_atan, .b_sinh, .b_cosh, .b_tanh,
-        .b_sqrt, .b_inv_sqrt, .b_abs, .b_exp, .b_exp2, .b_log, .b_log2, .b_saturate,
-        .b_radians, .b_degrees, .b_fract, .b_const_unary => try out.print(gpa, "{s}({s})\n", .{ n.text, sa }),
+        .b_sin, .b_cos, .b_tanh, .b_sqrt, .b_abs, .b_exp, .b_exp2, .b_log, .b_log2,
+        .b_fract, .b_const_unary => try out.print(gpa, "{s}({s})\n", .{ n.text, sa }),
         .b_min, .b_max, .b_pow, .b_atan2, .b_const_binary => try out.print(gpa, "{s}({s}, {s})\n", .{ n.text, sa, sb }),
         .b_clamp, .b_mix, .b_fma, .b_smoothstep, .b_select => try out.print(gpa, "{s}({s}, {s}, {s})\n", .{ n.text, sa, sb, sc }),
         .param, .literal, .bool_lit => unreachable,
@@ -334,27 +355,11 @@ fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u
         },
         .b_sin => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * cos({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
         .b_cos => if (act_a) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_d{d} * sin({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
-        .b_tan => if (act_a) {
-            try out.print(gpa, "  let {s}_c{d} = cos({s})\n", .{ p, id, sa });
-            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_c{d} != 0.0)\n", .{ p, id, p, id, p, id });
-            try out.print(gpa, "  let {s}_cs{d} = select(1.0, {s}_c{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id });
-            try out.print(gpa, "  {s}_d{d} += select(0.0, ({s}_d{d} / {s}_cs{d}) / {s}_cs{d}, {s}_ok{d})\n", .{ p, n.a, p, id, p, id, p, id, p, id });
-        },
-        .b_asin, .b_acos => if (act_a) {
-            const sign = if (n.op == .b_asin) "+=" else "-=";
-            try out.print(gpa, "  let {s}_r{d} = 1.0 - {s} * {s}\n", .{ p, id, sa, sa });
-            try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_r{d} > 0.0)\n", .{ p, id, p, id, p, id });
-            try out.print(gpa, "  {s}_d{d} {s} select(0.0, {s}_d{d} / sqrt(select(1.0, {s}_r{d}, {s}_ok{d})), {s}_ok{d})\n", .{ p, n.a, sign, p, id, p, id, p, id, p, id });
-        },
-        .b_atan => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} / (1.0 + {s} * {s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, sa, p, id }),
-        .b_sinh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * cosh({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
-        .b_cosh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * sinh({s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sa, p, id }),
         .b_tanh => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * (1.0 - {s} * {s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, sv, p, id }),
         .b_sqrt => if (act_a) {
             try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} > 0.0)\n", .{ p, id, p, id, sv });
             try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * 0.5 / select(1.0, {s}, {s}_ok{d}), {s}_ok{d})\n", .{ p, n.a, p, id, sv, p, id, p, id });
         },
-        .b_inv_sqrt => if (act_a) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_d{d} * 0.5 * {s} * {s} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, sv, sv, p, id }),
         .b_abs => if (act_a) try out.print(gpa, "  {s}_d{d} += select(-{s}_d{d}, {s}_d{d}, {s} >= 0.0)\n", .{ p, n.a, p, id, p, id, sa }),
         .b_fract => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.a, p, id }),
         .b_exp => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sv, p, id }),
@@ -367,9 +372,6 @@ fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u
             try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s} != 0.0)\n", .{ p, id, p, id, sa });
             try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} / (select(1.0, {s}, {s}_ok{d}) * 0.69314718056), {s}_ok{d})\n", .{ p, n.a, p, id, sa, p, id, p, id });
         },
-        .b_saturate => if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} >= 0.0 and {s} <= 1.0)\n", .{ p, n.a, p, id, sa, sa }),
-        .b_radians => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * 0.01745329252\n", .{ p, n.a, p, id }),
-        .b_degrees => if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * 57.295779513\n", .{ p, n.a, p, id }),
         .b_min => {
             if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} <= {s})\n", .{ p, n.a, p, id, sa, sb });
             if (act_b) try out.print(gpa, "  {s}_d{d} += select({s}_d{d}, 0.0, {s} <= {s})\n", .{ p, n.b, p, id, sa, sb });
@@ -389,15 +391,17 @@ fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u
             }
         },
         .b_atan2 => {
-            // Scale by max(|a|, |b|) so small/large magnitudes never underflow or overflow a*a + b*b.
-            try out.print(gpa, "  let {s}_m{d} = max(abs({s}), abs({s}))\n", .{ p, id, sa, sb });
+            // Guard inputs on active adjoint first so inactive branches (e.g. 1/0 = Inf) never produce Inf/Inf = NaN.
+            try out.print(gpa, "  let {s}_ga{d} = select(0.0, {s}, {s}_d{d} != 0.0)\n", .{ p, id, sa, p, id });
+            try out.print(gpa, "  let {s}_gb{d} = select(1.0, {s}, {s}_d{d} != 0.0)\n", .{ p, id, sb, p, id });
+            try out.print(gpa, "  let {s}_m{d} = max(abs({s}_ga{d}), abs({s}_gb{d}))\n", .{ p, id, p, id, p, id });
             try out.print(gpa, "  let {s}_ok{d} = ({s}_d{d} != 0.0 and {s}_m{d} > 0.0)\n", .{ p, id, p, id, p, id });
             try out.print(gpa, "  let {s}_ms{d} = select(1.0, {s}_m{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id });
-            try out.print(gpa, "  let {s}_na{d} = {s} / {s}_ms{d}\n", .{ p, id, sa, p, id });
-            try out.print(gpa, "  let {s}_nb{d} = {s} / {s}_ms{d}\n", .{ p, id, sb, p, id });
+            try out.print(gpa, "  let {s}_na{d} = {s}_ga{d} / {s}_ms{d}\n", .{ p, id, p, id, p, id });
+            try out.print(gpa, "  let {s}_nb{d} = {s}_gb{d} / {s}_ms{d}\n", .{ p, id, p, id, p, id });
             try out.print(gpa, "  let {s}_sc{d} = select(0.0, ({s}_d{d} / {s}_ms{d}) / ({s}_na{d} * {s}_na{d} + {s}_nb{d} * {s}_nb{d}), {s}_ok{d})\n", .{ p, id, p, id, p, id, p, id, p, id, p, id, p, id, p, id });
-            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_sc{d} * {s}_nb{d}\n", .{ p, n.a, p, id, p, id });
-            if (act_b) try out.print(gpa, "  {s}_d{d} -= {s}_sc{d} * {s}_na{d}\n", .{ p, n.b, p, id, p, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_sc{d} * {s}_nb{d}, {s}_ok{d})\n", .{ p, n.a, p, id, p, id, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_sc{d} * {s}_na{d}, {s}_ok{d})\n", .{ p, n.b, p, id, p, id, p, id });
         },
         .b_clamp => {
             if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} >= {s} and {s} <= {s})\n", .{ p, n.a, p, id, sa, sb, sa, sc });
@@ -405,13 +409,13 @@ fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u
             if (act_c) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d}, {s} > {s})\n", .{ p, n.c, p, id, sa, sc });
         },
         .b_mix => {
-            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * (1.0 - {s})\n", .{ p, n.a, p, id, sc });
-            if (act_b) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.b, p, id, sc });
-            if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * ({s} - {s})\n", .{ p, n.c, p, id, sb, sa });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * (1.0 - {s}), {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sc, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.b, p, id, sc, p, id });
+            if (act_c) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * ({s} - {s}), {s}_d{d} != 0.0)\n", .{ p, n.c, p, id, sb, sa, p, id });
         },
         .b_fma => {
-            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.a, p, id, sb });
-            if (act_b) try out.print(gpa, "  {s}_d{d} += {s}_d{d} * {s}\n", .{ p, n.b, p, id, sa });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.a, p, id, sb, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_d{d} * {s}, {s}_d{d} != 0.0)\n", .{ p, n.b, p, id, sa, p, id });
             if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_d{d}\n", .{ p, n.c, p, id });
         },
         .b_smoothstep => {
@@ -421,8 +425,8 @@ fn emitAdjointStep(gpa: std.mem.Allocator, out: *std.ArrayList(u8), p: []const u
             try out.print(gpa, "  let {s}_st{d} = clamp(({s} - {s}) / {s}_sd{d}, 0.0, 1.0)\n", .{ p, id, sc, sa, p, id });
             try out.print(gpa, "  let {s}_ds{d} = select(0.0, {s}_d{d} * 6.0 * {s}_st{d} * (1.0 - {s}_st{d}) / {s}_sd{d}, {s}_ok{d})\n", .{ p, id, p, id, p, id, p, id, p, id, p, id });
             if (act_c) try out.print(gpa, "  {s}_d{d} += {s}_ds{d}\n", .{ p, n.c, p, id });
-            if (act_a) try out.print(gpa, "  {s}_d{d} += {s}_ds{d} * ({s}_st{d} - 1.0)\n", .{ p, n.a, p, id, p, id });
-            if (act_b) try out.print(gpa, "  {s}_d{d} -= {s}_ds{d} * {s}_st{d}\n", .{ p, n.b, p, id, p, id });
+            if (act_a) try out.print(gpa, "  {s}_d{d} += select(0.0, {s}_ds{d} * ({s}_st{d} - 1.0), {s}_ok{d})\n", .{ p, n.a, p, id, p, id, p, id });
+            if (act_b) try out.print(gpa, "  {s}_d{d} -= select(0.0, {s}_ds{d} * {s}_st{d}, {s}_ok{d})\n", .{ p, n.b, p, id, p, id, p, id });
         },
         .b_select => {
             if (act_a) try out.print(gpa, "  {s}_d{d} += select({s}_d{d}, 0.0, {s})\n", .{ p, n.a, p, id, sc });

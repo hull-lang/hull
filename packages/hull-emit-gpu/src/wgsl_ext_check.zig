@@ -122,30 +122,79 @@ fn evalConstExpr(raw: []const u8, consts: *const ConstMap) ?i64 {
     return if (p.pos == p.s.len) v else null;
 }
 
-/// Resolves a workgroup type's byte size, evaluating constant array expressions.
-fn resolveWgTypeSize(raw: []const u8, aliases: *const StrMap, structs: *const StructMap, consts: *const ConstMap, depth: u8) ?u32 {
+/// Resolves a workgroup type's byte size & alignment, evaluating constant array expressions even inside structs.
+fn resolveWgTypeLayout(raw: []const u8, aliases: *const StrMap, structs: *const StructMap, consts: *const ConstMap, depth: u8) ?struct { size: u32, align_bytes: u32 } {
     if (depth > 8) return null;
     const t = std.mem.trim(u8, raw, " \t\r\n");
     if (t.len == 0) return null;
-    if (aliases.get(t)) |target| return resolveWgTypeSize(target, aliases, structs, consts, depth + 1);
+    if (aliases.get(t)) |target| return resolveWgTypeLayout(target, aliases, structs, consts, depth + 1);
     if (std.mem.indexOfScalar(u8, t, '<')) |lt| {
         if (t[t.len - 1] == '>' and eql(std.mem.trim(u8, t[0..lt], " \t"), "array")) {
             const inner = std.mem.trim(u8, t[lt + 1 .. t.len - 1], " \t");
             const parts = layout.splitTopComma(inner);
-            const elem_sz = resolveWgTypeSize(parts.a, aliases, structs, consts, depth + 1) orelse return null;
-            const elem_align: u32 = if (layout.resolveTypeLayoutDepth(parts.a, aliases, structs, 0)) |el| el.align_bytes else 4;
-            const stride = layout.roundUp(@max(elem_align, 1), elem_sz);
+            const elem = resolveWgTypeLayout(parts.a, aliases, structs, consts, depth + 1) orelse return null;
+            const stride = layout.roundUp(@max(elem.align_bytes, 1), elem.size);
             if (parts.b) |cnt_s| {
                 const cnt_i = evalConstExpr(cnt_s, consts) orelse return null;
                 if (cnt_i <= 0) return null;
                 const cnt: u32 = std.math.cast(u32, cnt_i) orelse std.math.maxInt(u32);
-                return stride *| cnt;
+                return .{ .size = stride *| cnt, .align_bytes = elem.align_bytes };
             }
-            return 0;
+            return .{ .size = 0, .align_bytes = elem.align_bytes };
         }
     }
+    if (structs.get(t)) |st| {
+        var off: u32 = 0;
+        var max_a: u32 = 1;
+        for (st.members) |m| {
+            const ml = resolveWgTypeLayout(m.type_str, aliases, structs, consts, depth + 1) orelse return null;
+            const ma = @max(ml.align_bytes, 1);
+            if (ma > max_a) max_a = ma;
+            off = layout.roundUp(ma, off) +| ml.size;
+        }
+        return .{ .size = layout.roundUp(max_a, off), .align_bytes = max_a };
+    }
     const lay = layout.resolveTypeLayoutDepth(t, aliases, structs, 0) orelse return null;
-    return lay.size;
+    return .{ .size = lay.size, .align_bytes = lay.align_bytes };
+}
+
+fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Token, consts: *ConstMap) !void {
+    // Up to 2 passes so forward-referenced constants resolve cleanly.
+    var pass: u8 = 0;
+    while (pass < 2) : (pass += 1) {
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < toks.len) {
+            const t = toks[i];
+            if (t.kind == .l_brace) {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if (t.kind == .r_brace) {
+                depth -|= 1;
+                i += 1;
+                continue;
+            }
+            if (depth == 0 and t.kind == .ident and eql(t.text, "const") and i + 1 < toks.len and toks[i + 1].kind == .ident) {
+                const cname = toks[i + 1].text;
+                var j = i + 2;
+                while (j < toks.len and toks[j].kind != .eq and toks[j].kind != .semi) : (j += 1) {}
+                if (j < toks.len and toks[j].kind == .eq) {
+                    const rhs_start = j + 1;
+                    var rhs_end = rhs_start;
+                    while (rhs_end < toks.len and toks[rhs_end].kind != .semi) : (rhs_end += 1) {}
+                    if (rhs_start < rhs_end) {
+                        const expr_txt = wgsl[toks[rhs_start].offset .. toks[rhs_end - 1].offset + toks[rhs_end - 1].text.len];
+                        if (evalConstExpr(expr_txt, consts)) |val| try consts.put(gpa, cname, val);
+                    }
+                    i = if (rhs_end < toks.len) rhs_end + 1 else rhs_end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 pub fn checkExtensionsAndWorkgroup(
@@ -167,7 +216,10 @@ pub fn checkExtensionsAndWorkgroup(
     var fn_bodies: std.ArrayList(FnBody) = .empty;
     defer fn_bodies.deinit(gpa);
 
-    // Pass 1: collect `enable`, top-level `const`, `var<workgroup>`, and `fn` bodies.
+    // Pre-pass: resolve all module-scope `const` values before sizing `var<workgroup>`.
+    try collectTopConsts(gpa, wgsl, toks, &consts);
+
+    // Pass 1: collect `enable`, `var<workgroup>`, and `fn` bodies.
     var depth: usize = 0;
     var i: usize = 0;
     var pending_compute = false;
@@ -200,23 +252,6 @@ pub fn checkExtensionsAndWorkgroup(
             if (i < toks.len and toks[i].kind == .semi) i += 1;
             continue;
         }
-        if (depth == 0 and t.kind == .ident and eql(t.text, "const") and i + 1 < toks.len and toks[i + 1].kind == .ident) {
-            pending_compute = false;
-            const cname = toks[i + 1].text;
-            var j = i + 2;
-            while (j < toks.len and toks[j].kind != .eq and toks[j].kind != .semi) : (j += 1) {}
-            if (j < toks.len and toks[j].kind == .eq) {
-                const rhs_start = j + 1;
-                var rhs_end = rhs_start;
-                while (rhs_end < toks.len and toks[rhs_end].kind != .semi) : (rhs_end += 1) {}
-                if (rhs_start < rhs_end) {
-                    const expr_txt = wgsl[toks[rhs_start].offset .. toks[rhs_end - 1].offset + toks[rhs_end - 1].text.len];
-                    if (evalConstExpr(expr_txt, &consts)) |val| try consts.put(gpa, cname, val);
-                }
-                i = if (rhs_end < toks.len) rhs_end + 1 else rhs_end;
-                continue;
-            }
-        }
         if (depth == 0 and t.kind == .ident and eql(t.text, "var")) {
             pending_compute = false;
             var is_wg = false;
@@ -230,7 +265,7 @@ pub fn checkExtensionsAndWorkgroup(
             }
             if (is_wg and j + 2 < toks.len and toks[j].kind == .ident and toks[j + 1].kind == .colon) {
                 const tsp = layout.parseTypeSpan(wgsl, toks, j + 2);
-                const sz = resolveWgTypeSize(tsp.text, aliases, structs, &consts, 0) orelse 0;
+                const sz = if (resolveWgTypeLayout(tsp.text, aliases, structs, &consts, 0)) |wl| wl.size else 0;
                 // WebGPU compute pipeline validation rounds each workgroup variable size up to 16 bytes.
                 const aligned16 = layout.roundUp(16, sz);
                 try wg_vars.append(gpa, .{ .name = toks[j].text, .size_aligned16 = aligned16, .loc = t.loc() });
@@ -279,14 +314,42 @@ pub fn checkExtensionsAndWorkgroup(
             while (stack.items.len > 0) {
                 const cur = stack.pop().?;
                 const body = fn_bodies.items[cur];
+                var shadowed: std.ArrayList(struct { name: []const u8, depth: usize }) = .empty;
+                defer shadowed.deinit(gpa);
+                var bdepth: usize = 0;
                 var ti = body.body_l;
                 while (ti <= body.body_r and ti < toks.len) : (ti += 1) {
+                    if (toks[ti].kind == .l_brace) {
+                        bdepth += 1;
+                        continue;
+                    }
+                    if (toks[ti].kind == .r_brace) {
+                        while (shadowed.items.len > 0 and shadowed.items[shadowed.items.len - 1].depth >= bdepth) _ = shadowed.pop();
+                        bdepth -|= 1;
+                        continue;
+                    }
                     if (toks[ti].kind != .ident) continue;
-                    if (ti > 0 and toks[ti - 1].kind == .punct and eql(toks[ti - 1].text, ".")) continue;
                     const id = toks[ti].text;
-                    for (wg_vars.items, 0..) |wv, wi| if (eql(wv.name, id)) {
-                        used_wg[wi] = true;
+                    if ((eql(id, "let") or eql(id, "var") or eql(id, "const")) and ti + 1 < toks.len) {
+                        var ni = ti + 1;
+                        if (toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
+                        if (ni < toks.len and toks[ni].kind == .ident) {
+                            try shadowed.append(gpa, .{ .name = toks[ni].text, .depth = bdepth });
+                            ti = ni;
+                            continue;
+                        }
+                    }
+                    if (ti > 0 and toks[ti - 1].kind == .punct and eql(toks[ti - 1].text, ".")) continue;
+                    var is_sh = false;
+                    for (shadowed.items) |sh| if (eql(sh.name, id)) {
+                        is_sh = true;
+                        break;
                     };
+                    if (!is_sh) {
+                        for (wg_vars.items, 0..) |wv, wi| if (eql(wv.name, id)) {
+                            used_wg[wi] = true;
+                        };
+                    }
                     if (ti + 1 < toks.len and toks[ti + 1].kind == .l_paren) {
                         if (user_fns.get(id)) |callee| if (!visited_fn[callee]) {
                             visited_fn[callee] = true;

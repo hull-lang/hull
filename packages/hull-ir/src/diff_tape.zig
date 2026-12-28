@@ -14,9 +14,8 @@ pub const NONE: u32 = std.math.maxInt(u32);
 
 pub const OpKind = enum(u8) {
     param, literal, bool_lit, bool_not, bool_bin, neg, add, sub, mul, div,
-    b_sin, b_cos, b_tan, b_asin, b_acos, b_atan, b_sinh, b_cosh, b_tanh,
-    b_sqrt, b_inv_sqrt, b_abs, b_exp, b_exp2, b_log, b_log2, b_saturate,
-    b_radians, b_degrees, b_fract, b_const_unary,
+    b_sin, b_cos, b_tanh, b_sqrt, b_abs, b_exp, b_exp2, b_log, b_log2,
+    b_fract, b_const_unary,
     b_min, b_max, b_pow, b_atan2, b_const_binary,
     b_clamp, b_mix, b_fma, b_smoothstep, b_select,
 };
@@ -257,10 +256,7 @@ const Parser = struct {
         }
         if (tag == .number) {
             self.pos += 1;
-            const raw = self.sliceAt(tok);
-            const has_dot = std.mem.indexOfScalar(u8, raw, '.') != null or std.mem.indexOfAny(u8, raw, "eE") != null;
-            const lit = if (has_dot) raw else try self.tape.ownPrint(self.gpa, "{s}.0", .{raw});
-            return self.tape.push(self.gpa, .{ .op = .literal, .text = lit, .active = false });
+            return self.tape.push(self.gpa, .{ .op = .literal, .text = self.sliceAt(tok), .active = false });
         }
         if (tag == .kw_true or tag == .kw_false) {
             self.pos += 1;
@@ -339,18 +335,13 @@ const Parser = struct {
 };
 
 const unary_ops = std.StaticStringMap(OpKind).initComptime(.{
-    .{ "sin", .b_sin },               .{ "cos", .b_cos },
-    .{ "tan", .b_tan },               .{ "asin", .b_asin },
-    .{ "acos", .b_acos },             .{ "atan", .b_atan },
-    .{ "sinh", .b_sinh },             .{ "cosh", .b_cosh },
-    .{ "tanh", .b_tanh },             .{ "sqrt", .b_sqrt },
-    .{ "inverseSqrt", .b_inv_sqrt },  .{ "abs", .b_abs },
-    .{ "exp", .b_exp },               .{ "exp2", .b_exp2 },
-    .{ "log", .b_log },               .{ "log2", .b_log2 },
-    .{ "saturate", .b_saturate },     .{ "radians", .b_radians },
-    .{ "degrees", .b_degrees },       .{ "fract", .b_fract },
-    .{ "floor", .b_const_unary },     .{ "ceil", .b_const_unary },
-    .{ "round", .b_const_unary },     .{ "trunc", .b_const_unary },
+    .{ "sin", .b_sin },           .{ "cos", .b_cos },
+    .{ "tanh", .b_tanh },         .{ "sqrt", .b_sqrt },
+    .{ "abs", .b_abs },           .{ "exp", .b_exp },
+    .{ "exp2", .b_exp2 },         .{ "log", .b_log },
+    .{ "log2", .b_log2 },         .{ "fract", .b_fract },
+    .{ "floor", .b_const_unary }, .{ "ceil", .b_const_unary },
+    .{ "round", .b_const_unary }, .{ "trunc", .b_const_unary },
     .{ "sign", .b_const_unary },
 });
 

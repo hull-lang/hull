@@ -13,7 +13,6 @@ const DiagSink = layout.DiagSink;
 
 pub const DEFAULT_MAX_FILE_LINES: u32 = 500;
 const MODULE_PREFIX = "// @module ";
-const DIFF_GEN_PREFIX = "// @hull-diff-generated";
 
 pub fn countSourceLines(slice: []const u8) u32 {
     if (slice.len == 0) return 0;
@@ -32,28 +31,26 @@ pub fn check(
     max_file_lines: u32,
     entry_is_external: bool,
     external_module_lines: []const u32,
+    user_source_len: ?usize,
     sink: DiagSink,
 ) !void {
     if (max_file_lines == 0 or source.len == 0) return;
 
     const tags = unit.tokens.items(.tag);
     const starts = unit.tokens.items(.start);
+    const effective_end: usize = if (user_source_len) |ul| @min(ul, source.len) else source.len;
 
     var found_marker = false;
     var cur_path: ?[]const u8 = null;
     var cur_body_start: usize = 0;
 
-    var effective_end: usize = source.len;
     for (tags, 0..) |tag, i| {
         if (tag != .comment) continue;
         const pos: usize = starts[i];
+        if (pos >= effective_end) break;
         if (pos > 0 and source[pos - 1] != '\n') continue;
         const tok_end = lexer.tokenEnd(source, .comment, starts[i]);
         const comment = source[pos..tok_end];
-        if (std.mem.startsWith(u8, comment, DIFF_GEN_PREFIX)) {
-            effective_end = pos;
-            break;
-        }
         if (!std.mem.startsWith(u8, comment, MODULE_PREFIX)) continue;
 
         if (!found_marker) {

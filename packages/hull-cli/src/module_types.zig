@@ -35,6 +35,7 @@ pub const LinkedSource = struct {
     capacity_overrides_applied: u32 = 0,
     capacity_spans: []CapacitySpan = &.{},
     diff_synthesized: u32 = 0,
+    user_source_len: ?usize = null,
     entry_is_external: bool = false,
     external_module_lines: []u32 = &.{},
 
@@ -59,6 +60,7 @@ pub const LinkedSource = struct {
     pub fn applyToVerifyOptions(self: *const LinkedSource, opts: *verify_mod.VerifyOptions) void {
         opts.entry_is_external = self.entry_is_external;
         opts.external_module_lines = self.external_module_lines;
+        opts.user_source_len = self.user_source_len;
     }
 
     pub fn canFixInPlace(self: *const LinkedSource) bool {

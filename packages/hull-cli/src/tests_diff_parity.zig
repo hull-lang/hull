@@ -65,6 +65,18 @@ const DIFF_SRC =
     \\pub @shared @diff fn edge_select_div(x: f32) -> f32 {
     \\  return select(x, 1.0 / x, x > 1.0)
     \\}
+    \\pub @shared @diff fn edge_select_fma(x: f32) -> f32 {
+    \\  return select(x, fma(x, 1.0 / x, x), x > 1.0)
+    \\}
+    \\pub @shared @diff fn edge_select_mix(x: f32) -> f32 {
+    \\  return select(x, mix(x, 1.0 / x, x), x > 1.0)
+    \\}
+    \\pub @shared @diff fn edge_select_atan2(x: f32) -> f32 {
+    \\  return select(x, atan2(x, 1.0 / x), x > 1.0)
+    \\}
+    \\pub @shared @diff fn edge_int_gate(x: f32, mode: u32) -> f32 {
+    \\  return select(x, x * x, mode == 16777216)
+    \\}
     \\pub @shared @diff fn edge_pow0(x: f32) -> f32 {
     \\  return pow(x, 0.0)
     \\}
@@ -112,14 +124,14 @@ test "@shared @diff reverse-mode AD matches finite differences, preserves export
     var derr: ir.diff_synth.DiffError = .{};
     const expanded = try ir.diff_synth.expandDiffSource(gpa, DIFF_SRC, &derr);
     defer if (expanded.source) |s| gpa.free(s);
-    try std.testing.expectEqual(@as(u32, 12), expanded.count);
+    try std.testing.expectEqual(@as(u32, 16), expanded.count);
     const src = expanded.source.?;
 
     var unit = try syntax.parseUnit(gpa, src);
     defer unit.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), unit.parse.diagnostics.items.len);
 
-    var vrep = try verify_mod.verify(gpa, src, &unit);
+    var vrep = try verify_mod.verifyWithOptions(gpa, src, &unit, .{ .user_source_len = expanded.user_source_len });
     defer vrep.deinit(gpa);
     for (vrep.diagnostics.items) |d| {
         // Generated appendix must NEVER trigger W_FILE_TOO_LARGE on a short source file
@@ -228,6 +240,11 @@ test "@shared @diff reverse-mode AD matches finite differences, preserves export
     try expectNear(1.0e8, try callF32(&inst, "grad_edge_atan2", &.{.{ .f32 = 0.0 }}), 1.0e4);
     try expectNear(0.0, try callF32(&inst, "grad_edge_div_self", &.{.{ .f32 = 1.0e-25 }}), 1e-6);
     try expectNear(1.0, try callF32(&inst, "grad_edge_select_div", &.{.{ .f32 = 1.0e-25 }}), 1e-6);
+    try expectNear(1.0, try callF32(&inst, "grad_edge_select_fma", &.{.{ .f32 = 0.0 }}), 1e-6);
+    try expectNear(1.0, try callF32(&inst, "grad_edge_select_mix", &.{.{ .f32 = 0.0 }}), 1e-6);
+    try expectNear(1.0, try callF32(&inst, "grad_edge_select_atan2", &.{.{ .f32 = 0.0 }}), 1e-6);
+    try expectNear(6.0, try callF32(&inst, "grad_edge_int_gate", &.{ .{ .f32 = 3.0 }, .{ .i32 = 16777216 } }), 1e-6);
+    try expectNear(1.0, try callF32(&inst, "grad_edge_int_gate", &.{ .{ .f32 = 3.0 }, .{ .i32 = 16777217 } }), 1e-6);
     try expectNear(0.0, try callF32(&inst, "grad_edge_pow0", &.{.{ .f32 = 0.0 }}), 1e-6);
     try expectNear(3.0, try callF32(&inst, "grad_edge_collide", &.{ .{ .f32 = 4.0 }, .{ .f32 = 3.0 }, .{ .f32 = 5.0 }, .{ .i32 = 0 } }), 1e-6);
     try expectNear(2.0, try callF32(&inst, "grad_edge_collide", &.{ .{ .f32 = 4.0 }, .{ .f32 = 3.0 }, .{ .f32 = 5.0 }, .{ .i32 = 2 } }), 1e-6);
