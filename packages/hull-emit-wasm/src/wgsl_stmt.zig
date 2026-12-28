@@ -312,7 +312,7 @@ fn emitAssign(low: *Lowerer, depth: usize, target_tok: usize, op_tok: usize, tar
         .add, .sub, .mul, .div => true,
         else => false,
     };
-    const accepts = assign.op == .set or target.ty.isInt() or (is_arithmetic and (target.ty == .f32_t or target.ty.lanes() > 0));
+    const accepts = assign.op == .set or target.ty.isInt() or (is_arithmetic and (target.ty.isFloat() or target.ty.lanes() > 0));
     if (!accepts) return low.fail(op_tok, error.TypeMismatch, "compound assignment does not accept this target type");
 
     const rhs = if (is_arithmetic and target.ty.lanes() > 0)
@@ -354,10 +354,11 @@ fn emitAtomicAssign(low: *Lowerer, depth: usize, op_tok: usize, ty: Ty, place: [
     try low.write("{s}(&{s}, {s});\n", .{ callee, place, rhs.text });
 }
 
-/// Right side of `v *= x` for a vector `v`: the same vector type or an f32.
+/// Right side of `v *= x` for a vector `v`: the same vector type or its scalar element type.
 fn vectorOperand(low: *Lowerer, ty: Ty) CompileError!Expr {
     low.skipComments();
     const tok = low.pos;
-    const e = try expr_mod.parseExpr(low, .f32_t);
-    return if (e.ty == ty) e else low.coerce(tok, e, .f32_t);
+    const elem = ty.elemTy();
+    const e = try expr_mod.parseExpr(low, elem);
+    return if (e.ty == ty) e else low.coerce(tok, e, elem);
 }

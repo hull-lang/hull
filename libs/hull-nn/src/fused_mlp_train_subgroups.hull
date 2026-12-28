@@ -1,0 +1,434 @@
+// Pure `.hull` subgroup-accelerated fused micro-MLP trainer (4 -> 32 -> 32 -> 1, 1,249 params):
+// auto-emits `enable f16; enable subgroups;`, keeps deterministic `sid`-ordered B3 gradient
+// reduction invariant to WGSL §15.5 invocation-to-subgroup mapping, and uses `subgroup_add` +
+// `subgroup_elect` + disjoint `wg.sg_counter` slots `[0..127]` for MSE loss reduction.
+
+uniform hull TrainCfg[1] {
+  lr: f32
+  beta1: f32
+  beta2: f32
+  eps: f32
+  wd: f32
+  step_offset: u32
+  num_models: u32
+  steps_per_dispatch: u32
+}
+
+gpu hull ModelState[200000] {
+  w: [200000]f32
+  m: [200000]f32
+  v: [200000]f32
+}
+
+gpu hull TrainMetrics[256] {
+  loss: [256]f32
+  step: [256]f32
+}
+
+@workgroup hull TileMem {
+  w1: [32]Vec4h
+  b1: [8]Vec4h
+  w2: [256]Vec4h
+  w2t: [256]Vec4h
+  b2: [8]Vec4h
+  w3: [8]Vec4h
+  b3: f32
+  h1: [256]Vec4h
+  dp2: [256]Vec4h
+  x: [32]Vec4h
+  part: [512]f32
+  sg_counter: [1]u32
+}
+
+@shared
+fn rand_signed(seed: u32) -> f32 {
+  return rand_f32(seed) * 2.0 - 1.0
+}
+
+@shared
+fn target_fn(x: Vec4) -> f32 {
+  let r = sin(x.x * 2.4 + 0.3 * x.y) * cos(x.y * 1.9 - 0.4 * x.z)
+  let ridge = 1.0 - abs(sin(x.z * 1.7 + x.w * 1.3))
+  return 0.55 * r + 0.45 * ridge * ridge
+}
+
+@shared
+fn gelu_and_deriv(x: f32) -> Vec2 {
+  let t = tanh(clamp(0.79788456 * (x + 0.044715 * x * x * x), -10.0, 10.0))
+  let h = 0.5 * (1.0 + t)
+  return Vec2(x * h, h + 0.5 * x * (1.0 - t * t) * 0.79788456 * (1.0 + 0.134145 * x * x))
+}
+
+@shared
+fn adamw_val(
+  w: f32,
+  m_in: f32,
+  v_in: f32,
+  g: f32,
+  lr: f32,
+  b1: f32,
+  b2: f32,
+  eps: f32,
+  wd: f32,
+  corr1: f32,
+  corr2: f32,
+) -> Vec3 {
+  let m = b1 * m_in + (1.0 - b1) * g
+  let v = b2 * v_in + (1.0 - b2) * g * g
+  let nw = w * (1.0 - lr * wd) - lr * (m / corr1) / (sqrt(v / corr2) + eps)
+  return Vec3(nw, m, v)
+}
+
+@gpu_fn fn load_vec4h(base: u32, st: ModelState) -> Vec4h
+  requires base <= 199996u {
+  return Vec4h(f16(st.w[base]), f16(st.w[base + 1u]), f16(st.w[base + 2u]), f16(st.w[base + 3u]))
+}
+
+@compute(128)
+fn train_step(
+  @builtin(local_invocation_index) lid: u32,
+  @builtin(workgroup_id) wid: u32,
+  cfg: TrainCfg,
+  st: mut ModelState,
+  met: mut TrainMetrics,
+  wg: mut TileMem,
+) {
+  if wid >= 160u {
+    return
+  }
+  let p_base = wid * 1249u
+  let base_step = u32(met.step[wid])
+  let n_steps = max(cfg.steps_per_dispatch, 1u)
+  let inv_batch = 1.0 / 256.0
+
+  if lid < 32u {
+    wg.w1[lid] = load_vec4h(p_base + lid * 4u, st)
+  }
+  if lid < 8u {
+    wg.b1[lid] = load_vec4h(p_base + 128u + lid * 4u, st)
+    wg.b2[lid] = load_vec4h(p_base + 1184u + lid * 4u, st)
+    wg.w3[lid] = load_vec4h(p_base + 1216u + lid * 4u, st)
+  }
+  if lid == 0u {
+    wg.b3 = st.w[p_base + 1248u]
+  }
+  let mut q0: u32 = lid
+  while q0 < 256u {
+    wg.w2[q0] = load_vec4h(p_base + 160u + q0 * 4u, st)
+    q0 += 128u
+  }
+  workgroup_barrier()
+
+  let mut qt: u32 = lid
+  while qt < 256u {
+    let k = qt >> 3u
+    let j_base = (qt & 7u) * 4u
+    let k4 = k >> 2u
+    let kc = k & 3u
+    wg.w2t[qt] = Vec4h(
+      wg.w2[(j_base + 0u) * 8u + k4][kc],
+      wg.w2[(j_base + 1u) * 8u + k4][kc],
+      wg.w2[(j_base + 2u) * 8u + k4][kc],
+      wg.w2[(j_base + 3u) * 8u + k4][kc],
+    )
+    qt += 128u
+  }
+  workgroup_barrier()
+
+  let sid = lid >> 2u
+  let lane = lid & 3u
+  let mut last_loss: f32 = 0.0
+
+  let mut step_i: u32 = 0u
+  while step_i < n_steps {
+    let step_u = base_step + step_i + 1u
+    let batch_key = hash_u32((step_u + cfg.step_offset) * max(cfg.num_models, 1u) + wid)
+    let mut gw2_0 = Vec4(0.0)
+    let mut gw2_1 = Vec4(0.0)
+    let mut gw1: f32 = 0.0
+    let mut g_b12: f32 = 0.0
+    let mut gw3_0 = Vec4(0.0)
+    let mut gw3_1 = Vec4(0.0)
+    let mut local_gb3: f32 = 0.0
+    let mut local_loss: f32 = 0.0
+
+    for tile in 0..8 {
+      let mut tgt: f32 = 0.0
+      let mut h1_dg0: Vec4h
+      let mut h1_dg1: Vec4h
+      {
+        let s_key = hash_u32(batch_key ^ (u32(tile) * 32u + sid))
+        let x = Vec4(
+          rand_signed(s_key + 0u),
+          rand_signed(s_key + 1u),
+          rand_signed(s_key + 2u),
+          rand_signed(s_key + 3u),
+        )
+        let xh = Vec4h(x)
+        tgt = target_fn(x)
+        if lane == 0u {
+          wg.x[sid] = xh
+        }
+        let mut a: Vec4h
+        for c in 0..4 {
+          let cu = u32(c)
+          let gd = gelu_and_deriv(f32(dot(wg.w1[lane * 8u + cu], xh)) + f32(wg.b1[lane * 2u][cu]))
+          a[cu] = f16(gd.x)
+          h1_dg0[cu] = f16(gd.y)
+        }
+        wg.h1[sid * 8u + lane * 2u] = a
+        for c in 0..4 {
+          let cu = u32(c)
+          let gd = gelu_and_deriv(f32(dot(wg.w1[lane * 8u + 4u + cu], xh)) + f32(wg.b1[lane * 2u + 1u][cu]))
+          a[cu] = f16(gd.x)
+          h1_dg1[cu] = f16(gd.y)
+        }
+        wg.h1[sid * 8u + lane * 2u + 1u] = a
+      }
+      workgroup_barrier()
+
+      let mut a2_0: Vec4h
+      let mut a2_1: Vec4h
+      let mut h2_dg0: Vec4h
+      let mut h2_dg1: Vec4h
+      for c in 0..4 {
+        let cu = u32(c)
+        let row4 = (lane * 8u + cu) * 8u
+        let mut sh = wg.b2[lane * 2u][cu]
+        for k4 in 0..8 {
+          sh += dot(wg.w2[row4 + u32(k4)], wg.h1[sid * 8u + u32(k4)])
+        }
+        let gd = gelu_and_deriv(f32(sh))
+        a2_0[cu] = f16(gd.x + f32(wg.h1[sid * 8u + lane * 2u][cu]))
+        h2_dg0[cu] = f16(gd.y)
+      }
+      for c in 0..4 {
+        let cu = u32(c)
+        let row4 = (lane * 8u + 4u + cu) * 8u
+        let mut sh = wg.b2[lane * 2u + 1u][cu]
+        for k4 in 0..8 {
+          sh += dot(wg.w2[row4 + u32(k4)], wg.h1[sid * 8u + u32(k4)])
+        }
+        let gd = gelu_and_deriv(f32(sh))
+        a2_1[cu] = f16(gd.x + f32(wg.h1[sid * 8u + lane * 2u + 1u][cu]))
+        h2_dg1[cu] = f16(gd.y)
+      }
+      wg.part[lid] = f32(dot(wg.w3[lane * 2u], a2_0)) + f32(dot(wg.w3[lane * 2u + 1u], a2_1))
+      workgroup_barrier()
+
+      let err = (wg.b3 + wg.part[sid * 4u] + wg.part[sid * 4u + 1u] + wg.part[sid * 4u + 2u] + wg.part[sid * 4u + 3u]) - tgt
+      if lane == 0u {
+        local_loss += 0.5 * err * err
+        local_gb3 += err
+      }
+      gw3_0 = fma(Vec4(a2_0), Vec4(err), gw3_0)
+      gw3_1 = fma(Vec4(a2_1), Vec4(err), gw3_1)
+      wg.dp2[sid * 8u + lane * 2u] = Vec4h(Vec4(wg.w3[lane * 2u]) * Vec4(h2_dg0) * err)
+      wg.dp2[sid * 8u + lane * 2u + 1u] = Vec4h(Vec4(wg.w3[lane * 2u + 1u]) * Vec4(h2_dg1) * err)
+      workgroup_barrier()
+
+      for s in 0..32 {
+        let su = u32(s)
+        let d = Vec4(f32(wg.dp2[su * 8u + (sid >> 2u)][sid & 3u]))
+        gw2_0 = fma(Vec4(wg.h1[su * 8u + lane * 2u]), d, gw2_0)
+        gw2_1 = fma(Vec4(wg.h1[su * 8u + lane * 2u + 1u]), d, gw2_1)
+      }
+      if lid >= 32u and lid < 64u {
+        let bj = lid - 32u
+        for s in 0..32 {
+          g_b12 += f32(wg.dp2[u32(s) * 8u + (bj >> 2u)][bj & 3u])
+        }
+      }
+      workgroup_barrier()
+
+      {
+        let mut dp: Vec4h
+        for c in 0..4 {
+          let cu = u32(c)
+          let k_row4 = (lane * 8u + cu) * 8u
+          let mut dh1_h = f16(err) * wg.w3[lane * 2u][cu]
+          for j4 in 0..8 {
+            dh1_h += dot(wg.dp2[sid * 8u + u32(j4)], wg.w2t[k_row4 + u32(j4)])
+          }
+          dp[cu] = f16(f32(dh1_h) * f32(h1_dg0[cu]))
+        }
+        wg.h1[sid * 8u + lane * 2u] = dp
+        for c in 0..4 {
+          let cu = u32(c)
+          let k_row4 = (lane * 8u + 4u + cu) * 8u
+          let mut dh1_h = f16(err) * wg.w3[lane * 2u + 1u][cu]
+          for j4 in 0..8 {
+            dh1_h += dot(wg.dp2[sid * 8u + u32(j4)], wg.w2t[k_row4 + u32(j4)])
+          }
+          dp[cu] = f16(f32(dh1_h) * f32(h1_dg1[cu]))
+        }
+        wg.h1[sid * 8u + lane * 2u + 1u] = dp
+      }
+      workgroup_barrier()
+
+      for s in 0..32 {
+        let su = u32(s)
+        gw1 += f32(wg.h1[su * 8u + (sid >> 2u)][sid & 3u]) * f32(wg.x[su][lane])
+      }
+      if lid < 32u {
+        for s in 0..32 {
+          g_b12 += f32(wg.h1[u32(s) * 8u + (lid >> 2u)][lid & 3u])
+        }
+      }
+      workgroup_barrier()
+    }
+
+    let corr1 = max(1.0 - pow(cfg.beta1, f32(step_u)), 1e-7)
+    let corr2 = max(1.0 - pow(cfg.beta2, f32(step_u)), 1e-7)
+
+    {
+      let mut nw0: Vec4h
+      let mut nw1: Vec4h
+      let w2_base = p_base + 160u + sid * 32u + lane * 8u
+      for c in 0..4 {
+        let cu = u32(c)
+        let i0 = w2_base + cu
+        let r0 = adamw_val(st.w[i0], st.m[i0], st.v[i0], gw2_0[cu] * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+        st.m[i0] = r0.y
+        st.v[i0] = r0.z
+        st.w[i0] = r0.x
+        nw0[cu] = f16(r0.x)
+        let i1 = w2_base + 4u + cu
+        let r1 = adamw_val(st.w[i1], st.m[i1], st.v[i1], gw2_1[cu] * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+        st.m[i1] = r1.y
+        st.v[i1] = r1.z
+        st.w[i1] = r1.x
+        nw1[cu] = f16(r1.x)
+      }
+      wg.w2[sid * 8u + lane * 2u] = nw0
+      wg.w2[sid * 8u + lane * 2u + 1u] = nw1
+    }
+
+    let iw1 = p_base + sid * 4u + lane
+    let rw1 = adamw_val(st.w[iw1], st.m[iw1], st.v[iw1], gw1 * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+    st.m[iw1] = rw1.y
+    st.v[iw1] = rw1.z
+    st.w[iw1] = rw1.x
+
+    if lid < 32u {
+      let ib1 = p_base + 128u + lid
+      let rb1 = adamw_val(st.w[ib1], st.m[ib1], st.v[ib1], g_b12 * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+      st.m[ib1] = rb1.y
+      st.v[ib1] = rb1.z
+      st.w[ib1] = rb1.x
+    } else if lid < 64u {
+      let ib2 = p_base + 1184u + (lid - 32u)
+      let rb2 = adamw_val(st.w[ib2], st.m[ib2], st.v[ib2], g_b12 * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+      st.m[ib2] = rb2.y
+      st.v[ib2] = rb2.z
+      st.w[ib2] = rb2.x
+    }
+
+    for c in 0..4 {
+      wg.part[lid * 4u + u32(c)] = gw3_0[u32(c)]
+    }
+    workgroup_barrier()
+    if lid < 16u {
+      let ln = lid >> 2u
+      let cc = lid & 3u
+      let mut s3: f32 = 0.0
+      for s in 0..32 {
+        s3 += wg.part[(u32(s) * 4u + ln) * 4u + cc]
+      }
+      let iw3 = p_base + 1216u + ln * 8u + cc
+      let rw3 = adamw_val(st.w[iw3], st.m[iw3], st.v[iw3], s3 * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+      st.m[iw3] = rw3.y
+      st.v[iw3] = rw3.z
+      st.w[iw3] = rw3.x
+    }
+    workgroup_barrier()
+
+    for c in 0..4 {
+      wg.part[lid * 4u + u32(c)] = gw3_1[u32(c)]
+    }
+    workgroup_barrier()
+    if lid < 16u {
+      let ln = lid >> 2u
+      let cc = lid & 3u
+      let mut s3: f32 = 0.0
+      for s in 0..32 {
+        s3 += wg.part[(u32(s) * 4u + ln) * 4u + cc]
+      }
+      let iw3 = p_base + 1216u + ln * 8u + 4u + cc
+      let rw3 = adamw_val(st.w[iw3], st.m[iw3], st.v[iw3], s3 * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+      st.m[iw3] = rw3.y
+      st.v[iw3] = rw3.z
+      st.w[iw3] = rw3.x
+    }
+    workgroup_barrier()
+
+    if lid == 0u {
+      wg.sg_counter[0] = 0u
+    }
+    if lane == 0u {
+      wg.part[128u + sid] = local_gb3
+    }
+    workgroup_barrier()
+    let sg_loss = subgroup_add(local_loss * inv_batch)
+    if subgroup_elect() {
+      let slot = atomic_add(wg.sg_counter[0], 1u)
+      if slot < 128u {
+        wg.part[slot] = sg_loss
+      }
+    }
+    workgroup_barrier()
+    if lid == 0u {
+      let n_sgs = min(wg.sg_counter[0], 128u)
+      let mut loss_sum: f32 = 0.0
+      let mut s_idx: u32 = 0u
+      while s_idx < n_sgs {
+        loss_sum += wg.part[s_idx]
+        s_idx += 1u
+      }
+      let mut gb3_sum: f32 = 0.0
+      for s in 0..32 {
+        gb3_sum += wg.part[128u + u32(s)]
+      }
+      let ib3 = p_base + 1248u
+      let rb3 = adamw_val(st.w[ib3], st.m[ib3], st.v[ib3], gb3_sum * inv_batch, cfg.lr, cfg.beta1, cfg.beta2, cfg.eps, cfg.wd, corr1, corr2)
+      st.m[ib3] = rb3.y
+      st.v[ib3] = rb3.z
+      st.w[ib3] = rb3.x
+      wg.b3 = rb3.x
+      last_loss = loss_sum
+    }
+
+    if step_i + 1u < n_steps {
+      storage_barrier()
+      if lid < 32u {
+        wg.w1[lid] = load_vec4h(p_base + lid * 4u, st)
+      }
+      if lid < 8u {
+        wg.b1[lid] = load_vec4h(p_base + 128u + lid * 4u, st)
+        wg.b2[lid] = load_vec4h(p_base + 1184u + lid * 4u, st)
+        wg.w3[lid] = load_vec4h(p_base + 1216u + lid * 4u, st)
+      }
+      let mut qn: u32 = lid
+      while qn < 256u {
+        let k = qn >> 3u
+        let j_base = (qn & 7u) * 4u
+        let k4 = k >> 2u
+        let kc = k & 3u
+        wg.w2t[qn] = Vec4h(
+          wg.w2[(j_base + 0u) * 8u + k4][kc],
+          wg.w2[(j_base + 1u) * 8u + k4][kc],
+          wg.w2[(j_base + 2u) * 8u + k4][kc],
+          wg.w2[(j_base + 3u) * 8u + k4][kc],
+        )
+        qn += 128u
+      }
+      workgroup_barrier()
+    }
+    step_i += 1u
+  }
+
+  if lid == 0u {
+    met.loss[wid] = last_loss
+    met.step[wid] = f32(base_step + n_steps)
+  }
+}

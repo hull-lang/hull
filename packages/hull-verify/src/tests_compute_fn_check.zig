@@ -247,6 +247,12 @@ test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recurs
         .{ .src = "@gpu_fn fn cut(x: f32) -> f32 { if x < 0.5 { discard }\n return x }\n@vertex fn vs(@builtin(vertex_index) vi: u32) -> Vec4 { return Vec4(cut(f32(vi))) }", .code = "E_GPU_FN_STAGE" },
         // @gpu_fn colliding with @varying struct name fails closed (E_GPU_FN_NAME)
         .{ .src = "@varying struct VsOut { @builtin(position) pos: Vec4 }\n@gpu_fn fn VsOut(x: f32) -> f32 { return x }", .code = "E_GPU_FN_NAME" },
+        // @gpu_fn calling workgroup_barrier reachable from @fragment fails closed (E_GPU_FN_STAGE)
+        .{ .src = "@gpu_fn fn sync() { workgroup_barrier() }\n@fragment fn fs() -> Vec4 { sync()\n return Vec4(1.0) }", .code = "E_GPU_FN_STAGE" },
+        // CPU hull table with f16/Vec4h column fails closed (E_GPU_ONLY_TABLE)
+        .{ .src = "hull BadHalf[16] { w: [16]Vec4h }", .code = "E_GPU_ONLY_TABLE" },
+        // Mixing plain gid + @builtin(...) on @compute fn fails closed (E_COMPUTE_FN_SIGNATURE)
+        .{ .src = "gpu hull Out[16] { x: [16]f32 }\n@compute(16) fn k(i: u32, @builtin(local_invocation_index) lid: u32, o: mut Out) { o.x[i] = f32(lid) }", .code = "E_COMPUTE_FN_SIGNATURE" },
     }) |c| {
         var unit = try syntax.parseUnit(gpa, c.src);
         defer unit.deinit(gpa);

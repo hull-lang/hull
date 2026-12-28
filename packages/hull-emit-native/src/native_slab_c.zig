@@ -391,7 +391,7 @@ pub fn cTypeForScalar(st: schema.ScalarType) []const u8 {
     return switch (st) {
         .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => "uint8_t",
         .i8_t => "int8_t",
-        .u16_t => "uint16_t",
+        .u16_t, .f16_t, .vec2h_t, .vec3h_t, .vec4h_t => "uint16_t",
         .i16_t => "int16_t",
         .u32_t, .handle_t => "uint32_t",
         .i32_t => "int32_t",

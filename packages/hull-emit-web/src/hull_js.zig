@@ -74,7 +74,9 @@ fn colTypedArray(col: *const schema.ColumnSpec) struct { js_type: []const u8, el
     return switch (col.elem_type) {
         .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t => .{ .js_type = "Uint8Array", .elem_sz = 1, .count = len },
         .i8_t => .{ .js_type = "Int8Array", .elem_sz = 1, .count = len },
-        .u16_t => .{ .js_type = "Uint16Array", .elem_sz = 2, .count = len },
+        .u16_t, .f16_t => .{ .js_type = "Uint16Array", .elem_sz = 2, .count = len },
+        .vec2h_t => .{ .js_type = "Uint16Array", .elem_sz = 2, .count = len *| 2 },
+        .vec3h_t, .vec4h_t => .{ .js_type = "Uint16Array", .elem_sz = 2, .count = len *| 4 },
         .i16_t => .{ .js_type = "Int16Array", .elem_sz = 2, .count = len },
         .u32_t => .{ .js_type = "Uint32Array", .elem_sz = 4, .count = len },
         .i32_t, .handle_t => .{ .js_type = "Int32Array", .elem_sz = 4, .count = len },

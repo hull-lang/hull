@@ -1,11 +1,14 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { createComputeBatchRunner } from "../../js/hull-sdk/dist/index.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
+const RAW_HULL_BIN = process.env.HULL_BIN || "hull";
+const HULL_BIN = RAW_HULL_BIN.includes("/") || RAW_HULL_BIN.includes("\\") ? resolve(RAW_HULL_BIN) : RAW_HULL_BIN;
 const require = createRequire(import.meta.url);
 const dawnSpec = process.env.HULL_DAWN_WEBGPU_PATH || "webgpu";
 const { create, globals } = require(dawnSpec);
@@ -38,6 +41,9 @@ if (wgMode !== "auto" && wgMode !== "128" && wgMode !== "256") {
 if (totalSteps % stepsPerDispatch !== 0) {
   throw new Error(`--steps (${totalSteps}) must be divisible by --steps-per-dispatch (${stepsPerDispatch})`);
 }
+if (numModels > 160) {
+  throw new Error(`--models (${numModels}) exceeds ModelState[200000] / 1249 = 160`);
+}
 
 const gpu = create([]);
 const adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
@@ -68,18 +74,36 @@ if (!hasF16) {
   requiredLimits.maxComputeWorkgroupStorageSize = needSram;
 }
 
-const device = await adapter.requestDevice({ requiredFeatures: reqFeatures, requiredLimits });
-
-const shaderFile = useWg256
-  ? "src/fused_mlp_train_wg256.wgsl"
+const variant = useWg256
+  ? { src: "src/fused_mlp_train_wg256.hull", out: "dist/fused_mlp_wg256" }
   : hasSubgroups
-    ? "src/fused_mlp_train_subgroups.wgsl"
-    : "src/fused_mlp_train.wgsl";
-const wgsl = readFileSync(join(ROOT, shaderFile), "utf8");
+    ? { src: "src/fused_mlp_train_subgroups.hull", out: "dist/fused_mlp_subgroups" }
+    : { src: "src/fused_mlp_train.hull", out: "dist/fused_mlp" };
+
+const srcPath = join(ROOT, variant.src);
+const wgslPath = join(ROOT, `${variant.out}/compute.wgsl`);
+const progJsPath = join(ROOT, `${variant.out}/program.js`);
+const forceRebuild = process.argv.includes("--rebuild");
+const isStale = !existsSync(wgslPath) || !existsSync(progJsPath) || statSync(srcPath).mtimeMs > statSync(wgslPath).mtimeMs;
+if (forceRebuild || isStale) {
+  execFileSync(HULL_BIN, ["build", variant.src, "--target=wasm", `--out=${variant.out}`], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+}
+
+const device = await adapter.requestDevice({ requiredFeatures: reqFeatures, requiredLimits });
+const { HULL_LAYOUT } = await import(progJsPath);
+const cfgT = HULL_LAYOUT.tables.TrainCfg;
+const stT = HULL_LAYOUT.tables.ModelState;
+const metT = HULL_LAYOUT.tables.TrainMetrics;
+
+const wgsl = readFileSync(wgslPath, "utf8");
 const code = hasF16
   ? wgsl
   : wgsl
       .replace(/^enable f16;\r?\n?/m, "")
+      .replaceAll("vec4<f16>", "vec4<f32>")
       .replaceAll("vec4h", "vec4f")
       .replaceAll("f16(", "f32(");
 
@@ -113,51 +137,51 @@ function makeInitWeights(models, seed = 42) {
   return w;
 }
 
-const cfgBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-const cfgData = new ArrayBuffer(32);
-const cfgF = new Float32Array(cfgData);
-const cfgU = new Uint32Array(cfgData);
-cfgF[0] = 0.01;
-cfgF[1] = 0.9;
-cfgF[2] = 0.999;
-cfgF[3] = 1e-8;
-cfgF[4] = 1e-4;
-cfgU[5] = 0;
-cfgU[6] = numModels;
-cfgU[7] = stepsPerDispatch;
+const cfgBuf = device.createBuffer({ size: cfgT.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+const cfgData = new ArrayBuffer(cfgT.byteLength);
+const dv = new DataView(cfgData);
+dv.setFloat32(cfgT.columns.lr.relOffset, 0.01, true);
+dv.setFloat32(cfgT.columns.beta1.relOffset, 0.9, true);
+dv.setFloat32(cfgT.columns.beta2.relOffset, 0.999, true);
+dv.setFloat32(cfgT.columns.eps.relOffset, 1e-8, true);
+dv.setFloat32(cfgT.columns.wd.relOffset, 1e-4, true);
+dv.setUint32(cfgT.columns.step_offset.relOffset, 0, true);
+dv.setUint32(cfgT.columns.num_models.relOffset, numModels, true);
+dv.setUint32(cfgT.columns.steps_per_dispatch.relOffset, stepsPerDispatch, true);
 device.queue.writeBuffer(cfgBuf, 0, cfgData);
 
-const bufBytes = N_PARAMS * numModels * 4;
-const wBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-const mBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-const vBuf = device.createBuffer({ size: bufBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+const stBuf = device.createBuffer({ size: stT.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 const metricsBuf = device.createBuffer({
-  size: Math.max(16, numModels * 8),
+  size: metT.byteLength,
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
 });
 const bindGroup = device.createBindGroup({
   layout: pipeline.getBindGroupLayout(0),
   entries: [
     { binding: 0, resource: { buffer: cfgBuf } },
-    { binding: 1, resource: { buffer: wBuf } },
-    { binding: 2, resource: { buffer: mBuf } },
-    { binding: 3, resource: { buffer: vBuf } },
-    { binding: 4, resource: { buffer: metricsBuf } },
+    { binding: 1, resource: { buffer: stBuf } },
+    { binding: 2, resource: { buffer: metricsBuf } },
   ],
 });
+
+const readoutOffset = metT.columns.loss.relOffset;
+const stepSpanBytes = metT.columns.step.relOffset + numModels * 4 - readoutOffset;
+const readoutFloats = stepSpanBytes / 4;
+const stepIdxOff = (metT.columns.step.relOffset - readoutOffset) / 4;
 
 const runner = createComputeBatchRunner({
   device,
   stages: [{ pipeline, bindGroups: [bindGroup], workgroups: [numModels] }],
-  readout: { buffer: metricsBuf, byteOffset: 0, floatCount: numModels * 2 },
+  readout: { buffer: metricsBuf, byteOffset: readoutOffset, floatCount: readoutFloats },
   label: "hull-nn-fused-mlp",
 });
 
 function resetState() {
-  device.queue.writeBuffer(wBuf, 0, makeInitWeights(numModels, 42));
-  device.queue.writeBuffer(mBuf, 0, new Float32Array(N_PARAMS * numModels));
-  device.queue.writeBuffer(vBuf, 0, new Float32Array(N_PARAMS * numModels));
-  device.queue.writeBuffer(metricsBuf, 0, new Float32Array(Math.max(4, numModels * 2)));
+  device.queue.writeBuffer(stBuf, stT.columns.w.relOffset, makeInitWeights(numModels, 42));
+  device.queue.writeBuffer(stBuf, stT.columns.m.relOffset, new Float32Array(N_PARAMS * numModels));
+  device.queue.writeBuffer(stBuf, stT.columns.v.relOffset, new Float32Array(N_PARAMS * numModels));
+  device.queue.writeBuffer(metricsBuf, metT.columns.loss.relOffset, new Float32Array(numModels));
+  device.queue.writeBuffer(metricsBuf, metT.columns.step.relOffset, new Float32Array(numModels));
 }
 
 const totalDispatches = totalSteps / stepsPerDispatch;
@@ -180,8 +204,8 @@ if (!metrics) throw new Error("Missing metrics readout");
 let meanLoss = 0;
 let maxLoss = 0;
 for (let m = 0; m < numModels; m++) {
-  const l = metrics[m * 2];
-  const st = metrics[m * 2 + 1];
+  const l = metrics[m];
+  const st = metrics[stepIdxOff + m];
   if (!Number.isFinite(l) || l <= 0) {
     throw new Error(`Model ${m} produced invalid loss=${l}`);
   }
@@ -198,7 +222,7 @@ const totalSamples = totalModelSteps * 256;
 console.log(
   JSON.stringify({
     engine: "hull-dawn-webgpu",
-    shader: shaderFile,
+    source: variant.src,
     wgSize: useWg256 ? 256 : 128,
     hasF16,
     hasSubgroups,

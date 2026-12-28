@@ -49,15 +49,16 @@ pub const ScalarType = enum(u8) {
     // - Quat: 16B (4 x f32 unit quaternion), align 16 — SIMD128 `v128` & WGSL `vec4<f32>`
     // - Mat4: 64B (16 x f32 column-major), align 16 — WGSL `mat4x4<f32>`
     // - Aabb: 32B (min: vec3<f32>+pad, max: vec3<f32>+pad), align 16 — 2x SIMD128 / WGSL zero-copy
-    vec2_t, vec3_t, vec4_t, quat_t, mat4_t, aabb_t,
+    // - f16 / Vec2h / Vec3h / Vec4h: IEEE-754 half-precision GPU compute/workgroup types (`enable f16;`)
+    vec2_t, vec3_t, vec4_t, quat_t, mat4_t, aabb_t, f16_t, vec2h_t, vec3h_t, vec4h_t,
 
     pub fn elemSize(self: ScalarType) u32 {
         return switch (self) {
             .unit_t => 0,
             .u8_t, .i8_t, .bool_t, .enum_t, .utf8_t, .arena_t => 1,
-            .u16_t, .i16_t => 2,
-            .u32_t, .i32_t, .f32_t, .handle_t => 4,
-            .u64_t, .i64_t, .f64_t, .vec2_t => 8,
+            .u16_t, .i16_t, .f16_t => 2,
+            .u32_t, .i32_t, .f32_t, .handle_t, .vec2h_t => 4,
+            .u64_t, .i64_t, .f64_t, .vec2_t, .vec3h_t, .vec4h_t => 8,
             .vec3_t, .vec4_t, .quat_t => 16,
             .aabb_t => 32,
             .mat4_t => 64,
@@ -67,11 +68,15 @@ pub const ScalarType = enum(u8) {
     pub fn elemAlign(self: ScalarType) u32 {
         return switch (self) {
             .unit_t, .u8_t, .i8_t, .bool_t, .enum_t, .utf8_t, .arena_t => 1,
-            .u16_t, .i16_t => 2,
-            .u32_t, .i32_t, .f32_t, .handle_t => 4,
-            .u64_t, .i64_t, .f64_t, .vec2_t => 8,
+            .u16_t, .i16_t, .f16_t => 2,
+            .u32_t, .i32_t, .f32_t, .handle_t, .vec2h_t => 4,
+            .u64_t, .i64_t, .f64_t, .vec2_t, .vec3h_t, .vec4h_t => 8,
             .vec3_t, .vec4_t, .quat_t, .aabb_t, .mat4_t => 16,
         };
+    }
+
+    pub fn isHalf(self: ScalarType) bool {
+        return self == .f16_t or self == .vec2h_t or self == .vec3h_t or self == .vec4h_t;
     }
 
     pub fn f32Lanes(self: ScalarType) u32 {
@@ -137,6 +142,7 @@ pub const SlabTable = struct {
     /// `gpu hull`: the table has no bytes in CPU memory.
     is_gpu_only: bool = false,
     is_uniform: bool = false,
+    is_workgroup: bool = false,
     is_ephemeral: bool = false,
     layout_kind: ast.LayoutKind = .soa,
     columns: std.ArrayList(ColumnSpec) = .empty,
@@ -202,6 +208,7 @@ pub fn extract(gpa: std.mem.Allocator, source: []const u8, unit: *const syntax.P
                     persists[di],
                     decls.items(.is_gpu_only)[di],
                     decls.items(.is_uniform)[di],
+                    decls.items(.is_workgroup)[di],
                     decls.items(.is_ephemeral)[di],
                     decls.items(.layout_kind)[di],
                     body_starts[di],
@@ -251,6 +258,7 @@ fn extractTable(
     persist: bool,
     is_gpu_only: bool,
     is_uniform: bool,
+    is_workgroup: bool,
     is_ephemeral: bool,
     layout_kind: ast.LayoutKind,
     body_start: u32,
@@ -265,6 +273,7 @@ fn extractTable(
         .persist = persist,
         .is_gpu_only = is_gpu_only,
         .is_uniform = is_uniform,
+        .is_workgroup = is_workgroup,
         .is_ephemeral = is_ephemeral,
         .layout_kind = layout_kind,
     };

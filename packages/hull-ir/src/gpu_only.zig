@@ -18,6 +18,7 @@ pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.as
     const decls = &unit.parse.decls;
     const di = std.mem.indexOfScalar(bool, decls.items(.is_gpu_only), true) orelse return null;
     const is_uniform = decls.items(.is_uniform)[di];
+    const is_workgroup = decls.items(.is_workgroup)[di];
     const tok = decls.items(.name_tok)[di];
     const start = unit.tokens.items(.start)[tok];
     const lc = lexer.lineCol(source, start);
@@ -27,7 +28,12 @@ pub fn targetDiag(source: []const u8, unit: *const syntax.ParsedUnit) ?syntax.as
         .byte_end = start + @as(u32, @intCast(lexer.sliceOf(source, &unit.tokens, tok).len)),
         .line = lc.line,
         .col = lc.col,
-        .message = if (is_uniform) "this target cannot build a `uniform hull` table" else "this target cannot build a `gpu hull` table",
+        .message = if (is_workgroup)
+            "this target cannot build a `@workgroup hull` table"
+        else if (is_uniform)
+            "this target cannot build a `uniform hull` table"
+        else
+            "this target cannot build a `gpu hull` table",
         .tip = "Build with `--target=wasm`, `--target=rust`, or `--target=native` (table layouts only). Other targets keep each table in CPU memory.",
     };
 }
@@ -141,17 +147,58 @@ pub fn gpuFnCallTok(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx
     return null;
 }
 
-/// True when a `@compute fn` cannot run in Wasm32 because it uses a `gpu hull` table or calls a `@gpu_fn`.
-pub fn isGpuOnlyKernel(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
-    return (hasTables(tables) and tableRefTok(tables, source, unit, decl_idx) != null) or
-        gpuFnCallTok(source, unit, decl_idx) != null;
+const GPU_ONLY_COMPUTE_CALLS = [_][]const u8{
+    "workgroup_barrier", "storage_barrier", "subgroup_add", "subgroup_min",
+    "subgroup_max",      "subgroup_elect",  "subgroup_broadcast", "atomic_exchange",
+    "pack4x8snorm",      "unpack4x8snorm",  "pack4x8unorm",       "unpack4x8unorm",
+    "f16",               "Vec2h",           "Vec3h",              "Vec4h", "Vec3u",
+};
+
+/// Returns true if a `@compute fn` uses GPU-only compute builtins (`@builtin(...)` params,
+/// barriers, subgroups, or `f16`/`Vec*h` types) that have no scalar Wasm32 lowering.
+pub fn hasGpuOnlyComputeOps(source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
+    if (compute_sig.hasComputeBuiltins(unit, decl_idx)) return true;
+    const decls = &unit.parse.decls;
+    const tags = unit.tokens.items(.tag);
+    const start: usize = decls.items(.body_start_tok)[decl_idx];
+    const end: usize = decls.items(.end_tok)[decl_idx];
+    var after_dot = false;
+    for (start..end) |i| {
+        if (tags[i] == .comment) continue;
+        defer after_dot = tags[i] == .dot;
+        if (after_dot or !tu.isWordTag(tags[i])) continue;
+        const word = lexer.sliceOf(source, &unit.tokens, i);
+        for (GPU_ONLY_COMPUTE_CALLS) |op| {
+            if (std.mem.eql(u8, word, op)) return true;
+        }
+    }
+    return false;
 }
 
-/// First token of a CPU declaration that names a `gpu hull` table or calls a kernel that names one.
+/// True when a `@compute fn` cannot run in Wasm32 because it uses a `gpu hull`/`@workgroup hull`
+/// table, calls a `@gpu_fn`, or uses GPU-only compute builtins (`@builtin`, barriers, subgroups, `f16`).
+pub fn isGpuOnlyKernel(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) bool {
+    return (hasTables(tables) and tableRefTok(tables, source, unit, decl_idx) != null) or
+        gpuFnCallTok(source, unit, decl_idx) != null or
+        hasGpuOnlyComputeOps(source, unit, decl_idx);
+}
+
+/// Returns true if any `@compute fn` in `unit` uses GPU-only compute builtins.
+pub fn hasGpuOnlyComputeKernels(source: []const u8, unit: *const syntax.ParsedUnit) bool {
+    const decls = &unit.parse.decls;
+    for (decls.items(.is_compute), 0..) |is_c, di| {
+        if (is_c and hasGpuOnlyComputeOps(source, unit, di)) return true;
+    }
+    return false;
+}
+
+/// First token of a CPU declaration that names a `gpu hull` table or calls a GPU-only `@compute fn`.
 pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.ParsedUnit, decl_idx: usize) ?usize {
     const decls = &unit.parse.decls;
-    if (!hasTables(tables) or decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx] or decls.items(.is_gpu_fn)[decl_idx]) return null;
-    if (tableRefTok(tables, source, unit, decl_idx)) |tok| return tok;
+    if (decls.items(.is_compute)[decl_idx] or decls.items(.is_vertex)[decl_idx] or decls.items(.is_fragment)[decl_idx] or decls.items(.is_gpu_fn)[decl_idx]) return null;
+    if (hasTables(tables)) {
+        if (tableRefTok(tables, source, unit, decl_idx)) |tok| return tok;
+    }
 
     const tags = unit.tokens.items(.tag);
     const end = decls.items(.end_tok)[decl_idx];
@@ -162,7 +209,7 @@ pub fn cpuUseTok(tables: anytype, source: []const u8, unit: *const syntax.Parsed
         const callee = lexer.sliceOf(source, &unit.tokens, i);
         for (decls.items(.is_compute), decls.items(.name_id), 0..) |is_compute, name_id, di| {
             if (!is_compute or !std.mem.eql(u8, unit.pool.slice(name_id), callee)) continue;
-            if (tableRefTok(tables, source, unit, di) != null) return i;
+            if ((hasTables(tables) and tableRefTok(tables, source, unit, di) != null) or hasGpuOnlyComputeOps(source, unit, di)) return i;
         }
     }
     return null;

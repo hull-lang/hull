@@ -68,6 +68,8 @@ pub fn emitRenderWgsl(
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
     var scratch_out: std.ArrayList(u8) = .empty;
 
     const decls = &unit.parse.decls;
@@ -108,11 +110,20 @@ pub fn emitRenderWgsl(
         diag_out,
     );
     try gpu_fn.checkReferencedTablesReservedCols(source, unit, bindings.items, diag_out);
+    for (bindings.items) |tbl| {
+        if (!tbl.is_workgroup) continue;
+        if (diag_out) |d| {
+            ctx_mod.populateDiag(d, error.UnsupportedWgsl, source, &unit.tokens, tbl.name, 0);
+            d.message = "`@workgroup hull` cannot be referenced from `@vertex` or `@fragment` shaders";
+            d.hint = "Workgroup SRAM (`var<workgroup>`) is valid only in `@compute fn`.";
+        }
+        return error.UnsupportedWgsl;
+    }
 
     const emitted_shared = try wgsl_structs.appendFilteredStructsWithShared(
         gpa,
         arena,
-        &out,
+        &body,
         layout,
         bindings.items,
         source,
@@ -121,33 +132,52 @@ pub fn emitRenderWgsl(
     );
     @memcpy(reachable.all_sigs[0..emitted_shared.len], emitted_shared);
 
-    for (varyings.items) |v| try emitVaryingStruct(gpa, &out, v);
+    var ext_flags: gpu_fn.ExtFlags = .{};
+    for (bindings.items) |tbl| {
+        for (tbl.columns.items) |*c| if (c.elem_type.isHalf()) {
+            ext_flags.uses_f16 = true;
+        };
+    }
+    for (varyings.items) |v| {
+        for (v.fields) |f| if (f.ty.isHalf()) {
+            ext_flags.uses_f16 = true;
+        };
+    }
 
-    if (bindings.items.len > 0) try out.append(gpa, '\n');
+    for (varyings.items) |v| try emitVaryingStruct(gpa, &body, v);
+
+    if (bindings.items.len > 0) try body.append(gpa, '\n');
     for (bindings.items, 0..) |tbl, i| {
         if (tbl.is_uniform) {
-            try out.print(gpa, "@group(0) @binding({d}) var<uniform> {s}{s}: {s}Uniform;\n", .{
+            try body.print(gpa, "@group(0) @binding({d}) var<uniform> {s}{s}: {s}Uniform;\n", .{
                 i, ir.wgsl_names.TABLE_BINDING_PREFIX, tbl.name, tbl.name,
             });
         } else {
             const suffix = if (tableHasAtomic(tbl)) "SlabRead" else "Slab";
-            try out.print(gpa, "@group(0) @binding({d}) var<storage, read> {s}{s}: {s}{s};\n", .{
+            try body.print(gpa, "@group(0) @binding({d}) var<storage, read> {s}{s}: {s}{s};\n", .{
                 i, ir.wgsl_names.TABLE_BINDING_PREFIX, tbl.name, tbl.name, suffix,
             });
         }
     }
 
-    try gpu_fn.emitGpuFns(gpa, arena, &out, source, unit, varyings.items, &reachable, true, diag_out);
+    try gpu_fn.emitGpuFns(gpa, arena, &body, source, unit, varyings.items, &reachable, true, &ext_flags, diag_out);
 
     for (entries.items) |e| {
-        var low = shared_fn.lowererFor(gpa, arena, &out, source, unit, e.decl_idx, reachable.all_sigs);
+        var low = shared_fn.lowererFor(gpa, arena, &body, source, unit, e.decl_idx, reachable.all_sigs);
         low.varyings = varyings.items;
         low.tables = e.aliases;
         low.stage = if (e.is_vertex) .vertex else .fragment;
         low.ret_ty = e.ret_ty;
         low.ret_struct = e.ret_struct;
         emitEntry(&low, unit, e) catch |err| return low.report(diag_out, err, declName(unit, e.decl_idx));
+        if (low.uses_f16) ext_flags.uses_f16 = true;
+        if (low.uses_subgroups) ext_flags.uses_subgroups = true;
     }
+
+    if (ext_flags.uses_f16) try out.appendSlice(gpa, "enable f16;\n");
+    if (ext_flags.uses_subgroups) try out.appendSlice(gpa, "enable subgroups;\n");
+    if (ext_flags.uses_f16 or ext_flags.uses_subgroups) try out.append(gpa, '\n');
+    try out.appendSlice(gpa, body.items);
     return try out.toOwnedSlice(gpa);
 }
 
@@ -279,6 +309,9 @@ fn parseEntry(
 
         if (attr.len == 0) {
             if (compute_sig.findTable(tables, tname)) |ti| {
+                if (tables[ti].is_workgroup) {
+                    return low.unsupported(ptype_tok, "`@workgroup hull` cannot be bound in render shaders", "Workgroup SRAM (`var<workgroup>`) is valid only in `@compute fn`.");
+                }
                 try bindTable(low.arena, bindings, &tables[ti]);
                 try aliases.append(low.arena, .{
                     .name = low.sliceAt(pname_tok),

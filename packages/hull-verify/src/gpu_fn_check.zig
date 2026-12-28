@@ -28,6 +28,7 @@ const SlabLayout = layout.SlabLayout;
 
 const VALUE_TYPES = [_][]const u8{
     "f32", "i32", "u32", "bool", "Vec2", "Vec3", "Vec4", "Quat", "Mat4",
+    "f16", "Vec2h", "Vec3h", "Vec4h", "Vec3u",
 };
 
 const GPU_BUILTINS = [_][]const u8{
@@ -38,7 +39,9 @@ const GPU_BUILTINS = [_][]const u8{
     "cross",       "length",       "distance",     "normalize",    "reflect",     "fract",      "sign",
     "fma",         "saturate",     "select",       "inverseSqrt",  "radians",     "degrees",    "hash_u32",
     "rand_f32",    "wrapping_add", "wrapping_mul", "wrapping_sub", "dpdx",        "dpdy",       "fwidth",
-    "bitcast_u32", "bitcast_f32", "f32_to_f16", "f16_to_f32",
+    "bitcast_u32", "bitcast_f32",  "f32_to_f16",   "f16_to_f32",
+    "workgroup_barrier", "storage_barrier", "subgroup_add", "subgroup_min", "subgroup_max", "subgroup_elect", "subgroup_broadcast",
+    "pack4x8snorm", "unpack4x8snorm", "pack4x8unorm", "unpack4x8unorm",
 };
 
 fn eql(a: []const u8, b: []const u8) bool {

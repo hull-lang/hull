@@ -110,7 +110,7 @@ fn dataViewAccess(col: *const schema.ColumnSpec) ?DvAccess {
         .f64_t => .{ .get_fn = "getFloat64", .set_fn = "setFloat64", .little_endian = true },
         .u64_t => .{ .get_fn = "getBigUint64", .set_fn = "setBigUint64", .little_endian = true },
         .i64_t => .{ .get_fn = "getBigInt64", .set_fn = "setBigInt64", .little_endian = true },
-        .unit_t, .utf8_t, .arena_t, .vec2_t, .vec3_t, .vec4_t, .quat_t, .mat4_t, .aabb_t => null,
+        .unit_t, .utf8_t, .arena_t, .vec2_t, .vec3_t, .vec4_t, .quat_t, .mat4_t, .aabb_t, .f16_t, .vec2h_t, .vec3h_t, .vec4h_t => null,
     };
 }
 

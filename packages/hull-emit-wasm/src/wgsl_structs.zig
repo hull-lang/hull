@@ -26,6 +26,10 @@ const WgslElem = struct {
 fn wgslElemInfo(st: schema.ScalarType) WgslElem {
     return switch (st) {
         .f32_t => .{ .wgsl_type = "f32", .align_bytes = 4, .elem_stride = 4, .note = "f32 (4B, align 4)" },
+        .f16_t => .{ .wgsl_type = "f16", .align_bytes = 2, .elem_stride = 2, .note = "f16 (2B, align 2)" },
+        .vec2h_t => .{ .wgsl_type = "vec2<f16>", .align_bytes = 4, .elem_stride = 4, .note = "vec2<f16> (4B, align 4)" },
+        .vec3h_t => .{ .wgsl_type = "vec3<f16>", .align_bytes = 8, .elem_stride = 8, .note = "vec3<f16> (8B, align 8)" },
+        .vec4h_t => .{ .wgsl_type = "vec4<f16>", .align_bytes = 8, .elem_stride = 8, .note = "vec4<f16> (8B, align 8)" },
         .i32_t => .{ .wgsl_type = "i32", .align_bytes = 4, .elem_stride = 4, .note = "i32 (4B, align 4)" },
         .u32_t, .handle_t => .{ .wgsl_type = "u32", .align_bytes = 4, .elem_stride = 4, .note = "u32 (4B, align 4)" },
         .vec2_t => .{ .wgsl_type = "vec2<f32>", .align_bytes = 8, .elem_stride = 8, .note = "vec2<f32> (8B, align 8)" },
@@ -177,6 +181,7 @@ fn appendWgslStructsFiltered(
 
     for (layout.tables.items) |*tbl| {
         if (!isTableIncluded(included, tbl)) continue;
+        if (tbl.is_workgroup) continue;
         if (tbl.layout_kind == .aosoa4) {
             try out.print(gpa, "\n// Table {s} omitted: CPU-only @layout(aosoa4)\n", .{tbl.name});
             continue;
@@ -280,7 +285,12 @@ fn appendTableStruct(gpa: std.mem.Allocator, out: *std.ArrayList(u8), tbl: *cons
         const info = columnInfo(c, view);
         const eff_align = @max(info.align_bytes, 4);
 
-        // Emit explicit u32 padding to align cursor right up to `c.rel_offset`
+        // Emit explicit padding to align cursor right up to `c.rel_offset` (incl. 2-byte f16 gap)
+        if (cursor % 4 == 2 and c.rel_offset > cursor) {
+            try out.print(gpa, "  _pad_h{d}: f16, // relOffset: {d}, bytes: 2\n", .{ pad_idx, cursor });
+            cursor += 2;
+            pad_idx += 1;
+        }
         const aligned_cursor = pir.alignUp(cursor, eff_align);
         if (c.rel_offset > aligned_cursor) {
             const pad_bytes = c.rel_offset - cursor;
@@ -359,6 +369,10 @@ fn appendTableStruct(gpa: std.mem.Allocator, out: *std.ArrayList(u8), tbl: *cons
     }
 
     // Trailing tail padding to match `tbl.total_bytes`
+    if (cursor % 4 == 2 and tbl.total_bytes > cursor) {
+        try out.print(gpa, "  _tail_pad_h: f16, // relOffset: {d}, bytes: 2\n", .{cursor});
+        cursor += 2;
+    }
     if (tbl.total_bytes > cursor) {
         const tail_words = (tbl.total_bytes - cursor) / 4;
         if (tail_words == 1) {

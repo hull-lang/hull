@@ -30,13 +30,15 @@ const KERNEL_BUILTINS = [_][]const u8{
     "bitcast_u32",  "bitcast_f32",  "f32_to_f16",    "f16_to_f32",
 };
 
-const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4" };
+const VECTOR_TYPES = [_][]const u8{ "Vec2", "Vec3", "Vec4", "Quat", "Mat4", "f16", "Vec2h", "Vec3h", "Vec4h", "Vec3u" };
 
 const GPU_EXTRA_BUILTINS = [_][]const u8{
     "tan",       "asin",        "acos",        "atan",    "sinh",      "cosh",
     "step",      "dot",         "cross",       "length",
     "distance",  "normalize",   "reflect",     "saturate", "select",   "inverseSqrt", "radians",
-    "degrees",
+    "degrees",   "workgroup_barrier", "storage_barrier",
+    "subgroup_add", "subgroup_min", "subgroup_max", "subgroup_elect", "subgroup_broadcast",
+    "atomic_exchange", "pack4x8snorm", "unpack4x8snorm", "pack4x8unorm", "unpack4x8unorm",
 };
 
 fn inList(list: []const []const u8, name: []const u8) bool {
@@ -90,12 +92,41 @@ const Checker = struct {
         }
 
         var gid_count: usize = 0;
+        var builtin_count: usize = 0;
+        var seen_builtins: [8][]const u8 = undefined;
+        var seen_builtin_len: usize = 0;
         var it = compute_sig.params(self.unit, self.decl_idx);
         while (it.next()) |p| {
             const type_name = self.word(p.type_tok);
+            if (p.builtin_ann_tok) |ann_tok| {
+                if (!std.mem.eql(u8, self.word(ann_tok), "@builtin") or p.builtin_tok == null) {
+                    try self.emit(ann_tok, "E_COMPUTE_FN_SIGNATURE", "invalid parameter annotation on `@compute fn`", "Use `@builtin(local_invocation_index)` or another WGSL compute builtin.");
+                    continue;
+                }
+                const bt = p.builtin_tok.?;
+                const bname = self.word(bt);
+                const valid_ty = std.mem.eql(u8, type_name, "u32") or
+                    (compute_sig.isVec3ComputeBuiltin(bname) and std.mem.eql(u8, type_name, "Vec3u"));
+                const dup = for (seen_builtins[0..seen_builtin_len]) |prev| {
+                    if (std.mem.eql(u8, prev, bname)) break true;
+                } else false;
+                if (!compute_sig.isComputeBuiltin(bname) or p.is_mut or !valid_ty) {
+                    try self.emit(bt, "E_COMPUTE_FN_SIGNATURE", "invalid `@builtin(...)` parameter on `@compute fn`", "Use `@builtin(local_invocation_index) lid: u32`, `@builtin(workgroup_id) wid: u32` (or `Vec3u`), `@builtin(local_invocation_id)`, `@builtin(global_invocation_id)`, `@builtin(num_workgroups)`, `@builtin(subgroup_invocation_id)`, or `@builtin(subgroup_size)`.");
+                } else if (dup) {
+                    try self.emit(bt, "E_COMPUTE_FN_SIGNATURE", "duplicate `@builtin(...)` parameter on `@compute fn`", "Declare each compute builtin at most once per kernel.");
+                } else {
+                    if (seen_builtin_len < seen_builtins.len) {
+                        seen_builtins[seen_builtin_len] = bname;
+                        seen_builtin_len += 1;
+                    }
+                    builtin_count += 1;
+                    try self.checkName(p.name_tok);
+                }
+                continue;
+            }
             if (compute_sig.findTable(self.slabs, type_name) != null) continue;
             if (!compute_sig.isGidType(type_name) or p.is_mut) {
-                try self.emit(p.type_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` parameter is not a hull table or an invocation id", "Use one to three immutable `u32` or `i32` parameters and hull table parameters. Read other numbers from a table.");
+                try self.emit(p.type_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` parameter is not a hull table or an invocation id", "Use one to three immutable `u32` or `i32` parameters, `@builtin(...)` compute parameters, and hull table parameters.");
             } else {
                 gid_count += 1;
                 if (gid_count == 4) {
@@ -104,8 +135,10 @@ const Checker = struct {
                 try self.checkName(p.name_tok);
             }
         }
-        if (gid_count == 0) {
-            try self.emit(name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has no invocation-id parameter", "Add one immutable `u32` or `i32` parameter, for example `fn step(i: u32, b: mut Bodies)`.");
+        if (gid_count == 0 and builtin_count == 0) {
+            try self.emit(name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` has no invocation-id parameter", "Add an immutable `u32`/`i32` parameter or `@builtin(local_invocation_index)` / `@builtin(workgroup_id)`.");
+        } else if (gid_count > 0 and builtin_count > 0) {
+            try self.emit(name_tok, "E_COMPUTE_FN_SIGNATURE", "`@compute fn` cannot mix plain invocation-id parameters with `@builtin(...)` parameters", "Use `@builtin(global_invocation_id)` alongside `@builtin(local_invocation_index)` / `@builtin(workgroup_id)`.");
         }
 
         for (name_tok..body_start) |tok| switch (self.tags[tok]) {
@@ -155,7 +188,7 @@ const Checker = struct {
 
     fn checkCall(self: *const Checker, tok: usize) !void {
         const callee = self.word(tok);
-        if (std.mem.eql(u8, callee, "atomic_add")) return self.checkAtomicTarget(tok);
+        if (std.mem.eql(u8, callee, "atomic_add") or std.mem.eql(u8, callee, "atomic_exchange")) return self.checkAtomicTarget(tok);
         const decls = &self.unit.parse.decls;
         const gpu_only = ir.gpu_only.isGpuOnlyKernel(self.slabs, self.source, self.unit, self.decl_idx);
         for (decls.items(.name_id), decls.items(.is_shared), decls.items(.is_gpu_fn), 0..) |name_id, is_shared, is_gpu_fn, di| {
@@ -192,10 +225,12 @@ const Checker = struct {
         const decls = &self.unit.parse.decls;
         const end: usize = decls.items(.end_tok)[self.decl_idx];
         for (decls.items(.body_start_tok)[self.decl_idx]..end) |tok| {
-            if (self.tags[tok] != .ident or !std.mem.eql(u8, self.word(tok), "atomic_add")) continue;
+            if (self.tags[tok] != .ident) continue;
+            const w = self.word(tok);
+            if (!std.mem.eql(u8, w, "atomic_add") and !std.mem.eql(u8, w, "atomic_exchange")) continue;
             const next = scan.skipComments(self.tags, tok + 1, end);
             if (next >= end or self.tags[next] != .l_paren) continue;
-            try self.emit(tok, "E_COMPUTE_FN_ATOMIC", "`atomic_add` is available only in a `@compute fn`", "Use `Table.col[i] = wrapping_add(Table.col[i], value)`.");
+            try self.emit(tok, "E_COMPUTE_FN_ATOMIC", "`atomic_add` and `atomic_exchange` are available only in a `@compute fn`", "Use plain updates or `wrapping_add` in CPU code.");
         }
     }
 

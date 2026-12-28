@@ -22,9 +22,9 @@ pub const TOPICS = [_]Topic{
     },
     .{
         .id = "compute",
-        .max_bytes = 4200,
+        .max_bytes = 5200,
         .title = "Shared Math & GPU Compute",
-        .summary = "@shared fn, @compute(x[,y[,z]]), gpu hull, atomic_add, deterministic RNG, unrolling",
+        .summary = "@shared fn, @compute(x[,y[,z]]), gpu/@workgroup hull, @builtin, f16, barriers, subgroups, atomics",
         .body = @embedFile("compute.md"),
     },
     .{

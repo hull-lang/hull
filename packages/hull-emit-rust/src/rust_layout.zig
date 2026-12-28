@@ -30,7 +30,7 @@ fn rustElemInfo(st: schema.ScalarType) RustElem {
         .f64_t => .{ .rust_type = "[u32; 2]", .elem_stride = 8, .note = "f64 bits (2x u32)" },
         .i64_t => .{ .rust_type = "[u32; 2]", .elem_stride = 8, .note = "i64 bits (2x u32)" },
         .u64_t => .{ .rust_type = "[u32; 2]", .elem_stride = 8, .note = "u64 bits (2x u32)" },
-        .u16_t, .i16_t, .u8_t, .i8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => .{
+        .u16_t, .i16_t, .u8_t, .i8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t, .f16_t, .vec2h_t, .vec3h_t, .vec4h_t => .{
             .rust_type = "u32",
             .elem_stride = 4,
             .packed_words = true,
@@ -186,6 +186,7 @@ pub fn appendRustLayout(gpa: std.mem.Allocator, out: *std.ArrayList(u8), layout:
     }
 
     for (layout.tables.items) |*tbl| {
+        if (tbl.is_workgroup) continue;
         try out.print(gpa,
             \\
             \\// Table `{s}`: capacity={d}, {s}={d}, totalBytes={d}

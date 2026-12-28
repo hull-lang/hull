@@ -30,7 +30,7 @@ pub fn parseComponent(low: *Lowerer, field_tok: usize, base: Expr) CompileError!
         return low.fail(field_tok, error.UnknownIdentifier, "varying struct has no field with this name");
     }
     const lanes = base.ty.lanes();
-    const ty = Ty.ofLanes(field.len);
+    const ty = Ty.ofElemLanes(base.ty.elemTy(), field.len);
     const set: []const u8 = if (std.mem.indexOfScalar(u8, "rgba", field[0]) != null) "rgba" else "xyzw";
     var valid = lanes > 0 and ty != null;
     for (field) |c| {
@@ -70,6 +70,7 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         return cap;
     }
     if (std.mem.eql(u8, field, "len") or std.mem.eql(u8, field, "count")) {
+        if (alias.table.is_workgroup) return low.unsupported(field_tok, "`@workgroup hull` has no runtime `.len`", "Workgroup SRAM arrays have fixed compile-time sizes.");
         if (alias.table.is_uniform) return low.unsupported(field_tok, "`uniform hull` has no runtime `.len`", "Uniform buffers have fixed std140 fields.");
         return .{ .text = try low.text("i32({s}._len)", .{alias.binding}), .ty = .i32_t, .stable = true };
     }
@@ -82,7 +83,10 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
     }
 
     const is_array = col.is_array or col.len > 1;
-    var place = try low.text("{s}.{s}", .{ alias.binding, col.name });
+    var place = if (alias.table.is_workgroup)
+        try low.text("_wg_{s}_{s}", .{ alias.table.name, col.name })
+    else
+        try low.text("{s}.{s}", .{ alias.binding, col.name });
     if (low.accept(.l_bracket)) {
         const index = try parseIndex(low, col.len);
         if (is_array) {
@@ -95,14 +99,19 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
     }
 
     const ty: Ty = switch (col.elem_type) {
+        .f16_t => .f16_t,
         .f32_t => .f32_t,
         .i32_t => .i32_t,
         .vec2_t => .vec2_t,
         .vec3_t => .vec3_t,
         .vec4_t, .quat_t => .vec4_t,
+        .vec2h_t => .vec2h_t,
+        .vec3h_t => .vec3h_t,
+        .vec4h_t => .vec4h_t,
         .mat4_t => .mat4_t,
         else => .u32_t,
     };
+    if (ty.isHalf()) low.uses_f16 = true;
     const e: Expr = .{ .text = place, .ty = ty, .place = if (alias.is_writable) .writable else .immutable_table };
     if (col.is_atomic and !low.isRenderStage()) return .{
         .text = try low.text("{s}(&{s})", .{ try low.callee(field_tok, "atomicLoad"), place }),
@@ -110,7 +119,7 @@ pub fn parseTableAccess(low: *Lowerer, alias: TableAlias) CompileError!Expr {
         .place = e.place,
         .atomic_place = place,
     };
-    if (ty.lanes() == 0 or low.allowsRichColumns()) return e;
+    if (ty.lanes() == 0 or low.allowsRichColumns() or alias.table.is_workgroup) return e;
     if (!low.accept(.dot)) {
         return low.unsupported(field_tok, "vector column is used without a component", "Select one component, for example `.x`.");
     }

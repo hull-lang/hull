@@ -51,33 +51,6 @@ fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn isAluBuiltin(name: []const u8) bool {
-    const fns = [_][]const u8{
-        "abs", "acos", "asin", "atan", "atan2", "ceil", "clamp", "cos", "cosh", "cross", "degrees",
-        "determinant", "distance", "dot", "exp", "exp2", "floor", "fma", "fract", "inverseSqrt",
-        "length", "log", "log2", "max", "min", "mix", "normalize", "pow", "radians", "reflect",
-        "refract", "round", "saturate", "select", "sign", "sin", "sinh", "smoothstep", "sqrt", "step",
-        "tan", "tanh", "transpose", "trunc",
-        "subgroupAdd", "subgroupExclusiveAdd", "subgroupInclusiveAdd", "subgroupMul", "subgroupMin",
-        "subgroupMax", "subgroupBroadcast", "subgroupBroadcastFirst", "subgroupShuffle",
-    };
-    for (fns) |f| if (eql(name, f)) return true;
-    return false;
-}
-
-fn isMemBuiltin(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "textureLoad") or
-        std.mem.startsWith(u8, name, "textureStore") or
-        std.mem.startsWith(u8, name, "textureSample") or
-        std.mem.startsWith(u8, name, "atomic");
-}
-
-fn isAluPunct(txt: []const u8) bool {
-    const ops = [_][]const u8{ "+", "-", "*", "/", "%", "&", "|", "^", "<", ">" };
-    for (ops) |op| if (eql(txt, op)) return true;
-    return false;
-}
-
 fn collectGlobals(
     gpa: std.mem.Allocator,
     wgsl: []const u8,
@@ -142,6 +115,13 @@ fn collectParamWidths(
     }
 }
 
+const LoopSpan = struct {
+    header_tok: usize,
+    repeat_tok: usize,
+    body_l: usize,
+    body_r: usize,
+};
+
 fn analyzeFunc(
     gpa: std.mem.Allocator,
     wgsl: []const u8,
@@ -159,8 +139,8 @@ fn analyzeFunc(
     const locals = &out.locals;
     var scope_ends: std.ArrayList(usize) = .empty;
     defer scope_ends.deinit(gpa);
-    var loop_ends: std.ArrayList(usize) = .empty;
-    defer loop_ends.deinit(gpa);
+    var loop_spans: std.ArrayList(LoopSpan) = .empty;
+    defer loop_spans.deinit(gpa);
 
     if (f.fn_kw + 2 < f.body_l and toks[f.fn_kw + 2].kind == .l_paren) {
         const rp = layout.findClose(toks, f.fn_kw + 2, .l_paren, .r_paren) orelse f.body_l;
@@ -183,31 +163,39 @@ fn analyzeFunc(
     }
 
     try scope_ends.append(gpa, f.body_r);
-    var pending_loop = false;
     var i = f.body_l + 1;
     while (i < f.body_r) : (i += 1) {
         const t = toks[i];
         if (t.kind == .l_brace) {
             const close = layout.findClose(toks, i, .l_brace, .r_brace) orelse f.body_r;
             try scope_ends.append(gpa, close);
-            if (pending_loop) {
-                try loop_ends.append(gpa, close);
-                pending_loop = false;
-            }
             continue;
         }
         if (t.kind == .r_brace) {
             if (scope_ends.items.len > 1) _ = scope_ends.pop();
-            if (loop_ends.items.len > 0 and loop_ends.items[loop_ends.items.len - 1] == i) _ = loop_ends.pop();
+            while (loop_spans.items.len > 0 and loop_spans.items[loop_spans.items.len - 1].body_r == i) {
+                _ = loop_spans.pop();
+            }
             continue;
         }
-        if ((t.kind == .punct and isAluPunct(t.text)) or t.kind == .lt or t.kind == .gt) {
+        if ((t.kind == .punct and ty.isAluPunct(t.text)) or t.kind == .lt or t.kind == .gt) {
             out.alu_ops += 1;
             continue;
         }
         if (t.kind != .ident) continue;
         if (eql(t.text, "for") or eql(t.text, "while") or eql(t.text, "loop")) {
-            pending_loop = true;
+            if (ty.findLoopBodyL(toks, i, f.body_r)) |body_l| {
+                const body_r = layout.findClose(toks, body_l, .l_brace, .r_brace) orelse f.body_r;
+                var repeat_tok = i;
+                if (eql(t.text, "for")) {
+                    var s = i + 1;
+                    while (s < body_l) : (s += 1) if (toks[s].kind == .semi) {
+                        repeat_tok = s + 1;
+                        break;
+                    };
+                }
+                try loop_spans.append(gpa, .{ .header_tok = i, .repeat_tok = repeat_tok, .body_l = body_l, .body_r = body_r });
+            }
             continue;
         }
         if (eql(t.text, "let") or eql(t.text, "var")) {
@@ -221,11 +209,20 @@ fn analyzeFunc(
                     ty_str = ty.inferInitType(wgsl, toks, j + 2, f.body_r, locals.items, globals, fn_rets, aliases, structs);
                 }
                 const w = ty.typeScalarWidth(ty_str, aliases, structs, 0);
+                var sc_end = scope_ends.items[scope_ends.items.len - 1];
+                var init_last = j;
+                if (loop_spans.items.len > 0) {
+                    const top_lp = loop_spans.items[loop_spans.items.len - 1];
+                    if (top_lp.header_tok < j and j < top_lp.body_l) {
+                        sc_end = top_lp.body_r;
+                        init_last = top_lp.body_r;
+                    }
+                }
                 try locals.append(gpa, .{
                     .name = toks[j].text,
                     .decl_tok = j,
-                    .last_use = j,
-                    .scope_end = scope_ends.items[scope_ends.items.len - 1],
+                    .last_use = init_last,
+                    .scope_end = sc_end,
                     .width = w,
                     .type_str = ty_str,
                 });
@@ -236,7 +233,7 @@ fn analyzeFunc(
         if (i > f.body_l and ty.isDot(toks[i - 1])) continue;
 
         if (i + 1 < f.body_r and toks[i + 1].kind == .l_paren) {
-            if (isAluBuiltin(t.text)) out.alu_ops += 1 else if (isMemBuiltin(t.text)) out.mem_ops += 1 else if (fn_index.get(t.text)) |callee| try out.calls.append(gpa, .{ .callee = callee, .tok = i });
+            if (ty.isAluBuiltin(t.text)) out.alu_ops += 1 else if (ty.isMemBuiltin(t.text)) out.mem_ops += 1 else if (fn_index.get(t.text)) |callee| try out.calls.append(gpa, .{ .callee = callee, .tok = i });
             continue;
         }
 
@@ -247,10 +244,13 @@ fn analyzeFunc(
             const lv = &locals.items[k];
             if (i <= lv.scope_end and eql(lv.name, t.text)) {
                 var end_tok = i;
-                for (loop_ends.items) |le| if (lv.decl_tok < le and end_tok < le) {
-                    // A local declared in the loop body is dead after its own block.
-                    end_tok = @min(le, lv.scope_end);
-                };
+                for (loop_spans.items) |lp| {
+                    // Only locals declared outside a loop and used in its repeating region stay live across back-edges.
+                    if (lv.decl_tok < lp.header_tok and i >= lp.repeat_tok and i <= lp.body_r) {
+                        const loop_end = @min(lp.body_r, lv.scope_end);
+                        if (loop_end > end_tok) end_tok = loop_end;
+                    }
+                }
                 if (end_tok > lv.last_use) lv.last_use = end_tok;
                 matched_local = true;
                 break;

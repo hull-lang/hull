@@ -85,6 +85,8 @@ pub const TableLayout = struct {
     is_gpu_only: bool = false,
     /// `uniform hull`: 16-byte std140 WGSL uniform struct (no `_len`/`_gen` header).
     is_uniform: bool = false,
+    /// `@workgroup hull`: workgroup-shared SRAM table (`var<workgroup>`, 0 B Wasm RAM, 0 bindings).
+    is_workgroup: bool = false,
     /// `@ephemeral hull`: transient CPU table excluded from `hull_slab_hash` and `hull_reset_authoritative`.
     is_ephemeral: bool = false,
     layout_kind: syntax.ast.LayoutKind = .soa,
@@ -136,7 +138,7 @@ pub const SlabLayout = struct {
     /// GPU buffer bytes of all `gpu hull` tables. `total_bytes` does not include them.
     pub fn gpuBytes(self: *const SlabLayout) u32 {
         var sum: u32 = 0;
-        for (self.tables.items) |*t| if (t.is_gpu_only) {
+        for (self.tables.items) |*t| if (t.is_gpu_only and !t.is_workgroup) {
             sum +|= t.total_bytes;
         };
         return sum;
@@ -283,6 +285,7 @@ pub fn scalarTypeName(st: schema.ScalarType) []const u8 {
         .enum_t => "enum",   .utf8_t => "utf8",   .arena_t => "arena", .unit_t => "unit",
         .vec2_t => "vec2",   .vec3_t => "vec3",   .vec4_t => "vec4",   .quat_t => "quat",
         .mat4_t => "mat4",   .aabb_t => "aabb",
+        .f16_t => "f16",     .vec2h_t => "vec2h", .vec3h_t => "vec3h", .vec4h_t => "vec4h",
     };
 }
 
@@ -311,7 +314,9 @@ pub fn colTypedArray(col: *const ColLayout) TypedArrayInfo {
         .i32_t => .{ .ctor = "Int32Array", .lanes = 1 },
         .u32_t, .handle_t => .{ .ctor = "Uint32Array", .lanes = 1 },
         .i16_t => .{ .ctor = "Int16Array", .lanes = 1 },
-        .u16_t => .{ .ctor = "Uint16Array", .lanes = 1 },
+        .u16_t, .f16_t => .{ .ctor = "Uint16Array", .lanes = 1 },
+        .vec2h_t => .{ .ctor = "Uint16Array", .lanes = 2 },
+        .vec3h_t, .vec4h_t => .{ .ctor = "Uint16Array", .lanes = 4 },
         .i8_t => .{ .ctor = "Int8Array", .lanes = 1 },
         .u8_t, .bool_t, .enum_t, .utf8_t, .arena_t, .unit_t => .{ .ctor = "Uint8Array", .lanes = 1 },
         .u64_t => .{ .ctor = "BigUint64Array", .lanes = 1 },
@@ -321,8 +326,8 @@ pub fn colTypedArray(col: *const ColLayout) TypedArrayInfo {
 
 pub fn colLanes(st: schema.ScalarType) u32 {
     return switch (st) {
-        .vec2_t => 2,
-        .vec3_t, .vec4_t, .quat_t => 4,
+        .vec2_t, .vec2h_t => 2,
+        .vec3_t, .vec4_t, .quat_t, .vec3h_t, .vec4h_t => 4,
         .aabb_t => 8,
         .mat4_t => 16,
         else => 1,
@@ -344,7 +349,9 @@ pub fn isBuiltinName(name: []const u8) bool {
 pub fn isVectorTypeName(name: []const u8) bool {
     return std.mem.eql(u8, name, "Vec2") or std.mem.eql(u8, name, "Vec3") or
         std.mem.eql(u8, name, "Vec4") or std.mem.eql(u8, name, "Quat") or
-        std.mem.eql(u8, name, "Mat4");
+        std.mem.eql(u8, name, "Mat4") or std.mem.eql(u8, name, "f16") or
+        std.mem.eql(u8, name, "Vec2h") or std.mem.eql(u8, name, "Vec3h") or
+        std.mem.eql(u8, name, "Vec4h") or std.mem.eql(u8, name, "Vec3u");
 }
 
 /// Returns true if `unit` contains at least one top-level `action` or `fn` declaration with a `{ ... }` body.

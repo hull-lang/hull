@@ -431,6 +431,7 @@ test {
     _ = @import("tests_handles_match.zig");
     _ = @import("tests_shared_fn.zig");
     _ = @import("tests_compute_fn.zig");
+    _ = @import("tests_compute_gpu_primitives.zig");
     _ = @import("tests_compute_grid.zig");
     _ = @import("tests_wgsl_lower.zig");
     _ = @import("tests_render_wgsl.zig");

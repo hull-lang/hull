@@ -6,6 +6,7 @@ const std = @import("std");
 const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const expr_mod = @import("wgsl_expr.zig");
+const call_ext = @import("wgsl_call_ext.zig");
 const rng = @import("wasm_rng.zig");
 const math_ext = @import("wasm_math_ext.zig");
 
@@ -44,6 +45,9 @@ const Shape = enum {
     hash_u32,
     rand_f32,
     atomic_add,
+    atomic_exchange,
+    pack4x8,
+    unpack4x8,
     wrapping_add,
     wrapping_mul,
     wrapping_sub,
@@ -53,6 +57,10 @@ const Shape = enum {
     bitcast_f32,
     f32_to_f16,
     f16_to_f32,
+    barrier,
+    subgroup_unary,
+    subgroup_elect,
+    subgroup_broadcast,
 };
 
 const builtins = std.StaticStringMap(Shape).initComptime(.{
@@ -77,12 +85,19 @@ const builtins = std.StaticStringMap(Shape).initComptime(.{
     .{ "max", .min_max },               .{ "clamp", .clamp },
     .{ "mix", .mix },                   .{ "smoothstep", .smoothstep },
     .{ "select", .select },             .{ "atomic_add", .atomic_add },
+    .{ "atomic_exchange", .atomic_exchange },
+    .{ "pack4x8snorm", .pack4x8 },      .{ "pack4x8unorm", .pack4x8 },
+    .{ "unpack4x8snorm", .unpack4x8 },  .{ "unpack4x8unorm", .unpack4x8 },
     .{ "hash_u32", .hash_u32 },         .{ "rand_f32", .rand_f32 },
     .{ "wrapping_add", .wrapping_add }, .{ "wrapping_mul", .wrapping_mul },
     .{ "wrapping_sub", .wrapping_sub }, .{ "dpdx", .deriv },
     .{ "dpdy", .deriv },                .{ "fwidth", .deriv },
     .{ "bitcast_u32", .bitcast_u32 },   .{ "bitcast_f32", .bitcast_f32 },
     .{ "f32_to_f16", .f32_to_f16 },     .{ "f16_to_f32", .f16_to_f32 },
+    .{ "workgroup_barrier", .barrier }, .{ "storage_barrier", .barrier },
+    .{ "subgroup_add", .subgroup_unary }, .{ "subgroup_min", .subgroup_unary },
+    .{ "subgroup_max", .subgroup_unary }, .{ "subgroup_elect", .subgroup_elect },
+    .{ "subgroup_broadcast", .subgroup_broadcast },
 });
 
 /// Builtins that emitted code calls even when the `.hull` source does not name them.
@@ -102,7 +117,8 @@ pub fn parseCall(low: *Lowerer, name_tok: usize) CompileError!Expr {
     if (low.findFn(name)) |f| return parseUserCall(low, name_tok, f);
     if (low.findVarying(name)) |vi| return parseVaryingCtor(low, name_tok, vi);
     if (Ty.fromHull(name)) |ty| {
-        if (ty.lanes() > 0 or ty == .mat4_t) return parseConstructor(low, name_tok, ty);
+        if (ty.isHalf()) low.uses_f16 = true;
+        if (ty.lanes() > 0 or ty == .mat4_t) return call_ext.parseConstructor(low, name_tok, ty);
         var e = try low.coerce(name_tok, try parseArg(low, ty), ty);
         try closeCall(low, true);
         e.int_lit = false;
@@ -193,38 +209,9 @@ fn parseVaryingCtor(low: *Lowerer, name_tok: usize, vi: u16) CompileError!Expr {
     return res;
 }
 
-/// `Vec3(x, y, z)`, `Vec3(xy, z)`, `Vec3(s)`, `Mat4(c0, c1, c2, c3)`, or 16 matrix scalars.
-fn parseConstructor(low: *Lowerer, name_tok: usize, ty: Ty) CompileError!Expr {
-    var args: std.ArrayList(Expr) = .empty;
-    var components: u32 = 0;
-    while (low.peek() != .r_paren) {
-        low.skipComments();
-        const tok = low.pos;
-        var arg = try parseArg(low, .f32_t);
-        if (arg.ty.lanes() == 0) arg = try low.coerce(tok, arg, .f32_t);
-        components += @max(1, arg.ty.lanes());
-        try args.append(low.arena, arg);
-        if (!low.accept(.comma)) break;
-    }
-    try closeCall(low, false);
-    const is_splat = ty != .mat4_t and args.items.len == 1 and args.items[0].ty == .f32_t;
-    const all_columns = for (args.items) |a| {
-        if (a.ty != .vec4_t) break false;
-    } else true;
-    const all_scalars = for (args.items) |a| {
-        if (a.ty != .f32_t) break false;
-    } else true;
-    const needed = if (ty == .mat4_t) 16 else ty.lanes();
-    const shape_ok = ty != .mat4_t or all_columns or all_scalars;
-    if (!is_splat and (components != needed or !shape_ok)) {
-        return low.fail(name_tok, error.ArityMismatch, "constructor arguments do not fill the type exactly");
-    }
-    return finish(low, name_tok, ty.wgsl(), ty, args.items);
-}
-
-/// Parses a float argument. Scalars convert to f32 and vectors stay unchanged.
+/// Parses a float argument. Scalars convert to f32 unless already f16, and vectors stay unchanged.
 fn floatArg(low: *Lowerer, e: Expr) CompileError!Expr {
-    return if (e.ty.lanes() > 0) e else low.coerce(low.pos, e, .f32_t);
+    return if (e.ty.lanes() > 0 or e.ty == .f16_t) e else low.coerce(low.pos, e, .f32_t);
 }
 
 fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) CompileError!Expr {
@@ -246,7 +233,20 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
             const helper = if (shape == .hash_u32) "_hull_hash_u32" else "_hull_rand_f32";
             return finish(low, tok, helper, if (shape == .hash_u32) .u32_t else .f32_t, &.{seed});
         },
-        .atomic_add => return parseAtomicAdd(low, tok),
+        .atomic_add => return parseAtomicOp(low, tok, "atomicAdd"),
+        .atomic_exchange => return parseAtomicOp(low, tok, "atomicExchange"),
+        .pack4x8 => {
+            if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+            const v = try expr_mod.parseExprAs(low, .vec4_t);
+            try closeCall(low, true);
+            return finish(low, tok, name, .u32_t, &.{v});
+        },
+        .unpack4x8 => {
+            if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
+            const u = try expr_mod.parseExprAs(low, .u32_t);
+            try closeCall(low, true);
+            return finish(low, tok, name, .vec4_t, &.{u});
+        },
         .wrapping_add => return parseWrapping(low, tok, .add),
         .wrapping_mul => return parseWrapping(low, tok, .mul),
         .wrapping_sub => return parseWrapping(low, tok, .sub),
@@ -274,6 +274,10 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
             low.inlined_bytes +|= math_ext.WGSL_F16_TO_F32.len;
             return finish(low, tok, "_hull_f16_to_f32", .f32_t, &.{h});
         },
+        .barrier => return call_ext.parseBarrier(low, tok, name),
+        .subgroup_unary => return call_ext.parseSubgroupUnary(low, tok, name),
+        .subgroup_elect => return call_ext.parseSubgroupElect(low, tok),
+        .subgroup_broadcast => return call_ext.parseSubgroupBroadcast(low, tok),
         else => {},
     }
 
@@ -290,21 +294,21 @@ fn parseBuiltin(low: *Lowerer, tok: usize, name: []const u8, shape: Shape) Compi
     try closeCall(low, true);
 
     const ty = args[0].ty;
-    // `mix(vecN, vecN, f32)` is the only builtin here that accepts different argument types.
-    const same_count = if (shape == .mix and args[2].ty == .f32_t) 2 else arg_count;
+    // `mix(vecN, vecN, f32)` / `mix(vecNh, vecNh, f16)` accepts scalar factor.
+    const same_count = if (shape == .mix and args[2].ty == ty.elemTy()) 2 else arg_count;
     for (args[1..same_count]) |arg| if (arg.ty != ty) {
         return low.fail(tok, error.TypeMismatch, "builtin arguments have different types");
     };
     const accepts = switch (shape) {
-        .vec_unary, .vec_binary, .dot => ty.lanes() > 0,
-        .vec3_binary => ty == .vec3_t,
+        .vec_unary, .vec_binary, .dot => ty.lanes() > 0 and ty.elemTy().isFloat(),
+        .vec3_binary => ty == .vec3_t or ty == .vec3h_t,
         else => true,
     };
     if (!accepts) return low.fail(tok, error.TypeMismatch, "builtin does not accept this argument type");
     if (shape == .smoothstep) try checkSmoothstepEdges(low, tok, args[0], args[1]);
 
     const ret: Ty = switch (shape) {
-        .measure, .measure_binary, .dot => .f32_t,
+        .measure, .measure_binary, .dot => ty.elemTy(),
         else => ty,
     };
     return finish(low, tok, name, ret, args[0..arg_count]);
@@ -349,29 +353,32 @@ fn parseWrapping(low: *Lowerer, tok: usize, op: val.BinOp) CompileError!Expr {
     return expr_mod.finishBinary(low, tok, op, ty, try low.coerce(tok, a, ty), try low.coerce(tok, b, ty));
 }
 
-/// `atomic_add(Table.col[i], value)`. The result is the value before the addition.
-fn parseAtomicAdd(low: *Lowerer, tok: usize) CompileError!Expr {
+/// `atomic_add` / `atomic_exchange(Table.col[i], value)`. The result is the value before the op.
+fn parseAtomicOp(low: *Lowerer, tok: usize, wgsl_name: []const u8) CompileError!Expr {
     low.skipComments();
     const target_tok = low.pos;
     const target = try expr_mod.parsePostfix(low, null);
     const place = target.atomic_place orelse
-        return low.failWith(target_tok, error.AtomicTarget, "`atomic_add` target is not a u32 or i32 array column", "Write `atomic_add(Table.col[i], value)`.");
+        return low.failWith(target_tok, error.AtomicTarget, "atomic target is not a u32 or i32 array column", "Write `atomic_add(Table.col[i], value)` or `atomic_exchange(Table.col[i], value)`.");
     switch (target.place) {
         .writable => {},
-        .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "`atomic_add` changes a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
-        else => return low.failWith(target_tok, error.AtomicTarget, "`atomic_add` target is not a table column", "Write `atomic_add(Table.col[i], value)`."),
+        .immutable_table => return low.failWith(target_tok, error.InvalidAssignTarget, "atomic op changes a table parameter that is not `mut`", "Declare the parameter as `mut`, for example `b: mut Bodies`."),
+        else => return low.failWith(target_tok, error.AtomicTarget, "atomic target is not a table column", "Write `atomic_add(Table.col[i], value)`."),
     }
     try expectComma(low);
     if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);
     const amount = try expr_mod.parseExprAs(low, target.ty);
     try closeCall(low, true);
     low.atomic_add_count += 1;
-    return .{ .text = try low.text("{s}(&{s}, {s})", .{ try low.callee(tok, "atomicAdd"), place, amount.text }), .ty = target.ty };
+    return .{ .text = try low.text("{s}(&{s}, {s})", .{ try low.callee(tok, wgsl_name), place, amount.text }), .ty = target.ty };
 }
 
 fn sameType(low: *Lowerer, tok: usize, a: Expr, b: Expr) CompileError![2]Expr {
     if (a.ty == .bool_t or b.ty == .bool_t) return low.fail(tok, error.TypeMismatch, "builtin does not accept a bool argument");
     if (a.ty.lanes() > 0 and a.ty == b.ty) return .{ a, b };
+    if (a.ty == .f16_t and b.ty == .f16_t) return .{ a, b };
+    if (a.ty == .f16_t and b.value != null) return .{ a, try low.coerce(tok, b, .f16_t) };
+    if (b.ty == .f16_t and a.value != null) return .{ try low.coerce(tok, a, .f16_t), b };
     if (a.ty == .f32_t or b.ty == .f32_t) return .{ try low.coerce(tok, a, .f32_t), try low.coerce(tok, b, .f32_t) };
     if (!a.ty.isInt() or !b.ty.isInt()) return low.fail(tok, error.TypeMismatch, "builtin arguments have different types");
     const ty = try expr_mod.resolveIntPair(low, tok, a, b);

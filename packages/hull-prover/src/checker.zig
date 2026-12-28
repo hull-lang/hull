@@ -69,7 +69,7 @@ pub fn proveAction(gpa: std.mem.Allocator, source: []const u8, unit: *const synt
     }
     if (env.reachable) try ctx.execBlock(&env, act.body, true);
     if (env.reachable and act.ensures_len > 0) try ctx.verifyEnsures(&env, act.span);
-    if (act.is_compute) try race.checkComputeRaces(gpa, source, unit, act, &proof, report);
+    if (act.is_compute and !act.skip_race_check) try race.checkComputeRaces(gpa, source, unit, act, &proof, report);
     return proof;
 }
 

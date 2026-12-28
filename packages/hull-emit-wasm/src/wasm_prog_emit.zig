@@ -89,7 +89,7 @@ fn dropGpuOnlyKernels(
     diag_out: ?*CompileDiag,
 ) ctx_mod.CompileError!void {
     const tables = ir_mod.tables.items;
-    if (!ir.gpu_only.hasTables(tables) and !ir.gpu_only.hasGpuFns(unit)) return;
+    if (!ir.gpu_only.hasTables(tables) and !ir.gpu_only.hasGpuFns(unit) and !ir.gpu_only.hasGpuOnlyComputeKernels(source, unit)) return;
     var kept: usize = 0;
     const count = funcs.items.len;
     for (0..count) |i| {

@@ -66,6 +66,7 @@ pub const ActionView = struct {
     param_inits: [MAX_VARS]iv.AbsVal = [_]iv.AbsVal{iv.AbsVal.BOTTOM} ** MAX_VARS,
     param_float_mask: report_mod.FloatMask = report_mod.ZERO_FLOAT_MASK,
     is_compute: bool = false,
+    skip_race_check: bool = false,
     gid_var_mask: report_mod.FloatMask = report_mod.ZERO_FLOAT_MASK,
     table_params: [16]TableParam = undefined,
     table_param_len: usize = 0,
@@ -108,22 +109,52 @@ pub const ActionView = struct {
 
         // `@compute` functions emit an automatic `if (gid >= primary_table._len) { return; }`
         // guard on both WGSL and Wasm32, soundly bounding `gid` to `[0, primary_cap - 1]`.
-        // A 2D or 3D kernel has no guard, so its ids keep the full type range.
+        // `@builtin(...)` kernels seed hardware-guaranteed ranges (`local_invocation_index`,
+        // `local_invocation_id`, `subgroup_invocation_id`, `subgroup_size`) directly.
         if (decls.items(.is_compute)[decl_idx]) {
             act.is_compute = true;
-            var gid_seen: u8 = 0;
-            for (0..act.var_count) |vi| {
-                if (act.var_types[vi] == null) continue;
-                act.gid_var_mask[vi >> 6] |= (@as(u64, 1) << @intCast(vi & 63));
-                gid_seen += 1;
-                if (gid_seen >= 3) break;
-            }
-            if (slab_ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
-                const cap = ir_mod.tables.items[ti].capacity;
+            if (slab_ir.compute_sig.hasComputeBuiltins(unit, decl_idx)) {
+                act.skip_race_check = ir_mod.tables.items.len > 0 and slab_ir.compute_sig.hasBarrierOrWorkgroup(ir_mod.tables.items, source, unit, decl_idx);
+                const wg = decls.items(.workgroup_size)[decl_idx];
+                const wg_total: i64 = @as(i64, wg[0]) * @as(i64, wg[1]) * @as(i64, wg[2]);
+                var pit = slab_ir.compute_sig.params(unit, decl_idx);
+                while (pit.next()) |p| {
+                    const btok = p.builtin_tok orelse continue;
+                    const attr = lexer.sliceOf(source, tokens, btok);
+                    const vid = act.findVar(lexer.sliceOf(source, tokens, p.name_tok)) orelse continue;
+                    if (std.mem.eql(u8, attr, "global_invocation_id")) {
+                        act.gid_var_mask[vid >> 6] |= (@as(u64, 1) << @intCast(vid & 63));
+                        continue;
+                    }
+                    if (!std.mem.eql(u8, attr, "num_workgroups") and !std.mem.eql(u8, attr, "subgroup_size")) {
+                        act.gid_var_mask[vid >> 6] |= (@as(u64, 1) << @intCast(vid & 63));
+                    }
+                    if (act.var_types[vid] == null) continue;
+                    if (std.mem.eql(u8, attr, "local_invocation_index") and wg_total > 0) {
+                        act.param_inits[vid] = iv.AbsVal.fromInterval(iv.Interval.range(0, wg_total - 1));
+                    } else if (std.mem.eql(u8, attr, "local_invocation_id") and wg[0] > 0) {
+                        act.param_inits[vid] = iv.AbsVal.fromInterval(iv.Interval.range(0, @as(i64, wg[0]) - 1));
+                    } else if (std.mem.eql(u8, attr, "subgroup_invocation_id")) {
+                        act.param_inits[vid] = iv.AbsVal.fromInterval(iv.Interval.range(0, 127));
+                    } else if (std.mem.eql(u8, attr, "subgroup_size")) {
+                        act.param_inits[vid] = iv.AbsVal.fromInterval(iv.Interval.range(4, 128));
+                    }
+                }
+            } else {
+                var gid_seen: u8 = 0;
                 for (0..act.var_count) |vi| {
                     if (act.var_types[vi] == null) continue;
-                    act.param_inits[vi] = iv.AbsVal.fromInterval(iv.Interval.range(0, @as(i64, cap) - 1));
-                    break;
+                    act.gid_var_mask[vi >> 6] |= (@as(u64, 1) << @intCast(vi & 63));
+                    gid_seen += 1;
+                    if (gid_seen >= 3) break;
+                }
+                if (slab_ir.compute_sig.guardTable(ir_mod.tables.items, source, unit, decl_idx)) |ti| {
+                    const cap = ir_mod.tables.items[ti].capacity;
+                    for (0..act.var_count) |vi| {
+                        if (act.var_types[vi] == null) continue;
+                        act.param_inits[vi] = iv.AbsVal.fromInterval(iv.Interval.range(0, @as(i64, cap) - 1));
+                        break;
+                    }
                 }
             }
         }

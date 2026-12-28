@@ -14,7 +14,7 @@ const tu = slab_ir.tok_util;
 const schema = slab_ir.schema;
 
 pub fn isFloatTypeName(name: []const u8) bool {
-    const names = [_][]const u8{ "f32", "f64", "Vec2", "Vec3", "Vec4", "Quat", "Mat4", "Aabb" };
+    const names = [_][]const u8{ "f16", "f32", "f64", "Vec2", "Vec3", "Vec4", "Vec2h", "Vec3h", "Vec4h", "Quat", "Mat4", "Aabb" };
     for (names) |n| if (std.mem.eql(u8, name, n)) return true;
     return false;
 }
@@ -22,7 +22,7 @@ pub fn isFloatTypeName(name: []const u8) bool {
 pub fn colIsFloat(col: ?*const schema.ColumnSpec) bool {
     const c = col orelse return false;
     return switch (c.elem_type) {
-        .f32_t, .f64_t, .vec2_t, .vec3_t, .vec4_t, .quat_t, .mat4_t, .aabb_t => true,
+        .f16_t, .f32_t, .f64_t, .vec2_t, .vec3_t, .vec4_t, .vec2h_t, .vec3h_t, .vec4h_t, .quat_t, .mat4_t, .aabb_t => true,
         else => false,
     };
 }
