@@ -284,3 +284,43 @@ test "graceful skip: unsupported web/DOM/effect actions emit comment without bre
     const run_out = try runCmdCapture(gpa, &.{dir ++ "/harness"}, null);
     defer gpa.free(run_out);
 }
+
+test "emitRustBundle: @shared fn handles u/i suffixed decimal, hex, and binary literals" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub @shared fn hash_u32_mix(x: u32) -> u32 {
+        \\  let mut v: u32 = x
+        \\  v = wrapping_mul(v ^ (v >> 16u), 2146121005u)
+        \\  return (v ^ (v >> 15u)) & (0XFFFFFFFFu ^ 0B0u)
+        \\}
+        \\pub @shared fn bias_i32(x: i32) -> i32 {
+        \\  return x + 16i - 0X04i + 0B11i
+        \\}
+    ;
+    var unit = try syntax.parseUnit(gpa, src);
+    defer unit.deinit(gpa);
+    var ir = try ir_mod.lower(gpa, src, &unit);
+    defer ir.deinit(gpa);
+
+    var bundle = try root.emitRustBundle(gpa, src, &unit, &ir, .{}, null);
+    defer bundle.deinit(gpa);
+
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "pub fn hash_u32_mix(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "2146121005_u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "4294967295_u32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "16_i32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "0X") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bundle.layout_rs, "0B") == null);
+
+    // Negative parity: signedness mismatches fail closed in Rust lowering too
+    for ([_][]const u8{
+        "pub @shared fn bad_ret() -> u32 { return -1i }\n",
+        "pub @shared fn bad_let() -> u32 { let x: u32 = 1i\n return x }\n",
+    }) |bad| {
+        var bu = try syntax.parseUnit(gpa, bad);
+        defer bu.deinit(gpa);
+        var bi = try ir_mod.lower(gpa, bad, &bu);
+        defer bi.deinit(gpa);
+        try std.testing.expectError(error.UnsupportedSyntax, root.emitRustBundle(gpa, bad, &bu, &bi, .{}, null));
+    }
+}

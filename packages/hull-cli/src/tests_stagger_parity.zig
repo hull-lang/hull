@@ -65,11 +65,11 @@ test "capacities override to 2048 triggers +384B L1d stagger across IR, HULL_LAY
     try std.testing.expect(std.mem.indexOf(u8, prog_js, "vy: Object.freeze({ offset: 16840, relOffset: 16776,") != null);
     try std.testing.expect(std.mem.indexOf(u8, prog_js, "x: Object.freeze({ offset: 25416, relOffset: 25352,") != null);
     try std.testing.expect(std.mem.indexOf(u8, prog_js, "y: Object.freeze({ offset: 33992, relOffset: 33928,") != null);
-    // GpuBuf[2048] (`gpu hull`): no stagger -> vx (8200), vy (16392), x (24584), y (32776).
-    try std.testing.expect(std.mem.indexOf(u8, prog_js, "vx: Object.freeze({ offset: 8200, relOffset: 8200,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prog_js, "vy: Object.freeze({ offset: 16392, relOffset: 16392,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prog_js, "x: Object.freeze({ offset: 24584, relOffset: 24584,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prog_js, "y: Object.freeze({ offset: 32776, relOffset: 32776,") != null);
+    // GpuBuf[2048] (`gpu hull`): compact 8B header, no stagger -> vx (8), vy (8200), x (16392), y (24584).
+    try std.testing.expect(std.mem.indexOf(u8, prog_js, "vx: Object.freeze({ offset: 8, relOffset: 8,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog_js, "vy: Object.freeze({ offset: 8200, relOffset: 8200,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog_js, "x: Object.freeze({ offset: 16392, relOffset: 16392,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prog_js, "y: Object.freeze({ offset: 24584, relOffset: 24584,") != null);
 
     // Verify `hull check --json` hull_bytes includes Particles stagger (42124) and excludes GpuBuf.
     var aw_chk: Io.Writer.Allocating = .init(gpa);

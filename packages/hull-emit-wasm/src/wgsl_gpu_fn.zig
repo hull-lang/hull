@@ -1,7 +1,7 @@
 //! `@gpu_fn` -> WGSL shader helper lowerer, reachability collector, and referenced-table
 //! reserved-column validator shared by `render.wgsl` and `compute.wgsl`.
-//! - Strips read-only `hull` / `gpu hull` / `uniform hull` parameters from emitted WGSL helper
-//!   signatures and resolves accesses inside the body directly to module-scope `_tbl_<Table>`.
+//! - Strips `hull` / `gpu hull` / `uniform hull` / `@workgroup hull` parameters (including compute-only
+//!   `mut` tables) from emitted WGSL helper signatures and resolves accesses directly to module-scope globals.
 //! - Emits only `@gpu_fn` helpers reachable from the target shader's entry points, in callee-first
 //!   topological order, rejecting direct or mutual recursion.
 //! Pure Layer 1: ZERO external deps, ZERO `hull_sys`.
@@ -44,6 +44,11 @@ fn declName(unit: *const syntax.ParsedUnit, decl_idx: usize) []const u8 {
     return unit.pool.slice(unit.parse.decls.items(.name_id)[decl_idx]);
 }
 
+pub const TableUse = struct {
+    table: *const pir.TableLayout,
+    is_written: bool = false,
+};
+
 pub fn addUniqueTable(
     arena: std.mem.Allocator,
     list: *std.ArrayList(*const pir.TableLayout),
@@ -51,6 +56,19 @@ pub fn addUniqueTable(
 ) CompileError!void {
     for (list.items) |existing| if (existing == tbl) return;
     try list.append(arena, tbl);
+}
+
+pub fn addTableUse(
+    arena: std.mem.Allocator,
+    list: *std.ArrayList(TableUse),
+    tbl: *const pir.TableLayout,
+    is_written: bool,
+) CompileError!void {
+    for (list.items) |*existing| if (existing.table == tbl) {
+        existing.is_written = existing.is_written or is_written;
+        return;
+    };
+    try list.append(arena, .{ .table = tbl, .is_written = is_written });
 }
 
 /// Validates that no table in `tables` declares a WGSL keyword or §15.3 reserved word column.
@@ -82,7 +100,7 @@ pub fn collectReachable(
     non_frag_entries: []const usize,
     shared_sigs: []const FnSig,
     varyings: []const VaryingStruct,
-    tables_out: *std.ArrayList(*const pir.TableLayout),
+    tables_out: *std.ArrayList(TableUse),
     diag_out: ?*CompileDiag,
 ) CompileError!ReachableSet {
     var all_sigs: std.ArrayList(FnSig) = .empty;
@@ -221,7 +239,7 @@ fn parseGpuFn(
     unit: *const syntax.ParsedUnit,
     decl_idx: usize,
     entry_decls: []const usize,
-    tables_out: *std.ArrayList(*const pir.TableLayout),
+    tables_out: *std.ArrayList(TableUse),
 ) CompileError!ParsedGpuFn {
     const name_tok: usize = unit.parse.decls.items(.name_tok)[decl_idx];
     try shared_fn.checkFnName(low, unit, name_tok);
@@ -240,22 +258,26 @@ fn parseGpuFn(
         "Use a `hull`/`gpu hull`/`uniform hull` table, `@varying struct`, or f32/i32/u32/bool/Vec2/Vec3/Vec4/Quat/Mat4."
     else
         "Use a `hull`/`gpu hull`/`uniform hull` table or f32/i32/u32/bool/Vec2/Vec3/Vec4/Quat/Mat4 (`@varying struct` is render-only).";
+    var has_mut_table = false;
     var it = compute_sig.params(unit, decl_idx);
     while (it.next()) |p| {
         const tname = low.sliceAt(p.type_tok);
-        if (p.is_mut) {
-            return low.unsupported(p.name_tok, "`@gpu_fn` parameters cannot be `mut`", "Remove `mut` (tables in `@gpu_fn` are read-only; copy scalars into `let mut` locals).");
-        }
         if (compute_sig.findTable(tables, tname)) |ti| {
             const tbl = &tables[ti];
-            try addUniqueTable(low.arena, tables_out, tbl);
+            if (p.is_mut and tbl.is_uniform) {
+                return low.unsupported(p.type_tok, "`uniform hull` parameters are read-only and cannot be `mut`", "Remove `mut` from the `uniform hull` parameter.");
+            }
+            if (p.is_mut) has_mut_table = true;
+            try addTableUse(low.arena, tables_out, tbl, p.is_mut);
             try aliases.append(low.arena, .{
                 .name = low.sliceAt(p.name_tok),
                 .binding = try low.text("{s}{s}", .{ ir.wgsl_names.TABLE_BINDING_PREFIX, tbl.name }),
                 .table = tbl,
-                .is_writable = false,
+                .is_writable = p.is_mut,
             });
-            try params.append(low.arena, .{ .table_name = tbl.name });
+            try params.append(low.arena, .{ .table_name = tbl.name, .table_is_mut = p.is_mut });
+        } else if (p.is_mut) {
+            return low.unsupported(p.name_tok, "`@gpu_fn` scalar/vector parameters cannot be `mut`", "Copy the parameter into a `let mut` local.");
         } else if (low.findVarying(tname)) |vi| {
             try params.append(low.arena, .{ .ty = .struct_t, .struct_idx = vi });
         } else if (Ty.fromHull(tname)) |ty| {
@@ -268,10 +290,10 @@ fn parseGpuFn(
     var refs = compute_sig.directRefs(tables, low.source, unit, decl_idx);
     while (refs.next()) |r| {
         if (r.is_write) {
-            return low.unsupported(r.name_tok, "`@gpu_fn` is read-only and cannot write to hull tables", "Return the value and write to `mut` tables from a `@compute fn`.");
+            return low.unsupported(r.name_tok, "`@gpu_fn` cannot write to a table without a `mut` table parameter", "Declare a `mut` table parameter on the `@gpu_fn` (for example `t: mut Table`).");
         }
         const tbl = &tables[r.table_idx];
-        try addUniqueTable(low.arena, tables_out, tbl);
+        try addTableUse(low.arena, tables_out, tbl, false);
         const known = for (aliases.items) |a| {
             if (std.mem.eql(u8, a.name, tbl.name)) break true;
         } else false;
@@ -307,6 +329,7 @@ fn parseGpuFn(
             .ret = ret_ty,
             .ret_struct = ret_struct,
             .is_gpu_fn = true,
+            .has_side_effects = has_mut_table,
         },
         .aliases = aliases.items,
     };
@@ -348,6 +371,7 @@ pub fn emitGpuFns(
             if (low.uses_subgroups) ef.uses_subgroups = true;
         }
         reachable.all_sigs[info.sig_idx].inlined_bytes = low.inlined_bytes +| (out.items.len - start);
+        if (low.atomic_add_count > 0) reachable.all_sigs[info.sig_idx].has_side_effects = true;
     }
 }
 

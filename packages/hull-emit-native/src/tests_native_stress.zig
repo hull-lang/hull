@@ -377,12 +377,12 @@ test "M127-5: 16-byte GPU-padded TOTAL_BYTES & sizeof(Slab_<T>) parity across Sc
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_COL_b_OFFSET = 16,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_COL_i_OFFSET = 44,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_Flags_DIRTY_OFFSET = 48,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_GpuBuf_TOTAL_BYTES = 208,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.host_objc, "SLAB_TBL_GpuBuf_TOTAL_BYTES = 144,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"Globals\",\"capacity\":1,\"total_bytes\":16,\"dirty_offset\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"ScopeMeta\",\"capacity\":1,\"total_bytes\":64,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"BigGrid\",\"capacity\":23208,\"total_bytes\":371344,") != null);
     try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"Flags\",\"capacity\":1,\"total_bytes\":64,\"dirty_offset\":48") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"GpuBuf\",\"capacity\":16,\"total_bytes\":208,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cn.bundle.manifest_json, "\"name\":\"GpuBuf\",\"capacity\":16,\"total_bytes\":144,") != null);
     // Live clang syntax check verifies every `_Static_assert(sizeof(Slab_<T>) == (size_t)SLAB_TBL_<T>_TOTAL_BYTES, ...)`!
     try checkObjcSyntax(cn.bundle.host_objc);
 }

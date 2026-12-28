@@ -174,6 +174,10 @@ test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recurs
         \\hull Weights[16] {
         \\  val: [16]f32
         \\}
+        \\gpu hull LightOut[16] {
+        \\  cnt: [16]i32
+        \\  lit: [16]f32
+        \\}
         \\@shared fn clamp01(x: f32) -> f32 {
         \\  return clamp(x, 0.0, 1.0)
         \\}
@@ -203,6 +207,15 @@ test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recurs
         \\@vertex fn vs_shadow(@builtin(vertex_index) vi: u32) -> Vec4 {
         \\  return Vec4(use_user_dpdx(f32(vi)))
         \\}
+        \\@gpu_fn fn accumulate(i: u32, d: i32, l: mut LightOut) {
+        \\  let _old = atomic_add(l.cnt[i], d)
+        \\  let _sw = atomic_exchange(l.cnt[i], 0i)
+        \\  l.lit[i] = f32(d)
+        \\}
+        \\@compute(16)
+        \\fn bake(i: u32, l: mut LightOut) {
+        \\  if i < 16u { accumulate(i, 1i, l) }
+        \\}
         \\pub action tick(r: mut Runners) {
         \\  r.active[0] = 1
         \\}
@@ -225,9 +238,13 @@ test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recurs
         .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { return t.x[0] }\n@shared fn s(x: f32) -> f32 { return g(T) + x }", .code = "E_GPU_FN_CPU_CALL" },
         // CPU action calling a @compute fn that calls @gpu_fn fails closed
         .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { return t.x[0] }\n@compute fn k(i: u32, t: mut T) { t.x[i] = g(t) }\naction a() { k(0) }", .code = "E_GPU_FN_CPU_CALL" },
-        // @gpu_fn with mut table fails closed
-        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: mut T) -> f32 { return t.x[0] }", .code = "E_GPU_FN_MUT_TABLE" },
-        // @gpu_fn writing to a table directly fails closed
+        // @gpu_fn with mut uniform hull fails closed
+        .{ .src = "uniform hull U[1] { x: f32 }\n@gpu_fn fn g(u: mut U) -> f32 { return u.x }", .code = "E_GPU_FN_MUT_TABLE" },
+        // @gpu_fn with mut table reachable from @fragment fails closed (compute-only)
+        .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: mut T) -> f32 { return t.x[0] }\n@fragment fn fs(t: T) -> Vec4 { return Vec4(g(t)) }", .code = "E_GPU_FN_STAGE" },
+        // @compute passing read-only table to @gpu_fn mut table param fails closed
+        .{ .src = "gpu hull T[4] { x: [4]f32 }\n@gpu_fn fn g(i: u32, t: mut T) { t.x[i] = 1.0 }\n@compute(4) fn k(i: u32, t: T) { g(i, t) }", .code = "E_COMPUTE_FN_WRITE" },
+        // @gpu_fn writing to a non-mut table fails closed
         .{ .src = "hull T[4] { x: [4]f32 }\n@gpu_fn fn g(t: T) -> f32 { t.x[0] = 1.0\n return t.x[0] }", .code = "E_GPU_FN_MUT_TABLE" },
         // Direct recursion in @gpu_fn fails closed
         .{ .src = "@gpu_fn fn rec(x: f32) -> f32 { return rec(x - 1.0) }", .code = "E_GPU_FN_RECURSION" },
@@ -251,6 +268,21 @@ test "gpu_fn_check validates @gpu_fn helpers, blocks CPU calls/mut tables/recurs
         .{ .src = "@gpu_fn fn sync() { workgroup_barrier() }\n@fragment fn fs() -> Vec4 { sync()\n return Vec4(1.0) }", .code = "E_GPU_FN_STAGE" },
         // CPU hull table with f16/Vec4h column fails closed (E_GPU_ONLY_TABLE)
         .{ .src = "hull BadHalf[16] { w: [16]Vec4h }", .code = "E_GPU_ONLY_TABLE" },
+        // @gpu_fn atomic_add on non-mut table fails closed
+        .{ .src = "gpu hull T[16] { cnt: [16]i32 }\n@gpu_fn fn g(i: u32, t: T) { let _x = atomic_add(t.cnt[i], 1i) }", .code = "E_GPU_FN_MUT_TABLE" },
+        // @gpu_fn direct @workgroup hull reference reachable from @fragment fails closed
+        .{ .src = "@workgroup hull W[16] { x: [16]f32 }\n@gpu_fn fn r() -> f32 { return W.x[0] }\n@fragment fn fs() -> Vec4 { return Vec4(r()) }", .code = "E_GPU_FN_STAGE" },
+        // @gpu_fn non-atomic operator on atomic column fails closed (only when atomic helper is compute-reachable!)
+        .{ .src = "gpu hull T[16] { cnt: [16]i32 }\n@gpu_fn fn g(i: u32, t: mut T) { let _x = atomic_add(t.cnt[i], 1i)\n t.cnt[i] *= 2i }\n@compute(16) fn k(i: u32, t: mut T) { g(i, t) }", .code = "E_COMPUTE_FN_ATOMIC" },
+        // @gpu_fn accessing .order or narrow u8 column fails closed in hull check
+        .{ .src = "gpu hull T[16] { x: [16]u32 }\n@gpu_fn fn g(i: u32, t: mut T) { t.order[i] = 1u }", .code = "E_COMPUTE_FN_COLUMN_TYPE" },
+        .{ .src = "gpu hull T[16] { x: [16]u8 }\n@gpu_fn fn g(i: u32, t: mut T) { t.x[i] = 1u }", .code = "E_COMPUTE_FN_COLUMN_TYPE" },
+        // @gpu_fn local shadowing table parameter fails closed
+        .{ .src = "gpu hull T[4] { x: f32 }\n@gpu_fn fn g(b: mut T) { let mut b = Vec3(1.0, 2.0, 3.0)\n b.x = 4.0 }", .code = "E_GPU_FN_NAME" },
+        // Mismatched table type passed to @gpu_fn mut parameter fails closed
+        .{ .src = "gpu hull A[16] { x: [16]f32 }\ngpu hull B[16] { x: [16]f32 }\n@gpu_fn fn w(i: u32, a: mut A) { a.x[i] = 1.0 }\n@compute(16) fn k(i: u32, b: mut B) { w(i, b) }", .code = "E_GPU_FN_SIGNATURE" },
+        // Bare global table passed to @gpu_fn mut parameter without caller mut param fails closed
+        .{ .src = "gpu hull A[16] { x: [16]f32 }\n@gpu_fn fn w(i: u32, a: mut A) { a.x[i] = 1.0 }\n@compute(16) fn k(i: u32) { w(i, A) }", .code = "E_COMPUTE_FN_WRITE" },
         // Mixing plain gid + @builtin(...) on @compute fn fails closed (E_COMPUTE_FN_SIGNATURE)
         .{ .src = "gpu hull Out[16] { x: [16]f32 }\n@compute(16) fn k(i: u32, @builtin(local_invocation_index) lid: u32, o: mut Out) { o.x[i] = f32(lid) }", .code = "E_COMPUTE_FN_SIGNATURE" },
     }) |c| {

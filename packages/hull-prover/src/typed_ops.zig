@@ -93,7 +93,7 @@ pub fn evalBuiltin(name: []const u8, args: []const ExprVal, span: Span) ?ExprVal
         return .{ .val = AbsVal.fromInterval(Interval.range(0, 1)), .span = span, .is_float = true };
     }
     if (args.len != 2) return null;
-    if (std.mem.eql(u8, name, "atomic_add")) {
+    if (std.mem.eql(u8, name, "atomic_add") or std.mem.eql(u8, name, "atomic_exchange")) {
         const range = if (args[0].int_ty) |ty| ty.range() else Interval.TOP;
         return .{ .val = AbsVal.fromInterval(range), .span = span, .int_ty = args[0].int_ty };
     }
@@ -139,4 +139,67 @@ pub fn applyAssign(ctx: anytype, kind: aw.ts.AssignKind, cur: ExprVal, rhs: Expr
         .shl => evalBitOp(.shl, cur, rhs),
         .shr => evalBitOp(.shr, cur, rhs),
     };
+}
+
+pub fn floatOrUnknown(text: []const u8, negate: bool, span: aw.Span) ExprVal {
+    const has_float_mark = std.mem.indexOfAny(u8, text, ".eE") != null or
+        (text.len > 1 and (text[text.len - 1] == 'f' or text[text.len - 1] == 'h'));
+    if (!has_float_mark) return .{ .val = AbsVal.TOP, .span = span };
+    const clean = if (text.len > 1 and (text[text.len - 1] == 'f' or text[text.len - 1] == 'h'))
+        text[0 .. text.len - 1]
+    else
+        text;
+    return .{ .val = floatLiteral(clean, negate), .span = span, .is_float = true };
+}
+
+fn wrapIfOverflow(e: ExprVal) AbsVal {
+    const ty = e.int_ty orelse return e.val;
+    if (e.val.isBottom() or e.val.iv.isSubsetOf(ty.range())) return e.val;
+    return AbsVal.fromInterval(ty.range());
+}
+
+pub fn evalMinMaxClamp(args: []const ExprVal, sp: aw.Span, op: enum { min, max, clamp, select }) ExprVal {
+    const flt = args[0].is_float or args[1].is_float or (args.len > 2 and args[2].is_float);
+    const v3u = !flt and (args[0].is_vec3u or args[1].is_vec3u or (args.len > 2 and args[2].is_vec3u));
+    const v3u_var: ?aw.VarId = if (v3u and op == .select and args[0].vec3u_var != null and args[0].vec3u_var == args[1].vec3u_var) args[0].vec3u_var else null;
+    const a0 = wrapIfOverflow(args[0]);
+    const a1 = wrapIfOverflow(args[1]);
+    const v = if (flt or v3u) AbsVal.TOP else switch (op) {
+        .min => a0.min(a1),
+        .max => a0.max(a1),
+        .clamp => a0.clamp(a1, wrapIfOverflow(args[2])),
+        .select => a0.join(a1),
+    };
+    return .{ .val = v, .span = sp, .is_float = flt, .is_vec3u = v3u, .vec3u_var = v3u_var, .int_ty = if (flt or v3u) null else resultType(args[0], args[1]) };
+}
+
+pub fn evalVec3uIndex(ctx: anytype, env: *const aw.Env, base: *const ExprVal, idx_ev: ExprVal, emit_checks: bool) anyerror!AbsVal {
+    if (emit_checks and !idx_ev.val.isBottom()) {
+        try ctx.checkBounds("Vec3u", "component", 3, idx_ev.val.iv, idx_ev.span);
+    }
+    if (base.vec3u_var) |pvid| if (env.isVec3uParam(pvid)) {
+        const pname = ctx.act.var_names[pvid];
+        var buf: [64]u8 = undefined;
+        const axes = [_]u8{ 'x', 'y', 'z' };
+        var acc = AbsVal.BOTTOM;
+        const lo: i128 = @max(@as(i128, 0), idx_ev.val.iv.lo);
+        const hi: i128 = @min(@as(i128, 2), idx_ev.val.iv.hi);
+        if (lo <= hi) {
+            var a: usize = @intCast(lo);
+            const a_hi: usize = @intCast(hi);
+            while (a <= a_hi) : (a += 1) {
+                const key = std.fmt.bufPrint(&buf, "{s}.{c}", .{ pname, axes[a] }) catch break;
+                if (ctx.act.findVar(key)) |fvid| {
+                    acc = acc.join(env.vars[fvid]);
+                } else if (ctx.act.local_id_vec3u == pvid and ctx.act.wg_size[a] > 0) {
+                    acc = acc.join(AbsVal.fromInterval(Interval.range(0, @as(i64, ctx.act.wg_size[a]) - 1)));
+                } else {
+                    acc = AbsVal.fromInterval(IntType.u32.range());
+                    break;
+                }
+            }
+            if (!acc.isBottom()) return acc;
+        }
+    };
+    return AbsVal.fromInterval(IntType.u32.range());
 }

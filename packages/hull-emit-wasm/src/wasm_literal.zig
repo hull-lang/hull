@@ -27,32 +27,59 @@ pub fn compileNumberLiteral(fc: *FuncCompiler, negated: bool, hint: ?SlabType) C
     fc.pos += 1;
     if (raw.len == 0) return fc.failAt(lit_pos, error.InvalidLiteral);
 
-    // 1. Hexadecimal integer literal: `0x...` / `0X...`
-    if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X')) {
-        const val = parseIntRadix(raw[2..], 16) catch |e| return fc.failAt(lit_pos, e);
-        return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
+    // Explicit WGSL-compatible integer suffixes: `16u` (u32), `16i` (i32)
+    const is_hex = raw.len >= 2 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X');
+    const is_bin = raw.len >= 2 and raw[0] == '0' and (raw[1] == 'b' or raw[1] == 'B');
+    const force_u32 = raw.len > 1 and raw[raw.len - 1] == 'u';
+    const force_i32 = raw.len > 1 and raw[raw.len - 1] == 'i';
+    const body = if (force_u32 or force_i32) raw[0 .. raw.len - 1] else raw;
+
+    // 1. Hexadecimal integer literal: `0x...` / `0X...` (optional `u`/`i` suffix)
+    if (is_hex) {
+        const val = parseIntRadix(body[2..], 16) catch |e| return fc.failAt(lit_pos, e);
+        return emitSuffixedIntLiteral(fc, val, negated, hint, force_u32, force_i32) catch |e| return fc.failAt(lit_pos, e);
     }
-    // 2. Binary integer literal: `0b...` / `0B...`
-    if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'b' or raw[1] == 'B')) {
-        const val = parseIntRadix(raw[2..], 2) catch |e| return fc.failAt(lit_pos, e);
-        return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
+    // 2. Binary integer literal: `0b...` / `0B...` (optional `u`/`i` suffix)
+    if (is_bin) {
+        const val = parseIntRadix(body[2..], 2) catch |e| return fc.failAt(lit_pos, e);
+        return emitSuffixedIntLiteral(fc, val, negated, hint, force_u32, force_i32) catch |e| return fc.failAt(lit_pos, e);
     }
 
     // 3. Float literal (contains `.` or scientific `e`/`E`)
-    var is_float = false;
-    for (raw) |c| {
-        if (c == '.' or c == 'e' or c == 'E') {
-            is_float = true;
-            break;
+    if (!force_u32 and !force_i32) {
+        var is_float = false;
+        for (raw) |c| {
+            if (c == '.' or c == 'e' or c == 'E') {
+                is_float = true;
+                break;
+            }
+        }
+        if (is_float) {
+            return emitFloatLiteral(fc, raw, negated, hint) catch |e| return fc.failAt(lit_pos, e);
         }
     }
-    if (is_float) {
-        return emitFloatLiteral(fc, raw, negated, hint) catch |e| return fc.failAt(lit_pos, e);
-    }
 
-    // 4. Decimal integer literal
-    const val = parseIntRadix(raw, 10) catch |e| return fc.failAt(lit_pos, e);
-    return emitIntLiteral(fc, val, negated, hint) catch |e| return fc.failAt(lit_pos, e);
+    // 4. Decimal integer literal (optional `u`/`i` suffix)
+    const val = parseIntRadix(body, 10) catch |e| return fc.failAt(lit_pos, e);
+    return emitSuffixedIntLiteral(fc, val, negated, hint, force_u32, force_i32) catch |e| return fc.failAt(lit_pos, e);
+}
+
+fn emitSuffixedIntLiteral(
+    fc: *FuncCompiler,
+    val: u64,
+    negated: bool,
+    hint: ?SlabType,
+    force_u32: bool,
+    force_i32: bool,
+) CompileError!ExprVal {
+    if (hint) |h| {
+        if (force_i32 and h.isUnsignedInt()) return error.TypeMismatch;
+        if (force_u32 and (h == .i32_t or h == .i64_t)) return error.TypeMismatch;
+    }
+    const eff_hint: ?SlabType = if (force_u32) .u32_t else if (force_i32) .i32_t else hint;
+    var res = try emitIntLiteral(fc, val, negated, eff_hint);
+    if (force_u32 or force_i32) res.is_int_lit = false;
+    return res;
 }
 
 pub fn parseIntRadix(digits: []const u8, radix: u64) CompileError!u64 {
@@ -214,13 +241,17 @@ pub fn tryConsumeConstIndex(fc: *FuncCompiler, col_len: u32) ?u32 {
         return null;
     }
     const parsed: ?u64 = blk: {
-        if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X')) {
-            break :blk parseIntRadix(raw[2..], 16) catch null;
+        const body = if (raw.len > 1 and (raw[raw.len - 1] == 'u' or raw[raw.len - 1] == 'i'))
+            raw[0 .. raw.len - 1]
+        else
+            raw;
+        if (body.len >= 2 and body[0] == '0' and (body[1] == 'x' or body[1] == 'X')) {
+            break :blk parseIntRadix(body[2..], 16) catch null;
         }
-        if (raw.len >= 2 and raw[0] == '0' and (raw[1] == 'b' or raw[1] == 'B')) {
-            break :blk parseIntRadix(raw[2..], 2) catch null;
+        if (body.len >= 2 and body[0] == '0' and (body[1] == 'b' or body[1] == 'B')) {
+            break :blk parseIntRadix(body[2..], 2) catch null;
         }
-        break :blk parseIntRadix(raw, 10) catch null;
+        break :blk parseIntRadix(body, 10) catch null;
     };
     const k = parsed orelse {
         fc.pos = save;

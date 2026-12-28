@@ -342,6 +342,7 @@ pub const Lowerer = struct {
         if (self.peek() == .eq) {
             self.pos += 1;
             const rhs = try expr_mod.parseExpr(self, 1, if (vty != .unknown) vty else null);
+            if ((vty == .u32_t and rhs.ty == .i32_t) or (vty == .i32_t and rhs.ty == .u32_t)) return error.UnsupportedSyntax;
             if (vty == .unknown) vty = if (rhs.ty == .int_lit) .i32_t else rhs.ty;
             try self.out.print(self.gpa, " = {s}", .{rhs.text});
         }
@@ -417,6 +418,7 @@ pub const Lowerer = struct {
         try self.writeIndent(depth);
         if (nxt != .eof and nxt != .r_brace and !lexer.hasNewlineBetween(self.source, self.tokens, ret_tok, self.pos)) {
             const val = try expr_mod.parseExpr(self, 1, if (self.ret_ty != .unknown) self.ret_ty else null);
+            if ((self.ret_ty == .u32_t and val.ty == .i32_t) or (self.ret_ty == .i32_t and val.ty == .u32_t)) return error.UnsupportedSyntax;
             try self.out.print(self.gpa, "return {s};\n", .{val.text});
         } else {
             try self.out.appendSlice(self.gpa, "return;\n");

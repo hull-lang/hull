@@ -62,9 +62,9 @@ pub fn proveAction(gpa: std.mem.Allocator, source: []const u8, unit: *const synt
     var proof: ActionProof = .{ .name = owned_name };
     var ctx: Ctx = .{ .gpa = gpa, .source = source, .tokens = &unit.tokens, .act = act, .options = options, .report = report, .proof = &proof };
     var env: Env = undefined;
-    env.reset(act.var_count, &act.param_inits, &act.var_types, act.param_float_mask);
+    env.reset(act.var_count, &act.param_inits, &act.var_types, act.param_float_mask, act.param_vec3u_mask);
     for (act.requires[0..act.requires_len]) |req| {
-        ee.refineCond(&ctx, &env, req, true);
+        ee.refineContract(&ctx, &env, req);
         if (!env.reachable) break;
     }
     if (env.reachable) try ctx.execBlock(&env, act.body, true);
@@ -109,6 +109,7 @@ const Ctx = struct {
                 env.vars[vi] = iv.AbsVal.TOP;
                 env.setDeclFloat(vid, false);
                 env.setDeclInt(vid, false);
+                env.setVec3u(vid, false);
                 env.setType(vid, false, null);
             }
             return;
@@ -176,14 +177,19 @@ const Ctx = struct {
             .kw_for => try cloops.execFor(self, env, pos, limit, emit_checks),
             .kw_return => try self.execReturn(env, pos, limit, emit_checks),
             .kw_assert => try self.execAssert(env, pos, limit, emit_checks),
-            .ident => try self.execIdent(env, pos, limit, emit_checks),
             .l_brace => {
                 const rb = tu.findMatchingBrace(tags, pos.*, limit) orelse limit;
                 const inner: aw.TokRange = .{ .start = pos.* + 1, .end = rb };
                 pos.* = ts.skipComments(tags, if (rb < limit) rb + 1 else limit, limit);
                 try self.execScopedBlock(env, inner, emit_checks);
             },
-            else => pos.* = ts.skipComments(tags, pos.* + 1, limit),
+            else => {
+                if (syntax.isContextualIdent(tags[pos.*])) {
+                    try self.execIdent(env, pos, limit, emit_checks);
+                } else {
+                    pos.* = ts.skipComments(tags, pos.* + 1, limit);
+                }
+            },
         }
     }
 
@@ -192,17 +198,19 @@ const Ctx = struct {
         const is_let = tags[pos.*] == .kw_let;
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         if (is_let and pos.* < limit and tags[pos.*] == .kw_mut) pos.* = ts.skipComments(tags, pos.* + 1, limit);
-        if (pos.* >= limit or tags[pos.*] != .ident) return;
+        if (pos.* >= limit or !syntax.isContextualIdent(tags[pos.*])) return;
         const vname = lexer.sliceOf(self.source, self.tokens, pos.*);
         pos.* = ts.skipComments(tags, pos.* + 1, limit);
         var target_ty: ?iv.IntType = null;
         var target_is_float = false;
+        var target_is_vec3u = false;
         if (pos.* < limit and tags[pos.*] == .colon) {
             pos.* = ts.skipComments(tags, pos.* + 1, limit);
             if (pos.* < limit and tu.isWordTag(tags[pos.*])) {
                 const tslice = lexer.sliceOf(self.source, self.tokens, pos.*);
                 target_ty = iv.IntType.fromSlice(tslice);
                 target_is_float = aw.isFloatTypeName(tslice);
+                target_is_vec3u = std.mem.eql(u8, tslice, "Vec3u");
                 pos.* = ts.skipComments(tags, pos.* + 1, limit);
             }
         }
@@ -212,17 +220,22 @@ const Ctx = struct {
         var v = rhs.val;
         if (target_ty) |ty| {
             if (emit_checks and !v.isBottom()) try self.checkOverflow(ty, vname, v.iv, rhs.span);
-            v = v.meet(iv.AbsVal.fromInterval(ty.range()));
+            v = if (v.isBottom() or v.iv.isSubsetOf(ty.range())) v else iv.AbsVal.fromInterval(ty.range());
         }
         if (self.act.findVar(vname)) |vid| {
             self.saveShadowedVar(env, vid);
             env.vars[vid] = v;
             env.setDeclFloat(vid, target_is_float);
             env.setDeclInt(vid, target_ty != null);
+            const is_v3u = !target_is_float and target_ty == null and (target_is_vec3u or rhs.is_vec3u);
+            env.setVec3u(vid, is_v3u);
+            env.setVec3uParam(vid, false);
             if (target_is_float) {
                 env.setType(vid, true, null);
             } else if (target_ty != null) {
                 env.setType(vid, false, target_ty);
+            } else if (is_v3u) {
+                env.setType(vid, false, null);
             } else if (rhs.is_float) {
                 env.setType(vid, true, null);
             } else {
@@ -391,7 +404,9 @@ const Ctx = struct {
                     }
                 }
                 env.vars[vid] = v;
-                const next_ty = if (flt) null else (env.int_tys[vid] orelse if (am.kind == .eq) rhs_ev.int_ty else null);
+                const is_v3u = am.kind == .eq and rhs_ev.is_vec3u and !env.isDeclFloat(vid) and !env.isDeclInt(vid);
+                env.setVec3u(vid, is_v3u);
+                const next_ty = if (flt or is_v3u) null else (env.int_tys[vid] orelse if (am.kind == .eq) rhs_ev.int_ty else null);
                 env.setType(vid, flt, next_ty);
                 if (v.isBottom()) env.reachable = false;
             }

@@ -31,14 +31,15 @@ pub fn buildSlabLayout(
         const cap = @max(@as(u32, 1), tbl.capacity);
         const need_expand = tbl.capacity > 1 and tableHasIndexedScalarCol(source, unit, tbl, @intCast(ti), funcs);
 
+        const compact_gpu = schema.hasCompactGpuHeader(tbl);
         var tlay: pir.TableLayout = .{
             .name = tbl.name,
             .capacity = cap,
             .policy = tbl.policy,
             .base_offset = base,
             .header_bytes = if (tbl.is_uniform or tbl.is_workgroup) 0 else tbl.header_bytes,
-            .order_offset = if (tbl.is_uniform or tbl.is_workgroup) 0 else base + 8,
-            .gens_offset = if (tbl.is_uniform or tbl.is_workgroup) 0 else base + 8 + (2 *| cap),
+            .order_offset = if (tbl.is_uniform or tbl.is_workgroup or compact_gpu) 0 else base + 8,
+            .gens_offset = if (tbl.is_uniform or tbl.is_workgroup or compact_gpu) 0 else base + 8 + (2 *| cap),
             .total_bytes = 0,
             .is_gpu_only = tbl.is_gpu_only or tbl.is_uniform or tbl.is_workgroup,
             .is_uniform = tbl.is_uniform,
@@ -133,7 +134,7 @@ pub fn buildSlabLayout(
             }
             const stagger = qual_count >= schema.STAGGER_MIN_COLS;
             var placed_qual: u32 = 0;
-            var rel: u32 = pir.alignUp(@max(tbl.header_bytes, 16), 16);
+            var rel: u32 = if (compact_gpu) pir.alignUp(tbl.header_bytes, 4) else pir.alignUp(@max(tbl.header_bytes, 16), 16);
             for (tbl.columns.items) |*c| {
                 const is_indexed = c.kind == .array or isColIndexed(source, unit, tbl.name, @intCast(ti), c.name, funcs);
                 const eff_len: u32 = if (c.kind == .array) @max(@as(u32, 1), c.len) else if (is_indexed) tlay.capacity else 1;
@@ -143,12 +144,13 @@ pub fn buildSlabLayout(
                     if (placed_qual > 0) rel +|= schema.COLUMN_STAGGER_BYTES;
                     placed_qual += 1;
                 }
-                rel = pir.alignUp(rel, @max(c.alignment, 16));
+                const col_align = if (compact_gpu) @max(c.alignment, 4) else @max(c.alignment, 16);
+                rel = pir.alignUp(rel, col_align);
                 try tlay.columns.append(gpa, .{
                     .name = c.name,
                     .elem_type = c.elem_type,
                     .elem_size = c.elem_size,
-                    .alignment = @max(c.alignment, 16),
+                    .alignment = col_align,
                     .len = eff_len,
                     .rel_offset = rel,
                     .abs_offset = base + rel,
@@ -293,6 +295,34 @@ fn isColIndexed(
                         break;
                     }
                 }
+            }
+            if (!matches_tbl) continue;
+            const dot_i = pir.skipComments(tags, i + 1, limit);
+            if (dot_i >= limit or tags[dot_i] != .dot) continue;
+            const col_i = pir.skipComments(tags, dot_i + 1, limit);
+            if (col_i >= limit or !pir.isWordTag(tags[col_i])) continue;
+            if (!std.mem.eql(u8, lexer.sliceOf(source, tokens, col_i), col_name)) continue;
+            const lb_i = pir.skipComments(tags, col_i + 1, limit);
+            if (lb_i < limit and tags[lb_i] == .l_bracket) return true;
+        }
+    }
+    const decls = &unit.parse.decls;
+    for (decls.items(.is_gpu_fn), decls.items(.is_vertex), decls.items(.is_fragment), decls.items(.body_start_tok), decls.items(.end_tok), 0..) |is_gf, is_v, is_f, bstart, end, di| {
+        if (!is_gf and !is_v and !is_f) continue;
+        var i: usize = @as(usize, bstart) + 1;
+        const limit: usize = @as(usize, end) -| 1;
+        while (i + 3 < limit) : (i += 1) {
+            if (!pir.isContextualIdentTag(tags[i])) continue;
+            const ref_name = lexer.sliceOf(source, tokens, i);
+            var matches_tbl = std.mem.eql(u8, ref_name, tbl_name);
+            if (!matches_tbl) {
+                var pit = ir.compute_sig.params(unit, di);
+                while (pit.next()) |p| if (std.mem.eql(u8, lexer.sliceOf(source, tokens, p.name_tok), ref_name) and
+                    std.mem.eql(u8, lexer.sliceOf(source, tokens, p.type_tok), tbl_name))
+                {
+                    matches_tbl = true;
+                    break;
+                };
             }
             if (!matches_tbl) continue;
             const dot_i = pir.skipComments(tags, i + 1, limit);

@@ -83,8 +83,8 @@ fn expectNoOverlaps(spans: []const Span) !void {
 fn verifyTableSoaLayout(gpa: std.mem.Allocator, tbl: *const schema.SlabTable) !u32 {
     const cap: u64 = tbl.capacity;
     const policy_bytes: u64 = switch (tbl.policy) { .reject, .drop_newest => 0, .ring => 4, .lru => 4 * cap + 4 };
-    var expected_hdr: u64 = 8 + 4 * cap;
-    if (policy_bytes > 0) expected_hdr = alignUpU64(expected_hdr, if (tbl.policy == .ring) 4 else 2) + policy_bytes;
+    var expected_hdr: u64 = if (schema.hasCompactGpuHeader(tbl)) 8 else 8 + 4 * cap;
+    if (!schema.hasCompactGpuHeader(tbl) and policy_bytes > 0) expected_hdr = alignUpU64(expected_hdr, if (tbl.policy == .ring) 4 else 2) + policy_bytes;
     try std.testing.expectEqual(@as(u32, @intCast(expected_hdr)), tbl.header_bytes);
 
     var spans: std.ArrayList(Span) = .empty;

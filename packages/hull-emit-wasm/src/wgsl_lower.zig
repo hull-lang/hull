@@ -42,8 +42,10 @@ pub const TableAlias = struct {
 /// One parameter of a `@shared fn` or `@gpu_fn`.
 pub const FnParam = struct {
     ty: Ty = .void_t,
-    /// Non-null for `@gpu_fn` read-only table parameters (stripped from WGSL signature & calls).
+    /// Non-null for `@gpu_fn` table parameters (stripped from WGSL signature & calls).
     table_name: ?[]const u8 = null,
+    /// True when the `@gpu_fn` table parameter is `mut` (compute-only, requires writable caller arg).
+    table_is_mut: bool = false,
     /// Non-null when a `@gpu_fn` parameter has a `@varying struct` type.
     struct_idx: ?u16 = null,
 };
@@ -55,6 +57,8 @@ pub const FnSig = struct {
     ret: Ty,
     ret_struct: ?u16 = null,
     is_gpu_fn: bool = false,
+    /// True when a `@gpu_fn` takes a `mut` table parameter or transitively performs atomic/table writes.
+    has_side_effects: bool = false,
     /// WGSL text that one call adds after inlining: this function and, for each call, its callees.
     inlined_bytes: u64 = 0,
 };

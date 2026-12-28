@@ -233,24 +233,41 @@ pub fn parseUnary(low: *Lowerer, expected: ?ExprType) LowerError!ExprOut {
 }
 
 fn parseNegatedNumber(low: *Lowerer) LowerError!ExprOut {
-    const num = try mh.cleanNumber(low.arena, low.sliceAt(low.pos));
+    const raw = low.sliceAt(low.pos);
+    if (raw.len > 1 and raw[raw.len - 1] == 'u') return error.UnsupportedSyntax;
+    const has_i = raw.len > 1 and raw[raw.len - 1] == 'i';
+    const stripped = if (has_i) raw[0 .. raw.len - 1] else raw;
+    const num = try mh.cleanNumber(low.arena, stripped);
     low.pos += 1;
-    if (mh.isFloatNumber(num)) {
+    if (!has_i and mh.isFloatNumber(num)) {
         return .{ .text = try std.fmt.allocPrint(low.arena, "-{s}", .{num}), .prec = 15, .ty = .f32_t };
     }
     const val = mh.parseIntValue(num) orelse return error.UnsupportedSyntax;
     if (val == 2147483648) return .{ .text = "(-2147483648_i32)", .prec = 20, .ty = .i32_t };
     if (val > 2147483648) return error.UnsupportedSyntax;
-    return .{ .text = try std.fmt.allocPrint(low.arena, "-{s}", .{num}), .prec = 15, .ty = .int_lit };
+    if (has_i) return .{ .text = try std.fmt.allocPrint(low.arena, "-{d}_i32", .{val}), .prec = 15, .ty = .i32_t };
+    return .{ .text = try std.fmt.allocPrint(low.arena, "-{d}", .{val}), .prec = 15, .ty = .int_lit };
 }
 
 pub fn parsePrimary(low: *Lowerer, expected: ?ExprType) LowerError!ExprOut {
     switch (low.peek()) {
         .number => {
-            const num = try mh.cleanNumber(low.arena, low.sliceAt(low.pos));
+            const raw = low.sliceAt(low.pos);
+            const has_u = raw.len > 1 and raw[raw.len - 1] == 'u';
+            const has_i = raw.len > 1 and raw[raw.len - 1] == 'i';
+            const stripped = if (has_u or has_i) raw[0 .. raw.len - 1] else raw;
+            const num = try mh.cleanNumber(low.arena, stripped);
             low.pos += 1;
-            if (mh.isFloatNumber(num)) return .{ .text = num, .prec = 20, .ty = .f32_t };
+            if (!has_u and !has_i and mh.isFloatNumber(num)) return .{ .text = num, .prec = 20, .ty = .f32_t };
             const val = mh.parseIntValue(num) orelse return error.UnsupportedSyntax;
+            if (has_u) {
+                if (val > std.math.maxInt(u32)) return error.UnsupportedSyntax;
+                return .{ .text = try std.fmt.allocPrint(low.arena, "{d}_u32", .{val}), .prec = 20, .ty = .u32_t };
+            }
+            if (has_i) {
+                if (val > std.math.maxInt(i32)) return error.UnsupportedSyntax;
+                return .{ .text = try std.fmt.allocPrint(low.arena, "{d}_i32", .{val}), .prec = 20, .ty = .i32_t };
+            }
             if (val > std.math.maxInt(i32) and val <= std.math.maxInt(u32)) {
                 if (expected == .i32_t) {
                     return .{ .text = try std.fmt.allocPrint(low.arena, "({s}_u32 as i32)", .{num}), .prec = 20, .ty = .i32_t };

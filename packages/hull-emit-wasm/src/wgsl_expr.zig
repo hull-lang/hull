@@ -290,8 +290,8 @@ fn parseNumber(low: *Lowerer, negated: bool, hint: ?Ty) CompileError!Expr {
     const is_binary = std.ascii.startsWithIgnoreCase(raw, "0b");
     if (!is_hex and !is_binary and std.mem.indexOfAny(u8, raw, ".eE") != null) return parseFloat(low, tok, raw, negated);
 
-    const force_u32 = !is_hex and !is_binary and raw.len > 1 and raw[raw.len - 1] == 'u';
-    const force_i32 = !is_hex and !is_binary and raw.len > 1 and raw[raw.len - 1] == 'i';
+    const force_u32 = raw.len > 1 and raw[raw.len - 1] == 'u';
+    const force_i32 = raw.len > 1 and raw[raw.len - 1] == 'i';
     const body = if (force_u32 or force_i32) raw[0 .. raw.len - 1] else raw;
     const digits = if (is_hex or is_binary) body[2..] else body;
     const magnitude = lit_mod.parseIntRadix(digits, if (is_hex) 16 else if (is_binary) 2 else 10) catch |err|
@@ -342,7 +342,7 @@ fn parseIfExpr(low: *Lowerer, hint: ?Ty) CompileError!Expr {
     const else_val = if (low.peek() == .kw_if) try parseIfExpr(low, else_hint) else try parseArm(low, else_hint);
 
     if (low.atomic_add_count != atomic_adds) {
-        return low.unsupported(if_tok, "`atomic_add` is in an arm of an `if` expression", "Use an `if` statement. WGSL `select` evaluates both arms.");
+        return low.unsupported(if_tok, "side-effecting call or `atomic_add` is in an arm of an `if` expression", "Use an `if` statement. WGSL `select` evaluates both arms.");
     }
 
     const adopts_u32 = (isNonNegativeI32Literal(then_val) and else_val.ty == .u32_t) or
@@ -386,19 +386,17 @@ fn parseName(low: *Lowerer) CompileError!Expr {
     low.pos += 1;
     const next = low.peek();
     if (next == .l_paren) return call_mod.parseCall(low, name_tok);
-    if (low.findTable(name)) |alias| {
-        if (next == .dot) return access_mod.parseTableAccess(low, alias);
-        if (low.findLocal(name) == null) return low.fail(name_tok, error.TypeMismatch, "table used as a value");
-    }
-    const local = low.findLocal(name) orelse {
-        if (next == .dot) return low.failWith(name_tok, error.UnknownIdentifier, "unknown table, vector, or enum in a GPU function", "Pass the table as a parameter. Replace enum variants with u32 literals.");
-        return low.fail(name_tok, error.UnknownIdentifier, "unknown identifier");
-    };
-    return .{
+    if (low.findLocal(name)) |local| return .{
         .text = name,
         .ty = local.ty,
         .stable = !local.is_mut,
         .place = if (local.is_mut) .writable else .immutable_local,
         .struct_idx = local.struct_idx,
     };
+    if (low.findTable(name)) |alias| {
+        if (next == .dot) return access_mod.parseTableAccess(low, alias);
+        return low.fail(name_tok, error.TypeMismatch, "table used as a value");
+    }
+    if (next == .dot) return low.failWith(name_tok, error.UnknownIdentifier, "unknown table, vector, or enum in a GPU function", "Pass the table as a parameter. Replace enum variants with u32 literals.");
+    return low.fail(name_tok, error.UnknownIdentifier, "unknown identifier");
 }

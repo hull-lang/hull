@@ -195,7 +195,7 @@ fn anyGpuFnReadsWrittenTable(
     roots: []const usize,
     written: []const WrittenCol,
 ) CompileError!bool {
-    if (roots.len == 0 or written.len == 0) return false;
+    if (roots.len == 0) return false;
     const tokens = &unit.tokens;
     const tags = tokens.items(.tag);
     var queue: std.ArrayList(usize) = .empty;
@@ -211,6 +211,7 @@ fn anyGpuFnReadsWrittenTable(
         const fn_decl = queue.items[head];
         var pit = compute_sig.params(unit, fn_decl);
         while (pit.next()) |p| {
+            if (p.is_mut) return true;
             const tn = lexer.sliceOf(source, tokens, p.type_tok);
             for (written) |w| if (std.mem.eql(u8, w.table.name, tn)) return true;
         }
@@ -306,7 +307,7 @@ fn checkKernelEligibility(
     }
 
     if (try anyGpuFnReadsWrittenTable(low.arena, low.source, unit, gpu_fn_calls.items, written.items)) {
-        return low.failWith(unit.parse.decls.items(.name_tok)[decl_idx], error.TuneIneligible, "GPU `@tune` kernel calls a `@gpu_fn` that transitively reads a table written by the same kernel", "Separate reads and writes into distinct ping-pong tables, or remove `@tune`.");
+        return low.failWith(unit.parse.decls.items(.name_tok)[decl_idx], error.TuneIneligible, "GPU `@tune` kernel calls a `@gpu_fn` that mutates tables or transitively reads a written table", "Separate reads and writes into distinct ping-pong tables, inline row-independent writes, or remove `@tune`.");
     }
 
     // Pass 2: verify every storage access is row-independent & classify vec4 eligibility.

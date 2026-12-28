@@ -2,8 +2,8 @@
 //! shader-referenced WGSL column hygiene.
 //! - `E_GPU_FN_NAME`: `@gpu_fn` name, non-table param, or local is a WGSL reserved word or duplicate.
 //! - `E_GPU_FN_SIGNATURE`: invalid parameter or return type in `@gpu_fn`.
-//! - `E_GPU_FN_MUT_TABLE`: `@gpu_fn` takes a `mut` table parameter or writes to a hull table.
-//! - `E_GPU_FN_IMPURE`: non-pure effects or `emit`/`dispatch`/`assert`/`insert`/`delete`/`atomic_add`.
+//! - `E_GPU_FN_MUT_TABLE`: `@gpu_fn` writes to a non-`mut` table, takes `mut uniform hull`, or passes a read-only table to a `mut` parameter.
+//! - `E_GPU_FN_IMPURE`: non-pure effects or `emit`/`dispatch`/`assert`/`insert`/`delete`.
 //! - `E_GPU_FN_CALL`: `@gpu_fn` calls a non-WGSL / non-`@shared` / non-`@gpu_fn` function.
 //! - `E_GPU_FN_RECURSION`: direct or mutual recursion among `@gpu_fn` helpers.
 //! - `E_GPU_FN_CPU_CALL`: CPU code (`action`, `fn`, `@shared fn`, `view`, ...) calls a `@gpu_fn`
@@ -118,10 +118,10 @@ pub fn check(
 
     if (gpu_fn_decls.items.len > 0) {
         for (gpu_fn_decls.items, 0..) |di, gi| {
-            try checkGpuFnDecl(gpa, source, unit, slabs, di, gi, gpu_fn_names.items, shared_names.items, varying_names.items, sink);
+            try checkGpuFnDecl(gpa, source, unit, slabs, di, gi, gpu_fn_decls.items, gpu_fn_names.items, shared_names.items, varying_names.items, sink);
         }
         try checkRecursion(gpa, source, unit, gpu_fn_decls.items, gpu_fn_names.items, sink);
-        try stage_chk.checkStageConstraints(gpa, source, unit, gpu_fn_decls.items, gpu_fn_names.items, varying_names.items, sink);
+        try stage_chk.checkStageConstraints(gpa, source, unit, slabs, gpu_fn_decls.items, gpu_fn_names.items, varying_names.items, sink);
         try checkCpuCalls(gpa, source, unit, sink);
     }
 
@@ -137,6 +137,7 @@ fn checkGpuFnDecl(
     slabs: []const SlabLayout,
     di: usize,
     gi: usize,
+    gpu_fn_decls: []const usize,
     gpu_fn_names: []const []const u8,
     shared_names: []const []const u8,
     varying_names: []const []const u8,
@@ -160,24 +161,30 @@ fn checkGpuFnDecl(
 
     var table_params: std.ArrayList([]const u8) = .empty;
     defer table_params.deinit(gpa);
+    var mut_table_params: std.ArrayList([]const u8) = .empty;
+    defer mut_table_params.deinit(gpa);
 
     var it = compute_sig.params(unit, di);
     while (it.next()) |p| {
         const pname = lexer.sliceOf(source, tokens, p.name_tok);
         const tname = lexer.sliceOf(source, tokens, p.type_tok);
-        const is_tbl = tags[p.type_tok] != .question and tags[p.type_tok] != .l_bracket and isTable(slabs, tname);
+        const tbl_idx = if (tags[p.type_tok] != .question and tags[p.type_tok] != .l_bracket) compute_sig.findTable(slabs, tname) else null;
         if (p.is_mut) {
-            if (is_tbl) {
+            if (tbl_idx) |ti| {
                 try table_params.append(gpa, pname);
-                const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' param '{s}: mut {s}'", .{ fn_name, pname, tname });
-                try emitErr(gpa, source, tokens, p.type_tok, "E_GPU_FN_MUT_TABLE", "`@gpu_fn` cannot take a `mut` table parameter; shaders bind tables read-only", ce, "Remove `mut` from the table parameter (or write to tables from a `@compute fn`).", sink);
+                if (decls.items(.is_uniform)[slabs[ti].decl_idx]) {
+                    const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' param '{s}: mut {s}'", .{ fn_name, pname, tname });
+                    try emitErr(gpa, source, tokens, p.type_tok, "E_GPU_FN_MUT_TABLE", "`uniform hull` parameters are read-only and cannot be `mut`", ce, "Remove `mut` from the `uniform hull` parameter.", sink);
+                } else {
+                    try mut_table_params.append(gpa, pname);
+                }
             } else {
                 const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' param '{s}' is `mut`", .{ fn_name, pname });
-                try emitErr(gpa, source, tokens, p.name_tok, "E_GPU_FN_SIGNATURE", "`@gpu_fn` parameters cannot be `mut`", ce, "Copy the parameter into a `let mut` local inside the function.", sink);
+                try emitErr(gpa, source, tokens, p.name_tok, "E_GPU_FN_SIGNATURE", "`@gpu_fn` scalar/vector parameters cannot be `mut`", ce, "Copy the parameter into a `let mut` local inside the function.", sink);
             }
             continue;
         }
-        if (is_tbl) {
+        if (tbl_idx != null) {
             try table_params.append(gpa, pname);
             continue;
         }
@@ -215,7 +222,7 @@ fn checkGpuFnDecl(
     };
 
     if (body_start < end_tok and tags[body_start] == .l_brace and end_tok >= body_start + 2) {
-        try checkBody(gpa, source, unit, slabs, fn_name, body_start + 1, end_tok - 1, table_params.items, gpu_fn_names, shared_names, varying_names, sink);
+        try checkBody(gpa, source, unit, slabs, di, fn_name, body_start + 1, end_tok - 1, table_params.items, mut_table_params.items, gpu_fn_decls, gpu_fn_names, shared_names, varying_names, sink);
     }
 }
 
@@ -224,10 +231,13 @@ fn checkBody(
     source: []const u8,
     unit: *const syntax.ParsedUnit,
     slabs: []const SlabLayout,
+    di: usize,
     fn_name: []const u8,
     start: usize,
     end: usize,
     table_params: []const []const u8,
+    mut_table_params: []const []const u8,
+    gpu_fn_decls: []const usize,
     gpu_fn_names: []const []const u8,
     shared_names: []const []const u8,
     varying_names: []const []const u8,
@@ -235,7 +245,6 @@ fn checkBody(
 ) !void {
     const tokens = &unit.tokens;
     const tags = tokens.items(.tag);
-    const starts = tokens.items(.start);
     for (start..end) |tok| {
         const tag = tags[tok];
         const next = scan.skipComments(tags, tok + 1, end);
@@ -247,6 +256,9 @@ fn checkBody(
                     if (ir.wgsl_names.rejectReason(lname)) |reason| {
                         const ce = try sink.allocPrint(gpa, "local '{s}' in @gpu_fn '{s}'", .{ lname, fn_name });
                         try emitErr(gpa, source, tokens, name, "E_GPU_FN_NAME", reason, ce, "Rename the local variable.", sink);
+                    } else if (inList(table_params, lname)) {
+                        const ce = try sink.allocPrint(gpa, "local '{s}' shadows table parameter in @gpu_fn '{s}'", .{ lname, fn_name });
+                        try emitErr(gpa, source, tokens, name, "E_GPU_FN_NAME", "local variable cannot shadow a table parameter in `@gpu_fn`", ce, "Rename the local variable.", sink);
                     }
                 }
                 continue;
@@ -257,6 +269,9 @@ fn checkBody(
                     if (ir.wgsl_names.rejectReason(lname)) |reason| {
                         const ce = try sink.allocPrint(gpa, "loop variable '{s}' in @gpu_fn '{s}'", .{ lname, fn_name });
                         try emitErr(gpa, source, tokens, next, "E_GPU_FN_NAME", reason, ce, "Rename the loop variable.", sink);
+                    } else if (inList(table_params, lname)) {
+                        const ce = try sink.allocPrint(gpa, "loop variable '{s}' shadows table parameter in @gpu_fn '{s}'", .{ lname, fn_name });
+                        try emitErr(gpa, source, tokens, next, "E_GPU_FN_NAME", "loop variable cannot shadow a table parameter in `@gpu_fn`", ce, "Rename the loop variable.", sink);
                     }
                 }
                 continue;
@@ -272,22 +287,71 @@ fn checkBody(
         if (scan.prevNonComment(tags, tok, start)) |prev| if (tags[prev] == .dot) continue;
         const word = lexer.sliceOf(source, tokens, tok);
         if (tags[next] == .l_paren) {
-            if (eql(word, "insert") or eql(word, "delete") or eql(word, "atomic_add")) {
+            if (eql(word, "insert") or eql(word, "delete")) {
                 const ce = try sink.allocPrint(gpa, "`{s}(...)` inside @gpu_fn '{s}'", .{ word, fn_name });
-                try emitErr(gpa, source, tokens, tok, "E_GPU_FN_IMPURE", "`@gpu_fn` is read-only and cannot mutate tables or run atomics", ce, "Perform table mutations in an `action` or `@compute fn`.", sink);
+                try emitErr(gpa, source, tokens, tok, "E_GPU_FN_IMPURE", "`@gpu_fn` cannot insert or delete table rows", ce, "Perform CPU row insertions/deletions in an `action`.", sink);
+            } else if (eql(word, "atomic_add") or eql(word, "atomic_exchange")) {
+                try checkAtomicCall(gpa, source, unit, slabs, di, fn_name, tok, end, mut_table_params, sink);
+            } else if (findGpuFnDecl(gpu_fn_decls, gpu_fn_names, word)) |callee_di| {
+                try stage_chk.checkMutTableCallArgs(gpa, source, unit, slabs, di, callee_di, tok, false, "E_GPU_FN_MUT_TABLE", sink);
             } else if (!inList(&VALUE_TYPES, word) and !inList(&GPU_BUILTINS, word) and
-                !inList(shared_names, word) and !inList(gpu_fn_names, word) and !inList(varying_names, word))
+                !inList(shared_names, word) and !inList(varying_names, word))
             {
                 const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' calls '{s}'", .{ fn_name, word });
                 try emitErr(gpa, source, tokens, tok, "E_GPU_FN_CALL", "`@gpu_fn` can call only WGSL builtins, `@shared fn`s, or other `@gpu_fn`s", ce, "Mark the callee with `@shared` or `@gpu_fn`, or inline its logic.", sink);
             }
         } else if (tags[next] == .dot and (inList(table_params, word) or isTable(slabs, word))) {
-            if (compute_sig.isWrite(tags, starts, next, end)) {
-                const ce = try sink.allocPrint(gpa, "@gpu_fn '{s}' writes to table '{s}'", .{ fn_name, word });
-                try emitErr(gpa, source, tokens, tok, "E_GPU_FN_MUT_TABLE", "`@gpu_fn` is read-only and cannot write to hull tables", ce, "Return the computed value and write to `mut` tables from a `@compute fn`.", sink);
+            try stage_chk.checkGpuFnTableRef(gpa, source, unit, slabs, di, fn_name, tok, next, end, inList(mut_table_params, word), sink);
+        }
+    }
+}
+
+fn findGpuFnDecl(gpu_fn_decls: []const usize, gpu_fn_names: []const []const u8, name: []const u8) ?usize {
+    for (gpu_fn_names, gpu_fn_decls) |n, d| if (eql(n, name)) return d;
+    return null;
+}
+
+fn resolveTableSlab(source: []const u8, unit: *const syntax.ParsedUnit, slabs: []const SlabLayout, di: usize, word: []const u8) ?*const SlabLayout {
+    var tname = word;
+    var it = compute_sig.params(unit, di);
+    while (it.next()) |p| if (eql(lexer.sliceOf(source, &unit.tokens, p.name_tok), word)) {
+        tname = lexer.sliceOf(source, &unit.tokens, p.type_tok);
+    };
+    return &slabs[compute_sig.findTable(slabs, tname) orelse return null];
+}
+
+fn checkAtomicCall(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    unit: *const syntax.ParsedUnit,
+    slabs: []const SlabLayout,
+    di: usize,
+    fn_name: []const u8,
+    tok: usize,
+    end: usize,
+    mut_table_params: []const []const u8,
+    sink: DiagSink,
+) !void {
+    const tags = unit.tokens.items(.tag);
+    const open = scan.skipComments(tags, tok + 1, end);
+    const name_t = scan.skipComments(tags, open + 1, end);
+    const dot = scan.skipComments(tags, name_t + 1, end);
+    const col = scan.skipComments(tags, dot + 1, end);
+    const br = scan.skipComments(tags, col + 1, end);
+    if (br < end and tags[dot] == .dot and tags[br] == .l_bracket) {
+        const w = lexer.sliceOf(source, &unit.tokens, name_t);
+        if (!inList(mut_table_params, w)) {
+            const ce = try sink.allocPrint(gpa, "atomic op on non-`mut` table '{s}' in @gpu_fn '{s}'", .{ w, fn_name });
+            return emitErr(gpa, source, &unit.tokens, name_t, "E_GPU_FN_MUT_TABLE", "atomic op requires a `mut` table parameter", ce, "Declare the table parameter as `mut`.", sink);
+        }
+        if (resolveTableSlab(source, unit, slabs, di, w)) |slab| {
+            if (slab.findField(lexer.sliceOf(source, &unit.tokens, col))) |f| {
+                if (compute_sig.isGidType(f.type_name)) return;
             }
         }
     }
+    const ce = try sink.allocPrint(gpa, "invalid atomic target in @gpu_fn '{s}'", .{fn_name});
+    try emitErr(gpa, source, &unit.tokens, if (name_t < end) name_t else tok, "E_COMPUTE_FN_ATOMIC", "atomic target is not an indexed u32 or i32 table column", ce, "Write `atomic_add(t.col[i], value)` on a `[N]u32` or `[N]i32` column.", sink);
 }
 
 fn checkRecursion(

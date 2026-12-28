@@ -83,7 +83,13 @@ pub fn evalDep(ctx: anytype, range: aw.TokRange) Dep {
         if (ld.loop_var) return .{ .loop_var = true, .scaled_key = sk, .scaled_key_pow2 = p2 };
         if (ld.unique) return .{ .unique = true, .unique_scaled = ld.unique_scaled or !shift_zero };
         if (ld.atomic_key != null) return .{ .atomic_key = ld.atomic_key };
-        if (ld.axes != 0 and !shift_zero) return .{ .axes = ld.axes, .scaled = ld.axes, .scaled_key = sk, .scaled_key_pow2 = p2 };
+        if (ld.axes != 0 and !shift_zero) {
+            const k = rd.shiftStride(rd.parseConstInt(ctx.source, ctx.tokens, rhs));
+            const stride_u: u32 = if (k) |kv| @intCast(@min(kv, std.math.maxInt(u32))) else 0;
+            const ms: u32 = if (stride_u == 0) 0 else if (ld.scaled == 0) stride_u else ld.min_stride *| stride_u;
+            const sl: u32 = if (ld.strided_limit > 0 and stride_u > 0) ld.strided_limit *| stride_u else if (ld.strided_limit > 0) std.math.maxInt(u32) else 0;
+            return .{ .axes = ld.axes, .scaled = ld.axes, .scaled_key = sk, .scaled_key_pow2 = p2, .bit_permuted = ld.bit_permuted, .min_stride = ms, .strided_limit = sl };
+        }
         return ld;
     }
     if (findAddSubAfter(ctx.tokens, r, scan_r.start)) |as| {
@@ -103,10 +109,8 @@ pub fn evalDep(ctx: anytype, range: aw.TokRange) Dep {
                 break :blk rd.combineMul(
                     ld,
                     rd_val,
-                    rd.isLit(ctx.source, ctx.tokens, l, 1),
-                    rd.isLit(ctx.source, ctx.tokens, rhs, 1),
-                    rd.isPow2Lit(ctx.source, ctx.tokens, l),
-                    rd.isPow2Lit(ctx.source, ctx.tokens, rhs),
+                    rd.parseConstInt(ctx.source, ctx.tokens, l),
+                    rd.parseConstInt(ctx.source, ctx.tokens, rhs),
                 );
             },
             .slash => if (ld.isInvariant() and rd_val.isInvariant()) Dep.INV else if (ld.isLaneUniform() and rd_val.isLaneUniform()) .{ .loop_var = true } else if (ld.collapsed or !rd_val.isInvariant() or (ld.hasLaneInfo() and !rd.isLit(ctx.source, ctx.tokens, rhs, 1))) Dep.COLLAPSED else ld,
@@ -154,7 +158,7 @@ pub fn evalDep(ctx: anytype, range: aw.TokRange) Dep {
         }
         return Dep.COLLAPSED;
     }
-    if (n1 == r.end and tags[r.start] == .ident) {
+    if (n1 == r.end and syntax.isContextualIdent(tags[r.start])) {
         if (ctx.act.findVar(lexer.sliceOf(ctx.source, ctx.tokens, r.start))) |vid| {
             var d = ctx.deps[vid];
             d.src_var = vid;

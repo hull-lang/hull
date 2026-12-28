@@ -154,13 +154,26 @@ pub fn findClauseEnd(tags: []const Tag, start: usize, limit: usize) usize {
 pub fn findBraceAtDepth0(tags: []const Tag, start: usize, limit: usize) ?usize {
     var i = start;
     var depth: usize = 0;
+    var if_cond: usize = 0;
+    var prev: Tag = .eof;
     while (i < limit) : (i += 1) {
-        switch (tags[i]) {
+        const t = tags[i];
+        if (t == .comment) continue;
+        switch (t) {
             .l_paren, .l_bracket => depth += 1,
-            .r_paren, .r_bracket => depth -|= 1,
-            .l_brace => if (depth == 0) return i,
-            else => {},
+            .r_paren, .r_bracket, .r_brace => depth -|= 1,
+            .l_brace => {
+                if (depth == 0) {
+                    if (if_cond == 0 and prev != .kw_else) return i;
+                    if (if_cond > 0 and prev != .kw_else) if_cond -= 1;
+                }
+                depth += 1;
+            },
+            else => if (depth == 0 and t == .kw_if) {
+                if_cond += 1;
+            },
         }
+        prev = t;
     }
     return null;
 }
@@ -188,13 +201,26 @@ pub fn findLineEnd(source: []const u8, tokens: *const TokenList, start: usize, l
 
 pub fn findTopLevelTag(tags: []const Tag, range: TokRange, target: Tag) ?usize {
     var depth: usize = 0;
+    var if_cond: usize = 0;
+    var prev: Tag = .eof;
     var i = range.start;
     while (i < range.end) : (i += 1) {
-        switch (tags[i]) {
-            .l_paren, .l_bracket, .l_brace => depth += 1,
+        const t = tags[i];
+        if (t == .comment) continue;
+        switch (t) {
+            .l_paren, .l_bracket => depth += 1,
+            .l_brace => {
+                if (depth == 0 and if_cond > 0 and prev != .kw_else) if_cond -= 1;
+                depth += 1;
+            },
             .r_paren, .r_bracket, .r_brace => depth -|= 1,
-            else => if (depth == 0 and tags[i] == target) return i,
+            else => if (depth == 0) {
+                if (t == .kw_if) {
+                    if_cond += 1;
+                } else if (if_cond == 0 and t == target) return i;
+            },
         }
+        prev = t;
     }
     return null;
 }
@@ -204,22 +230,47 @@ pub const CmpSplit = struct { idx: usize, op: iv.CmpOp };
 pub fn findTopLevelCmp(tokens: *const TokenList, range: TokRange) ?CmpSplit {
     const tags = tokens.items(.tag);
     var depth: usize = 0;
+    var if_cond: usize = 0;
+    var prev: Tag = .eof;
     var i = range.start;
     while (i < range.end) : (i += 1) {
-        if (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace) {
+        const t = tags[i];
+        if (t == .comment) continue;
+        if (t == .l_paren or t == .l_bracket) {
             depth += 1;
+            prev = t;
             continue;
         }
-        if (tags[i] == .r_paren or tags[i] == .r_bracket or tags[i] == .r_brace) {
+        if (t == .l_brace) {
+            if (depth == 0 and if_cond > 0 and prev != .kw_else) if_cond -= 1;
+            depth += 1;
+            prev = t;
+            continue;
+        }
+        if (t == .r_paren or t == .r_bracket or t == .r_brace) {
             depth -|= 1;
+            prev = t;
             continue;
         }
-        if (depth != 0) continue;
+        if (depth != 0) {
+            prev = t;
+            continue;
+        }
+        if (t == .kw_if) {
+            if_cond += 1;
+            prev = t;
+            continue;
+        }
+        if (if_cond != 0) {
+            prev = t;
+            continue;
+        }
         if (isShiftLeft(tokens, i, range.end) or isShiftRight(tokens, i, range.end)) {
+            prev = t;
             i += 1;
             continue;
         }
-        const op: ?iv.CmpOp = switch (tags[i]) {
+        const op: ?iv.CmpOp = switch (t) {
             .lt => .lt,
             .lt_eq => .le,
             .gt => .gt,
@@ -229,6 +280,7 @@ pub fn findTopLevelCmp(tokens: *const TokenList, range: TokRange) ?CmpSplit {
             else => null,
         };
         if (op) |o| return .{ .idx = i, .op = o };
+        prev = t;
     }
     return null;
 }

@@ -97,6 +97,7 @@ pub fn emitRenderWgsl(
         if (is_v) try vertex_decls.append(arena, di);
     }
 
+    var gpu_fn_tables: std.ArrayList(gpu_fn.TableUse) = .empty;
     var reachable = try gpu_fn.collectReachable(
         arena,
         layout,
@@ -106,9 +107,20 @@ pub fn emitRenderWgsl(
         vertex_decls.items,
         shared_sigs,
         varyings.items,
-        &bindings,
+        &gpu_fn_tables,
         diag_out,
     );
+    for (gpu_fn_tables.items) |u| {
+        if (u.is_written) {
+            if (diag_out) |d| {
+                ctx_mod.populateDiag(d, error.UnsupportedWgsl, source, &unit.tokens, u.table.name, 0);
+                d.message = "`@gpu_fn` with `mut` table parameter is valid only in `@compute` shaders";
+                d.hint = "Render shaders bind tables read-only; remove `mut` or call this helper only from `@compute fn`.";
+            }
+            return error.UnsupportedWgsl;
+        }
+        try bindTable(arena, &bindings, u.table);
+    }
     try gpu_fn.checkReferencedTablesReservedCols(source, unit, bindings.items, diag_out);
     for (bindings.items) |tbl| {
         if (!tbl.is_workgroup) continue;
