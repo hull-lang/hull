@@ -10,6 +10,7 @@ const std = @import("std");
 const layout = @import("wgsl_layout.zig");
 const bnd = @import("wgsl_bindings.zig");
 const bound = @import("wgsl_spinwait_bound.zig");
+const ext_chk = @import("wgsl_ext_check.zig");
 
 const Token = layout.Token;
 const eql = bound.eql;
@@ -90,12 +91,87 @@ fn sliceHasAtomicPoll(
     return false;
 }
 
+fn buildFuncConsts(
+    gpa: std.mem.Allocator,
+    wgsl: []const u8,
+    toks: []const Token,
+    f: bnd.FuncSpan,
+    mod_consts: *const ext_chk.ConstMap,
+    out: *ext_chk.ConstMap,
+) !void {
+    out.clearRetainingCapacity();
+    var it = mod_consts.iterator();
+    while (it.next()) |e| try out.put(gpa, e.key_ptr.*, e.value_ptr.*);
+
+    var shadowed: std.StringHashMapUnmanaged(void) = .empty;
+    defer shadowed.deinit(gpa);
+
+    if (f.fn_kw + 2 < f.body_l and toks[f.fn_kw + 2].kind == .l_paren) {
+        const rp = layout.findClose(toks, f.fn_kw + 2, .l_paren, .r_paren) orelse f.body_l;
+        var p = f.fn_kw + 3;
+        while (p + 1 < rp) : (p += 1) {
+            if (toks[p].kind == .ident and toks[p + 1].kind == .colon) {
+                try shadowed.put(gpa, toks[p].text, {});
+                _ = out.remove(toks[p].text);
+            }
+        }
+    }
+
+    var depth: usize = 0;
+    var i = f.body_l + 1;
+    while (i < f.body_r) : (i += 1) {
+        const t = toks[i];
+        if (t.kind == .l_brace) { depth += 1; continue; }
+        if (t.kind == .r_brace) { depth -|= 1; continue; }
+        if (t.kind != .ident) continue;
+        const is_mut = eql(t.text, "var") or eql(t.text, "let");
+        const is_nested_const = depth > 0 and eql(t.text, "const");
+        if (is_mut or is_nested_const) {
+            var ni = i + 1;
+            if (ni < f.body_r and toks[ni].kind == .lt) ni = (layout.findClose(toks, ni, .lt, .gt) orelse ni) + 1;
+            if (ni < f.body_r and toks[ni].kind == .ident) {
+                try shadowed.put(gpa, toks[ni].text, {});
+                _ = out.remove(toks[ni].text);
+            }
+        }
+    }
+
+    depth = 0;
+    i = f.body_l + 1;
+    while (i < f.body_r) : (i += 1) {
+        const t = toks[i];
+        if (t.kind == .l_brace) { depth += 1; continue; }
+        if (t.kind == .r_brace) { depth -|= 1; continue; }
+        if (depth == 0 and t.kind == .ident and eql(t.text, "const") and i + 1 < f.body_r and toks[i + 1].kind == .ident) {
+            const cname = toks[i + 1].text;
+            if (shadowed.contains(cname)) continue;
+            var j = i + 2;
+            while (j < f.body_r and toks[j].kind != .eq and toks[j].kind != .semi) : (j += 1) {}
+            if (j < f.body_r and toks[j].kind == .eq) {
+                const rs = j + 1;
+                var re = rs;
+                while (re < f.body_r and toks[re].kind != .semi) : (re += 1) {}
+                if (rs < re) {
+                    const expr_txt = wgsl[toks[rs].offset .. toks[re - 1].offset + toks[re - 1].text.len];
+                    if (ext_chk.evalConstExpr(expr_txt, out)) |val| {
+                        try out.put(gpa, cname, val);
+                    } else {
+                        _ = out.remove(cname);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn checkFuncSpinWaits(
     gpa: std.mem.Allocator,
+    wgsl: []const u8,
     toks: []const Token,
     f: bnd.FuncSpan,
     fn_index: *const std.StringHashMapUnmanaged(usize),
     fn_polls: []const bool,
+    fn_consts: *const ext_chk.ConstMap,
     rep: anytype,
     addDiagFn: anytype,
 ) !void {
@@ -152,9 +228,11 @@ fn checkFuncSpinWaits(
             sliceHasAtomicPoll(toks, lp.body_l + 1, lp.body_r, fn_index, fn_polls, flagged_spans.items);
         if (!polls) continue;
 
+        const ctx: bound.StepCtx = .{ .wgsl = wgsl, .consts = fn_consts };
+        const lb: bound.LoopBody = .{ .body_s = lp.body_l + 1, .body_e = lp.body_r, .upd_s = lp.upd_s, .upd_e = lp.upd_e };
         const bounded =
-            (lp.cond_s < lp.cond_e and bound.condHasBound(toks, lp.cond_s, lp.cond_e, .continue_cond, lp.body_l + 1, lp.body_r, lp.upd_s, lp.upd_e)) or
-            bound.hasBoundedBreakGuard(toks, lp.body_l + 1, lp.body_r, lp.upd_s, lp.upd_e);
+            (lp.cond_s < lp.cond_e and bound.condHasBound(ctx, toks, lp.cond_s, lp.cond_e, .continue_cond, lb)) or
+            bound.hasBoundedBreakGuard(ctx, toks, lb);
         if (!bounded) {
             lp.flagged = true;
             try flagged_spans.append(gpa, .{ .s = lp.kw, .e = lp.body_r });
@@ -177,6 +255,7 @@ fn checkFuncSpinWaits(
 
 pub fn checkComputeSpinWaits(
     gpa: std.mem.Allocator,
+    wgsl: []const u8,
     toks: []const Token,
     funcs: []const bnd.FuncSpan,
     rep: anytype,
@@ -248,7 +327,17 @@ pub fn checkComputeSpinWaits(
         }
     }
 
+    var mod_consts: ext_chk.ConstMap = .empty;
+    defer mod_consts.deinit(gpa);
+    try ext_chk.collectTopConsts(gpa, wgsl, toks, &mod_consts);
+
+    var fn_consts: ext_chk.ConstMap = .empty;
+    defer fn_consts.deinit(gpa);
+
     for (funcs, 0..) |f, fi| {
-        if (reachable[fi]) try checkFuncSpinWaits(gpa, toks, f, &fn_index, fn_polls, rep, addDiagFn);
+        if (reachable[fi]) {
+            try buildFuncConsts(gpa, wgsl, toks, f, &mod_consts, &fn_consts);
+            try checkFuncSpinWaits(gpa, wgsl, toks, f, &fn_index, fn_polls, &fn_consts, rep, addDiagFn);
+        }
     }
 }

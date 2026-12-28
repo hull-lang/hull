@@ -9,7 +9,7 @@ const Token = layout.Token;
 const StructInfo = layout.StructInfo;
 const StrMap = std.StringHashMapUnmanaged([]const u8);
 const StructMap = std.StringHashMapUnmanaged(StructInfo);
-const ConstMap = std.StringHashMapUnmanaged(i64);
+pub const ConstMap = std.StringHashMapUnmanaged(i64);
 
 /// WebGPU Core default `maxComputeWorkgroupStorageSize` (16 KiB).
 pub const MAX_WORKGROUP_STORAGE_BYTES: u32 = 16384;
@@ -54,7 +54,7 @@ pub fn isSubgroupBuiltin(name: []const u8) bool {
 }
 
 /// Evaluates simple compile-time integer expressions (`N`, `4096 + 1`, `32 * 32`, `(A + B) / 2`).
-fn evalConstExpr(raw: []const u8, consts: *const ConstMap) ?i64 {
+pub fn evalConstExpr(raw: []const u8, consts: *const ConstMap) ?i64 {
     const Expr = struct {
         s: []const u8,
         pos: usize = 0,
@@ -158,7 +158,7 @@ fn resolveWgTypeLayout(raw: []const u8, aliases: *const StrMap, structs: *const 
     return .{ .size = lay.size, .align_bytes = lay.align_bytes };
 }
 
-fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Token, consts: *ConstMap) !void {
+pub fn collectTopConsts(gpa: std.mem.Allocator, wgsl: []const u8, toks: []const Token, consts: *ConstMap) !void {
     // Iterate until fixed point (capped at 16 passes) so arbitrarily chained forward constants resolve.
     var pass: u8 = 0;
     while (pass < 16) : (pass += 1) {

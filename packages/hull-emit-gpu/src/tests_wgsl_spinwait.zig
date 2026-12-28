@@ -387,3 +387,40 @@ test "wgsl_spinwait: round-2 fixes (#1 nested for header, #2 dynamic step, #4 ma
         \\}
     , 0);
 }
+
+test "wgsl_spinwait: bounded for-loops with const strides and shrinking shifts/divs" {
+    // Positive module/local const strides, const expressions, scalar casts, and shrinking >>=/`/=`
+    try expectSpinCount(
+        \\const WG: u32 = 128u;
+        \\const A: u32 = 2u;
+        \\const B: u32 = 4u;
+        \\@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
+        \\@compute @workgroup_size(128) fn cs(@builtin(local_invocation_index) lid: u32) {
+        \\  const LOCAL_STEP: u32 = 8u;
+        \\  for (var p: u32 = lid; p < 1024u; p += WG) { _ = atomicLoad(&a[p]); }
+        \\  for (var p: u32 = 0u; p < 1024u; p = p + A * B) { _ = atomicLoad(&a[p]); }
+        \\  for (var p: u32 = 0u; p < 1024u; p += u32(LOCAL_STEP)) { _ = atomicLoad(&a[p]); }
+        \\  for (var p: u32 = 0u; p < 1024u; p += FWD) { _ = atomicLoad(&a[p]); }
+        \\  for (var s: u32 = 64u; s > 0u; s >>= 1u) { _ = atomicLoad(&a[s]); }
+        \\  for (var s: u32 = 64u; s >= 1u; s /= 2u) { _ = atomicLoad(&a[s]); }
+        \\}
+        \\const FWD: u32 = 16u;
+    , 0);
+
+    // Zero const, shadowed runtime `let`, invalid shift (>=32 or 0), `/= 1u`, and negative/!= shrink MUST flag
+    try expectSpinCount(
+        \\const WG: u32 = 128u;
+        \\const ZERO: u32 = 0u;
+        \\@group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
+        \\@compute @workgroup_size(128) fn cs() {
+        \\  let WG: u32 = atomicLoad(&a[0]);
+        \\  for (var p: u32 = 0u; p < 1024u; p += WG) { _ = atomicLoad(&a[p]); }
+        \\  for (var p: u32 = 0u; p < 1024u; p += ZERO) { _ = atomicLoad(&a[p]); }
+        \\  for (var s: u32 = 64u; s > 0u; s >>= 0u) { _ = atomicLoad(&a[s]); }
+        \\  for (var s: u32 = 64u; s > 0u; s >>= 32u) { _ = atomicLoad(&a[s]); }
+        \\  for (var s: u32 = 64u; s > 0u; s /= 1u) { _ = atomicLoad(&a[s]); }
+        \\  for (var s: i32 = -1; s > -5; s >>= 1u) { _ = atomicLoad(&a[0]); }
+        \\  for (var s: u32 = 64u; s != 0u; s >>= 1u) { _ = atomicLoad(&a[s]); }
+        \\}
+    , 7);
+}

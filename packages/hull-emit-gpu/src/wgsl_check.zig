@@ -381,7 +381,7 @@ pub fn check(gpa: std.mem.Allocator, wgsl: []const u8) !CheckReport {
     try bnd_chk.checkBindingsAndLimits(gpa, toks, bnd_decls.items, fn_spans.items, rep.entry_points, &rep, addDiag);
     try perf_chk.checkFragmentPerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
     try compute_perf.checkComputePerf(gpa, wgsl, toks, &aliases, &structs, fn_spans.items, &rep, addDiag);
-    try spinwait_chk.checkComputeSpinWaits(gpa, toks, fn_spans.items, &rep, addDiag);
+    try spinwait_chk.checkComputeSpinWaits(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
     try tune_meta.extractTuneMeta(gpa, wgsl, toks, fn_spans.items, &rep, addDiag);
     const ext = try ext_chk.checkExtensionsAndWorkgroup(gpa, wgsl, toks, &aliases, &structs, &rep, addDiag);
     rep.enable_f16 = ext.has_f16;
