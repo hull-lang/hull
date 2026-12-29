@@ -1,0 +1,375 @@
+// Shared tables, analytical GGX autodiff loss, and wrapping latent helpers for `ntc_train.hull`.
+// Matches `@hull-lang/engine` HNTC v1 contract:
+//   - 8 PBR channels: [0..2]=linear albedo RGB, [3..4]=normal XY ([0,1]), [5]=AO, [6]=roughness, [7]=metallic
+//   - Seamless wrapping bilinear grids: 64x64x8 coarse + 128x128x4 fine
+//   - Unsigned QAT quantization: q * scale + min_v with min_v = -1.0, scale = 2.0 / q_levels (q_levels = 15 or 255)
+
+uniform hull NtcCfg[1] {
+  lr_max: f32
+  lr_min: f32
+  beta1: f32
+  beta2: f32
+  eps: f32
+  q_levels: f32
+  total_steps: u32
+  quant_start: u32
+  wgs_per_mat: u32
+  tiles_per_wg: u32
+  num_mats: u32
+  res: u32
+}
+
+gpu hull GtTex[2621440] {
+  v: [2621440]Vec4
+}
+
+gpu hull MlpState[8700] {
+  w: [8700]f32
+  m: [8700]f32
+  v: [8700]f32
+}
+
+gpu hull MlpPgrad[139200] {
+  g: [139200]f32
+}
+
+gpu hull LatState[491520] {
+  w: [491520]f32
+  m: [491520]f32
+  v: [491520]f32
+}
+
+gpu hull LatGrad[491520] {
+  g: [491520]i32
+}
+
+gpu hull NtcState[8] {
+  loss: [8]f32
+  step: [8]f32
+}
+
+// Total SRAM = 3472 + 2048 + 512 + 2048 + 2048 + 2048 + 768 + 512 + 1024 + 1024 + 256 = 15,760 B (<= 16,384 B)
+@workgroup hull NtcTileMem {
+  w: [434]Vec4h
+  w2t: [256]Vec4h
+  w3t: [64]Vec4h
+  h1: [256]Vec4h
+  dp2: [256]Vec4h
+  buf: [256]Vec4h
+  x: [96]Vec4h
+  do_v: [128]Vec2h
+  pred: [128]Vec2
+  gt: [64]Vec4
+  uv: [32]Vec2
+}
+
+@shared @diff
+fn ggx_relight_loss(
+  r: f32,
+  g: f32,
+  b: f32,
+  nx01: f32,
+  ny01: f32,
+  ao_in: f32,
+  rough_in: f32,
+  metal_in: f32,
+  gt_r: f32,
+  gt_g: f32,
+  gt_b: f32,
+  lx: f32,
+  ly: f32,
+  lz: f32,
+) -> f32 {
+  let alb_r = clamp(r, 0.0, 1.0)
+  let alb_g = clamp(g, 0.0, 1.0)
+  let alb_b = clamp(b, 0.0, 1.0)
+  let nx = nx01 * 2.0 - 1.0
+  let ny = ny01 * 2.0 - 1.0
+  let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.04))
+  let ao = clamp(ao_in, 0.0, 1.0)
+  let rough = clamp(rough_in, 0.06, 1.0)
+  let metal = clamp(metal_in, 0.0, 1.0)
+
+  let inv_l = 1.0 / sqrt(lx * lx + ly * ly + lz * lz)
+  let lxn = lx * inv_l
+  let lyn = ly * inv_l
+  let lzn = lz * inv_l
+  let ndotl = clamp(nx * lxn + ny * lyn + nz * lzn, 0.0, 1.0)
+
+  let hx0 = lxn
+  let hy0 = lyn
+  let hz0 = lzn + 1.0
+  let inv_h = 1.0 / sqrt(hx0 * hx0 + hy0 * hy0 + hz0 * hz0)
+  let hx = hx0 * inv_h
+  let hy = hy0 * inv_h
+  let hz = hz0 * inv_h
+  let ndoth = clamp(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
+  let vdoth = clamp(hz, 0.0, 1.0)
+
+  let a = rough * rough
+  let a2 = a * a
+  let denom = max(ndoth * ndoth * (a2 - 1.0) + 1.0, 0.0001)
+  let d_ggx = a2 / (3.14159265 * denom * denom)
+
+  let omv = 1.0 - vdoth
+  let omv2 = omv * omv
+  let f_pow = omv2 * omv2 * omv
+  let f0_r = 0.04 * (1.0 - metal) + alb_r * metal
+  let f0_g = 0.04 * (1.0 - metal) + alb_g * metal
+  let f0_b = 0.04 * (1.0 - metal) + alb_b * metal
+  let f_r = f0_r + (1.0 - f0_r) * f_pow
+  let f_g = f0_g + (1.0 - f0_g) * f_pow
+  let f_b = f0_b + (1.0 - f0_b) * f_pow
+
+  let rp1 = rough + 1.0
+  let k = rp1 * rp1 * 0.125
+  let g1 = ndotl / max(ndotl * (1.0 - k) + k, 0.0001)
+  let g2 = nz / max(nz * (1.0 - k) + k, 0.0001)
+  let spec_s = d_ggx * g1 * g2 / (4.0 * nz * ndotl + 0.05)
+
+  let inv_pi = 0.31830989
+  let diff_s = (1.0 - metal) * inv_pi
+  let scale = ndotl * 2.6
+  let amb = 0.16 * ao
+  let rgb_r = (alb_r * diff_s + spec_s * f_r) * scale + alb_r * amb
+  let rgb_g = (alb_g * diff_s + spec_s * f_g) * scale + alb_g * amb
+  let rgb_b = (alb_b * diff_s + spec_s * f_b) * scale + alb_b * amb
+
+  let tm_r = clamp(rgb_r / (1.0 + 0.5 * rgb_r), 0.0, 1.0)
+  let tm_g = clamp(rgb_g / (1.0 + 0.5 * rgb_g), 0.0, 1.0)
+  let tm_b = clamp(rgb_b / (1.0 + 0.5 * rgb_b), 0.0, 1.0)
+
+  let dr = tm_r - gt_r
+  let dg = tm_g - gt_g
+  let db = tm_b - gt_b
+  let e = 0.000001
+  return (sqrt(dr * dr + e) + sqrt(dg * dg + e) + sqrt(db * db + e)) * 0.33333334
+}
+
+@shared
+fn ntc_hash_u32(v_in: u32) -> u32 {
+  let v1 = wrapping_mul(v_in ^ (v_in >> 16u), 2146121005u)
+  let v2 = wrapping_mul(v1 ^ (v1 >> 15u), 2221713035u)
+  return v2 ^ (v2 >> 16u)
+}
+
+@shared
+fn sigmoid_f32(x: f32) -> f32 {
+  return 1.0 / (1.0 + exp(-clamp(x, -12.0, 12.0)))
+}
+
+@shared
+fn relu_v4(v: Vec4) -> Vec4 {
+  return Vec4(max(v.x, 0.0), max(v.y, 0.0), max(v.z, 0.0), max(v.w, 0.0))
+}
+
+@shared
+fn drelu_v4(v: Vec4) -> Vec4 {
+  return Vec4(
+    select(0.0, 1.0, v.x > 0.0),
+    select(0.0, 1.0, v.y > 0.0),
+    select(0.0, 1.0, v.z > 0.0),
+    select(0.0, 1.0, v.w > 0.0),
+  )
+}
+
+@shared
+fn ste_quant_f32(x: f32, q_levels: f32, do_quant: bool) -> f32 {
+  let xc = clamp(x, -1.0, 1.0)
+  if not do_quant {
+    return xc
+  }
+  let q = round((xc + 1.0) * (0.5 * q_levels))
+  return q * (2.0 / q_levels) - 1.0
+}
+
+@shared
+fn light_dir_for_step(step_u: u32) -> Vec3 {
+  let idx = step_u & 3u
+  if idx == 0u {
+    return Vec3(0.6, 0.5, 0.8)
+  }
+  if idx == 1u {
+    return Vec3(-0.7, 0.3, 0.7)
+  }
+  if idx == 2u {
+    return Vec3(0.2, -0.7, 0.7)
+  }
+  return Vec3(0.0, 0.2, 1.0)
+}
+
+@shared
+fn render_ggx_rgb(p0: Vec4, p1: Vec4, ld: Vec3) -> Vec3 {
+  let alb_r = clamp(p0.x, 0.0, 1.0)
+  let alb_g = clamp(p0.y, 0.0, 1.0)
+  let alb_b = clamp(p0.z, 0.0, 1.0)
+  let nx = p0.w * 2.0 - 1.0
+  let ny = p1.x * 2.0 - 1.0
+  let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.04))
+  let ao = clamp(p1.y, 0.0, 1.0)
+  let rough = clamp(p1.z, 0.06, 1.0)
+  let metal = clamp(p1.w, 0.0, 1.0)
+  let inv_l = 1.0 / sqrt(ld.x * ld.x + ld.y * ld.y + ld.z * ld.z)
+  let lx = ld.x * inv_l
+  let ly = ld.y * inv_l
+  let lz = ld.z * inv_l
+  let ndotl = clamp(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
+  let hx0 = lx
+  let hy0 = ly
+  let hz0 = lz + 1.0
+  let inv_h = 1.0 / sqrt(hx0 * hx0 + hy0 * hy0 + hz0 * hz0)
+  let hx = hx0 * inv_h
+  let hy = hy0 * inv_h
+  let hz = hz0 * inv_h
+  let ndoth = clamp(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
+  let vdoth = clamp(hz, 0.0, 1.0)
+  let a = rough * rough
+  let a2 = a * a
+  let denom = max(ndoth * ndoth * (a2 - 1.0) + 1.0, 0.0001)
+  let d_ggx = a2 / (3.14159265 * denom * denom)
+  let omv = 1.0 - vdoth
+  let omv2 = omv * omv
+  let f_pow = omv2 * omv2 * omv
+  let f0_r = 0.04 * (1.0 - metal) + alb_r * metal
+  let f0_g = 0.04 * (1.0 - metal) + alb_g * metal
+  let f0_b = 0.04 * (1.0 - metal) + alb_b * metal
+  let f_r = f0_r + (1.0 - f0_r) * f_pow
+  let f_g = f0_g + (1.0 - f0_g) * f_pow
+  let f_b = f0_b + (1.0 - f0_b) * f_pow
+  let rp1 = rough + 1.0
+  let k = rp1 * rp1 * 0.125
+  let g1 = ndotl / max(ndotl * (1.0 - k) + k, 0.0001)
+  let g2 = nz / max(nz * (1.0 - k) + k, 0.0001)
+  let spec_s = d_ggx * g1 * g2 / (4.0 * nz * ndotl + 0.05)
+  let diff_s = (1.0 - metal) * 0.31830989
+  let scale = ndotl * 2.6
+  let amb = 0.16 * ao
+  let rgb_r = (alb_r * diff_s + spec_s * f_r) * scale + alb_r * amb
+  let rgb_g = (alb_g * diff_s + spec_s * f_g) * scale + alb_g * amb
+  let rgb_b = (alb_b * diff_s + spec_s * f_b) * scale + alb_b * amb
+  return Vec3(
+    clamp(rgb_r / (1.0 + 0.5 * rgb_r), 0.0, 1.0),
+    clamp(rgb_g / (1.0 + 0.5 * rgb_g), 0.0, 1.0),
+    clamp(rgb_b / (1.0 + 0.5 * rgb_b), 0.0, 1.0),
+  )
+}
+
+@shared
+fn warmup_cosine_lr(step_u: u32, total_steps: u32, lr_min: f32, lr_max: f32) -> f32 {
+  let warmup = min(40.0, max(f32(total_steps) * 0.05, 1.0))
+  let sf = f32(step_u)
+  if sf <= warmup {
+    return lr_max * (sf / warmup)
+  }
+  let span = max(f32(total_steps) - warmup, 1.0)
+  let prog = min((sf - warmup) / span, 1.0)
+  return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + cos(3.14159265 * prog))
+}
+
+@gpu_fn fn load_mlp_vec4h(base: u32, mlp: MlpState) -> Vec4h
+  requires base + 3u < mlp.cap {
+  return Vec4h(
+    f16(mlp.w[base + 0u]),
+    f16(mlp.w[base + 1u]),
+    f16(mlp.w[base + 2u]),
+    f16(mlp.w[base + 3u]),
+  )
+}
+
+@gpu_fn fn load_lat4(base: u32, q_levels: f32, do_quant: bool, lat: LatState) -> Vec4
+  requires base + 3u < lat.cap {
+  return Vec4(
+    ste_quant_f32(lat.w[base + 0u], q_levels, do_quant),
+    ste_quant_f32(lat.w[base + 1u], q_levels, do_quant),
+    ste_quant_f32(lat.w[base + 2u], q_levels, do_quant),
+    ste_quant_f32(lat.w[base + 3u], q_levels, do_quant),
+  )
+}
+
+@gpu_fn fn sample_coarse_half(mat_id: u32, uv: Vec2, half_idx: u32, q_levels: f32, do_quant: bool, lat: LatState) -> Vec4
+  requires mat_id < 5u and half_idx < 2u {
+  let mat_lat_base = mat_id * 98304u
+  let px = uv.x * 64.0 - 0.5
+  let py = uv.y * 64.0 - 0.5
+  let fx = px - floor(px)
+  let fy = py - floor(py)
+  let x0 = u32(i32(floor(px)) & 63) & 63u
+  let x1 = (x0 + 1u) & 63u
+  let y0 = u32(i32(floor(py)) & 63) & 63u
+  let y1 = (y0 + 1u) & 63u
+  let h_off = half_idx * 4u
+  let v00 = load_lat4(mat_lat_base + (y0 * 64u + x0) * 8u + h_off, q_levels, do_quant, lat)
+  let v10 = load_lat4(mat_lat_base + (y0 * 64u + x1) * 8u + h_off, q_levels, do_quant, lat)
+  let v01 = load_lat4(mat_lat_base + (y1 * 64u + x0) * 8u + h_off, q_levels, do_quant, lat)
+  let v11 = load_lat4(mat_lat_base + (y1 * 64u + x1) * 8u + h_off, q_levels, do_quant, lat)
+  let t0 = v00 * (1.0 - fx) + v10 * fx
+  let t1 = v01 * (1.0 - fx) + v11 * fx
+  return t0 * (1.0 - fy) + t1 * fy
+}
+
+@gpu_fn fn sample_fine(mat_id: u32, uv: Vec2, q_levels: f32, do_quant: bool, lat: LatState) -> Vec4
+  requires mat_id < 5u {
+  let f_base = mat_id * 98304u + 32768u
+  let px = uv.x * 128.0 - 0.5
+  let py = uv.y * 128.0 - 0.5
+  let fx = px - floor(px)
+  let fy = py - floor(py)
+  let x0 = u32(i32(floor(px)) & 127) & 127u
+  let x1 = (x0 + 1u) & 127u
+  let y0 = u32(i32(floor(py)) & 127) & 127u
+  let y1 = (y0 + 1u) & 127u
+  let v00 = load_lat4(f_base + (y0 * 128u + x0) * 4u, q_levels, do_quant, lat)
+  let v10 = load_lat4(f_base + (y0 * 128u + x1) * 4u, q_levels, do_quant, lat)
+  let v01 = load_lat4(f_base + (y1 * 128u + x0) * 4u, q_levels, do_quant, lat)
+  let v11 = load_lat4(f_base + (y1 * 128u + x1) * 4u, q_levels, do_quant, lat)
+  let t0 = v00 * (1.0 - fx) + v10 * fx
+  let t1 = v01 * (1.0 - fx) + v11 * fx
+  return t0 * (1.0 - fy) + t1 * fy
+}
+
+@gpu_fn fn scatter_lat4(base: u32, g: Vec4, lat_g: mut LatGrad)
+  requires base + 3u < lat_g.cap {
+  let _0 = atomic_add(lat_g.g[base + 0u], i32(clamp(g.x, -8.0, 8.0) * 131072.0))
+  let _1 = atomic_add(lat_g.g[base + 1u], i32(clamp(g.y, -8.0, 8.0) * 131072.0))
+  let _2 = atomic_add(lat_g.g[base + 2u], i32(clamp(g.z, -8.0, 8.0) * 131072.0))
+  let _3 = atomic_add(lat_g.g[base + 3u], i32(clamp(g.w, -8.0, 8.0) * 131072.0))
+}
+
+@gpu_fn fn scatter_coarse_half(mat_id: u32, uv: Vec2, half_idx: u32, dx: Vec4, lat_g: mut LatGrad)
+  requires mat_id < 5u and half_idx < 2u {
+  let lat_base = mat_id * 98304u
+  let px = uv.x * 64.0 - 0.5
+  let py = uv.y * 64.0 - 0.5
+  let fx = px - floor(px)
+  let fy = py - floor(py)
+  let x0 = u32(i32(floor(px)) & 63) & 63u
+  let x1 = (x0 + 1u) & 63u
+  let y0 = u32(i32(floor(py)) & 63) & 63u
+  let y1 = (y0 + 1u) & 63u
+  let wx0 = 1.0 - fx
+  let wy0 = 1.0 - fy
+  let h_off = half_idx * 4u
+  scatter_lat4(lat_base + (y0 * 64u + x0) * 8u + h_off, dx * (wx0 * wy0), lat_g)
+  scatter_lat4(lat_base + (y0 * 64u + x1) * 8u + h_off, dx * (fx * wy0), lat_g)
+  scatter_lat4(lat_base + (y1 * 64u + x0) * 8u + h_off, dx * (wx0 * fy), lat_g)
+  scatter_lat4(lat_base + (y1 * 64u + x1) * 8u + h_off, dx * (fx * fy), lat_g)
+}
+
+@gpu_fn fn scatter_fine(mat_id: u32, uv: Vec2, dx: Vec4, lat_g: mut LatGrad)
+  requires mat_id < 5u {
+  let f_base = mat_id * 98304u + 32768u
+  let px = uv.x * 128.0 - 0.5
+  let py = uv.y * 128.0 - 0.5
+  let fx = px - floor(px)
+  let fy = py - floor(py)
+  let x0 = u32(i32(floor(px)) & 127) & 127u
+  let x1 = (x0 + 1u) & 127u
+  let y0 = u32(i32(floor(py)) & 127) & 127u
+  let y1 = (y0 + 1u) & 127u
+  let wx0 = 1.0 - fx
+  let wy0 = 1.0 - fy
+  scatter_lat4(f_base + (y0 * 128u + x0) * 4u, dx * (wx0 * wy0), lat_g)
+  scatter_lat4(f_base + (y0 * 128u + x1) * 4u, dx * (fx * wy0), lat_g)
+  scatter_lat4(f_base + (y1 * 128u + x0) * 4u, dx * (wx0 * fy), lat_g)
+  scatter_lat4(f_base + (y1 * 128u + x1) * 4u, dx * (fx * fy), lat_g)
+}
