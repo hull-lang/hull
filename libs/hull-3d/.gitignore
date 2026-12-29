@@ -7,3 +7,4 @@ out/
 !docs/assets/banner.png
 *.svg
 *.json
+!package.json

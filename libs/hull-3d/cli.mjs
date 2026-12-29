@@ -29,18 +29,76 @@ export const SEMANTIC_TAGS = [
 ];
 
 export const MATERIALS = [
-  { name: "hull_white", rgb: [0xee, 0xf2, 0xf6], spec: 0.14 },
-  { name: "hull_navy", rgb: [0x3d, 0x6a, 0x94], spec: 0.12 },
-  { name: "deck_teak", rgb: [0xca, 0x9e, 0x6b], spec: 0.05 },
-  { name: "cabin_white", rgb: [0xf7, 0xf9, 0xfb], spec: 0.14 },
-  { name: "glazing", rgb: [0x1b, 0x49, 0x65], spec: 0.36 },
-  { name: "keel_lead", rgb: [0x5a, 0x6e, 0x82], spec: 0.10 },
-  { name: "mast_alloy", rgb: [0xc6, 0xd1, 0xdc], spec: 0.34 },
-  { name: "hardware_bronze", rgb: [0xd4, 0x9b, 0x4b], spec: 0.30 },
-  { name: "cast_steel", rgb: [0x96, 0xaa, 0xbc], spec: 0.24 },
-  { name: "bronze_bushing", rgb: [0xd9, 0x9e, 0x4c], spec: 0.30 },
-  { name: "steel_pin", rgb: [0xc4, 0xcf, 0xda], spec: 0.34 },
+  { name: "hull_white", rgb: [0xee, 0xf2, 0xf6], spec: 0.14, roughness: 0.42, metallic: 0.05, emissive: [0, 0, 0] },
+  { name: "hull_navy", rgb: [0x3d, 0x6a, 0x94], spec: 0.12, roughness: 0.45, metallic: 0.08, emissive: [0, 0, 0] },
+  { name: "deck_teak", rgb: [0xca, 0x9e, 0x6b], spec: 0.05, roughness: 0.72, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "cabin_white", rgb: [0xf7, 0xf9, 0xfb], spec: 0.14, roughness: 0.38, metallic: 0.05, emissive: [0, 0, 0] },
+  { name: "glazing", rgb: [0x1b, 0x49, 0x65], spec: 0.36, roughness: 0.12, metallic: 0.15, emissive: [0, 0, 0] },
+  { name: "keel_lead", rgb: [0x5a, 0x6e, 0x82], spec: 0.10, roughness: 0.55, metallic: 0.75, emissive: [0, 0, 0] },
+  { name: "mast_alloy", rgb: [0xc6, 0xd1, 0xdc], spec: 0.34, roughness: 0.28, metallic: 0.85, emissive: [0, 0, 0] },
+  { name: "hardware_bronze", rgb: [0xd4, 0x9b, 0x4b], spec: 0.30, roughness: 0.34, metallic: 0.88, emissive: [0, 0, 0] },
+  { name: "cast_steel", rgb: [0x96, 0xaa, 0xbc], spec: 0.24, roughness: 0.40, metallic: 0.82, emissive: [0, 0, 0] },
+  { name: "bronze_bushing", rgb: [0xd9, 0x9e, 0x4c], spec: 0.30, roughness: 0.32, metallic: 0.90, emissive: [0, 0, 0] },
+  { name: "steel_pin", rgb: [0xc4, 0xcf, 0xda], spec: 0.34, roughness: 0.26, metallic: 0.92, emissive: [0, 0, 0] },
+  // Woodpunk & game-prop materials (indices 11..21)
+  { name: "timber_oak", rgb: [0xb9, 0x7e, 0x46], spec: 0.06, roughness: 0.76, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "timber_dark", rgb: [0x5c, 0x3b, 0x24], spec: 0.05, roughness: 0.82, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "stone_slate", rgb: [0x6e, 0x77, 0x82], spec: 0.08, roughness: 0.86, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "stone_moss", rgb: [0x58, 0x72, 0x57], spec: 0.06, roughness: 0.88, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "copper_verdigris", rgb: [0x57, 0xa8, 0x93], spec: 0.22, roughness: 0.46, metallic: 0.72, emissive: [0, 0, 0] },
+  { name: "iron_forged", rgb: [0x3b, 0x41, 0x4a], spec: 0.24, roughness: 0.44, metallic: 0.86, emissive: [0, 0, 0] },
+  { name: "lantern_amber", rgb: [0xff, 0xc8, 0x57], spec: 0.40, roughness: 0.20, metallic: 0.05, emissive: [1.0, 0.72, 0.22] },
+  { name: "roof_shingle", rgb: [0x8b, 0x45, 0x33], spec: 0.06, roughness: 0.80, metallic: 0.0, emissive: [0, 0, 0] },
+  { name: "blight_core", rgb: [0xa8, 0x55, 0xf7], spec: 0.42, roughness: 0.22, metallic: 0.10, emissive: [0.68, 0.22, 0.98] },
+  { name: "brass_gear", rgb: [0xd9, 0xa4, 0x41], spec: 0.34, roughness: 0.30, metallic: 0.90, emissive: [0, 0, 0] },
+  { name: "water_foam", rgb: [0xc8, 0xeb, 0xf4], spec: 0.18, roughness: 0.25, metallic: 0.0, emissive: [0, 0, 0] },
 ];
+
+export function resolveMaterialId(nameOrId) {
+  if (typeof nameOrId === "number" && Number.isInteger(nameOrId) && nameOrId >= 0 && nameOrId < MATERIALS.length) {
+    return nameOrId;
+  }
+  const key = String(nameOrId).trim().toLowerCase();
+  const idx = MATERIALS.findIndex((m) => m.name === key);
+  if (idx >= 0) return idx;
+  throw new Error(`Unknown material '${nameOrId}'. Available: ${MATERIALS.map((m) => m.name).join(", ")}`);
+}
+
+export function resolveSemanticTagId(nameOrId) {
+  if (typeof nameOrId === "number" && Number.isInteger(nameOrId) && nameOrId >= 0 && nameOrId < SEMANTIC_TAGS.length) {
+    return nameOrId;
+  }
+  const key = String(nameOrId).trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+  const aliasMap = {
+    top: 0,
+    deck: 0,
+    bottom: 1,
+    bot: 1,
+    base: 1,
+    port: 2,
+    left: 2,
+    starboard: 3,
+    stbd: 3,
+    right: 3,
+    bow: 4,
+    front: 4,
+    stern: 5,
+    back: 5,
+    rear: 5,
+    outerrim: 6,
+    rim: 6,
+    sides: 6,
+    outer: 6,
+    innerbore: 7,
+    bore: 7,
+    keelseat: 8,
+    keel: 8,
+    maststep: 9,
+    mast: 9,
+  };
+  if (key in aliasMap) return aliasMap[key];
+  throw new Error(`Unknown semantic tag '${nameOrId}'. Available: ${SEMANTIC_TAGS.map((t) => t.name).join(", ")}`);
+}
 
 const PART_NAMES = {
   1: "hull",
@@ -79,6 +137,9 @@ const PART_NAMES = {
   46: "hollow_enclosure",
   47: "extruded_profile",
   48: "pocketed_block",
+  49: "wedge",
+  50: "gable_roof",
+  51: "gear_wheel",
 };
 
 export const UNIT_BUILDERS = [
@@ -94,6 +155,9 @@ export const UNIT_BUILDERS = [
   "build_unit_hollow_enclosure",
   "build_unit_extruded_profile",
   "build_unit_pocketed_block",
+  "build_unit_wedge",
+  "build_unit_gable_roof",
+  "build_unit_gear_wheel",
 ];
 
 const GATE_NAMES = {
@@ -237,13 +301,14 @@ export function computeSemanticTagCounts(prog) {
   return counts;
 }
 
-export function readPartName(prog, partIdx) {
+export function readPartName(prog, partIdx, customPartNames = null) {
   if (partIdx === 0xffffffff || partIdx >= prog.tables.KernelState.part_count[0]) return "";
+  if (customPartNames && typeof customPartNames[partIdx] === "string") return customPartNames[partIdx];
   const nid = prog.tables.Parts.name_id[partIdx] >>> 0;
   return PART_NAMES[nid] ?? `part_${partIdx}`;
 }
 
-export function readGateReport(prog, sceneName, unit, evalMs, renderMs = 0) {
+export function readGateReport(prog, sceneName, unit, evalMs, renderMs = 0, customPartNames = null) {
   const ks = prog.tables.KernelState;
   const parts = prog.tables.Parts;
   const rcpt = prog.tables.Receipts;
@@ -254,7 +319,7 @@ export function readGateReport(prog, sceneName, unit, evalMs, renderMs = 0) {
   for (let i = 0; i < np; i++) {
     partList.push({
       index: i,
-      name: readPartName(prog, i),
+      name: readPartName(prog, i, customPartNames),
       vertices: parts.v_count[i] >>> 0,
       triangles: parts.t_count[i] >>> 0,
       open_edges: parts.open_edges[i] >>> 0,
@@ -270,8 +335,8 @@ export function readGateReport(prog, sceneName, unit, evalMs, renderMs = 0) {
     const cid = rcpt.code_id[i] >>> 0;
     const pa = rcpt.part_a[i] >>> 0;
     const pb = rcpt.part_b[i] >>> 0;
-    const paName = readPartName(prog, pa);
-    const pbName = readPartName(prog, pb);
+    const paName = readPartName(prog, pa, customPartNames);
+    const pbName = readPartName(prog, pb, customPartNames);
     const metric = rcpt.metric[i];
     const auxA = rcpt.aux_a[i];
     const auxB = rcpt.aux_b[i];

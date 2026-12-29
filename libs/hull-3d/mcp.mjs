@@ -15,16 +15,22 @@ import {
   exportGlbBuffer,
   exportStlBuffer,
   readGateReport,
+  renderContactSheetPng,
   verifyGlbBuffer,
   verifyStlBuffer,
 } from "./cli.mjs";
 import { renderEngineeringBlueprintSvg } from "./blueprint.mjs";
+import { exportGameGlbBuffer, exportGameManifest } from "./game_export.mjs";
+import { createHull3dSession } from "./tx.mjs";
 import { createProgram } from "./dist/wasm/program.js";
 
 const SERVER_INFO = {
   name: "hull-3d",
-  version: "0.1.0",
+  version: "0.2.0",
 };
+
+const sessionProg = createProgram();
+const session = createHull3dSession(sessionProg);
 
 const PROTOCOL_VERSION = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
@@ -110,6 +116,75 @@ const TOOLS = [
         },
       },
       required: ["scene", "outDir"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "eval",
+    description:
+      "Evaluate a hull-3d Sculta-Pipe (.h3d) recipe (or named preset scene) inside the Wasm32 kernel. Supports @param overrides, strict: true auto-rollback on gate failure, and optional fused blueprint/contact-sheet emission in one turn.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string", description: "Sculta-Pipe .h3d recipe text." },
+        scene: { type: "string", description: "Optional preset scene name if source is omitted." },
+        params: { type: "object", description: "Optional numeric @param overrides." },
+        strict: { type: "boolean", description: "Rollback Wasm32 slab if any gate fails." },
+        label: { type: "string", description: "Optional checkpoint label when autoCheckpoint is true." },
+        autoCheckpoint: { type: "boolean", description: "Automatically create a tx checkpoint when gates pass." },
+        blueprintOutPath: { type: "string", description: "Optional .svg output path for fused blueprint render." },
+        contactSheetOutPath: { type: "string", description: "Optional .png output path for fused 4-view contact sheet." },
+        baseDir: { type: "string", description: "Optional output directory confinement boundary." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "inspect",
+    description:
+      "Inspect the currently evaluated model in the hull-3d session without mutating state: part manifest, AABB, semantic tag counts, mate graph, sockets, colliders, gate receipts, and craftsmanship lint warnings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        part: { type: "string", description: "Optional part name to drill into." },
+        lint: { type: "boolean", description: "Include craftsmanship & budget lint checks (default true)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "tx",
+    description:
+      "Manage bounded full-slab (~1.86 MB, max 32 retained) Wasm32 checkpoints: checkpoint, rollback, list, diff, or clear.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["checkpoint", "rollback", "list", "diff", "clear"] },
+        label: { type: "string", description: "Label for action='checkpoint'." },
+        target: { description: "Checkpoint ID (e.g. 'cp_1') or step count for action='rollback'." },
+        from: { type: "string", description: "Base checkpoint ID for action='diff'." },
+        to: { type: "string", description: "Optional comparison checkpoint ID for action='diff' (defaults to current)." },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "export",
+    description:
+      "Fail-closed export for the active evaluated model in session. Supports 'glb' (game-ready UV/PBR/sockets/colliders), 'stl', 'manifest' (JSON), 'blueprint' (SVG), and 'contact_sheet' (PNG).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        outDir: { type: "string", description: "Destination output directory." },
+        baseDir: { type: "string", description: "Optional confinement root." },
+        formats: {
+          type: "array",
+          items: { type: "string", enum: ["glb", "stl", "manifest", "blueprint", "contact_sheet"] },
+        },
+        groundToY0: { type: "boolean", description: "Ground Y-up GLB mesh to minY = 0 (default true)." },
+      },
+      required: ["outDir"],
       additionalProperties: false,
     },
   },
@@ -427,6 +502,174 @@ function handleToolCall(name, args = {}) {
       files,
       sha256_mesh: report.sha256_mesh,
       fnv64_mesh: report.fnv64_mesh,
+    });
+  }
+
+  if (name === "eval") {
+    const hasSource = typeof args?.source === "string" && args.source.trim().length > 0;
+    const hasScene = typeof args?.scene === "string" && args.scene.trim().length > 0;
+    if (!hasSource && !hasScene) {
+      return toolErr({ error: "InvalidArguments", message: "Provide 'source' (.h3d pipe recipe) or 'scene' (preset name)." });
+    }
+    const baseDir = args?.baseDir;
+    const blueprintOut = args?.blueprintOutPath !== undefined ? validateOutputPath(args.blueprintOutPath, baseDir) : null;
+    const sheetOut = args?.contactSheetOutPath !== undefined ? validateOutputPath(args.contactSheetOutPath, baseDir) : null;
+
+    const ev = hasSource
+      ? session.evalRecipe(args.source, {
+          params: args?.params ?? null,
+          strict: args?.strict === true,
+          label: typeof args?.label === "string" ? args.label : "",
+        })
+      : session.evalPreset(args.scene, {
+          strict: args?.strict === true,
+          label: typeof args?.label === "string" ? args.label : "",
+        });
+
+    let cp = null;
+    if (ev.ok && args?.autoCheckpoint === true) {
+      cp = session.checkpoint(typeof args?.label === "string" ? args.label : "");
+    }
+
+    const artifacts = [];
+    if (blueprintOut && !ev.rolled_back) {
+      const svg = renderEngineeringBlueprintSvg(sessionProg, ev.result.report, ev.result.sceneCfg, MATERIALS);
+      mkdirSync(dirname(blueprintOut), { recursive: true });
+      writeFileSync(blueprintOut, svg, "utf8");
+      artifacts.push({ format: "blueprint", path: blueprintOut, bytes: Buffer.byteLength(svg, "utf8") });
+    }
+    if (sheetOut && !ev.rolled_back) {
+      const png = renderContactSheetPng(sessionProg, ev.result.report, ev.result.sceneCfg, 960, 720, "material");
+      mkdirSync(dirname(sheetOut), { recursive: true });
+      writeFileSync(sheetOut, png);
+      artifacts.push({ format: "contact_sheet", path: sheetOut, bytes: png.byteLength });
+    }
+
+    const payload = {
+      ok: ev.ok,
+      rolled_back: ev.rolled_back,
+      checkpoint: cp,
+      model: ev.result.report.model,
+      unit: ev.result.report.unit,
+      look: ev.result.meta.look,
+      eval_ms: ev.result.report.eval_ms,
+      export_allowed: ev.result.report.export_allowed,
+      gate_status: ev.result.report.gate_status,
+      error_receipts: ev.result.report.error_receipts,
+      parts: ev.result.report.parts,
+      vertices: ev.result.report.vertices,
+      triangles: ev.result.report.triangles,
+      aabb: ev.result.report.aabb,
+      sockets: ev.result.sockets,
+      colliders: ev.result.colliders,
+      params: ev.result.params,
+      resolved_params: ev.result.resolvedParams,
+      sha256_mesh: ev.result.report.sha256_mesh,
+      artifacts,
+    };
+    return ev.ok || !args?.strict ? toolOk(payload) : toolErr(payload);
+  }
+
+  if (name === "inspect") {
+    const data = session.inspect({
+      part: typeof args?.part === "string" ? args.part : null,
+      lint: args?.lint !== false,
+    });
+    return toolOk(data);
+  }
+
+  if (name === "tx") {
+    const act = args?.action;
+    if (act === "checkpoint") {
+      return toolOk(session.checkpoint(typeof args?.label === "string" ? args.label : ""));
+    }
+    if (act === "rollback") {
+      return toolOk(session.rollback(args?.target));
+    }
+    if (act === "list") {
+      return toolOk({ checkpoints: session.listCheckpoints() });
+    }
+    if (act === "diff") {
+      if (typeof args?.from !== "string") {
+        return toolErr({ error: "InvalidArguments", message: "tx diff requires 'from' checkpoint ID." });
+      }
+      return toolOk(session.diffCheckpoints(args.from, typeof args?.to === "string" ? args.to : null));
+    }
+    if (act === "clear") {
+      return toolOk(session.clearCheckpoints());
+    }
+    return toolErr({ error: "InvalidArguments", message: `Unknown tx action '${act}'.` });
+  }
+
+  if (name === "export") {
+    const cur = session.getCurrent();
+    if (!cur) {
+      return toolErr({ error: "NoActiveModel", message: "No evaluated model in session. Call eval first." });
+    }
+    const outDir = args?.outDir;
+    const baseDir = args?.baseDir;
+    const formats = Array.isArray(args?.formats) && args.formats.length > 0 ? args.formats : ["glb", "manifest"];
+    const validFormats = new Set(["glb", "stl", "manifest", "blueprint", "contact_sheet"]);
+    for (const f of formats) {
+      if (!validFormats.has(f)) {
+        return toolErr({ error: "InvalidFormat", message: `Unsupported export format '${f}'.` });
+      }
+    }
+    const resolvedDir = validateOutputPath(outDir, baseDir);
+    const report = cur.result.report;
+    if (!report.export_allowed && (formats.includes("glb") || formats.includes("stl"))) {
+      return toolErr({
+        error: "VerificationGateBlocked",
+        message: `Refusing to export '${report.model}': Wasm32 gates failed.`,
+        export_allowed: false,
+        gate_status: report.gate_status,
+        error_receipts: report.error_receipts,
+      });
+    }
+    mkdirSync(resolvedDir, { recursive: true });
+    const files = [];
+    const safeName = report.model.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const groundToY0 = args?.groundToY0 !== false;
+
+    if (formats.includes("glb")) {
+      const p = validateOutputPath(join(resolvedDir, `${safeName}.glb`), baseDir);
+      const glb = exportGameGlbBuffer(sessionProg, cur.result, { groundToY0 });
+      writeFileSync(p, glb);
+      files.push({ format: "glb", path: p, bytes: glb.byteLength });
+    }
+    if (formats.includes("stl")) {
+      const p = validateOutputPath(join(resolvedDir, `${safeName}.stl`), baseDir);
+      const stl = exportStlBuffer(sessionProg);
+      if (!verifyStlBuffer(stl)) throw new Error("ExportVerificationFailed: invalid STL buffer");
+      writeFileSync(p, stl);
+      files.push({ format: "stl", path: p, bytes: stl.byteLength });
+    }
+    if (formats.includes("manifest")) {
+      const p = validateOutputPath(join(resolvedDir, `${safeName}.manifest.json`), baseDir);
+      const json = JSON.stringify(exportGameManifest(cur.result, { groundToY0 }), null, 2);
+      writeFileSync(p, json, "utf8");
+      files.push({ format: "manifest", path: p, bytes: Buffer.byteLength(json, "utf8") });
+    }
+    if (formats.includes("blueprint")) {
+      const p = validateOutputPath(join(resolvedDir, `${safeName}.blueprint.svg`), baseDir);
+      const svg = renderEngineeringBlueprintSvg(sessionProg, report, cur.result.sceneCfg, MATERIALS);
+      writeFileSync(p, svg, "utf8");
+      files.push({ format: "blueprint", path: p, bytes: Buffer.byteLength(svg, "utf8") });
+    }
+    if (formats.includes("contact_sheet")) {
+      const p = validateOutputPath(join(resolvedDir, `${safeName}.contact.png`), baseDir);
+      const png = renderContactSheetPng(sessionProg, report, cur.result.sceneCfg, 960, 720, "material");
+      writeFileSync(p, png);
+      files.push({ format: "contact_sheet", path: p, bytes: png.byteLength });
+    }
+
+    return toolOk({
+      model: report.model,
+      export_allowed: report.export_allowed,
+      gate_status: report.gate_status,
+      outDir: resolvedDir,
+      files,
+      sha256_mesh: report.sha256_mesh,
     });
   }
 

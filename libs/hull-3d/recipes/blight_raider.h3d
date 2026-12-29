@@ -1,0 +1,47 @@
+# Parametric clockwork crawler enemy with glowing energy core
+@model blight_raider
+@unit m
+@look toon
+@budget max_tris=2048 max_verts=4096 max_extent=3.0
+
+@param hull_w = 0.88 [0.6..1.3]
+@param spire_h = 0.58 [0.35..0.9]
+
+let w = hull_w
+let h = spire_h * 0.44
+tread_chassis = beveled_box(1.18, w, 0.21, 0.035) | material(timber_dark) | grounded
+for i in 0..2 {
+  let side = (2 * i - 1)
+  tread_{i} = beveled_box(1.34, 0.28, 0.34, 0.075) | material(iron_forged) | mate(tread_chassis.bottom -> top, offset=(0, side * w * 0.52, 0))
+  fender_{i} = chamfered_prism(1.19, 0.22, 0.11, 0.04) | material(timber_oak) | mate(tread_{i}.top -> bottom, offset=(0, side * (w * 0.02 - 0.11), 0))
+}
+for j in 0..2 {
+  let xoff = (2 * j - 1) * 0.42
+  roller_l_{j} = cylinder(0.14, 0.05, 10) | material(keel_lead) | mate(tread_1.port -> bottom, offset=(xoff, 0, 0))
+  hub_l_{j} = cylinder(0.06, 0.03, 8) | material(hardware_bronze) | mate(roller_l_{j}.top -> bottom)
+  roller_r_{j} = cylinder(0.14, 0.05, 10) | material(keel_lead) | mate(tread_0.starboard -> bottom, offset=(xoff, 0, 0))
+  hub_r_{j} = cylinder(0.06, 0.03, 8) | material(hardware_bronze) | mate(roller_r_{j}.top -> bottom)
+}
+armored_shell = beveled_box(1.14, w, 0.25, 0.045) | material(timber_dark) | paint(bow, iron_forged) | mate(tread_chassis.top -> bottom)
+mantle = wedge(0.60, w, 0.25) | material(iron_forged) | paint(top, keel_lead) | mate(armored_shell.top -> bottom, offset=(0.27, 0, 0))
+ram_prow = beveled_box(0.19, w, 0.21, 0.03) | material(iron_forged) | mate(armored_shell.bow -> stern, offset=(-0.05, 0, 0))
+eye = box(0.025, w * 0.40, 0.047) | material(blight_core) | mate(ram_prow.bow -> stern, offset=(0.028, 0, 0))
+brow = beveled_box(0.24, w * 1.05, 0.07, 0.015) | material(iron_forged) | mate(ram_prow.top -> bottom, offset=(0.025, 0, 0))
+cheek_left = beveled_box(0.55, 0.09, 0.21, 0.035) | material(iron_forged) | mate(armored_shell.port -> starboard, offset=(0.23, 0, 0))
+cheek_right = beveled_box(0.55, 0.09, 0.21, 0.035) | material(iron_forged) | mate(armored_shell.starboard -> port, offset=(0.23, 0, 0))
+for m in 0..2 {
+  let y = (2 * m - 1) * w * 0.36
+  jaw_{m} = cylinder(min(w * 0.135, 0.135), 0.12, 8) | material(keel_lead) | mate(ram_prow.bow -> bottom, offset=(-0.035, y, 0))
+  horn_{m} = frustum(min(w * 0.13, 0.13), 0.012, 0.43, 8) | material(iron_forged) | mate(jaw_{m}.top -> bottom)
+}
+
+collar = cylinder(0.27, 0.19, 12) | material(iron_forged) | mate(armored_shell.top -> bottom, offset=(-0.30, 0, 0))
+blight_core = ellipsoid(0.165, 0.165, h * 0.5, 12, 6) | material(blight_core) | mate(collar.top -> bottom)
+for k in 0..4 {
+  rib_{k} = box(0.045, 0.045, h) | material(iron_forged) | mate(collar.top -> bottom, offset=(0.215 * cosd(k * 90 + 45), 0.215 * sind(k * 90 + 45), 0))
+}
+cage_cap = frustum(0.25, 0.17, 0.05, 12) | material(iron_forged) | mate(rib_0.top -> bottom, offset=(-0.215 * cosd(45), -0.215 * sind(45), 0))
+
+socket core_fx on blight_core.top
+socket ram_hit on ram_prow.bow offset=(0, 0, 0.55)
+collider sphere auto

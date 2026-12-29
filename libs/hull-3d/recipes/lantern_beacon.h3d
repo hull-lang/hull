@@ -1,0 +1,25 @@
+# Parametric timber lantern beacon pylon with dynamic point-light socket
+@model lantern_beacon
+@unit m
+@look toon
+@budget max_tris=1536 max_verts=3072 max_extent=5.0
+
+@param pole_h = 2.1 [1.4..3.2]
+@param lantern_r = 0.28 [0.18..0.42]
+
+let r = lantern_r * 1.25
+let half = (pole_h - 0.12) / 2
+base = chamfered_prism(1.05, 1.05, 0.28, 0.08) | material(stone_slate) | paint(bottom, stone_moss) | grounded
+pedestal = frustum(0.38, 0.22, 0.32, 12) | material(stone_slate) | mate(base.top -> bottom)
+pole = frustum(0.16, 0.14, half, 12) | material(timber_dark) | mate(pedestal.top -> bottom)
+collar = cylinder(0.19, 0.12, 12) | material(brass_gear) | mate(pole.top -> bottom)
+upper_pole = frustum(0.14, 0.12, half, 12) | material(timber_dark) | mate(collar.top -> bottom)
+cradle = frustum(0.19, r * 1.24, 0.14, 12) | material(iron_forged) | mate(upper_pole.top -> bottom)
+seat = cylinder(r * 1.24, 0.05, 12) | material(brass_gear) | mate(cradle.top -> bottom)
+glow_core = frustum(r, r * 1.12, 0.54, 12) | material(lantern_amber) | mate(seat.top -> bottom)
+cap = cylinder(r * 1.35, 0.07, 12) | material(iron_forged) | mate(glow_core.top -> bottom)
+roof_hat = frustum(r * 1.55, 0.07, 0.26, 12) | material(copper_verdigris) | mate(cap.top -> bottom)
+finial = ellipsoid(0.08, 0.08, 0.07, 12, 6) | material(brass_gear) | mate(roof_hat.top -> bottom)
+
+socket light_origin on glow_core.top offset=(0, 0, -0.27)
+collider capsule auto

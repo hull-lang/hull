@@ -1,0 +1,38 @@
+# Parametric timber sluice gate & weir barrier with brass gear winch
+@model sluice_gate
+@unit m
+@look toon
+@budget max_tris=2048 max_verts=4096 max_extent=6.0
+
+@param span_w = 2.6 [1.8..3.8]
+@param gate_h = 1.65 [1.1..2.4]
+
+let opening = span_w - 0.84
+let pier_x = opening / 2 + 0.21
+let beam = (span_w - 0.36) / 2
+sill = chamfered_prism(span_w + 0.44, 1.02, 0.26, 0.05) | material(stone_slate) | paint(bottom, stone_moss) | grounded
+gate_leaf = box(opening, 0.26, gate_h) | material(timber_dark) | mate(sill.top -> bottom)
+for i in 0..2 {
+  let side = 2 * i - 1
+  foot_{i} = box(0.60, 0.94, 0.36) | material(stone_slate) | mate(sill.top -> bottom, offset=(side * (pier_x + 0.09), 0, 0))
+  pier_{i} = box(0.42, 0.68, gate_h + 0.06) | material(stone_slate) | mate(foot_{i}.top -> bottom, offset=(-side * 0.09, 0, 0))
+  cap_{i} = beveled_box(0.54, 0.78, 0.14, 0.025) | material(iron_forged) | mate(pier_{i}.top -> bottom)
+  beam_{i} = box(beam, 0.40, 0.24) | material(timber_oak) | mate(cap_{i}.top -> bottom, offset=(side * (0.30 + beam / 2 - pier_x), 0, 0))
+  strap_{i} = box(0.08, 0.05, gate_h) | material(iron_forged) | mate(gate_leaf.port -> starboard, offset=(side * (opening / 2 - 0.04), 0, 0))
+}
+for j in 0..3 {
+  brace_{j} = beveled_box(opening - 0.16, 0.10, 0.14, 0.015) | material(timber_oak) | mate(gate_leaf.port -> starboard, offset=(0, (j - 1) * gate_h * 0.36, 0))
+  pin_left_{j} = cylinder(0.045, 0.035, 8) | material(iron_forged) | mate(brace_{j}.port -> bottom, offset=(0.17 - opening / 2, 0, 0))
+  pin_right_{j} = cylinder(0.045, 0.035, 8) | material(iron_forged) | mate(brace_{j}.port -> bottom, offset=(opening / 2 - 0.17, 0, 0))
+}
+
+# The screw runs between the two beam ends, directly under the gearbox.
+shoe = box(0.38, 0.26, 0.08) | material(iron_forged) | mate(gate_leaf.top -> bottom)
+lift_screw = cylinder(0.068, 0.48, 12) | material(iron_forged) | mate(shoe.top -> bottom)
+winch_box = beveled_box(0.60, 0.52, 0.46, 0.035) | material(iron_forged) | mate(lift_screw.top -> bottom)
+winch_gear = gear_wheel(0.34, 0.25, 0.13, 10) | material(brass_gear) | mate(winch_box.port -> bottom)
+axle_hub = frustum(0.135, 0.10, 0.11, 10) | material(iron_forged) | paint(top, cast_steel) | mate(winch_gear.top -> bottom)
+
+socket gate_center on gate_leaf.top
+socket gear_axle on axle_hub.top
+collider box auto
