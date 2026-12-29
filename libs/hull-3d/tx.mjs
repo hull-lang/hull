@@ -147,7 +147,7 @@ export function createHull3dSession(prog) {
 
   function rollback(target) {
     let snap = null;
-    if (target === undefined || target === null) {
+    if (target === undefined) {
       snap = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
     } else if (typeof target === "string") {
       snap = checkpointMap.get(target) ?? null;

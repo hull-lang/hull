@@ -221,6 +221,7 @@ function parseCallArgs(rawArgs, env, { allowedNamed = [], callName = "call", lin
       const k = arg.slice(0, eq).trim();
       const v = arg.slice(eq + 1).trim();
       if (!k) throw new Error(`${loc}${callName}() has empty named argument key`);
+      if (!v) throw new Error(`${loc}${callName}() empty value for named argument '${k}'`);
       if (!allowed.has(k)) {
         const hint = allowedNamed.length > 0 ? ` (allowed: ${allowedNamed.join(", ")})` : " (no named args supported)";
         throw new Error(`${loc}${callName}() unknown named argument '${k}'${hint}`);

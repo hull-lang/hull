@@ -789,6 +789,14 @@ try {
     );
     assert.throws(
       () => session.evalRecipe(`
+        @model empty_val
+        a = box(1, 1, 1) | grounded
+        b = box(0.5, 0.5, 0.5) | mate(a.top -> bottom, offset=)
+      `),
+      /empty value for named argument 'offset'/
+    );
+    assert.throws(
+      () => session.evalRecipe(`
         @model dup_arg
         a = box(1, 1, 1) | grounded
         b = box(0.5, 0.5, 0.5) | mate(a.top -> bottom, offset=(0,0,0), offset=(0,0,1))
@@ -822,6 +830,7 @@ try {
     assert.throws(() => session.rollback(0), /Invalid rollback target/);
     assert.throws(() => session.rollback(-1), /Invalid rollback target/);
     assert.throws(() => session.rollback(1.5), /Invalid rollback target/);
+    assert.throws(() => session.rollback(null), /Invalid rollback target/);
     assert.equal(computeMeshSha256(prog), shaDiff, "invalid rollback target must not mutate slab");
     const diff = session.diffCheckpoints(cp.id);
     assert.equal(diff.same_mesh, false);
