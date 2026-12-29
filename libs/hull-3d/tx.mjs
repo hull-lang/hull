@@ -147,13 +147,15 @@ export function createHull3dSession(prog) {
 
   function rollback(target) {
     let snap = null;
-    if (typeof target === "string") {
+    if (target === undefined || target === null) {
+      snap = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+    } else if (typeof target === "string") {
       snap = checkpointMap.get(target) ?? null;
     } else if (typeof target === "number" && Number.isInteger(target) && target >= 1) {
       const idx = checkpoints.length - target;
       snap = idx >= 0 ? checkpoints[idx] : null;
-    } else if (checkpoints.length > 0) {
-      snap = checkpoints[checkpoints.length - 1];
+    } else {
+      throw new Error(`Invalid rollback target '${target}' (expected checkpoint ID string or positive integer step count)`);
     }
     if (!snap) throw new Error(`Checkpoint '${target ?? "latest"}' not found`);
     restoreMemory(snap.memoryBytes);

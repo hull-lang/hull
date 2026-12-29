@@ -210,14 +210,24 @@ function parseTuple3(exprStr, env) {
   ];
 }
 
-function parseCallArgs(rawArgs, env) {
+function parseCallArgs(rawArgs, env, { allowedNamed = [], callName = "call", line = 0 } = {}) {
+  const allowed = new Set(allowedNamed);
   const positional = [];
   const named = Object.create(null);
+  const loc = line > 0 ? `Line ${line}: ` : "";
   for (const arg of rawArgs) {
     const eq = findTopLevelChar(arg, "=");
     if (eq >= 0) {
       const k = arg.slice(0, eq).trim();
       const v = arg.slice(eq + 1).trim();
+      if (!k) throw new Error(`${loc}${callName}() has empty named argument key`);
+      if (!allowed.has(k)) {
+        const hint = allowedNamed.length > 0 ? ` (allowed: ${allowedNamed.join(", ")})` : " (no named args supported)";
+        throw new Error(`${loc}${callName}() unknown named argument '${k}'${hint}`);
+      }
+      if (k in named) {
+        throw new Error(`${loc}${callName}() duplicate named argument '${k}'`);
+      }
       named[k] = v;
     } else {
       positional.push(arg);
@@ -296,6 +306,7 @@ export function parsePipeRecipe(source) {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) throw new Error(`Line ${li + 1}: invalid @tol '${pair}'`);
         if (k === "pos" || k === "ang" || k === "overlap" || k === "contact") meta.tolerances[k] = n;
+        else throw new Error(`Line ${li + 1}: unknown @tol key '${k}'`);
       }
       continue;
     }
@@ -305,8 +316,9 @@ export function parsePipeRecipe(source) {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) throw new Error(`Line ${li + 1}: invalid @budget '${pair}'`);
         if (k === "max_tris") meta.budget.maxTris = Math.floor(n);
-        if (k === "max_verts") meta.budget.maxVerts = Math.floor(n);
-        if (k === "max_extent") meta.budget.maxExtent = n;
+        else if (k === "max_verts") meta.budget.maxVerts = Math.floor(n);
+        else if (k === "max_extent") meta.budget.maxExtent = n;
+        else throw new Error(`Line ${li + 1}: unknown @budget key '${k}'`);
       }
       continue;
     }
@@ -449,6 +461,9 @@ export function evaluatePipeRecipe(prog, source, paramOverrides = null) {
 
     if (text.startsWith("collider ")) {
       const tokens = text.slice(9).trim().split(/\s+/);
+      if (tokens.length < 1 || tokens.length > 3) {
+        throw new Error(`Line ${item.line}: collider expects 'collider <box|sphere|capsule> [target] [name]'`);
+      }
       const kind = tokens[0];
       const target = tokens[1] ?? "auto";
       if (!["box", "sphere", "capsule"].includes(kind)) {
@@ -488,24 +503,36 @@ export function evaluatePipeRecipe(prog, source, paramOverrides = null) {
 
     for (const mod of modifiers) {
       if (mod.name === "grounded") {
+        if (mod.rawArgs.length !== 0) throw new Error(`Line ${item.line}: grounded() expects 0 args`);
         grounded = 1;
       } else if (mod.name === "material" || mod.name === "mat") {
-        if (mod.rawArgs.length !== 1) throw new Error(`Line ${item.line}: material() expects 1 arg`);
-        matId = resolveMaterialId(mod.rawArgs[0]);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, { callName: mod.name, line: item.line });
+        if (ca.positional.length !== 1) throw new Error(`Line ${item.line}: ${mod.name}() expects 1 arg`);
+        matId = resolveMaterialId(ca.positional[0]);
       } else if (mod.name === "paint") {
-        if (mod.rawArgs.length !== 2) throw new Error(`Line ${item.line}: paint(tag, material) expects 2 args`);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, { callName: "paint", line: item.line });
+        if (ca.positional.length !== 2) throw new Error(`Line ${item.line}: paint(tag, material) expects 2 args`);
         localPaints.push({
-          tagId: resolveSemanticTagId(mod.rawArgs[0]),
-          matId: resolveMaterialId(mod.rawArgs[1]),
+          tagId: resolveSemanticTagId(ca.positional[0]),
+          matId: resolveMaterialId(ca.positional[1]),
         });
       } else if (mod.name === "move" || mod.name === "translate") {
-        const ca = parseCallArgs(mod.rawArgs, localEnv);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, { callName: mod.name, line: item.line });
+        if (ca.positional.length !== 3) throw new Error(`Line ${item.line}: ${mod.name}() expects 3 args`);
         localMoves.push({ dx: ca.num(0), dy: ca.num(1), dz: ca.num(2), rx: 0, ry: 0, rz: 0 });
       } else if (mod.name === "rotate" || mod.name === "rot") {
-        const ca = parseCallArgs(mod.rawArgs, localEnv);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, { callName: mod.name, line: item.line });
+        if (ca.positional.length !== 3) throw new Error(`Line ${item.line}: ${mod.name}() expects 3 args`);
         localMoves.push({ dx: 0, dy: 0, dz: 0, rx: ca.num(0), ry: ca.num(1), rz: ca.num(2) });
       } else if (mod.name === "mate") {
-        const ca = parseCallArgs(mod.rawArgs, localEnv);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, {
+          allowedNamed: ["offset", "rot", "kind"],
+          callName: "mate",
+          line: item.line,
+        });
+        if (ca.positional.length !== 1) {
+          throw new Error(`Line ${item.line}: mate() expects 1 positional relation 'parent.tag -> self_tag'`);
+        }
         const rel = ca.positional[0];
         if (!rel || !rel.includes("->")) {
           throw new Error(`Line ${item.line}: mate() expects 'parent.tag -> self_tag'`);
@@ -518,13 +545,25 @@ export function evaluatePipeRecipe(prog, source, paramOverrides = null) {
         const selfTag = resolveSemanticTagId(rhs);
         const offset = ca.named.offset ? parseTuple3(ca.named.offset, localEnv) : [0, 0, 0];
         const rot = ca.named.rot ? parseTuple3(ca.named.rot, localEnv) : [0, 0, 0];
-        const kind = ca.named.kind === "coaxial" ? 1 : 0;
+        let kind = 0;
+        if (ca.named.kind !== undefined) {
+          if (ca.named.kind === "coaxial") kind = 1;
+          else if (ca.named.kind === "planar" || ca.named.kind === "flush") kind = 0;
+          else throw new Error(`Line ${item.line}: invalid mate kind '${ca.named.kind}' (expected 'planar' or 'coaxial')`);
+        }
         partMates.push({ parentName, parentTag, selfTag, kind, offset, rot, line: item.line });
       } else if (mod.name === "bore_check") {
-        const ca = parseCallArgs(mod.rawArgs, localEnv);
+        const ca = parseCallArgs(mod.rawArgs, localEnv, { callName: "bore_check", line: item.line });
+        if (ca.positional.length < 4 || ca.positional.length > 5) {
+          throw new Error(`Line ${item.line}: bore_check() expects 4..5 positional args, got ${ca.positional.length}`);
+        }
         const rel = ca.positional[0];
+        if (!rel || !rel.includes("->")) {
+          throw new Error(`Line ${item.line}: bore_check() expects 'outer.tag -> inner_tag'`);
+        }
         const [lhs, rhs] = rel.split("->").map((s) => s.trim());
         const dotIdx = lhs.indexOf(".");
+        if (dotIdx < 0) throw new Error(`Line ${item.line}: bore_check outer must be 'part.tag', got '${lhs}'`);
         const parentName = lhs.slice(0, dotIdx).trim();
         const outerTag = resolveSemanticTagId(lhs.slice(dotIdx + 1).trim());
         const innerTag = resolveSemanticTagId(rhs);
@@ -547,7 +586,7 @@ export function evaluatePipeRecipe(prog, source, paramOverrides = null) {
     if (partNames.length === 0 && partMates.length === 0) grounded = 1;
 
     const nameId = 1000 + partNames.length;
-    const ca = parseCallArgs(primCall.rawArgs, localEnv);
+    const ca = parseCallArgs(primCall.rawArgs, localEnv, { callName: primCall.name, line: item.line });
     const expectArity = (minN, maxN) => {
       if (ca.positional.length < minN || ca.positional.length > maxN) {
         throw new Error(

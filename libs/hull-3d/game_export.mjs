@@ -19,13 +19,25 @@ function packLinearRgba8ToFloat(r, g, b, a = 1.0) {
   return PACK_F32[0];
 }
 
-function assertExportAllowed(prog) {
+function assertExportAllowed(prog, evalResult) {
+  if (evalResult?.report?.export_allowed === false) {
+    throw new Error("VerificationGateBlocked: refusing to export failed evaluation result");
+  }
   const ks = prog.tables.KernelState;
   if (ks.export_allowed[0] !== 1) {
     throw new Error("VerificationGateBlocked: refusing to export because Wasm32 gates failed");
   }
   if ((ks.tri_count[0] >>> 0) === 0) {
     throw new Error("EmptyMesh: evaluated model contains 0 triangles");
+  }
+  const expectedSha = evalResult?.report?.sha256_mesh;
+  if (typeof expectedSha === "string" && expectedSha.length > 0) {
+    const activeSha = computeMeshSha256(prog);
+    if (activeSha !== expectedSha) {
+      throw new Error(
+        `StaleMeshState: active Wasm32 slab SHA (${activeSha.slice(0, 12)}) does not match evalResult (${expectedSha.slice(0, 12)})`
+      );
+    }
   }
 }
 
@@ -63,7 +75,7 @@ function shiftAttachments(evalResult, groundToY0, minZ) {
 
 // Extracts an exact @hull-lang/engine/core/mesh/codec.ts MegaBufMeshInput alongside metadata.
 export function exportMegaBufAsset(prog, evalResult, { groundToY0 = true, uvScale = 0.5 } = {}) {
-  assertExportAllowed(prog);
+  assertExportAllowed(prog, evalResult);
   const ks = prog.tables.KernelState;
   const tc = ks.tri_count[0] >>> 0;
   const v = prog.tables.Vertices;
@@ -189,17 +201,84 @@ export function exportMegaBufAsset(prog, evalResult, { groundToY0 = true, uvScal
   };
 }
 
-function buildBoxColliderMeshData(collider) {
-  const [cx, cy, cz] = collider.center;
-  let hx, hy, hz;
-  if (collider.kind === "box") {
-    [hx, hy, hz] = collider.halfExtents;
-  } else if (collider.kind === "sphere") {
-    hx = hy = hz = collider.radius;
-  } else {
-    hx = hz = collider.radius;
-    hy = collider.halfHeight + collider.radius;
+function buildLatheConvexHull(cx, cy, cz, rings, topY, botY, segs = 12) {
+  const coords = [];
+  const indices = [];
+  const pushV = (x, y, z) => {
+    const idx = coords.length / 3;
+    coords.push(x, y, z);
+    return idx;
+  };
+  const topIdx = pushV(cx, cy + topY, cz);
+  const ringStarts = [];
+  for (const [ry, rad] of rings) {
+    ringStarts.push(coords.length / 3);
+    for (let s = 0; s < segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      pushV(cx + Math.cos(a) * rad, cy + ry, cz + Math.sin(a) * rad);
+    }
   }
+  const botIdx = pushV(cx, cy + botY, cz);
+
+  // Top cap
+  const firstRing = ringStarts[0];
+  for (let s = 0; s < segs; s++) {
+    const n = (s + 1) % segs;
+    indices.push(topIdx, firstRing + n, firstRing + s);
+  }
+  // Middle bands
+  for (let r = 0; r < ringStarts.length - 1; r++) {
+    const a0 = ringStarts[r];
+    const b0 = ringStarts[r + 1];
+    for (let s = 0; s < segs; s++) {
+      const n = (s + 1) % segs;
+      indices.push(a0 + s, a0 + n, b0 + n, a0 + s, b0 + n, b0 + s);
+    }
+  }
+  // Bottom cap
+  const lastRing = ringStarts[ringStarts.length - 1];
+  for (let s = 0; s < segs; s++) {
+    const n = (s + 1) % segs;
+    indices.push(botIdx, lastRing + s, lastRing + n);
+  }
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < coords.length; i += 3) {
+    const x = coords[i], y = coords[i + 1], z = coords[i + 2];
+    if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
+  }
+  return {
+    verts: new Float32Array(coords),
+    indices: new Uint32Array(indices),
+    min: [minX, minY, minZ],
+    max: [maxX, maxY, maxZ],
+  };
+}
+
+function buildColliderMeshData(collider) {
+  const [cx, cy, cz] = collider.center;
+  if (collider.kind === "sphere") {
+    const r = collider.radius;
+    const s45 = r * Math.SQRT1_2;
+    return buildLatheConvexHull(cx, cy, cz, [[s45, s45], [0, r], [-s45, s45]], r, -r, 12);
+  }
+  if (collider.kind === "capsule") {
+    const r = collider.radius;
+    const hh = collider.halfHeight;
+    const s45 = r * Math.SQRT1_2;
+    return buildLatheConvexHull(
+      cx,
+      cy,
+      cz,
+      [[hh + s45, s45], [hh, r], [-hh, r], [-hh - s45, s45]],
+      hh + r,
+      -(hh + r),
+      12
+    );
+  }
+  const [hx, hy, hz] = collider.halfExtents;
   const verts = new Float32Array([
     cx - hx, cy - hy, cz - hz,
     cx + hx, cy - hy, cz - hz,
@@ -345,24 +424,22 @@ export function exportGameGlbBuffer(prog, evalResult, { groundToY0 = true, uvSca
 
   const meshes = [{ name: asset.name, primitives }];
   const childIndices = [];
-  const nodes = [
-    {
-      name: asset.name,
-      mesh: 0,
-      children: childIndices,
-      extras: {
-        hull3d: {
-          version: 2,
-          look: asset.look,
-          sha256: asset.sha256,
-          groundToY0,
-          colliders: asset.colliders,
-          sockets: asset.sockets,
-          materials: asset.materials.map((m) => m.name),
-        },
+  const rootNode = {
+    name: asset.name,
+    mesh: 0,
+    extras: {
+      hull3d: {
+        version: 2,
+        look: asset.look,
+        sha256: asset.sha256,
+        groundToY0,
+        colliders: asset.colliders,
+        sockets: asset.sockets,
+        materials: asset.materials.map((m) => m.name),
       },
     },
-  ];
+  };
+  const nodes = [rootNode];
 
   // Emit socket nodes.
   for (const s of asset.sockets) {
@@ -376,13 +453,13 @@ export function exportGameGlbBuffer(prog, evalResult, { groundToY0 = true, uvSca
 
   // Emit UCX_* collider hull nodes so @hull-lang/engine's parseGlbScene/adaptGlbScene extracts them natively.
   for (const c of asset.colliders) {
-    const hull = buildBoxColliderMeshData(c);
+    const hull = buildColliderMeshData(c);
     const cPosView = appendView(hull.verts, 34962);
     const cIdxView = appendView(hull.indices, 34963);
     const cPosAcc = accessors.length;
-    accessors.push({ bufferView: cPosView, componentType: 5126, count: 8, type: "VEC3", min: hull.min, max: hull.max });
+    accessors.push({ bufferView: cPosView, componentType: 5126, count: hull.verts.length / 3, type: "VEC3", min: hull.min, max: hull.max });
     const cIdxAcc = accessors.length;
-    accessors.push({ bufferView: cIdxView, componentType: 5125, count: 36, type: "SCALAR" });
+    accessors.push({ bufferView: cIdxView, componentType: 5125, count: hull.indices.length, type: "SCALAR" });
     const cMeshIdx = meshes.length;
     meshes.push({
       name: `UCX_${c.name}`,
@@ -394,6 +471,9 @@ export function exportGameGlbBuffer(prog, evalResult, { groundToY0 = true, uvSca
       mesh: cMeshIdx,
       extras: { hull3d_collider: c },
     });
+  }
+  if (childIndices.length > 0) {
+    rootNode.children = childIndices;
   }
 
   const padEnd = (4 - (byteCursor % 4)) % 4;
