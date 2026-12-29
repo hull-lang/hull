@@ -1,0 +1,377 @@
+// 100% Pure `.hull` (v0.14.1) `HNTC` v1 GPU Compute Decoder
+// Matches `@hull-lang/engine` `parts/pbr/ntc.hull` & `parts/pbr/ntc_codec.ts` bit-for-bit:
+//   - Seamless wrapping bilinear sampling: 64x64x8 coarse + 128x128x4 fine (INT4 or INT8)
+//   - 12 -> 32 (ReLU) -> 32 (ReLU) -> 8 (sigmoid clamped [-12, 12]) f16 MLP in @workgroup SRAM (3,472 B)
+//   - Outputs both 8-channel linear f32 PBR slab AND packed RGBA8 sRGB albedo, tangent normal, and linear ORM
+
+uniform hull NtcDecodeCfg[1] {
+  // x: out_w, y: out_h, z: mode (0=int4, 1=int8), w: reserved
+  dims0: Vec4
+  // x: coarse_scale, y: coarse_min, z: fine_scale, w: fine_min
+  quant0: Vec4
+}
+
+// 12->32->32->8 MLP packed as 434 Vec4h (1,736 f16 params = 3,472 bytes)
+gpu hull NtcWeights[434] {
+  w: [434]Vec4h
+}
+
+// Latent grids matching `packNtcLatentsToWords`:
+//   INT4 (mode=0): coarse 64x64x8 = 4,096 u32s [0..4095], fine 128x128x4 = 8,192 u32s [4096..12287]
+//   INT8 (mode=1): coarse 64x64x8 = 8,192 u32s [0..8191], fine 128x128x4 = 16,384 u32s [8192..24575]
+gpu hull NtcLatents[24576] {
+  words: [24576]u32
+}
+
+// Packed 512x512 RGBA8 PBR output maps (albedo sRGB, normal linear XYZ, ORM linear)
+gpu hull NtcDecodedMaps[262144] {
+  albedo_rgba: [262144]u32
+  normal_rgba: [262144]u32
+  orm_rgba: [262144]u32
+}
+
+// Raw 512x512x8 linear float32 PBR slab (2 Vec4 per pixel):
+//   [pix*2 + 0] = (albedo.r, albedo.g, albedo.b, normal_x01)
+//   [pix*2 + 1] = (normal_y01, ao, roughness, metallic)
+gpu hull NtcDecodedSlab[524288] {
+  v: [524288]Vec4
+}
+
+// 3,472 B of workgroup SRAM (well under WebGPU Core 16 KiB limit)
+@workgroup hull NtcWeightsSram {
+  w1: [96]Vec4h
+  b1: [8]Vec4h
+  w2: [256]Vec4h
+  b2: [8]Vec4h
+  w3: [64]Vec4h
+  b3: [2]Vec4h
+}
+
+@shared
+fn ntc_sigmoid(x: f32) -> f32 {
+  return 1.0 / (1.0 + exp(-clamp(x, -12.0, 12.0)))
+}
+
+@shared
+fn ntc_linear_to_srgb_ch(c: f32) -> f32 {
+  let cl = clamp(c, 0.0, 1.0)
+  return select(1.055 * pow(cl, 1.0 / 2.4) - 0.055, cl * 12.92, cl <= 0.0031308)
+}
+
+@gpu_fn
+fn ntc_read_coarse_lo(
+  ix: u32,
+  iy: u32,
+  is_int8: bool,
+  scale: f32,
+  min_v: f32,
+  lat: NtcLatents,
+) -> Vec4 {
+  let idx = (iy & 63u) * 64u + (ix & 63u)
+  if is_int8 {
+    let w0 = lat.words[min(idx * 2u, u32(lat.cap) - 1u)]
+    let c0 = f32(w0 & 255u) * scale + min_v
+    let c1 = f32((w0 >> 8u) & 255u) * scale + min_v
+    let c2 = f32((w0 >> 16u) & 255u) * scale + min_v
+    let c3 = f32((w0 >> 24u) & 255u) * scale + min_v
+    return Vec4(c0, c1, c2, c3)
+  }
+  let w0 = lat.words[min(idx, u32(lat.cap) - 1u)]
+  let c0 = f32(w0 & 15u) * scale + min_v
+  let c1 = f32((w0 >> 4u) & 15u) * scale + min_v
+  let c2 = f32((w0 >> 8u) & 15u) * scale + min_v
+  let c3 = f32((w0 >> 12u) & 15u) * scale + min_v
+  return Vec4(c0, c1, c2, c3)
+}
+
+@gpu_fn
+fn ntc_read_coarse_hi(
+  ix: u32,
+  iy: u32,
+  is_int8: bool,
+  scale: f32,
+  min_v: f32,
+  lat: NtcLatents,
+) -> Vec4 {
+  let idx = (iy & 63u) * 64u + (ix & 63u)
+  if is_int8 {
+    let w1 = lat.words[min(idx * 2u + 1u, u32(lat.cap) - 1u)]
+    let c4 = f32(w1 & 255u) * scale + min_v
+    let c5 = f32((w1 >> 8u) & 255u) * scale + min_v
+    let c6 = f32((w1 >> 16u) & 255u) * scale + min_v
+    let c7 = f32((w1 >> 24u) & 255u) * scale + min_v
+    return Vec4(c4, c5, c6, c7)
+  }
+  let w0 = lat.words[min(idx, u32(lat.cap) - 1u)]
+  let c4 = f32((w0 >> 16u) & 15u) * scale + min_v
+  let c5 = f32((w0 >> 20u) & 15u) * scale + min_v
+  let c6 = f32((w0 >> 24u) & 15u) * scale + min_v
+  let c7 = f32((w0 >> 28u) & 15u) * scale + min_v
+  return Vec4(c4, c5, c6, c7)
+}
+
+@gpu_fn
+fn ntc_read_fine(
+  ix: u32,
+  iy: u32,
+  is_int8: bool,
+  scale: f32,
+  min_v: f32,
+  lat: NtcLatents,
+) -> Vec4 {
+  let idx = (iy & 127u) * 128u + (ix & 127u)
+  if is_int8 {
+    let w0 = lat.words[min(8192u + idx, u32(lat.cap) - 1u)]
+    let c0 = f32(w0 & 255u) * scale + min_v
+    let c1 = f32((w0 >> 8u) & 255u) * scale + min_v
+    let c2 = f32((w0 >> 16u) & 255u) * scale + min_v
+    let c3 = f32((w0 >> 24u) & 255u) * scale + min_v
+    return Vec4(c0, c1, c2, c3)
+  }
+  let word_idx = 4096u + (idx >> 1u)
+  let w0 = lat.words[min(word_idx, u32(lat.cap) - 1u)]
+  let shift = (idx & 1u) * 16u
+  let h16 = (w0 >> shift) & 65535u
+  let c0 = f32(h16 & 15u) * scale + min_v
+  let c1 = f32((h16 >> 4u) & 15u) * scale + min_v
+  let c2 = f32((h16 >> 8u) & 15u) * scale + min_v
+  let c3 = f32((h16 >> 12u) & 15u) * scale + min_v
+  return Vec4(c0, c1, c2, c3)
+}
+
+@compute(8, 8)
+fn decode_ntc_material(
+  @builtin(global_invocation_id) gid: Vec3u,
+  @builtin(local_invocation_index) lid: u32,
+  cfg: NtcDecodeCfg,
+  weights: NtcWeights,
+  lat: NtcLatents,
+  maps: mut NtcDecodedMaps,
+  slab: mut NtcDecodedSlab,
+  wg: mut NtcWeightsSram,
+) {
+  // Cooperative load of all 434 Vec4h MLP weights into workgroup SRAM
+  if lid < 64u {
+    wg.w1[lid] = weights.w[lid]
+    if lid < 32u {
+      wg.w1[64u + lid] = weights.w[64u + lid]
+    }
+    if lid < 8u {
+      wg.b1[lid] = weights.w[96u + lid]
+      wg.b2[lid] = weights.w[360u + lid]
+    }
+    wg.w2[lid] = weights.w[104u + lid]
+    wg.w2[64u + lid] = weights.w[168u + lid]
+    wg.w2[128u + lid] = weights.w[232u + lid]
+    wg.w2[192u + lid] = weights.w[296u + lid]
+    wg.w3[lid] = weights.w[368u + lid]
+    if lid < 2u {
+      wg.b3[lid] = weights.w[432u + lid]
+    }
+  }
+  workgroup_barrier()
+
+  let out_w = u32(max(cfg.dims0.x, 1.0))
+  let out_h = u32(max(cfg.dims0.y, 1.0))
+  if gid.x >= out_w or gid.y >= out_h {
+    return
+  }
+
+  let u = (f32(gid.x) + 0.5) / f32(out_w)
+  let v = (f32(gid.y) + 0.5) / f32(out_h)
+  let is_int8 = cfg.dims0.z > 0.5
+  let c_scale = cfg.quant0.x
+  let c_min = cfg.quant0.y
+  let f_scale = cfg.quant0.z
+  let f_min = cfg.quant0.w
+
+  // Bilinear sample 64x64x8 coarse latent grid (seamless wrapping)
+  let cfx = u * 64.0 - 0.5
+  let cfy = v * 64.0 - 0.5
+  let cx0 = u32(i32(floor(cfx)) & 63) & 63u
+  let cy0 = u32(i32(floor(cfy)) & 63) & 63u
+  let cx1 = (cx0 + 1u) & 63u
+  let cy1 = (cy0 + 1u) & 63u
+  let ctx = cfx - floor(cfx)
+  let cty = cfy - floor(cfy)
+
+  let c_lo00 = ntc_read_coarse_lo(cx0, cy0, is_int8, c_scale, c_min, lat)
+  let c_lo10 = ntc_read_coarse_lo(cx1, cy0, is_int8, c_scale, c_min, lat)
+  let c_lo01 = ntc_read_coarse_lo(cx0, cy1, is_int8, c_scale, c_min, lat)
+  let c_lo11 = ntc_read_coarse_lo(cx1, cy1, is_int8, c_scale, c_min, lat)
+  let c_lo = mix(mix(c_lo00, c_lo10, ctx), mix(c_lo01, c_lo11, ctx), cty)
+
+  let c_hi00 = ntc_read_coarse_hi(cx0, cy0, is_int8, c_scale, c_min, lat)
+  let c_hi10 = ntc_read_coarse_hi(cx1, cy0, is_int8, c_scale, c_min, lat)
+  let c_hi01 = ntc_read_coarse_hi(cx0, cy1, is_int8, c_scale, c_min, lat)
+  let c_hi11 = ntc_read_coarse_hi(cx1, cy1, is_int8, c_scale, c_min, lat)
+  let c_hi = mix(mix(c_hi00, c_hi10, ctx), mix(c_hi01, c_hi11, ctx), cty)
+
+  // Bilinear sample 128x128x4 fine latent grid (seamless wrapping)
+  let ffx = u * 128.0 - 0.5
+  let ffy = v * 128.0 - 0.5
+  let fx0 = u32(i32(floor(ffx)) & 127) & 127u
+  let fy0 = u32(i32(floor(ffy)) & 127) & 127u
+  let fx1 = (fx0 + 1u) & 127u
+  let fy1 = (fy0 + 1u) & 127u
+  let ftx = ffx - floor(ffx)
+  let fty = ffy - floor(ffy)
+
+  let f00 = ntc_read_fine(fx0, fy0, is_int8, f_scale, f_min, lat)
+  let f10 = ntc_read_fine(fx1, fy0, is_int8, f_scale, f_min, lat)
+  let f01 = ntc_read_fine(fx0, fy1, is_int8, f_scale, f_min, lat)
+  let f11 = ntc_read_fine(fx1, fy1, is_int8, f_scale, f_min, lat)
+  let f_lat = mix(mix(f00, f10, ftx), mix(f01, f11, ftx), fty)
+
+  let x0 = Vec4h(f16(c_lo.x), f16(c_lo.y), f16(c_lo.z), f16(c_lo.w))
+  let x1 = Vec4h(f16(c_hi.x), f16(c_hi.y), f16(c_hi.z), f16(c_hi.w))
+  let x2 = Vec4h(f16(f_lat.x), f16(f_lat.y), f16(f_lat.z), f16(f_lat.w))
+
+  // Layer 1: 12 -> 32 with ReLU in f16
+  let zero_h = f16(0.0)
+  let mut h1_0 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_1 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_2 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_3 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_4 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_5 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_6 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h1_7 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+
+  for g in 0..8 {
+    let ug = u32(g)
+    let b = wg.b1[ug]
+    let n0 = ug * 4u
+    let a0 = max(dot(wg.w1[n0 * 3u], x0) + dot(wg.w1[n0 * 3u + 1u], x1) + dot(wg.w1[n0 * 3u + 2u], x2) + b.x, zero_h)
+    let n1 = n0 + 1u
+    let a1 = max(dot(wg.w1[n1 * 3u], x0) + dot(wg.w1[n1 * 3u + 1u], x1) + dot(wg.w1[n1 * 3u + 2u], x2) + b.y, zero_h)
+    let n2 = n0 + 2u
+    let a2 = max(dot(wg.w1[n2 * 3u], x0) + dot(wg.w1[n2 * 3u + 1u], x1) + dot(wg.w1[n2 * 3u + 2u], x2) + b.z, zero_h)
+    let n3 = n0 + 3u
+    let a3 = max(dot(wg.w1[n3 * 3u], x0) + dot(wg.w1[n3 * 3u + 1u], x1) + dot(wg.w1[n3 * 3u + 2u], x2) + b.w, zero_h)
+    let v4 = Vec4h(a0, a1, a2, a3)
+    if g == 0 {
+      h1_0 = v4
+    } else if g == 1 {
+      h1_1 = v4
+    } else if g == 2 {
+      h1_2 = v4
+    } else if g == 3 {
+      h1_3 = v4
+    } else if g == 4 {
+      h1_4 = v4
+    } else if g == 5 {
+      h1_5 = v4
+    } else if g == 6 {
+      h1_6 = v4
+    } else {
+      h1_7 = v4
+    }
+  }
+
+  // Layer 2: 32 -> 32 with ReLU in f16
+  let mut h2_0 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_1 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_2 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_3 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_4 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_5 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_6 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+  let mut h2_7 = Vec4h(zero_h, zero_h, zero_h, zero_h)
+
+  for g in 0..8 {
+    let ug = u32(g)
+    let b = wg.b2[ug]
+    let r0 = ug * 32u
+    let s0 = dot(wg.w2[r0], h1_0) + dot(wg.w2[r0 + 1u], h1_1) + dot(wg.w2[r0 + 2u], h1_2) + dot(wg.w2[r0 + 3u], h1_3)
+    + dot(wg.w2[r0 + 4u], h1_4) + dot(wg.w2[r0 + 5u], h1_5) + dot(wg.w2[r0 + 6u], h1_6) + dot(wg.w2[r0 + 7u], h1_7) + b.x
+    let r1 = r0 + 8u
+    let s1 = dot(wg.w2[r1], h1_0) + dot(wg.w2[r1 + 1u], h1_1) + dot(wg.w2[r1 + 2u], h1_2) + dot(wg.w2[r1 + 3u], h1_3)
+    + dot(wg.w2[r1 + 4u], h1_4) + dot(wg.w2[r1 + 5u], h1_5) + dot(wg.w2[r1 + 6u], h1_6) + dot(wg.w2[r1 + 7u], h1_7) + b.y
+    let r2 = r0 + 16u
+    let s2 = dot(wg.w2[r2], h1_0) + dot(wg.w2[r2 + 1u], h1_1) + dot(wg.w2[r2 + 2u], h1_2) + dot(wg.w2[r2 + 3u], h1_3)
+    + dot(wg.w2[r2 + 4u], h1_4) + dot(wg.w2[r2 + 5u], h1_5) + dot(wg.w2[r2 + 6u], h1_6) + dot(wg.w2[r2 + 7u], h1_7) + b.z
+    let r3 = r0 + 24u
+    let s3 = dot(wg.w2[r3], h1_0) + dot(wg.w2[r3 + 1u], h1_1) + dot(wg.w2[r3 + 2u], h1_2) + dot(wg.w2[r3 + 3u], h1_3)
+    + dot(wg.w2[r3 + 4u], h1_4) + dot(wg.w2[r3 + 5u], h1_5) + dot(wg.w2[r3 + 6u], h1_6) + dot(wg.w2[r3 + 7u], h1_7) + b.w
+    let v4 = Vec4h(max(s0, zero_h), max(s1, zero_h), max(s2, zero_h), max(s3, zero_h))
+    if g == 0 {
+      h2_0 = v4
+    } else if g == 1 {
+      h2_1 = v4
+    } else if g == 2 {
+      h2_2 = v4
+    } else if g == 3 {
+      h2_3 = v4
+    } else if g == 4 {
+      h2_4 = v4
+    } else if g == 5 {
+      h2_5 = v4
+    } else if g == 6 {
+      h2_6 = v4
+    } else {
+      h2_7 = v4
+    }
+  }
+
+  // Layer 3: 32 -> 8 outputs -> sigmoid [0, 1]
+  // [0..2]=linear albedo RGB, [3..4]=normal XY, [5]=AO, [6]=roughness, [7]=metallic
+  let mut o_r: f32 = 0.5
+  let mut o_g: f32 = 0.5
+  let mut o_b: f32 = 0.5
+  let mut o_nx: f32 = 0.5
+  let mut o_ny: f32 = 0.5
+  let mut o_ao: f32 = 1.0
+  let mut o_rough: f32 = 0.5
+  let mut o_metal: f32 = 0.0
+
+  for k in 0..8 {
+    let uk = u32(k)
+    let rk = uk * 8u
+    let acc_h = dot(wg.w3[rk], h2_0) + dot(wg.w3[rk + 1u], h2_1) + dot(wg.w3[rk + 2u], h2_2) + dot(wg.w3[rk + 3u], h2_3)
+    + dot(wg.w3[rk + 4u], h2_4) + dot(wg.w3[rk + 5u], h2_5) + dot(wg.w3[rk + 6u], h2_6) + dot(wg.w3[rk + 7u], h2_7)
+    let bias_v = select(wg.b3[0u], wg.b3[1u], uk >= 4u)
+    let kc = uk & 3u
+    let b_h = bias_v[kc]
+    let val = ntc_sigmoid(f32(acc_h + b_h))
+    if k == 0 {
+      o_r = val
+    } else if k == 1 {
+      o_g = val
+    } else if k == 2 {
+      o_b = val
+    } else if k == 3 {
+      o_nx = val
+    } else if k == 4 {
+      o_ny = val
+    } else if k == 5 {
+      o_ao = val
+    } else if k == 6 {
+      o_rough = val
+    } else {
+      o_metal = val
+    }
+  }
+
+  let pix = gid.y * out_w + gid.x
+  if pix < 262144u {
+    let srgb_albedo = Vec4(
+      ntc_linear_to_srgb_ch(o_r),
+      ntc_linear_to_srgb_ch(o_g),
+      ntc_linear_to_srgb_ch(o_b),
+      1.0,
+    )
+    maps.albedo_rgba[pix] = pack4x8unorm(srgb_albedo)
+
+    let nx = o_nx * 2.0 - 1.0
+    let ny = o_ny * 2.0 - 1.0
+    let nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0001))
+    maps.normal_rgba[pix] = pack4x8unorm(Vec4(o_nx, o_ny, nz * 0.5 + 0.5, 1.0))
+
+    maps.orm_rgba[pix] = pack4x8unorm(Vec4(o_ao, o_rough, o_metal, 1.0))
+
+    let slab_idx = pix * 2u
+    slab.v[slab_idx + 0u] = Vec4(o_r, o_g, o_b, o_nx)
+    slab.v[slab_idx + 1u] = Vec4(o_ny, o_ao, o_rough, o_metal)
+  }
+}

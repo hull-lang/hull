@@ -1,0 +1,489 @@
+// 100% Pure `.hull` (v0.14.1) Fused SRAM-Resident `hull-ntc` Neural PBR Texture Codec Trainer
+// Compresses up to 5 parallel 512x512x8 PBR stacks into HNTC v1 INT4 (52,688 B) or INT8 (101,840 B):
+//   - Seamless wrapping 2-level latent grid: 64x64x8 coarse + 128x128x4 fine (98,304 latents/mat)
+//   - Decoder MLP matching `@hull-lang/engine` `parts/pbr/ntc.hull`: 12 -> 32 (ReLU) -> 32 (ReLU) -> 8 (sigmoid)
+//   - Exact analytical GGX relighting gradients synthesized by `@shared @diff fn ggx_relight_loss`
+
+use "./ntc_train_math.hull"
+
+@compute(128)
+fn ntc_fwd_bwd(
+  @builtin(local_invocation_index) lid: u32,
+  @builtin(workgroup_id) wid: u32,
+  cfg: NtcCfg,
+  gt_tex: GtTex,
+  mlp: MlpState,
+  mlp_pg: mut MlpPgrad,
+  lat: LatState,
+  lat_g: mut LatGrad,
+  st: NtcState,
+  wg: mut NtcTileMem,
+) {
+  let wgs_pm = max(cfg.wgs_per_mat, 1u)
+  if wid >= 80u {
+    return
+  }
+  let mat_id = wid / wgs_pm
+  if mat_id >= 5u {
+    return
+  }
+  let mlp_base = mat_id * 1740u
+  let tex_base = mat_id * 524288u
+  let step_u = u32(st.step[mat_id]) + 1u
+  let do_quant = step_u > cfg.quant_start
+  let ld = light_dir_for_step(step_u)
+
+  // 1. Load 1,736 MLP weights into packed Vec4h SRAM (3,472 B)
+  let mut p4: u32 = lid
+  while p4 < 434u {
+    wg.w[p4] = load_mlp_vec4h(mlp_base + p4 * 4u, mlp)
+    p4 += 128u
+  }
+  workgroup_barrier()
+
+  // Build contiguous W2^T (256 Vec4h) and W3^T (64 Vec4h) in SRAM
+  let mut t4: u32 = lid
+  while t4 < 256u {
+    let col = t4 >> 3u
+    let col_v = col >> 2u
+    let col_c = col & 3u
+    let row4 = (t4 & 7u) * 4u
+    wg.w2t[t4] = Vec4h(
+      wg.w[104u + (row4 + 0u) * 8u + col_v][col_c],
+      wg.w[104u + (row4 + 1u) * 8u + col_v][col_c],
+      wg.w[104u + (row4 + 2u) * 8u + col_v][col_c],
+      wg.w[104u + (row4 + 3u) * 8u + col_v][col_c],
+    )
+    t4 += 128u
+  }
+  if lid < 64u {
+    let k = lid >> 1u
+    let half_o = lid & 1u
+    let kv = k >> 2u
+    let kc = k & 3u
+    let o0 = half_o * 4u
+    wg.w3t[lid] = Vec4h(
+      wg.w[368u + (o0 + 0u) * 8u + kv][kc],
+      wg.w[368u + (o0 + 1u) * 8u + kv][kc],
+      wg.w[368u + (o0 + 2u) * 8u + kv][kc],
+      wg.w[368u + (o0 + 3u) * 8u + kv][kc],
+    )
+  }
+  workgroup_barrier()
+
+  let sid = lid >> 2u
+  let lane = lid & 3u
+  let j4_a = lane * 2u
+  let j4_b = j4_a + 1u
+  let s_off = sid * 8u
+
+  let mut g_w2a = Vec4(0.0)
+  let mut g_w2b = Vec4(0.0)
+  let mut g_w1 = Vec3(0.0)
+  let mut g_w3 = Vec2(0.0)
+  let mut g_bias: f32 = 0.0
+
+  let c_w2 = lane * 2u
+  let w3_out = lid >> 4u
+  let w3_k2 = (lid & 15u) * 2u
+  let res_f = f32(cfg.res)
+  let step_seed = ntc_hash_u32(wrapping_add(wrapping_mul(step_u, 2654435761u), wrapping_mul(wid, 4099u)))
+
+  let mut tile: u32 = 0u
+  while tile < cfg.tiles_per_wg {
+    let p_seed = ntc_hash_u32(step_seed ^ wrapping_mul(tile * 32u + sid, 2246822519u))
+    let px = p_seed & 511u
+    let py = (p_seed >> 9u) & 511u
+    let uv = Vec2((f32(px) + 0.5) / res_f, (f32(py) + 0.5) / res_f)
+
+    if lane == 0u {
+      wg.uv[sid] = uv
+      wg.x[sid * 3u + 0u] = Vec4h(sample_coarse_half(mat_id, uv, 0u, cfg.q_levels, do_quant, lat))
+    } else if lane == 1u {
+      wg.x[sid * 3u + 1u] = Vec4h(sample_coarse_half(mat_id, uv, 1u, cfg.q_levels, do_quant, lat))
+    } else if lane == 2u {
+      wg.x[sid * 3u + 2u] = Vec4h(sample_fine(mat_id, uv, cfg.q_levels, do_quant, lat))
+    } else {
+      let gt_off = tex_base + (py * 512u + px) * 2u
+      wg.gt[sid * 2u + 0u] = gt_tex.v[gt_off + 0u]
+      wg.gt[sid * 2u + 1u] = gt_tex.v[gt_off + 1u]
+    }
+    workgroup_barrier()
+
+    let x0 = wg.x[sid * 3u + 0u]
+    let x1 = wg.x[sid * 3u + 1u]
+    let x2 = wg.x[sid * 3u + 2u]
+
+    // Layer 1 forward (12 -> 32, ReLU)
+    let b1_a = Vec4(wg.w[96u + j4_a])
+    let r1_a = j4_a * 12u
+    let z1_a = Vec4(
+      f32(dot(wg.w[r1_a + 0u], x0) + dot(wg.w[r1_a + 1u], x1) + dot(wg.w[r1_a + 2u], x2)) + b1_a.x,
+      f32(dot(wg.w[r1_a + 3u], x0) + dot(wg.w[r1_a + 4u], x1) + dot(wg.w[r1_a + 5u], x2)) + b1_a.y,
+      f32(dot(wg.w[r1_a + 6u], x0) + dot(wg.w[r1_a + 7u], x1) + dot(wg.w[r1_a + 8u], x2)) + b1_a.z,
+      f32(dot(wg.w[r1_a + 9u], x0) + dot(wg.w[r1_a + 10u], x1) + dot(wg.w[r1_a + 11u], x2)) + b1_a.w,
+    )
+    let h1_a = relu_v4(z1_a)
+    let dh1_a = drelu_v4(z1_a)
+
+    let b1_b = Vec4(wg.w[96u + j4_b])
+    let r1_b = j4_b * 12u
+    let z1_b = Vec4(
+      f32(dot(wg.w[r1_b + 0u], x0) + dot(wg.w[r1_b + 1u], x1) + dot(wg.w[r1_b + 2u], x2)) + b1_b.x,
+      f32(dot(wg.w[r1_b + 3u], x0) + dot(wg.w[r1_b + 4u], x1) + dot(wg.w[r1_b + 5u], x2)) + b1_b.y,
+      f32(dot(wg.w[r1_b + 6u], x0) + dot(wg.w[r1_b + 7u], x1) + dot(wg.w[r1_b + 8u], x2)) + b1_b.z,
+      f32(dot(wg.w[r1_b + 9u], x0) + dot(wg.w[r1_b + 10u], x1) + dot(wg.w[r1_b + 11u], x2)) + b1_b.w,
+    )
+    let h1_b = relu_v4(z1_b)
+    let dh1_b = drelu_v4(z1_b)
+
+    wg.h1[s_off + j4_a] = Vec4h(h1_a)
+    wg.h1[s_off + j4_b] = Vec4h(h1_b)
+    workgroup_barrier()
+
+    // Layer 2 forward (32 -> 32, ReLU, no residual skip — exact HNTC v1 contract)
+    let mut s2_ah = wg.w[360u + j4_a]
+    let mut s2_bh = wg.w[360u + j4_b]
+    let rb_a = 104u + j4_a * 32u
+    let rb_b = 104u + j4_b * 32u
+    for k4 in 0..8 {
+      let ku = u32(k4)
+      let hv = wg.h1[s_off + ku]
+      s2_ah[0u] += dot(wg.w[rb_a + 0u + ku], hv)
+      s2_ah[1u] += dot(wg.w[rb_a + 8u + ku], hv)
+      s2_ah[2u] += dot(wg.w[rb_a + 16u + ku], hv)
+      s2_ah[3u] += dot(wg.w[rb_a + 24u + ku], hv)
+
+      s2_bh[0u] += dot(wg.w[rb_b + 0u + ku], hv)
+      s2_bh[1u] += dot(wg.w[rb_b + 8u + ku], hv)
+      s2_bh[2u] += dot(wg.w[rb_b + 16u + ku], hv)
+      s2_bh[3u] += dot(wg.w[rb_b + 24u + ku], hv)
+    }
+    let s2_a = Vec4(s2_ah)
+    let s2_b = Vec4(s2_bh)
+    let a2_a = relu_v4(s2_a)
+    let dh2_a = drelu_v4(s2_a)
+    let a2_b = relu_v4(s2_b)
+    let dh2_b = drelu_v4(s2_b)
+
+    wg.buf[s_off + j4_a] = Vec4h(a2_a)
+    wg.buf[s_off + j4_b] = Vec4h(a2_b)
+    workgroup_barrier()
+
+    // Layer 3 forward (32 -> 8 + sigmoid clamped [-12, 12])
+    let o_a = lane * 2u
+    let o_b = o_a + 1u
+    let mut lo_a = wg.w[432u + (o_a >> 2u)][o_a & 3u]
+    let mut lo_b = wg.w[432u + (o_b >> 2u)][o_b & 3u]
+    let w3_ra = 368u + o_a * 8u
+    let w3_rb = 368u + o_b * 8u
+    for k4 in 0..8 {
+      let ku = u32(k4)
+      let av = wg.buf[s_off + ku]
+      lo_a += dot(wg.w[w3_ra + ku], av)
+      lo_b += dot(wg.w[w3_rb + ku], av)
+    }
+    let pa = sigmoid_f32(f32(lo_a))
+    let pb = sigmoid_f32(f32(lo_b))
+    wg.pred[sid * 4u + lane] = Vec2(pa, pb)
+    workgroup_barrier()
+
+    // Loss backward: smooth L1 + MSE + 0.65 * @shared @diff grad_ggx_relight_loss
+    let p01 = wg.pred[sid * 4u + 0u]
+    let p23 = wg.pred[sid * 4u + 1u]
+    let p45 = wg.pred[sid * 4u + 2u]
+    let p67 = wg.pred[sid * 4u + 3u]
+    let pred0 = Vec4(p01.x, p01.y, p23.x, p23.y)
+    let pred1 = Vec4(p45.x, p45.y, p67.x, p67.y)
+    let gt0 = wg.gt[sid * 2u + 0u]
+    let gt1 = wg.gt[sid * 2u + 1u]
+    let gt_rgb = render_ggx_rgb(gt0, gt1, ld)
+
+    let mut gt_a: f32 = 0.0
+    let mut gt_b: f32 = 0.0
+    if lane == 0u {
+      gt_a = gt0.x
+      gt_b = gt0.y
+    } else if lane == 1u {
+      gt_a = gt0.z
+      gt_b = gt0.w
+    } else if lane == 2u {
+      gt_a = gt1.x
+      gt_b = gt1.y
+    } else {
+      gt_a = gt1.z
+      gt_b = gt1.w
+    }
+    let da = pa - gt_a
+    let db = pb - gt_b
+    let d_cha = (da / sqrt(da * da + 0.000001) + 2.0 * da) * 0.125
+    let d_chb = (db / sqrt(db * db + 0.000001) + 2.0 * db) * 0.125
+
+    let d_gga = 0.65 * grad_ggx_relight_loss(
+      pred0.x, pred0.y, pred0.z, pred0.w, pred1.x, pred1.y, pred1.z, pred1.w,
+      gt_rgb.x, gt_rgb.y, gt_rgb.z, ld.x, ld.y, ld.z, o_a,
+    )
+    let d_ggb = 0.65 * grad_ggx_relight_loss(
+      pred0.x, pred0.y, pred0.z, pred0.w, pred1.x, pred1.y, pred1.z, pred1.w,
+      gt_rgb.x, gt_rgb.y, gt_rgb.z, ld.x, ld.y, ld.z, o_b,
+    )
+
+    let do_a = (d_cha + d_gga) * pa * (1.0 - pa)
+    let do_b = (d_chb + d_ggb) * pb * (1.0 - pb)
+    wg.do_v[sid * 4u + lane] = Vec2h(f16(do_a), f16(do_b))
+    workgroup_barrier()
+
+    // Accumulate dW3 & dB3 while wg.buf holds a2
+    let w3_o_pair = w3_out >> 1u
+    let w3_o_bit = w3_out & 1u
+    let w3_kv = w3_k2 >> 2u
+    let w3_kc0 = w3_k2 & 3u
+    let w3_kc1 = w3_kc0 + 1u
+    let mut gw3_0 = f16(0.0)
+    let mut gw3_1 = f16(0.0)
+    for b in 0..32 {
+      let bu = u32(b)
+      let do_s = wg.do_v[bu * 4u + w3_o_pair][w3_o_bit]
+      let a2_v = wg.buf[bu * 8u + w3_kv]
+      gw3_0 += do_s * a2_v[w3_kc0]
+      gw3_1 += do_s * a2_v[w3_kc1]
+    }
+    g_w3 = g_w3 + Vec2(f32(gw3_0), f32(gw3_1))
+
+    if lid >= 64u and lid < 72u {
+      let oi = lid - 64u
+      let op = oi >> 1u
+      let ob = oi & 1u
+      for b in 0..32 {
+        let bu2 = u32(b)
+        g_bias += f32(wg.do_v[bu2 * 4u + op][ob])
+      }
+    }
+
+    // Layer 3 backward: d_a2 = W3^T @ d_o
+    let do01 = wg.do_v[sid * 4u + 0u]
+    let do23 = wg.do_v[sid * 4u + 1u]
+    let do45 = wg.do_v[sid * 4u + 2u]
+    let do67 = wg.do_v[sid * 4u + 3u]
+    let do0 = Vec4h(do01.x, do01.y, do23.x, do23.y)
+    let do1 = Vec4h(do45.x, do45.y, do67.x, do67.y)
+    let k0_a = j4_a * 4u
+    let da2_a = Vec4(
+      f32(dot(wg.w3t[(k0_a + 0u) * 2u + 0u], do0) + dot(wg.w3t[(k0_a + 0u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_a + 1u) * 2u + 0u], do0) + dot(wg.w3t[(k0_a + 1u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_a + 2u) * 2u + 0u], do0) + dot(wg.w3t[(k0_a + 2u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_a + 3u) * 2u + 0u], do0) + dot(wg.w3t[(k0_a + 3u) * 2u + 1u], do1)),
+    )
+    let k0_b = j4_b * 4u
+    let da2_b = Vec4(
+      f32(dot(wg.w3t[(k0_b + 0u) * 2u + 0u], do0) + dot(wg.w3t[(k0_b + 0u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_b + 1u) * 2u + 0u], do0) + dot(wg.w3t[(k0_b + 1u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_b + 2u) * 2u + 0u], do0) + dot(wg.w3t[(k0_b + 2u) * 2u + 1u], do1)),
+      f32(dot(wg.w3t[(k0_b + 3u) * 2u + 0u], do0) + dot(wg.w3t[(k0_b + 3u) * 2u + 1u], do1)),
+    )
+    wg.dp2[s_off + j4_a] = Vec4h(da2_a * dh2_a)
+    wg.dp2[s_off + j4_b] = Vec4h(da2_b * dh2_b)
+    workgroup_barrier()
+
+    // Accumulate dW2 & dB2
+    let dp2_v = sid >> 2u
+    let dp2_c = sid & 3u
+    let mut gw2a_h = Vec4h(f16(0.0), f16(0.0), f16(0.0), f16(0.0))
+    let mut gw2b_h = Vec4h(f16(0.0), f16(0.0), f16(0.0), f16(0.0))
+    for b in 0..32 {
+      let bo = u32(b) * 8u
+      let dp2_s = wg.dp2[bo + dp2_v][dp2_c]
+      gw2a_h = gw2a_h + wg.h1[bo + c_w2] * dp2_s
+      gw2b_h = gw2b_h + wg.h1[bo + c_w2 + 1u] * dp2_s
+    }
+    g_w2a = g_w2a + Vec4(gw2a_h)
+    g_w2b = g_w2b + Vec4(gw2b_h)
+
+    if lid >= 32u and lid < 64u {
+      let bi = lid - 32u
+      let bv = bi >> 2u
+      let bc = bi & 3u
+      for b in 0..32 {
+        g_bias += f32(wg.dp2[u32(b) * 8u + bv][bc])
+      }
+    }
+
+    // Layer 2 backward: d_h1 = W2^T @ dp2 (no residual skip) -> overwrite wg.buf with dp1
+    let mut dh1_ah = Vec4h(f16(0.0), f16(0.0), f16(0.0), f16(0.0))
+    let mut dh1_bh = Vec4h(f16(0.0), f16(0.0), f16(0.0), f16(0.0))
+    let tb_a = j4_a * 32u
+    let tb_b = j4_b * 32u
+    for k4 in 0..8 {
+      let ku = u32(k4)
+      let dpv = wg.dp2[s_off + ku]
+      dh1_ah[0u] += dot(wg.w2t[tb_a + 0u + ku], dpv)
+      dh1_ah[1u] += dot(wg.w2t[tb_a + 8u + ku], dpv)
+      dh1_ah[2u] += dot(wg.w2t[tb_a + 16u + ku], dpv)
+      dh1_ah[3u] += dot(wg.w2t[tb_a + 24u + ku], dpv)
+
+      dh1_bh[0u] += dot(wg.w2t[tb_b + 0u + ku], dpv)
+      dh1_bh[1u] += dot(wg.w2t[tb_b + 8u + ku], dpv)
+      dh1_bh[2u] += dot(wg.w2t[tb_b + 16u + ku], dpv)
+      dh1_bh[3u] += dot(wg.w2t[tb_b + 24u + ku], dpv)
+    }
+    let dp1_a = Vec4h(Vec4(dh1_ah) * dh1_a)
+    let dp1_b = Vec4h(Vec4(dh1_bh) * dh1_b)
+    workgroup_barrier()
+
+    wg.buf[s_off + j4_a] = dp1_a
+    wg.buf[s_off + j4_b] = dp1_b
+    workgroup_barrier()
+
+    // Accumulate dW1 & dB1
+    let w1_rv = sid >> 2u
+    let w1_rc = sid & 3u
+    let mut gw1_0 = f16(0.0)
+    let mut gw1_1 = f16(0.0)
+    let mut gw1_2 = f16(0.0)
+    for b in 0..32 {
+      let bu = u32(b)
+      let dp1_s = wg.buf[bu * 8u + w1_rv][w1_rc]
+      gw1_0 += dp1_s * wg.x[bu * 3u + 0u][lane]
+      gw1_1 += dp1_s * wg.x[bu * 3u + 1u][lane]
+      gw1_2 += dp1_s * wg.x[bu * 3u + 2u][lane]
+    }
+    g_w1 = g_w1 + Vec3(f32(gw1_0), f32(gw1_1), f32(gw1_2))
+
+    if lid < 32u {
+      let bv = lid >> 2u
+      let bc = lid & 3u
+      for b in 0..32 {
+        g_bias += f32(wg.buf[u32(b) * 8u + bv][bc])
+      }
+    }
+
+    // Layer 1 input grad d_x = W1^T @ dp1 & wrapping bilinear atomic scatter
+    if lane < 3u {
+      let mut dx = Vec4(0.0)
+      for j in 0..32 {
+        let ju = u32(j)
+        let dp1_j = f32(wg.buf[s_off + (ju >> 2u)][ju & 3u])
+        dx = dx + Vec4(wg.w[ju * 3u + lane]) * dp1_j
+      }
+      let suv = wg.uv[sid]
+      if lane < 2u {
+        scatter_coarse_half(mat_id, suv, lane, dx, lat_g)
+      } else {
+        scatter_fine(mat_id, suv, dx, lat_g)
+      }
+    }
+    workgroup_barrier()
+    tile += 1u
+  }
+
+  // Write this workgroup partial MLP gradients
+  let pg_base = wid * 1740u
+  let w2_p = 416u + sid * 32u + c_w2 * 4u
+  mlp_pg.g[pg_base + w2_p + 0u] = g_w2a.x
+  mlp_pg.g[pg_base + w2_p + 1u] = g_w2a.y
+  mlp_pg.g[pg_base + w2_p + 2u] = g_w2a.z
+  mlp_pg.g[pg_base + w2_p + 3u] = g_w2a.w
+  mlp_pg.g[pg_base + w2_p + 4u] = g_w2b.x
+  mlp_pg.g[pg_base + w2_p + 5u] = g_w2b.y
+  mlp_pg.g[pg_base + w2_p + 6u] = g_w2b.z
+  mlp_pg.g[pg_base + w2_p + 7u] = g_w2b.w
+
+  mlp_pg.g[pg_base + sid * 12u + lane + 0u] = g_w1.x
+  mlp_pg.g[pg_base + sid * 12u + lane + 4u] = g_w1.y
+  mlp_pg.g[pg_base + sid * 12u + lane + 8u] = g_w1.z
+
+  let w3_p = 1472u + w3_out * 32u + w3_k2
+  mlp_pg.g[pg_base + w3_p + 0u] = g_w3.x
+  mlp_pg.g[pg_base + w3_p + 1u] = g_w3.y
+
+  if lid < 32u {
+    mlp_pg.g[pg_base + 384u + lid] = g_bias
+  } else if lid < 64u {
+    mlp_pg.g[pg_base + 1440u + (lid - 32u)] = g_bias
+  } else if lid < 72u {
+    mlp_pg.g[pg_base + 1728u + (lid - 64u)] = g_bias
+  }
+}
+
+@compute(128)
+fn ntc_adam_mlp(
+  @builtin(local_invocation_index) lid: u32,
+  @builtin(workgroup_id) wid: u32,
+  cfg: NtcCfg,
+  mlp: mut MlpState,
+  mlp_pg: MlpPgrad,
+  st: mut NtcState,
+) {
+  if wid >= 5u {
+    return
+  }
+  let wgs_pm = min(max(cfg.wgs_per_mat, 1u), 16u)
+  let mlp_base = wid * 1740u
+  let step_u = u32(st.step[wid]) + 1u
+  let total_batch = f32(wgs_pm * cfg.tiles_per_wg * 32u)
+  let inv_batch = 1.0 / max(total_batch, 1.0)
+  let lr = warmup_cosine_lr(step_u, cfg.total_steps, cfg.lr_min, cfg.lr_max)
+  let tf = f32(step_u)
+  let corr1 = max(1.0 - pow(cfg.beta1, tf), 1e-7)
+  let corr2 = max(1.0 - pow(cfg.beta2, tf), 1e-7)
+  let wg_off = wid * wgs_pm
+
+  let mut p: u32 = lid
+  while p < 1736u {
+    let mut sg: f32 = 0.0
+    let mut w: u32 = 0u
+    while w < wgs_pm {
+      let pg_idx = (wg_off + w) * 1740u + p
+      sg += mlp_pg.g[pg_idx]
+      w += 1u
+    }
+    let g = clamp(sg * inv_batch, -2.0, 2.0)
+    let idx = mlp_base + p
+    let m = cfg.beta1 * mlp.m[idx] + (1.0 - cfg.beta1) * g
+    let v = cfg.beta2 * mlp.v[idx] + (1.0 - cfg.beta2) * g * g
+    mlp.m[idx] = m
+    mlp.v[idx] = v
+    let w_cur = mlp.w[idx]
+    let w_new = w_cur * (1.0 - lr * 0.0001) - lr * (m / corr1) / (sqrt(v / corr2) + cfg.eps)
+    mlp.w[idx] = clamp(w_new, -16.0, 16.0)
+    p += 128u
+  }
+  if lid == 0u {
+    st.step[wid] = f32(step_u)
+  }
+}
+
+@compute(128)
+fn ntc_adam_latents(
+  @builtin(global_invocation_id) gid: u32,
+  cfg: NtcCfg,
+  lat: mut LatState,
+  lat_g: mut LatGrad,
+  st: NtcState,
+) {
+  let num_m = min(cfg.num_mats, 5u)
+  let total_lat = num_m * 98304u
+  if gid >= total_lat {
+    return
+  }
+  let mat_id = gid / 98304u
+  if mat_id >= 5u {
+    return
+  }
+  let step_u = u32(st.step[mat_id]) + 1u
+  let total_batch = f32(cfg.wgs_per_mat * cfg.tiles_per_wg * 32u)
+  let inv_scale = 1.0 / max(131072.0 * total_batch, 1.0)
+  let lr = warmup_cosine_lr(step_u, cfg.total_steps, cfg.lr_min, cfg.lr_max)
+  let tf = f32(step_u)
+  let corr1 = max(1.0 - pow(cfg.beta1, tf), 1e-7)
+  let corr2 = max(1.0 - pow(cfg.beta2, tf), 1e-7)
+
+  let raw_q = atomic_exchange(lat_g.g[gid], 0)
+  let g = f32(raw_q) * inv_scale
+  let m = cfg.beta1 * lat.m[gid] + (1.0 - cfg.beta1) * g
+  let v = cfg.beta2 * lat.v[gid] + (1.0 - cfg.beta2) * g * g
+  lat.m[gid] = m
+  lat.v[gid] = v
+  let w_new = lat.w[gid] - lr * (m / corr1) / (sqrt(v / corr2) + cfg.eps)
+  lat.w[gid] = clamp(w_new, -1.05, 1.05)
+}

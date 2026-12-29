@@ -32,3 +32,10 @@ echo "[test-libs] hull-nn"
   "$HULL_BIN" fmt --check src/nn.hull
   node test.mjs
 )
+
+echo "[test-libs] hull-ntc"
+(
+  cd libs/hull-ntc
+  "$HULL_BIN" fmt --check src/ntc_train_math.hull src/ntc_train.hull src/ntc_eval.hull
+  node test.mjs
+)
