@@ -7,7 +7,7 @@
 //     [--albedo file.png] [--normal file.png] [--roughness file.png]
 //     [--metallic file.png] [--ao file.png] [--orm file.png]
 //     [--preview out.png]
-//   node libs/hull-ntc/cli.mjs inspect <file.hntc> [--decode-dir out-dir]
+//   node libs/hull-ntc/cli.mjs inspect <file.hntc> [--decode-dir out-dir] [--gpu]
 
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -36,19 +36,34 @@ Usage:
 Bake options:
   --out <path>         Output .hntc file (for folder/explicit maps) or output directory (for .glb)
   --mode <int4|int8>   Quantization mode: int4 (52,688 B, default) or int8 (101,840 B)
-  --steps <N>          Training steps (default: 1500)
-  --albedo <png>       Explicit albedo/baseColor PNG map override
-  --normal <png>       Explicit tangent-space normal PNG map override
-  --roughness <png>    Explicit roughness PNG map override
-  --metallic <png>     Explicit metallic PNG map override
-  --ao <png>           Explicit ambient occlusion PNG map override
+  --steps <N>          Training steps (positive integer, default: 1500)
+  --albedo <png>       Explicit albedo/baseColor PNG map override (not valid with .glb)
+  --normal <png>       Explicit tangent-space normal PNG map override (not valid with .glb)
+  --roughness <png>    Explicit roughness PNG map override (not valid with .glb)
+  --metallic <png>     Explicit metallic PNG map override (not valid with .glb)
+  --ao <png>           Explicit ambient occlusion PNG map override (not valid with .glb)
   --orm <png>          Explicit packed ORM/ARM PNG map override (R=AO, G=Rough, B=Metal)
-  --preview <png>      Write side-by-side GT vs HNTC comparison PNG preview
+  --preview <png>      Write side-by-side GT vs HNTC comparison PNG preview (per-material suffix for multi-mat .glb)
 
 Inspect options:
   --decode-dir <dir>   Decode HNTC blob into albedo.png, normal.png, orm.png
   --gpu                Use Dawn WebGPU ntc_eval.hull for --decode-dir (default: CPU evaluator)
 `;
+
+const BAKE_VALUE_FLAGS = new Set([
+  "out",
+  "mode",
+  "steps",
+  "albedo",
+  "normal",
+  "roughness",
+  "metallic",
+  "ao",
+  "orm",
+  "preview",
+]);
+const INSPECT_VALUE_FLAGS = new Set(["decode-dir"]);
+const INSPECT_BOOL_FLAGS = new Set(["gpu"]);
 
 function parseCliArgs(argv) {
   const positionals = [];
@@ -62,7 +77,8 @@ function parseCliArgs(argv) {
     } else if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq > 0) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        flags[key] = arg.slice(eq + 1);
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
@@ -79,13 +95,38 @@ function parseCliArgs(argv) {
   return { positionals, flags };
 }
 
+function assertAllowedFlags(flags, valueFlags, boolFlags, subcommand) {
+  for (const key of Object.keys(flags)) {
+    if (key === "help") continue;
+    if (!valueFlags.has(key) && !boolFlags.has(key)) {
+      throw new Error(`Unknown flag --${key} for "${subcommand}"`);
+    }
+  }
+}
+
+function parsePositiveIntStrict(raw, flagName) {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid ${flagName} "${raw}" (expected positive base-10 integer)`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new Error(`Invalid ${flagName} "${raw}" (expected positive base-10 integer)`);
+  }
+  return n;
+}
+
 async function cmdBake(positionals, flags) {
+  assertAllowedFlags(flags, BAKE_VALUE_FLAGS, new Set(), "bake");
+  if (positionals.length > 1) {
+    throw new Error(`Unexpected extra positional arguments for bake: ${positionals.slice(1).join(" ")}`);
+  }
+
   const target = positionals[0];
   const mode = flags.mode ?? "int4";
-  const steps = flags.steps ? Number.parseInt(flags.steps, 10) : 1500;
-  if (!Number.isInteger(steps) || steps < 1) {
-    throw new Error(`Invalid --steps "${flags.steps}"`);
+  if (mode !== "int4" && mode !== "int8") {
+    throw new Error(`Invalid --mode "${mode}" (expected "int4" or "int8")`);
   }
+  const steps = flags.steps !== undefined ? parsePositiveIntStrict(flags.steps, "--steps") : 1500;
   const overrides = {
     albedo: flags.albedo,
     normal: flags.normal,
@@ -100,31 +141,45 @@ async function cmdBake(positionals, flags) {
     throw new Error("bake requires <pbr-dir|model.glb> or explicit map flags (--albedo, --normal, ...)");
   }
 
-  // Case 1: GLB input (multi-material)
+  // Case 1: GLB input (multi-material, streamed with bounded host memory)
   if (target && extname(target).toLowerCase() === ".glb") {
+    if (hasExplicitMaps) {
+      throw new Error("Map override flags (--albedo/--normal/--roughness/--metallic/--ao/--orm) cannot be combined with .glb input");
+    }
     const glbPath = resolve(target);
     const outDir = resolve(flags.out ?? join(dirname(glbPath), `${basename(glbPath, ".glb")}_hntc`));
     mkdirSync(outDir, { recursive: true });
-    const batch = await bakeGlbToHntc(glbPath, { mode, steps });
+
+    const previewBase = flags.preview ? resolve(flags.preview) : null;
+    if (previewBase) mkdirSync(dirname(previewBase), { recursive: true });
+
     const summary = [];
-    for (const mat of batch.materials) {
-      const outPath = join(outDir, `${mat.name}.hntc`);
-      writeFileSync(outPath, mat.blob);
-      summary.push({
-        name: mat.name,
-        file: outPath,
-        bytes: mat.blob.byteLength,
-        mode: mat.mode,
-        bakeMs: mat.bakeMs,
-        metrics: mat.metrics,
-      });
-    }
-    if (flags.preview && batch.materials.length > 0) {
-      const first = batch.materials[0];
-      const previewPath = resolve(flags.preview);
-      mkdirSync(dirname(previewPath), { recursive: true });
-      writeFileSync(previewPath, renderComparisonPreviewPng(first.gtSlab, first.decodedSlab, NTC_DEFAULT_RES));
-    }
+    const batch = await bakeGlbToHntc(glbPath, {
+      mode,
+      steps,
+      retainMaps: false,
+      onMaterialComplete: (mat) => {
+        const outPath = join(outDir, `${mat.name}.hntc`);
+        writeFileSync(outPath, mat.blob);
+        let previewFile = null;
+        if (previewBase) {
+          const ext = extname(previewBase) || ".png";
+          const stem = basename(previewBase, ext);
+          previewFile = join(dirname(previewBase), `${stem}_${mat.name}${ext}`);
+          writeFileSync(previewFile, renderComparisonPreviewPng(mat.gtSlab, mat.decodedSlab, NTC_DEFAULT_RES));
+        }
+        summary.push({
+          name: mat.name,
+          file: outPath,
+          preview: previewFile,
+          bytes: mat.blob.byteLength,
+          mode: mat.mode,
+          steps: mat.steps,
+          bakeMs: mat.bakeMs,
+          metrics: mat.metrics,
+        });
+      },
+    });
     console.log(
       JSON.stringify(
         {
@@ -193,8 +248,11 @@ async function cmdBake(positionals, flags) {
 }
 
 async function cmdInspect(positionals, flags) {
+  assertAllowedFlags(flags, INSPECT_VALUE_FLAGS, INSPECT_BOOL_FLAGS, "inspect");
+  if (positionals.length !== 1) {
+    throw new Error(positionals.length === 0 ? "inspect requires <file.hntc>" : `Unexpected extra arguments for inspect: ${positionals.slice(1).join(" ")}`);
+  }
   const filePath = positionals[0];
-  if (!filePath) throw new Error("inspect requires <file.hntc>");
   const absPath = resolve(filePath);
   const bytes = readFileSync(absPath);
   const info = inspectNtcMaterial(bytes);

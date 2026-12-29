@@ -13,7 +13,7 @@ Compresses 512×512×8 PBR material stacks (linear albedo RGB, tangent-space nor
   - 100% pure `.hull` `v0.14.1` SRAM-resident fused neural texture trainer (`15,760 B <= 16 KiB` Core WebGPU workgroup storage, `enable f16;`, `0` `_pad0`).
   - Trains up to 5 materials in parallel per GPU batch with seamless wrapping bilinear latent grids, unsigned QAT (`q * scale + min_v`), exact analytical GGX relighting gradients via `@shared @diff fn ggx_relight_loss`, and fused AdamW with warmup-cosine LR schedule.
 - `src/ntc_eval.hull`:
-  - 100% pure `.hull` `v0.14.1` `HNTC` v1 GPU compute decoder (`3,472 B` SRAM, `45 <= 64` peak live scalars, `0` warnings, `0` `_pad0`), matching `@hull-lang/engine` `parts/pbr/ntc.hull` and `parts/pbr/ntc_codec.ts` bit-for-bit.
+  - 100% pure `.hull` `v0.14.1` `HNTC` v1 GPU compute decoder (`3,472 B` SRAM, `45 <= 64` peak live scalars, `0` warnings, `0` `_pad0`), matching `@hull-lang/engine` `parts/pbr/ntc.hull` and `parts/pbr/ntc_codec.ts` wire format and decoder math.
 - `codec.mjs`:
   - Byte-exact `HNTC` v1 binary encoder/decoder, IEEE-754 `f16` helpers, deterministic CPU reference evaluator, pure-JS PNG encoder/decoder (`node:zlib` only, RGB/RGBA/Grayscale/Indexed, 8/16-bit, all 5 scanline filters), bilinear/area resampler, PBR slab packer, and GLB 2.0 embedded PNG PBR extractor.
 - `baker.mjs`:

@@ -55,12 +55,12 @@ export function resolveHullBin(explicitBin) {
 }
 
 export function ensureCompiledShaders(hullBin = resolveHullBin()) {
-  const srcFiles = [
-    join(ROOT, "src/ntc_train_math.hull"),
-    join(ROOT, "src/ntc_train.hull"),
-    join(ROOT, "src/ntc_eval.hull"),
-  ];
-  const latestSrcMtime = Math.max(...srcFiles.map((f) => statSync(f).mtimeMs));
+  const trainSrcMtime = Math.max(
+    statSync(join(ROOT, "src/ntc_train_math.hull")).mtimeMs,
+    statSync(join(ROOT, "src/ntc_train.hull")).mtimeMs,
+  );
+  const evalSrcMtime = statSync(join(ROOT, "src/ntc_eval.hull")).mtimeMs;
+
   const trainDir = join(ROOT, "dist/ntc_train");
   const evalDir = join(ROOT, "dist/ntc_eval");
   const trainWgsl = join(trainDir, "compute.wgsl");
@@ -68,8 +68,8 @@ export function ensureCompiledShaders(hullBin = resolveHullBin()) {
   const evalWgsl = join(evalDir, "compute.wgsl");
   const evalJs = join(evalDir, "program.js");
 
-  const needTrain = !existsSync(trainWgsl) || !existsSync(trainJs) || latestSrcMtime > statSync(trainWgsl).mtimeMs;
-  const needEval = !existsSync(evalWgsl) || !existsSync(evalJs) || latestSrcMtime > statSync(evalWgsl).mtimeMs;
+  const needTrain = !existsSync(trainWgsl) || !existsSync(trainJs) || trainSrcMtime > statSync(trainWgsl).mtimeMs;
+  const needEval = !existsSync(evalWgsl) || !existsSync(evalJs) || evalSrcMtime > statSync(evalWgsl).mtimeMs;
 
   if (needTrain) {
     execFileSync(hullBin, ["build", "src/ntc_train.hull", "--target=wasm", "--format=esm", "--out=dist/ntc_train"], {
@@ -136,18 +136,26 @@ async function openGpuDevice(dawnPath) {
 
 async function createComputePipe(device, code, entryPoint) {
   device.pushErrorScope("validation");
-  const module = device.createShaderModule({ label: `hull-ntc:${entryPoint}`, code });
-  const info = await module.getCompilationInfo();
-  for (const m of info.messages) {
-    if (m.type === "error") throw new Error(`WGSL ${entryPoint} L${m.lineNum}: ${m.message}`);
+  let scopePopped = false;
+  try {
+    const module = device.createShaderModule({ label: `hull-ntc:${entryPoint}`, code });
+    const info = await module.getCompilationInfo();
+    for (const m of info.messages) {
+      if (m.type === "error") throw new Error(`WGSL ${entryPoint} L${m.lineNum}: ${m.message}`);
+    }
+    const pipeline = await device.createComputePipelineAsync({
+      layout: "auto",
+      compute: { module, entryPoint },
+    });
+    const err = await device.popErrorScope();
+    scopePopped = true;
+    if (err) throw new Error(`WebGPU pipeline validation failed (${entryPoint}): ${err.message}`);
+    return pipeline;
+  } finally {
+    if (!scopePopped) {
+      await device.popErrorScope().catch(() => {});
+    }
   }
-  const pipeline = await device.createComputePipelineAsync({
-    layout: "auto",
-    compute: { module, entryPoint },
-  });
-  const err = await device.popErrorScope();
-  if (err) throw new Error(`WebGPU pipeline validation failed (${entryPoint}): ${err.message}`);
-  return pipeline;
 }
 
 function logitClamped(p) {
@@ -231,7 +239,14 @@ function resolveItemSlab(item, res = NTC_DEFAULT_RES) {
   });
 }
 
+function validateDecodeRes(res) {
+  if (!Number.isInteger(res) || res < 1 || res > NTC_DEFAULT_RES) {
+    throw new RangeError(`decodeHntcGpu requires integer res in [1, ${NTC_DEFAULT_RES}] (got ${String(res)})`);
+  }
+}
+
 async function runEvalOnDevice(device, pipeEval, E, data, res = NTC_DEFAULT_RES) {
+  validateDecodeRes(res);
   const latWords = packNtcLatentsToWords(data);
   const cfgData = new ArrayBuffer(E.NtcDecodeCfg.byteLength);
   const dv = new DataView(cfgData);
@@ -249,18 +264,26 @@ async function runEvalOnDevice(device, pipeEval, E, data, res = NTC_DEFAULT_RES)
   const mapBytes = res * res * 4;
   const slabBytes = res * res * 8 * 4;
   const { UNIFORM, STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
+  const ownedBuffers = [];
+  const mkBuf = (desc) => {
+    const b = device.createBuffer(desc);
+    ownedBuffers.push(b);
+    return b;
+  };
 
-  const cfgBuf = device.createBuffer({ size: E.NtcDecodeCfg.byteLength, usage: UNIFORM | COPY_DST });
-  const wBuf = device.createBuffer({ size: E.NtcWeights.byteLength, usage: STORAGE | COPY_DST });
-  const latBuf = device.createBuffer({ size: E.NtcLatents.byteLength, usage: STORAGE | COPY_DST });
-  const mapsBuf = device.createBuffer({ size: E.NtcDecodedMaps.byteLength, usage: STORAGE | COPY_SRC });
-  const slabBuf = device.createBuffer({ size: E.NtcDecodedSlab.byteLength, usage: STORAGE | COPY_SRC });
-  const albRead = device.createBuffer({ size: mapBytes, usage: MAP_READ | COPY_DST });
-  const nrmRead = device.createBuffer({ size: mapBytes, usage: MAP_READ | COPY_DST });
-  const ormRead = device.createBuffer({ size: mapBytes, usage: MAP_READ | COPY_DST });
-  const slabRead = device.createBuffer({ size: slabBytes, usage: MAP_READ | COPY_DST });
-
+  device.pushErrorScope("validation");
+  let scopePopped = false;
   try {
+    const cfgBuf = mkBuf({ size: E.NtcDecodeCfg.byteLength, usage: UNIFORM | COPY_DST });
+    const wBuf = mkBuf({ size: E.NtcWeights.byteLength, usage: STORAGE | COPY_DST });
+    const latBuf = mkBuf({ size: E.NtcLatents.byteLength, usage: STORAGE | COPY_DST });
+    const mapsBuf = mkBuf({ size: E.NtcDecodedMaps.byteLength, usage: STORAGE | COPY_SRC });
+    const slabBuf = mkBuf({ size: E.NtcDecodedSlab.byteLength, usage: STORAGE | COPY_SRC });
+    const albRead = mkBuf({ size: mapBytes, usage: MAP_READ | COPY_DST });
+    const nrmRead = mkBuf({ size: mapBytes, usage: MAP_READ | COPY_DST });
+    const ormRead = mkBuf({ size: mapBytes, usage: MAP_READ | COPY_DST });
+    const slabRead = mkBuf({ size: slabBytes, usage: MAP_READ | COPY_DST });
+
     device.queue.writeBuffer(cfgBuf, 0, cfgData);
     device.queue.writeBuffer(wBuf, E.NtcWeights.columns.w.relOffset, data.weightsF16);
     device.queue.writeBuffer(latBuf, E.NtcLatents.columns.words.relOffset, latWords);
@@ -289,6 +312,10 @@ async function runEvalOnDevice(device, pipeEval, E, data, res = NTC_DEFAULT_RES)
     enc.copyBufferToBuffer(slabBuf, E.NtcDecodedSlab.columns.v.relOffset, slabRead, 0, slabBytes);
     device.queue.submit([enc.finish()]);
 
+    const valErr = await device.popErrorScope();
+    scopePopped = true;
+    if (valErr) throw new Error(`WebGPU eval execution validation failed: ${valErr.message}`);
+
     await Promise.all([
       albRead.mapAsync(GPUMapMode.READ),
       nrmRead.mapAsync(GPUMapMode.READ),
@@ -305,15 +332,10 @@ async function runEvalOnDevice(device, pipeEval, E, data, res = NTC_DEFAULT_RES)
     slabRead.unmap();
     return { slab, albedoRgba, normalRgba, ormRgba, elapsedMs: performance.now() - t0 };
   } finally {
-    cfgBuf.destroy();
-    wBuf.destroy();
-    latBuf.destroy();
-    mapsBuf.destroy();
-    slabBuf.destroy();
-    albRead.destroy();
-    nrmRead.destroy();
-    ormRead.destroy();
-    slabRead.destroy();
+    if (!scopePopped) {
+      await device.popErrorScope().catch(() => {});
+    }
+    for (const b of ownedBuffers) b.destroy();
   }
 }
 
@@ -357,20 +379,29 @@ async function runTrainBatchOnDevice(device, pipes, T, slabs, opts) {
   dv.setUint32(c.res.relOffset, res, true);
 
   const { UNIFORM, STORAGE, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
-  const mkS = (size, extra = 0) => device.createBuffer({ size, usage: STORAGE | COPY_DST | extra });
+  const ownedBuffers = [];
+  const mkBuf = (desc) => {
+    const b = device.createBuffer(desc);
+    ownedBuffers.push(b);
+    return b;
+  };
+  const mkS = (size, extra = 0) => mkBuf({ size, usage: STORAGE | COPY_DST | extra });
 
-  const cfgBuf = device.createBuffer({ size: T.NtcCfg.byteLength, usage: UNIFORM | COPY_DST });
-  const gtBuf = mkS(T.GtTex.byteLength);
-  const mlpBuf = mkS(T.MlpState.byteLength, COPY_SRC);
-  const mlpPgBuf = mkS(T.MlpPgrad.byteLength);
-  const latBuf = mkS(T.LatState.byteLength, COPY_SRC);
-  const latGBuf = mkS(T.LatGrad.byteLength);
-  const stBuf = mkS(T.NtcState.byteLength, COPY_SRC);
-  const mlpRead = device.createBuffer({ size: numMats * MLP_STRIDE * 4, usage: MAP_READ | COPY_DST });
-  const latRead = device.createBuffer({ size: numMats * NTC_TOTAL_LATENTS * 4, usage: MAP_READ | COPY_DST });
   let runner = null;
+  device.pushErrorScope("validation");
+  let scopePopped = false;
 
   try {
+    const cfgBuf = mkBuf({ size: T.NtcCfg.byteLength, usage: UNIFORM | COPY_DST });
+    const gtBuf = mkS(T.GtTex.byteLength);
+    const mlpBuf = mkS(T.MlpState.byteLength, COPY_SRC);
+    const mlpPgBuf = mkS(T.MlpPgrad.byteLength);
+    const latBuf = mkS(T.LatState.byteLength, COPY_SRC);
+    const latGBuf = mkS(T.LatGrad.byteLength);
+    const stBuf = mkS(T.NtcState.byteLength, COPY_SRC);
+    const mlpRead = mkBuf({ size: numMats * MLP_STRIDE * 4, usage: MAP_READ | COPY_DST });
+    const latRead = mkBuf({ size: numMats * NTC_TOTAL_LATENTS * 4, usage: MAP_READ | COPY_DST });
+
     device.queue.writeBuffer(cfgBuf, 0, cfgBytes);
     device.queue.writeBuffer(gtBuf, T.GtTex.columns.v.relOffset, gtAll);
     device.queue.writeBuffer(mlpBuf, T.MlpState.columns.w.relOffset, mlpInitAll);
@@ -420,35 +451,44 @@ async function runTrainBatchOnDevice(device, pipes, T, slabs, opts) {
 
     await device.queue.onSubmittedWorkDone();
     const t0 = performance.now();
-    await runner.runBatches(steps, stepsPerSubmit, opts.onProgress);
+    const summary = await runner.runBatches(steps, stepsPerSubmit, opts.onProgress);
     const bakeMs = performance.now() - t0;
 
     const enc = device.createCommandEncoder();
     enc.copyBufferToBuffer(mlpBuf, T.MlpState.columns.w.relOffset, mlpRead, 0, numMats * MLP_STRIDE * 4);
     enc.copyBufferToBuffer(latBuf, T.LatState.columns.w.relOffset, latRead, 0, numMats * NTC_TOTAL_LATENTS * 4);
     device.queue.submit([enc.finish()]);
+
+    const valErr = await device.popErrorScope();
+    scopePopped = true;
+    if (valErr) throw new Error(`WebGPU train execution validation failed: ${valErr.message}`);
+
     await Promise.all([mlpRead.mapAsync(GPUMapMode.READ), latRead.mapAsync(GPUMapMode.READ)]);
     const mlpAll = new Float32Array(mlpRead.getMappedRange().slice(0));
     const latAll = new Float32Array(latRead.getMappedRange().slice(0));
     mlpRead.unmap();
     latRead.unmap();
 
-    return { bakeMs, mlpAll, latAll };
+    return {
+      bakeMs,
+      mlpAll,
+      latAll,
+      completedSteps: summary.totalSteps,
+      stoppedEarly: summary.stoppedEarly,
+    };
   } finally {
+    if (!scopePopped) {
+      await device.popErrorScope().catch(() => {});
+    }
     if (runner) runner.dispose();
-    cfgBuf.destroy();
-    gtBuf.destroy();
-    mlpBuf.destroy();
-    mlpPgBuf.destroy();
-    latBuf.destroy();
-    latGBuf.destroy();
-    stBuf.destroy();
-    mlpRead.destroy();
-    latRead.destroy();
+    for (const b of ownedBuffers) b.destroy();
   }
 }
 
-/** Bakes a batch of PBR material items on GPU (chunking cleanly in groups of <= 5). */
+/**
+ * Bakes a batch of PBR material items on GPU in bounded-memory chunks of <= 5 materials.
+ * Pass `retainMaps: false` and/or `onMaterialComplete` to stream large GLB batches with bounded host RAM.
+ */
 export async function bakeBatchToHntc(items, opts = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new RangeError("bakeBatchToHntc requires at least one material item");
@@ -456,6 +496,7 @@ export async function bakeBatchToHntc(items, opts = {}) {
   const mode = opts.mode ?? "int4";
   const steps = opts.steps ?? 1500;
   const res = opts.res ?? NTC_DEFAULT_RES;
+  const retainMaps = opts.retainMaps !== false;
   if (res !== NTC_DEFAULT_RES) {
     throw new RangeError(`hull-ntc GPU trainer currently requires res=${NTC_DEFAULT_RES} (got ${res})`);
   }
@@ -473,7 +514,6 @@ export async function bakeBatchToHntc(items, opts = {}) {
   const T = TRAIN_LAYOUT.tables;
   const E = EVAL_LAYOUT.tables;
 
-  const slabs = items.map((item) => resolveItemSlab(item, res));
   const { adapter, device, guard } = await openGpuDevice(opts.dawnPath);
   const results = [];
   let totalBakeMs = 0;
@@ -490,13 +530,19 @@ export async function bakeBatchToHntc(items, opts = {}) {
 
     for (let start = 0; start < items.length; start += MAX_BATCH_MATS) {
       const end = Math.min(items.length, start + MAX_BATCH_MATS);
-      const chunkSlabs = slabs.slice(start, end);
-      const { bakeMs, mlpAll, latAll } = await runTrainBatchOnDevice(device, pipes, T, chunkSlabs, {
-        ...opts,
-        mode,
-        steps,
-        res,
-      });
+      // Resolve slabs only for the active <=5 chunk to keep host memory bounded
+      const chunkSlabs = [];
+      for (let idx = start; idx < end; idx++) {
+        chunkSlabs.push(resolveItemSlab(items[idx], res));
+      }
+
+      const { bakeMs, mlpAll, latAll, completedSteps, stoppedEarly } = await runTrainBatchOnDevice(
+        device,
+        pipes,
+        T,
+        chunkSlabs,
+        { ...opts, mode, steps, res },
+      );
       totalBakeMs += bakeMs;
       const perMatMs = bakeMs / chunkSlabs.length;
 
@@ -508,11 +554,13 @@ export async function bakeBatchToHntc(items, opts = {}) {
 
         const decoded = await runEvalOnDevice(device, pipeEval, E, data, res);
         const metrics = evalPbrPsnr(decoded.slab, chunkSlabs[i], res, res);
-        results.push({
+        const fullResult = {
           name: items[idx].name ?? `material_${idx}`,
           index: items[idx].index ?? idx,
           mode,
-          steps,
+          steps: completedSteps,
+          requestedSteps: steps,
+          stoppedEarly,
           bakeMs: Number(perMatMs.toFixed(1)),
           decodeMs: Number(decoded.elapsedMs.toFixed(2)),
           blob,
@@ -523,7 +571,29 @@ export async function bakeBatchToHntc(items, opts = {}) {
           albedoRgba: decoded.albedoRgba,
           normalRgba: decoded.normalRgba,
           ormRgba: decoded.ormRgba,
-        });
+        };
+
+        if (typeof opts.onMaterialComplete === "function") {
+          await opts.onMaterialComplete(fullResult);
+        }
+
+        if (retainMaps) {
+          results.push(fullResult);
+        } else {
+          results.push({
+            name: fullResult.name,
+            index: fullResult.index,
+            mode: fullResult.mode,
+            steps: fullResult.steps,
+            requestedSteps: fullResult.requestedSteps,
+            stoppedEarly: fullResult.stoppedEarly,
+            bakeMs: fullResult.bakeMs,
+            decodeMs: fullResult.decodeMs,
+            blob: fullResult.blob,
+            metrics: fullResult.metrics,
+          });
+        }
+        chunkSlabs[i] = null;
       }
     }
 
@@ -572,8 +642,9 @@ export async function bakePbrToHntc(opts = {}) {
 
 /** Decodes an HNTC v1 blob on GPU using `src/ntc_eval.hull` (`0` GPU leaks). */
 export async function decodeHntcGpu(blobBytes, opts = {}) {
-  const data = decodeNtcMaterial(blobBytes);
   const res = opts.res ?? NTC_DEFAULT_RES;
+  validateDecodeRes(res);
+  const data = decodeNtcMaterial(blobBytes);
   const hullBin = resolveHullBin(opts.hullBin);
   const { evalWgsl, evalJs } = ensureCompiledShaders(hullBin);
   const { HULL_LAYOUT: EVAL_LAYOUT } = await import(pathToFileURL(evalJs).href);
@@ -614,9 +685,9 @@ const MAP_PATTERNS = {
     /(?:^|[_\-\s.])(normal|norm|nrm)(?:[_\-\s.]|$)/i,
     /(normal|nrm)/i,
   ],
+  // Token-bounded ORM/ARM/MetallicRoughness only (avoids matching "orm" inside "Normal" and rejects RMA/MRAO channel swaps)
   orm: [
-    /(?:^|[_\-\s.])(orm|arm|mrao|rma|metallic[_\-\s]?roughness)(?:[_\-\s.]|$)/i,
-    /(metallicroughness|orm|arm)/i,
+    /(?:^|[_\-\s.])(orm|arm|metallic[_\-\s]?roughness)(?:[_\-\s.]|$)/i,
   ],
   roughness: [
     /(?:^|[_\-\s.])(roughness|rough|rgh)(?:[_\-\s.]|$)/i,
@@ -632,6 +703,10 @@ const MAP_PATTERNS = {
   ],
 };
 
+function isPackedOrmStem(stem) {
+  return /(?:^|[_\-\s.])(orm|arm|metallic[_\-\s]?roughness)(?:[_\-\s.]|$)/i.test(stem);
+}
+
 function findBestMapFile(pngFiles, role) {
   const patterns = MAP_PATTERNS[role];
   for (const re of patterns) {
@@ -640,7 +715,7 @@ function findBestMapFile(pngFiles, role) {
       if (role === "normal" && /normal[_\-\s]?dx/i.test(stem) && pngFiles.some((g) => /normal[_\-\s]?gl/i.test(g))) {
         return false;
       }
-      if ((role === "roughness" || role === "metallic") && /metallic[_\-\s]?roughness|orm|arm/i.test(stem)) {
+      if ((role === "roughness" || role === "metallic") && isPackedOrmStem(stem)) {
         return false;
       }
       return re.test(stem);
@@ -693,7 +768,7 @@ export async function bakeDirectoryToHntc(dirPath, opts = {}) {
   return { ...res, detectedMaps };
 }
 
-/** Extracts all embedded PBR materials from a `.glb` file and bakes each to HNTC v1 in parallel GPU batches. */
+/** Extracts all embedded PBR materials from a `.glb` file and bakes each to HNTC v1 in bounded-memory GPU batches. */
 export async function bakeGlbToHntc(glbPath, opts = {}) {
   const glbBytes = readFileSync(resolve(glbPath));
   const extracted = extractGlbPbrMaterials(glbBytes);

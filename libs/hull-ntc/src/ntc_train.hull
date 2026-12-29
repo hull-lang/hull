@@ -141,9 +141,10 @@ fn ntc_fwd_bwd(
     wg.h1[s_off + j4_b] = Vec4h(h1_b)
     workgroup_barrier()
 
-    // Layer 2 forward (32 -> 32, ReLU, no residual skip — exact HNTC v1 contract)
-    let mut s2_ah = wg.w[360u + j4_a]
-    let mut s2_bh = wg.w[360u + j4_b]
+    // Layer 2 forward (32 -> 32, ReLU, no residual skip — exact HNTC v1 contract & bias accumulation order)
+    let zero_h = f16(0.0)
+    let mut s2_ah = Vec4h(zero_h, zero_h, zero_h, zero_h)
+    let mut s2_bh = Vec4h(zero_h, zero_h, zero_h, zero_h)
     let rb_a = 104u + j4_a * 32u
     let rb_b = 104u + j4_b * 32u
     for k4 in 0..8 {
@@ -159,8 +160,8 @@ fn ntc_fwd_bwd(
       s2_bh[2u] += dot(wg.w[rb_b + 16u + ku], hv)
       s2_bh[3u] += dot(wg.w[rb_b + 24u + ku], hv)
     }
-    let s2_a = Vec4(s2_ah)
-    let s2_b = Vec4(s2_bh)
+    let s2_a = Vec4(s2_ah + wg.w[360u + j4_a])
+    let s2_b = Vec4(s2_bh + wg.w[360u + j4_b])
     let a2_a = relu_v4(s2_a)
     let dh2_a = drelu_v4(s2_a)
     let a2_b = relu_v4(s2_b)
@@ -170,11 +171,11 @@ fn ntc_fwd_bwd(
     wg.buf[s_off + j4_b] = Vec4h(a2_b)
     workgroup_barrier()
 
-    // Layer 3 forward (32 -> 8 + sigmoid clamped [-12, 12])
+    // Layer 3 forward (32 -> 8 + sigmoid clamped [-12, 12], exact decoder bias order)
     let o_a = lane * 2u
     let o_b = o_a + 1u
-    let mut lo_a = wg.w[432u + (o_a >> 2u)][o_a & 3u]
-    let mut lo_b = wg.w[432u + (o_b >> 2u)][o_b & 3u]
+    let mut lo_a = zero_h
+    let mut lo_b = zero_h
     let w3_ra = 368u + o_a * 8u
     let w3_rb = 368u + o_b * 8u
     for k4 in 0..8 {
@@ -183,8 +184,8 @@ fn ntc_fwd_bwd(
       lo_a += dot(wg.w[w3_ra + ku], av)
       lo_b += dot(wg.w[w3_rb + ku], av)
     }
-    let pa = sigmoid_f32(f32(lo_a))
-    let pb = sigmoid_f32(f32(lo_b))
+    let pa = sigmoid_f32(f32(lo_a + wg.w[432u + (o_a >> 2u)][o_a & 3u]))
+    let pb = sigmoid_f32(f32(lo_b + wg.w[432u + (o_b >> 2u)][o_b & 3u]))
     wg.pred[sid * 4u + lane] = Vec2(pa, pb)
     workgroup_barrier()
 
@@ -448,6 +449,7 @@ fn ntc_adam_mlp(
     mlp.w[idx] = clamp(w_new, -16.0, 16.0)
     p += 128u
   }
+  storage_barrier()
   if lid == 0u {
     st.step[wid] = f32(step_u)
   }

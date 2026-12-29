@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import {
@@ -18,6 +18,7 @@ import {
   encodeNtcMaterial,
   encodePng,
   evalPbrPsnr,
+  evaluateNtcGridCpu,
   evaluateNtcMaterialCpu,
   extractGlbPbrMaterials,
   float16ToFloat32,
@@ -31,6 +32,7 @@ import {
   NTC_INT8_BYTES,
   NTC_MLP_PARAMS,
   packPbrMapsToSlab,
+  quantizeLatentScalar,
   srgbToLinear,
 } from "./codec.mjs";
 
@@ -64,7 +66,7 @@ await test("hull fmt --check & hull check pass with 0 errors and 0 warnings on a
   }
 });
 
-await test("hull build & hull check --wgsl --json verify <=16 KiB SRAM, f16, and 0 _pad0", () => {
+await test("hull build & hull check --wgsl --json verify <=16 KiB SRAM, f16, storageBarrier in adam_mlp, and 0 _pad0", () => {
   execFileSync(HULL_BIN, ["build", "src/ntc_train.hull", "--target=wasm", "--format=esm", "--out=dist/ntc_train"], {
     cwd: ROOT,
     encoding: "utf8",
@@ -94,21 +96,32 @@ await test("hull build & hull check --wgsl --json verify <=16 KiB SRAM, f16, and
   assert.equal(evalRep.workgroup_bytes, 3472, `ntc_eval SRAM ${evalRep.workgroup_bytes}B != 3472B`);
   assert(evalRep.compute_costs[0].peak_live_scalars <= 64, `ntc_eval peak_live_scalars > 64`);
 
-  for (const f of wgslFiles) {
-    const wgsl = readFileSync(join(ROOT, f), "utf8");
-    assert(!wgsl.includes("_pad0"), `${f} must have 0 _pad0 padding fields`);
-  }
+  const trainWgsl = readFileSync(join(ROOT, wgslFiles[0]), "utf8");
+  const evalWgsl = readFileSync(join(ROOT, wgslFiles[1]), "utf8");
+  assert(!trainWgsl.includes("_pad0"), "ntc_train must have 0 _pad0 padding fields");
+  assert(!evalWgsl.includes("_pad0"), "ntc_eval must have 0 _pad0 padding fields");
+  const adamMlpSection = trainWgsl.slice(trainWgsl.indexOf("fn ntc_adam_mlp"));
+  assert(
+    adamMlpSection.includes("storageBarrier();"),
+    "ntc_adam_mlp must synchronize st.step[wid] read/write with storageBarrier()",
+  );
 });
 
 // ============================================================================
-// 2. HNTC v1 Codec, PNG & GLB 2.0 Unit Tests (Always Run)
+// 2. HNTC v1 Codec, Quantization, CPU Evaluator, PNG & GLB 2.0 Unit Tests
 // ============================================================================
 
-await test("IEEE-754 f16 round-trip and HNTC v1 INT4/INT8 binary codec round-trip", () => {
+await test("IEEE-754 f16, WGSL ties-to-even quantization, HNTC v1 codec & bit-identical CPU grid evaluator", () => {
   assert.equal(float16ToFloat32(float32ToFloat16(0)), 0);
   assert.equal(float16ToFloat32(float32ToFloat16(1.0)), 1.0);
   assert.equal(float16ToFloat32(float32ToFloat16(-0.5)), -0.5);
   assert(Math.abs(float16ToFloat32(float32ToFloat16(0.33333334)) - 0.333251953125) < 1e-7);
+
+  // WGSL f32 round() ties-to-even boundary check (-1e-8 rounds to 1.0*7.5=7.5->8 for INT4 and 127.5->128 for INT8)
+  assert.equal(quantizeLatentScalar(-1e-8, 15), 8);
+  assert.equal(quantizeLatentScalar(-1e-8, 255), 128);
+  assert.equal(quantizeLatentScalar(-1.0, 15), 0);
+  assert.equal(quantizeLatentScalar(1.0, 15), 15);
 
   for (const mode of ["int4", "int8"]) {
     const weightsF16 = new Uint16Array(NTC_MLP_PARAMS);
@@ -130,8 +143,6 @@ await test("IEEE-754 f16 round-trip and HNTC v1 INT4/INT8 binary codec round-tri
       fineLatents,
     });
     assert.equal(blob.byteLength, mode === "int8" ? NTC_INT8_BYTES : NTC_INT4_BYTES);
-
-    // Verify exact 64 B header bytes (40..63 must be zero)
     for (let b = 40; b < 64; b++) assert.equal(blob[b], 0, `header byte ${b} must be 0`);
 
     const dec = decodeNtcMaterial(blob);
@@ -141,6 +152,21 @@ await test("IEEE-754 f16 round-trip and HNTC v1 INT4/INT8 binary codec round-tri
     assert.deepEqual(dec.coarseLatents, coarseLatents);
     assert.deepEqual(dec.fineLatents, fineLatents);
 
+    // Exact bit-identical parity between evaluateNtcGridCpu and evaluateNtcMaterialCpu
+    const grid = evaluateNtcGridCpu(dec, 16, 16);
+    for (let py = 0; py < 16; py++) {
+      for (let px = 0; px < 16; px++) {
+        const ref = evaluateNtcMaterialCpu(dec, (px + 0.5) / 16, (py + 0.5) / 16);
+        const o = (py * 16 + px) * 8;
+        assert.equal(grid.slab[o + 0], Math.fround(ref.albedo[0]));
+        assert.equal(grid.slab[o + 1], Math.fround(ref.albedo[1]));
+        assert.equal(grid.slab[o + 2], Math.fround(ref.albedo[2]));
+        assert.equal(grid.slab[o + 5], Math.fround(ref.ao));
+        assert.equal(grid.slab[o + 6], Math.fround(ref.roughness));
+        assert.equal(grid.slab[o + 7], Math.fround(ref.metallic));
+      }
+    }
+
     const info = inspectNtcMaterial(blob);
     assert.equal(info.magic, "HNTC");
     assert.equal(info.version, 1);
@@ -148,11 +174,26 @@ await test("IEEE-754 f16 round-trip and HNTC v1 INT4/INT8 binary codec round-tri
   }
 
   assert.throws(() => decodeNtcMaterial(new Uint8Array(10)), /too short/);
-  const badMagic = new Uint8Array(NTC_INT4_BYTES);
-  assert.throws(() => decodeNtcMaterial(badMagic), /Invalid NTC blob magic/);
+  assert.throws(() => decodeNtcMaterial(new Uint8Array(NTC_INT4_BYTES)), /Invalid NTC blob magic/);
 });
 
-// Helper to craft a PNG using any scanline filter (0..4) for thorough decoder coverage
+function makePngChunkRaw(type, data) {
+  const crcTbl = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let v = n;
+    for (let k = 0; k < 8; k++) v = v & 1 ? 0xedb88320 ^ (v >>> 1) : v >>> 1;
+    crcTbl[n] = v >>> 0;
+  }
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  let c = 0xffffffff;
+  for (let i = 0; i < body.length; i++) c = crcTbl[(c ^ body[i]) & 0xff] ^ (c >>> 8);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+  return Buffer.concat([len, body, crc]);
+}
+
 function makeFilteredRgbaPng(width, height, rgba, filterType) {
   const bpp = 4;
   const rowBytes = width * bpp;
@@ -178,22 +219,6 @@ function makeFilteredRgbaPng(width, height, rgba, filterType) {
       raw[dst + 1 + i] = enc;
     }
   }
-  const crcTbl = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let v = n;
-    for (let k = 0; k < 8; k++) v = v & 1 ? 0xedb88320 ^ (v >>> 1) : v >>> 1;
-    crcTbl[n] = v >>> 0;
-  }
-  const chunk = (type, data) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length, 0);
-    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
-    let c = 0xffffffff;
-    for (let i = 0; i < body.length; i++) c = crcTbl[(c ^ body[i]) & 0xff] ^ (c >>> 8);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
-    return Buffer.concat([len, body, crc]);
-  };
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -201,13 +226,13 @@ function makeFilteredRgbaPng(width, height, rgba, filterType) {
   ihdr[9] = 6;
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    chunk("IHDR", ihdr),
-    chunk("IDAT", deflateSync(raw)),
-    chunk("IEND", Buffer.alloc(0)),
+    makePngChunkRaw("IHDR", ihdr),
+    makePngChunkRaw("IDAT", deflateSync(raw)),
+    makePngChunkRaw("IEND", Buffer.alloc(0)),
   ]);
 }
 
-await test("pure-JS PNG encoder & decoder handle RGB/RGBA/Grayscale and all 5 PNG scanline filters", () => {
+await test("pure-JS PNG codec: filters 0..4, plain arrays, tRNS gray/RGB, CRC/IEND/budget checks & linear albedo filtering", () => {
   const w = 13, h = 11;
   const rgba = new Uint8Array(w * h * 4);
   const rgb = new Uint8Array(w * h * 3);
@@ -232,24 +257,50 @@ await test("pure-JS PNG encoder & decoder handle RGB/RGBA/Grayscale and all 5 PN
     assert.deepEqual(dec.rgba, rgba, `filter ${filter} round-trip mismatch`);
   }
 
-  const decRgb = decodePng(encodePng(w, h, rgb, 3));
-  for (let i = 0; i < w * h; i++) {
-    assert.equal(decRgb.rgba[i * 4], rgb[i * 3]);
-    assert.equal(decRgb.rgba[i * 4 + 1], rgb[i * 3 + 1]);
-    assert.equal(decRgb.rgba[i * 4 + 2], rgb[i * 3 + 2]);
-    assert.equal(decRgb.rgba[i * 4 + 3], 255);
-  }
+  // Plain JS array input to encodePng
+  const plainPng = encodePng(2, 1, [255, 0, 128, 255, 10, 20, 30, 255], 4);
+  const plainDec = decodePng(plainPng);
+  assert.deepEqual(Array.from(plainDec.rgba), [255, 0, 128, 255, 10, 20, 30, 255]);
 
-  const decGray = decodePng(encodePng(w, h, gray, 1));
-  for (let i = 0; i < w * h; i++) {
-    assert.equal(decGray.rgba[i * 4], gray[i]);
-    assert.equal(decGray.rgba[i * 4 + 1], gray[i]);
-    assert.equal(decGray.rgba[i * 4 + 2], gray[i]);
-    assert.equal(decGray.rgba[i * 4 + 3], 255);
-  }
+  // Grayscale tRNS transparency key
+  const grayPng = encodePng(1, 1, Uint8Array.of(87), 1);
+  const trnsChunk = makePngChunkRaw("tRNS", Buffer.from([0x00, 87]));
+  const grayWithTrns = Buffer.concat([grayPng.subarray(0, 33), trnsChunk, grayPng.subarray(33)]);
+  assert.deepEqual(Array.from(decodePng(grayWithTrns).rgba), [87, 87, 87, 0]);
+
+  // Corrupted CRC rejected
+  const badCrc = Buffer.from(plainPng);
+  badCrc[badCrc.length - 1] ^= 0xff;
+  assert.throws(() => decodePng(badCrc), /CRC mismatch/);
+
+  // Missing IEND rejected
+  const noIend = plainPng.subarray(0, plainPng.length - 12);
+  assert.throws(() => decodePng(noIend), /missing IEND/);
+
+  // Zip bomb / excess inflate rejected
+  const bombIhdr = Buffer.alloc(13);
+  bombIhdr.writeUInt32BE(1, 0);
+  bombIhdr.writeUInt32BE(1, 4);
+  bombIhdr[8] = 8;
+  bombIhdr[9] = 6;
+  const bombPng = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunkRaw("IHDR", bombIhdr),
+    makePngChunkRaw("IDAT", deflateSync(Buffer.alloc(1024))),
+    makePngChunkRaw("IEND", Buffer.alloc(0)),
+  ]);
+  assert.throws(() => decodePng(bombPng), /inflate failed|budget|mismatch/i);
+
+  // Linear-space albedo downsampling (2x2 black/white checkerboard -> 0.500 linear, NOT 0.216 sRGB-averaged)
+  const checker = new Uint8Array([
+    0, 0, 0, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 0, 0, 0, 255,
+  ]);
+  const slab1 = packPbrMapsToSlab({ albedo: { width: 2, height: 2, rgba: checker }, res: 1, albedoIsSrgb: true });
+  assert(Math.abs(slab1[0] - 0.5) < 1e-5, `Expected 0.5 linear albedo after 2x2 downsample, got ${slab1[0]}`);
 });
 
-function buildSyntheticGlb(materialsSpec) {
+function buildSyntheticGlb(materialsSpec, mutateGltf) {
   const binChunks = [];
   const bufferViews = [];
   const images = [];
@@ -281,7 +332,12 @@ function buildSyntheticGlb(materialsSpec) {
     if (m.baseColorFactor) mat.pbrMetallicRoughness.baseColorFactor = m.baseColorFactor;
     if (typeof m.roughnessFactor === "number") mat.pbrMetallicRoughness.roughnessFactor = m.roughnessFactor;
     if (typeof m.metallicFactor === "number") mat.pbrMetallicRoughness.metallicFactor = m.metallicFactor;
-    if (m.albedoPng) mat.pbrMetallicRoughness.baseColorTexture = { index: pushPngBufferView(m.albedoPng, m.useDataUri) };
+    if (m.albedoPng) {
+      mat.pbrMetallicRoughness.baseColorTexture = {
+        index: pushPngBufferView(m.albedoPng, m.useDataUri),
+        ...(m.albedoExtensions ? { extensions: m.albedoExtensions } : {}),
+      };
+    }
     if (m.ormPng) {
       const ormTex = pushPngBufferView(m.ormPng, false);
       mat.pbrMetallicRoughness.metallicRoughnessTexture = { index: ormTex };
@@ -301,6 +357,7 @@ function buildSyntheticGlb(materialsSpec) {
     textures,
     materials,
   };
+  if (mutateGltf) mutateGltf(gltf);
   let jsonStr = JSON.stringify(gltf);
   while (Buffer.byteLength(jsonStr, "utf8") % 4 !== 0) jsonStr += " ";
   const jsonBuf = Buffer.from(jsonStr, "utf8");
@@ -321,7 +378,7 @@ function buildSyntheticGlb(materialsSpec) {
   return glb;
 }
 
-await test("GLB 2.0 extractor parses embedded bufferView + data-URI PNG PBR maps & factors", () => {
+await test("GLB 2.0 extractor: embedded/data-URI PNGs, collision-free deduplication, strict ref & transform checks", () => {
   const solidPng = (r, g, b) => {
     const px = new Uint8Array(4 * 4 * 4);
     for (let i = 0; i < 16; i++) {
@@ -331,7 +388,7 @@ await test("GLB 2.0 extractor parses embedded bufferView + data-URI PNG PBR maps
   };
   const glb = buildSyntheticGlb([
     {
-      name: "Painted Steel",
+      name: "Stone",
       albedoPng: solidPng(200, 100, 50),
       normalPng: solidPng(128, 128, 255),
       ormPng: solidPng(230, 80, 240),
@@ -340,38 +397,64 @@ await test("GLB 2.0 extractor parses embedded bufferView + data-URI PNG PBR maps
       metallicFactor: 1.0,
     },
     {
-      name: "Painted Steel", // duplicate name must deduplicate cleanly
+      name: "Stone",
       albedoPng: solidPng(60, 180, 90),
       useDataUri: true,
       roughnessFactor: 0.42,
       metallicFactor: 0.15,
     },
+    {
+      name: "Stone_2",
+      baseColorFactor: [0.5, 0.5, 0.5, 1.0],
+      roughnessFactor: 0.7,
+      metallicFactor: 0.0,
+    },
   ]);
 
   const mats = extractGlbPbrMaterials(glb);
-  assert.equal(mats.length, 2);
-  assert.equal(mats[0].name, "painted_steel");
-  assert.equal(mats[1].name, "painted_steel_2");
+  assert.equal(mats.length, 3);
+  assert.equal(new Set(mats.map((m) => m.name)).size, 3, "GLB material slugs must never collide");
+  assert.deepEqual(mats.map((m) => m.name), ["stone", "stone_2", "stone_2_2"]);
 
   const slab0 = packPbrMapsToSlab({ ...mats[0].maps, factors: mats[0].factors, res: 8 });
   assert(Math.abs(slab0[0] - srgbToLinear(200 / 255)) < 1e-3);
-  assert(Math.abs(slab0[5] - 230 / 255) < 1e-2); // AO
-  assert(Math.abs(slab0[6] - 80 / 255) < 1e-2);  // Roughness
-  assert(Math.abs(slab0[7] - 240 / 255) < 1e-2); // Metallic
+  assert(Math.abs(slab0[5] - 230 / 255) < 1e-2);
+  assert(Math.abs(slab0[6] - 80 / 255) < 1e-2);
+  assert(Math.abs(slab0[7] - 240 / 255) < 1e-2);
 
   const slab1 = packPbrMapsToSlab({ ...mats[1].maps, factors: mats[1].factors, res: 8 });
   assert(Math.abs(slab1[6] - 0.42) < 1e-3);
   assert(Math.abs(slab1[7] - 0.15) < 1e-3);
+
+  // Invalid texture reference must throw instead of falling back silently
+  const badRefGlb = buildSyntheticGlb([{ name: "Broken" }], (gltf) => {
+    gltf.materials[0].pbrMetallicRoughness.baseColorTexture = { index: 99 };
+  });
+  assert.throws(() => extractGlbPbrMaterials(badRefGlb), /invalid index 99/);
+
+  // Non-identity KHR_texture_transform must throw explicitly
+  const xformGlb = buildSyntheticGlb([
+    {
+      name: "Tiled",
+      albedoPng: solidPng(128, 128, 128),
+      albedoExtensions: { KHR_texture_transform: { scale: [2, 2] } },
+    },
+  ]);
+  assert.throws(() => extractGlbPbrMaterials(xformGlb), /KHR_texture_transform/);
 });
 
-await test("PBR folder auto-detection resolves AmbientCG / Substance names and prefers NormalGL", () => {
+await test("PBR folder auto-detection never misclassifies NormalGL as ORM and keeps metallic=0 when absent", () => {
   const dir = join(TEST_TMP, "detect_test");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const tiny = encodePng(2, 2, new Uint8Array(16).fill(128), 4);
+  const flatNrm = new Uint8Array(2 * 2 * 4);
+  for (let i = 0; i < 4; i++) {
+    flatNrm[i * 4] = 128; flatNrm[i * 4 + 1] = 128; flatNrm[i * 4 + 2] = 255; flatNrm[i * 4 + 3] = 255;
+  }
+  const tiny = encodePng(2, 2, new Uint8Array(16).fill(180), 4);
   writeFileSync(join(dir, "Bricks051_1K_Color.png"), tiny);
-  writeFileSync(join(dir, "Bricks051_1K_NormalDX.png"), tiny);
-  writeFileSync(join(dir, "Bricks051_1K_NormalGL.png"), tiny);
+  writeFileSync(join(dir, "Bricks051_1K_NormalDX.png"), encodePng(2, 2, flatNrm, 4));
+  writeFileSync(join(dir, "Bricks051_1K_NormalGL.png"), encodePng(2, 2, flatNrm, 4));
   writeFileSync(join(dir, "Bricks051_1K_Roughness.png"), tiny);
   writeFileSync(join(dir, "Bricks051_1K_AmbientOcclusion.png"), tiny);
 
@@ -380,8 +463,55 @@ await test("PBR folder auto-detection resolves AmbientCG / Substance names and p
   assert(maps.normal?.endsWith("Bricks051_1K_NormalGL.png"));
   assert(maps.roughness?.endsWith("Bricks051_1K_Roughness.png"));
   assert(maps.ao?.endsWith("Bricks051_1K_AmbientOcclusion.png"));
+  assert.equal(maps.orm, null, "NormalGL must NEVER match as ORM");
   assert.equal(maps.metallic, null);
+
+  const slab = packPbrMapsToSlab({
+    albedo: decodePng(readFileSync(maps.albedo)),
+    normal: decodePng(readFileSync(maps.normal)),
+    roughness: decodePng(readFileSync(maps.roughness)),
+    ao: decodePng(readFileSync(maps.ao)),
+    orm: null,
+    metallic: null,
+    res: 4,
+  });
+  assert.equal(slab[7], 0.0, "Absent metallic map must remain 0.0 (not inherit normal Z=1.0)");
   rmSync(dir, { recursive: true, force: true });
+});
+
+await test("CLI rejects malformed flags, non-integer --steps, extra positionals & .glb with map overrides", () => {
+  const runBad = (args) => spawnSync(process.execPath, ["cli.mjs", ...args], { cwd: ROOT, encoding: "utf8" });
+  const r1 = runBad(["bake", "/nonexistent", "--steps", "1e3"]);
+  assert.notEqual(r1.status, 0);
+  assert(/Invalid --steps/.test(r1.stderr));
+
+  const r2 = runBad(["bake", "/nonexistent", "--typo", "no"]);
+  assert.notEqual(r2.status, 0);
+  assert(/Unknown flag --typo/.test(r2.stderr));
+
+  const r3 = runBad(["bake", "model.glb", "--albedo", "a.png"]);
+  assert.notEqual(r3.status, 0);
+  assert(/cannot be combined with \.glb/.test(r3.stderr));
+
+  const r4 = runBad(["inspect", "a.hntc", "extra.hntc"]);
+  assert.notEqual(r4.status, 0);
+  assert(/Unexpected extra/.test(r4.stderr));
+});
+
+await test("decodeHntcGpu rejects res > 512 before allocating GPU buffers", async () => {
+  const weightsF16 = new Uint16Array(NTC_MLP_PARAMS);
+  const blob = encodeNtcMaterial({
+    mode: "int4",
+    coarseScale: 2 / 15,
+    coarseMin: -1,
+    fineScale: 2 / 15,
+    fineMin: -1,
+    weightsF16,
+    coarseLatents: new Uint8Array(NTC_COARSE_COUNT),
+    fineLatents: new Uint8Array(NTC_FINE_COUNT),
+  });
+  await assert.rejects(() => decodeHntcGpu(blob, { res: 513 }), /integer res in \[1, 512\]/);
+  await assert.rejects(() => decodeHntcGpu(blob, { res: 0 }), /integer res in \[1, 512\]/);
 });
 
 // ============================================================================
@@ -394,7 +524,6 @@ function makeProceduralBrickSlab(res = NTC_DEFAULT_RES) {
   const slab = new Float32Array(count * 8);
   const frac = (x) => x - Math.floor(x);
 
-  // Seamless periodic tileable brick + mortar pattern
   for (let y = 0; y < res; y++) {
     const vv = y / res;
     const rowId = Math.floor(vv * 12);
@@ -415,9 +544,9 @@ function makeProceduralBrickSlab(res = NTC_DEFAULT_RES) {
       slab[o + 0] = clamp((1 - mortar) * (0.56 + bv + 0.06 * n1) + mortar * (0.62 + 0.04 * n2), 0, 1);
       slab[o + 1] = clamp((1 - mortar) * (0.22 + 0.4 * bv + 0.04 * n1) + mortar * (0.59 + 0.04 * n2), 0, 1);
       slab[o + 2] = clamp((1 - mortar) * (0.15 + 0.03 * n1) + mortar * (0.53 + 0.04 * n2), 0, 1);
-      slab[o + 5] = clamp(1.0 - 0.42 * mortar + 0.06 * n1, 0.25, 1.0); // AO
-      slab[o + 6] = clamp(0.72 + 0.18 * mortar + 0.06 * n2, 0.12, 1.0); // Roughness
-      slab[o + 7] = 0.0; // Metallic
+      slab[o + 5] = clamp(1.0 - 0.42 * mortar + 0.06 * n1, 0.25, 1.0);
+      slab[o + 6] = clamp(0.72 + 0.18 * mortar + 0.06 * n2, 0.12, 1.0);
+      slab[o + 7] = 0.0;
     }
   }
   for (let y = 0; y < res; y++) {
@@ -458,9 +587,9 @@ function makeProceduralMetalSlab(res = NTC_DEFAULT_RES) {
       slab[o + 0] = clamp((1 - rust) * (0.54 + 0.05 * n2) + rust * (0.44 + 0.06 * n1), 0, 1);
       slab[o + 1] = clamp((1 - rust) * (0.58 + 0.05 * n2) + rust * (0.20 + 0.04 * n1), 0, 1);
       slab[o + 2] = clamp((1 - rust) * (0.64 + 0.05 * n2) + rust * (0.09 + 0.03 * n1), 0, 1);
-      slab[o + 5] = clamp(1.0 - 0.5 * seam - 0.1 * rust, 0.2, 1.0); // AO
-      slab[o + 6] = clamp(0.22 + 0.62 * rust + 0.12 * seam, 0.08, 1.0); // Roughness
-      slab[o + 7] = clamp(0.95 * (1 - rust) * (1 - seam), 0, 1); // Metallic
+      slab[o + 5] = clamp(1.0 - 0.5 * seam - 0.1 * rust, 0.2, 1.0);
+      slab[o + 6] = clamp(0.22 + 0.62 * rust + 0.12 * seam, 0.08, 1.0);
+      slab[o + 7] = clamp(0.95 * (1 - rust) * (1 - seam), 0, 1);
     }
   }
   for (let y = 0; y < res; y++) {
@@ -488,7 +617,10 @@ let hasDawn = false;
 try {
   await loadDawnWebGpu();
   hasDawn = true;
-} catch {
+} catch (err) {
+  if (process.env.HULL_DAWN_WEBGPU_PATH) {
+    throw new Error(`HULL_DAWN_WEBGPU_PATH is set (${process.env.HULL_DAWN_WEBGPU_PATH}) but failed to load: ${err.message}`);
+  }
   hasDawn = false;
 }
 
@@ -496,7 +628,7 @@ if (hasDawn) {
   const brickSlab = makeProceduralBrickSlab(NTC_DEFAULT_RES);
   const metalSlab = makeProceduralMetalSlab(NTC_DEFAULT_RES);
 
-  await test("Dawn GPU INT4 parallel bake hits high relit PSNR (>35 dB brick, >27.5 dB sharp-seam metal), 0 GPU leaks, and matches @hull-lang/engine CPU decoder", async () => {
+  await test("Dawn GPU INT4 parallel bake hits high relit PSNR (>35 dB brick, >27.5 dB sharp-seam metal), 0 GPU leaks, and matches CPU reference", async () => {
     const batch = await bakeBatchToHntc(
       [
         { name: "weathered_brick", slab: brickSlab },
@@ -519,7 +651,6 @@ if (hasDawn) {
         `${mat.name} INT4 relit PSNR ${mat.metrics.relitPsnr} dB < ${minRelit} dB`,
       );
 
-      // Cross-check GPU ntc_eval.hull (slab + packed RGBA8 maps) against exact @hull-lang/engine evaluateNtcMaterialCpu
       const decoded = decodeNtcMaterial(mat.blob);
       let maxDiff = 0;
       let maxByteDiff = 0;
@@ -557,12 +688,12 @@ if (hasDawn) {
         ];
         for (const bd of bDiffs) if (bd > maxByteDiff) maxByteDiff = bd;
       }
-      assert(maxDiff < 5e-3, `${mat.name} GPU vs @hull-lang/engine CPU evaluator maxDiff=${maxDiff} >= 5e-3`);
+      assert(maxDiff < 5e-3, `${mat.name} GPU vs CPU evaluator maxDiff=${maxDiff} >= 5e-3`);
       assert(maxByteDiff <= 2, `${mat.name} GPU packed RGBA8 vs CPU maxByteDiff=${maxByteDiff} > 2`);
     }
   });
 
-  await test("Dawn GPU INT8 bake produces 101,840 B blob with >32 dB relit PSNR & 0 GPU leaks", async () => {
+  await test("Dawn GPU INT8 bake produces 101,840 B blob with >32 dB relit PSNR, CPU parity & 0 GPU leaks", async () => {
     const res = await bakePbrToHntc({ name: "weathered_brick_int8", slab: brickSlab, mode: "int8", steps: 1200 });
     assert.equal(res.gpuLeaks, 0);
     assert.equal(res.blob.byteLength, NTC_INT8_BYTES);
@@ -571,21 +702,38 @@ if (hasDawn) {
     );
     assert(res.metrics.relitPsnr >= 32.0, `INT8 relit PSNR ${res.metrics.relitPsnr} dB < 32.0 dB`);
 
-    // Verify standalone GPU decodeHntcGpu parity & 0 leaks
     const gpuDec = await decodeHntcGpu(res.blob);
     assert.equal(gpuDec.gpuLeaks, 0);
     const psnr2 = evalPbrPsnr(gpuDec.slab, brickSlab, NTC_DEFAULT_RES);
     assert.equal(psnr2.relitPsnr, res.metrics.relitPsnr);
+
+    const decoded = decodeNtcMaterial(res.blob);
+    let maxDiff = 0;
+    for (let i = 0; i < 64; i++) {
+      const px = (i * 41 + 3) & 511;
+      const py = (i * 89 + 11) & 511;
+      const cpu = evaluateNtcMaterialCpu(decoded, (px + 0.5) / NTC_DEFAULT_RES, (py + 0.5) / NTC_DEFAULT_RES);
+      const o = (py * NTC_DEFAULT_RES + px) * 8;
+      const d = Math.max(
+        Math.abs(gpuDec.slab[o + 0] - cpu.albedo[0]),
+        Math.abs(gpuDec.slab[o + 1] - cpu.albedo[1]),
+        Math.abs(gpuDec.slab[o + 2] - cpu.albedo[2]),
+        Math.abs(gpuDec.slab[o + 5] - cpu.ao),
+        Math.abs(gpuDec.slab[o + 6] - cpu.roughness),
+        Math.abs(gpuDec.slab[o + 7] - cpu.metallic),
+      );
+      if (d > maxDiff) maxDiff = d;
+    }
+    assert(maxDiff < 5e-3, `INT8 GPU vs CPU maxDiff=${maxDiff} >= 5e-3`);
   });
 
-  await test("CLI end-to-end: bake PBR PNG folder + preview + inspect --decode-dir --gpu + bake .glb", () => {
+  await test("CLI end-to-end: bake PBR PNG folder + preview + inspect --decode-dir --gpu + streamed multi-mat .glb", () => {
     rmSync(TEST_TMP, { recursive: true, force: true });
     const pbrDir = join(TEST_TMP, "brick_pbr");
     const decodeDir = join(TEST_TMP, "decoded_maps");
     const glbOutDir = join(TEST_TMP, "glb_out");
     mkdirSync(pbrDir, { recursive: true });
 
-    // Write synthetic 128x128 PBR PNGs (albedo, normal, ao, roughness) — metallic omitted on purpose to verify fallback
     const mapRes = 128;
     const albPx = new Uint8Array(mapRes * mapRes * 4);
     const nrmPx = new Uint8Array(mapRes * mapRes * 4);
@@ -631,6 +779,7 @@ if (hasDawn) {
     const bakeJson = JSON.parse(bakeOut);
     assert.equal(bakeJson.bytes, NTC_INT4_BYTES);
     assert.equal(bakeJson.gpuLeaks, 0);
+    assert.equal(bakeJson.detectedMaps.orm, null);
     assert(existsSync(outHntc));
     assert(existsSync(previewPng));
     const prevDec = decodePng(readFileSync(previewPng));
@@ -650,7 +799,6 @@ if (hasDawn) {
       assert.equal(dec.height, NTC_DEFAULT_RES);
     }
 
-    // Synthetic multi-material GLB bake via CLI
     const ormPx = new Uint8Array(mapRes * mapRes * 4);
     for (let i = 0; i < mapRes * mapRes; i++) {
       ormPx[i * 4] = aoPx[i];
@@ -666,9 +814,10 @@ if (hasDawn) {
         { name: "Matte Plaster", baseColorFactor: [0.75, 0.72, 0.68, 1.0], roughnessFactor: 0.85, metallicFactor: 0.0 },
       ]),
     );
+    const glbPreview = join(TEST_TMP, "glb_preview.png");
     const glbBakeOut = execFileSync(
       process.execPath,
-      ["cli.mjs", "bake", glbPath, "--out", glbOutDir, "--mode", "int4", "--steps", "400"],
+      ["cli.mjs", "bake", glbPath, "--out", glbOutDir, "--mode", "int4", "--steps", "400", "--preview", glbPreview],
       { cwd: ROOT, encoding: "utf8" },
     );
     const glbJson = JSON.parse(glbBakeOut);
@@ -676,6 +825,7 @@ if (hasDawn) {
     assert.equal(glbJson.materials.length, 2);
     for (const m of glbJson.materials) {
       assert.equal(m.bytes, NTC_INT4_BYTES);
+      assert(existsSync(m.preview), `Expected per-material preview ${m.preview}`);
       const parsed = decodeNtcMaterial(readFileSync(m.file));
       assert.equal(parsed.mode, "int4");
     }

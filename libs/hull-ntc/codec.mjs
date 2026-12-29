@@ -23,6 +23,9 @@ export const NTC_INT8_BYTES = NTC_HEADER_BYTES + NTC_MLP_BYTES + NTC_INT8_LATENT
 export const NTC_DEFAULT_RES = 512;
 export const NTC_RAW_PBR_BYTES = NTC_DEFAULT_RES * NTC_DEFAULT_RES * 8; // 2,097,152 B
 
+export const MAX_PNG_DIM = 16384;
+export const MAX_PNG_PIXELS = 67_108_864; // 8192 x 8192 budget against zip/dimension bombs
+
 export const NTC_RELIGHT_LIGHTS = Object.freeze([
   Object.freeze([0.6, 0.5, 0.8]),
   Object.freeze([-0.7, 0.3, 0.7]),
@@ -37,7 +40,7 @@ function clamp(x, lo, hi) {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
-/** Converts a finite JS number to IEEE-754 binary16 (exact round-to-nearest-even). */
+/** Converts a finite JS number to IEEE-754 binary16 (exact round-to-nearest-even, matching `@hull-lang/engine`). */
 export function float32ToFloat16(val) {
   if (!Number.isFinite(val)) return val !== val ? 0x7e00 : val > 0 ? 0x7c00 : 0xfc00;
   F32_BUF[0] = val;
@@ -83,6 +86,25 @@ export function float16ToFloat32(h) {
   }
   U32_BUF[0] = s | ((e + (127 - 15)) << 23) | (m << 13);
   return F32_BUF[0] ?? 0;
+}
+
+const f16Round = (v) => float16ToFloat32(float32ToFloat16(v));
+
+/** IEEE-754 round-to-nearest-even matching WGSL `round()` semantics over f32 intermediates. */
+export function roundTiesToEvenF32(v) {
+  const f = Math.fround(v);
+  const fl = Math.floor(f);
+  const diff = f - fl;
+  if (diff < 0.5) return fl;
+  if (diff > 0.5) return fl + 1;
+  return (fl & 1) === 0 ? fl : fl + 1;
+}
+
+/** Exact f32 + ties-to-even latent quantizer matching `ste_quant_f32` in `src/ntc_train_math.hull`. */
+export function quantizeLatentScalar(val, qLevels) {
+  const xc = Math.fround(clamp(Math.fround(val), -1.0, 1.0));
+  const scaled = Math.fround(Math.fround(xc + 1.0) * Math.fround(0.5 * qLevels));
+  return clamp(roundTiesToEvenF32(scaled), 0, qLevels);
 }
 
 export function validateNtcData(data) {
@@ -263,14 +285,12 @@ export function quantizeAndPackHntc(mlpF32, latF32, mode = "int4") {
 
   const coarseLatents = new Uint8Array(NTC_COARSE_COUNT);
   for (let i = 0; i < NTC_COARSE_COUNT; i++) {
-    const xc = clamp(latF32[i] ?? 0, -1.0, 1.0);
-    coarseLatents[i] = clamp(Math.round((xc + 1.0) * (0.5 * qLevels)), 0, qLevels);
+    coarseLatents[i] = quantizeLatentScalar(latF32[i] ?? 0, qLevels);
   }
 
   const fineLatents = new Uint8Array(NTC_FINE_COUNT);
   for (let i = 0; i < NTC_FINE_COUNT; i++) {
-    const xc = clamp(latF32[NTC_COARSE_COUNT + i] ?? 0, -1.0, 1.0);
-    fineLatents[i] = clamp(Math.round((xc + 1.0) * (0.5 * qLevels)), 0, qLevels);
+    fineLatents[i] = quantizeLatentScalar(latF32[NTC_COARSE_COUNT + i] ?? 0, qLevels);
   }
 
   const data = {
@@ -315,7 +335,7 @@ export function packNtcLatentsToWords(data) {
   return words;
 }
 
-/** Deterministic CPU reference evaluator matching `decode_ntc_material` in `@hull-lang/engine` `parts/pbr/ntc.hull`. */
+/** Deterministic CPU reference evaluator matching `evaluateNtcMaterialCpu` in `@hull-lang/engine` `parts/pbr/ntc_codec.ts`. */
 export function evaluateNtcMaterialCpu(data, u, v) {
   const sampleGrid = (arr, res, ch, scale, minV, dst, off) => {
     const mask = res - 1;
@@ -338,7 +358,7 @@ export function evaluateNtcMaterialCpu(data, u, v) {
       const v11 = (arr[i11 + c] ?? 0) * scale + minV;
       const top = v00 + (v10 - v00) * tx;
       const bot = v01 + (v11 - v01) * tx;
-      dst[off + c] = float16ToFloat32(float32ToFloat16(top + (bot - top) * ty));
+      dst[off + c] = f16Round(top + (bot - top) * ty);
     }
   };
   const x = new Float32Array(12);
@@ -350,13 +370,13 @@ export function evaluateNtcMaterialCpu(data, u, v) {
   for (let n = 0; n < 32; n++) {
     let acc = float16ToFloat32(w[384 + n] ?? 0);
     for (let k = 0; k < 12; k++) acc += float16ToFloat32(w[n * 12 + k] ?? 0) * (x[k] ?? 0);
-    h1[n] = Math.max(0, float16ToFloat32(float32ToFloat16(acc)));
+    h1[n] = Math.max(0, f16Round(acc));
   }
   const h2 = new Float32Array(32);
   for (let n = 0; n < 32; n++) {
     let acc = float16ToFloat32(w[1440 + n] ?? 0);
     for (let k = 0; k < 32; k++) acc += float16ToFloat32(w[416 + n * 32 + k] ?? 0) * (h1[k] ?? 0);
-    h2[n] = Math.max(0, float16ToFloat32(float32ToFloat16(acc)));
+    h2[n] = Math.max(0, f16Round(acc));
   }
   const out = new Float32Array(8);
   for (let k = 0; k < 8; k++) {
@@ -377,7 +397,7 @@ export function evaluateNtcMaterialCpu(data, u, v) {
   };
 }
 
-/** Evaluates a full WxH PBR slab & RGBA8 maps on CPU using the exact HNTC v1 reference math. */
+/** Evaluates a full WxH PBR slab & RGBA8 maps on CPU, preserving exact binary16 rounding points from `evaluateNtcMaterialCpu`. */
 export function evaluateNtcGridCpu(data, width = NTC_DEFAULT_RES, height = NTC_DEFAULT_RES) {
   validateNtcData(data);
   const wF32 = new Float32Array(NTC_MLP_PARAMS);
@@ -419,7 +439,7 @@ export function evaluateNtcGridCpu(data, width = NTC_DEFAULT_RES, height = NTC_D
         const v11 = data.coarseLatents[ci11 + c] * data.coarseScale + data.coarseMin;
         const top = v00 + (v10 - v00) * ctx;
         const bot = v01 + (v11 - v01) * ctx;
-        x[c] = top + (bot - top) * cty;
+        x[c] = f16Round(top + (bot - top) * cty);
       }
 
       const ffx = u * 128 - 0.5;
@@ -438,20 +458,22 @@ export function evaluateNtcGridCpu(data, width = NTC_DEFAULT_RES, height = NTC_D
         const v11 = data.fineLatents[fi11 + c] * data.fineScale + data.fineMin;
         const top = v00 + (v10 - v00) * ftx;
         const bot = v01 + (v11 - v01) * ftx;
-        x[8 + c] = top + (bot - top) * fty;
+        x[8 + c] = f16Round(top + (bot - top) * fty);
       }
 
       for (let n = 0; n < 32; n++) {
         let acc = wF32[384 + n];
         const r = n * 12;
         for (let k = 0; k < 12; k++) acc += wF32[r + k] * x[k];
-        h1[n] = acc > 0 ? acc : 0;
+        const r16 = f16Round(acc);
+        h1[n] = r16 > 0 ? r16 : 0;
       }
       for (let n = 0; n < 32; n++) {
         let acc = wF32[1440 + n];
         const r = 416 + n * 32;
         for (let k = 0; k < 32; k++) acc += wF32[r + k] * h1[k];
-        h2[n] = acc > 0 ? acc : 0;
+        const r16 = f16Round(acc);
+        h2[n] = r16 > 0 ? r16 : 0;
       }
       const o = (py * width + px) * 8;
       for (let k = 0; k < 8; k++) {
@@ -478,6 +500,12 @@ export function linearToSrgb(c) {
   const cl = clamp(c, 0, 1);
   return cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
 }
+
+const SRGB_U8_TO_LINEAR = (() => {
+  const lut = new Float32Array(256);
+  for (let i = 0; i < 256; i++) lut[i] = srgbToLinear(i / 255);
+  return lut;
+})();
 
 export function renderGgxPixel(r, g, b, nx01, ny01, aoIn, roughIn, metalIn, ld) {
   const albR = clamp(r, 0, 1);
@@ -627,10 +655,14 @@ export function encodePng(width, height, pixels, channels = 4) {
     throw new RangeError(`Unsupported PNG channel count ${channels} (expected 1, 3, or 4)`);
   }
   const expected = width * height * channels;
-  if (pixels.length < expected) {
-    throw new RangeError(`PNG pixel buffer too short (${pixels.length} < ${expected})`);
+  if (!pixels || pixels.length < expected) {
+    throw new RangeError(`PNG pixel buffer too short (${pixels?.length ?? 0} < ${expected})`);
   }
-  const src = pixels instanceof Uint8Array ? pixels : new Uint8Array(pixels.buffer, pixels.byteOffset, expected);
+  const src = pixels instanceof Uint8Array
+    ? pixels
+    : ArrayBuffer.isView(pixels)
+      ? new Uint8Array(pixels.buffer, pixels.byteOffset, expected)
+      : Uint8Array.from(pixels);
   const stride = width * channels;
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
@@ -662,11 +694,20 @@ function paethPredictor(a, b, c) {
   return c;
 }
 
+const VALID_PNG_DEPTHS = new Map([
+  [0, new Set([1, 2, 4, 8, 16])],
+  [2, new Set([8, 16])],
+  [3, new Set([1, 2, 4, 8])],
+  [4, new Set([8, 16])],
+  [6, new Set([8, 16])],
+]);
+
 /**
- * Decodes an 8-bit or 16-bit non-interlaced PNG (Grayscale, RGB, Indexed, Grayscale+Alpha, RGBA)
- * into `{ width, height, channels: 4, rgba: Uint8Array }`.
+ * Decodes a validated 1/2/4/8/16-bit non-interlaced PNG (Grayscale, RGB, Indexed, Grayscale+Alpha, RGBA)
+ * with chunk CRC verification, pixel/inflate budget caps, and full `tRNS` transparency support.
  */
-export function decodePng(rawBuf) {
+export function decodePng(rawBuf, opts = {}) {
+  const maxPixels = opts.maxPixels ?? MAX_PNG_PIXELS;
   const buf = rawBuf instanceof Uint8Array ? rawBuf : new Uint8Array(rawBuf);
   if (buf.byteLength < 33) throw new Error("PNG buffer too short");
   for (let i = 0; i < 8; i++) {
@@ -678,8 +719,8 @@ export function decodePng(rawBuf) {
   let height = 0;
   let bitDepth = 0;
   let colorType = 0;
-  let interlace = 0;
   let sawIhdr = false;
+  let sawIend = false;
   let palette = null;
   let trns = null;
   const idatChunks = [];
@@ -687,59 +728,77 @@ export function decodePng(rawBuf) {
   let pos = 8;
   while (pos + 12 <= buf.byteLength) {
     const len = dv.getUint32(pos, false);
-    const type = String.fromCharCode(buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]);
+    if (len > 0x7fffffff) throw new Error("Invalid PNG chunk length (> 2^31-1)");
+    const typeStart = pos + 4;
     const dataStart = pos + 8;
     const dataEnd = dataStart + len;
-    if (dataEnd + 4 > buf.byteLength) throw new Error(`Truncated PNG chunk ${type}`);
+    if (dataEnd + 4 > buf.byteLength) throw new Error("Truncated PNG chunk");
+    const type = String.fromCharCode(buf[typeStart], buf[typeStart + 1], buf[typeStart + 2], buf[typeStart + 3]);
+
+    const expectedCrc = dv.getUint32(dataEnd, false);
+    const actualCrc = crc32(buf.subarray(typeStart, dataEnd));
+    if (actualCrc !== expectedCrc) {
+      throw new Error(`PNG chunk ${type} CRC mismatch (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`);
+    }
+
     const chunk = buf.subarray(dataStart, dataEnd);
     pos = dataEnd + 4;
 
     if (type === "IHDR") {
-      if (len !== 13) throw new Error("Invalid PNG IHDR length");
+      if (sawIhdr || len !== 13) throw new Error("Invalid PNG IHDR chunk");
       width = dv.getUint32(dataStart, false);
       height = dv.getUint32(dataStart + 4, false);
       bitDepth = buf[dataStart + 8];
       colorType = buf[dataStart + 9];
       const compression = buf[dataStart + 10];
       const filterMethod = buf[dataStart + 11];
-      interlace = buf[dataStart + 12];
-      if (width < 1 || height < 1) throw new Error(`Invalid PNG dimensions ${width}x${height}`);
+      const interlace = buf[dataStart + 12];
+      if (width < 1 || height < 1 || width > MAX_PNG_DIM || height > MAX_PNG_DIM || width * height > maxPixels) {
+        throw new Error(`PNG dimensions ${width}x${height} exceed supported budget (max ${maxPixels} pixels)`);
+      }
       if (compression !== 0 || filterMethod !== 0) throw new Error("Unsupported PNG compression/filter method");
       if (interlace !== 0) throw new Error("Interlaced (Adam7) PNGs are not supported; save as non-interlaced PNG");
+      const allowedDepths = VALID_PNG_DEPTHS.get(colorType);
+      if (!allowedDepths || !allowedDepths.has(bitDepth)) {
+        throw new Error(`Illegal PNG colorType=${colorType} with bitDepth=${bitDepth}`);
+      }
       sawIhdr = true;
     } else if (type === "PLTE") {
+      if (!sawIhdr || len === 0 || len % 3 !== 0 || len > 768) throw new Error("Invalid PNG PLTE chunk");
       palette = chunk;
     } else if (type === "tRNS") {
       trns = chunk;
     } else if (type === "IDAT") {
+      if (!sawIhdr) throw new Error("PNG IDAT before IHDR");
       idatChunks.push(chunk);
     } else if (type === "IEND") {
+      if (len !== 0) throw new Error("Invalid PNG IEND length");
+      sawIend = true;
       break;
     }
   }
 
   if (!sawIhdr) throw new Error("Missing PNG IHDR chunk");
+  if (!sawIend) throw new Error("Truncated PNG missing IEND chunk");
   if (idatChunks.length === 0) throw new Error("Missing PNG IDAT chunk");
-
-  const samplesPerPixel =
-    colorType === 0 ? 1 :
-    colorType === 2 ? 3 :
-    colorType === 3 ? 1 :
-    colorType === 4 ? 2 :
-    colorType === 6 ? 4 : -1;
-  if (samplesPerPixel < 0) throw new Error(`Unsupported PNG colorType ${colorType}`);
-  if (bitDepth !== 8 && bitDepth !== 16 && !(bitDepth < 8 && (colorType === 0 || colorType === 3))) {
-    throw new Error(`Unsupported PNG bitDepth=${bitDepth} for colorType=${colorType}`);
-  }
   if (colorType === 3 && !palette) throw new Error("Indexed PNG missing PLTE chunk");
 
-  const compressed = Buffer.concat(idatChunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
-  const inflated = inflateSync(compressed);
-
+  const samplesPerPixel = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4;
   const rowBytes = Math.ceil((width * samplesPerPixel * bitDepth) / 8);
   const expectedLen = height * (1 + rowBytes);
-  if (inflated.length < expectedLen) {
-    throw new Error(`Inflated PNG data too short (${inflated.length} < ${expectedLen})`);
+  if (!Number.isSafeInteger(expectedLen) || expectedLen <= 0) {
+    throw new Error("PNG decoded byte length overflow");
+  }
+
+  const compressed = Buffer.concat(idatChunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  let inflated;
+  try {
+    inflated = inflateSync(compressed, { maxOutputLength: expectedLen });
+  } catch (err) {
+    throw new Error(`PNG inflate failed or exceeded decoded byte budget (${expectedLen} B): ${err.message}`);
+  }
+  if (inflated.length !== expectedLen) {
+    throw new Error(`Inflated PNG byte length mismatch (${inflated.length} != expected ${expectedLen})`);
   }
 
   const bpp = Math.max(1, Math.ceil((samplesPerPixel * bitDepth) / 8));
@@ -765,8 +824,15 @@ export function decodePng(rawBuf) {
     }
   }
 
+  const trnsGray = colorType === 0 && trns && trns.length >= 2 ? (trns[0] << 8) | trns[1] : -1;
+  const trnsRgb =
+    colorType === 2 && trns && trns.length >= 6
+      ? [(trns[0] << 8) | trns[1], (trns[2] << 8) | trns[3], (trns[4] << 8) | trns[5]]
+      : null;
+
   const rgba = new Uint8Array(width * height * 4);
   const sample16To8 = (hi, lo) => Math.round(((hi << 8) | lo) / 257);
+  const paletteEntries = palette ? palette.length / 3 : 0;
 
   for (let y = 0; y < height; y++) {
     const rowOff = y * rowBytes;
@@ -789,35 +855,45 @@ export function decodePng(rawBuf) {
       } else if (colorType === 2) {
         if (bitDepth === 8) {
           const s = rowOff + x * 3;
-          rgba[dst] = recon[s];
-          rgba[dst + 1] = recon[s + 1];
-          rgba[dst + 2] = recon[s + 2];
-          rgba[dst + 3] = 255;
+          const r = recon[s];
+          const g = recon[s + 1];
+          const b = recon[s + 2];
+          rgba[dst] = r;
+          rgba[dst + 1] = g;
+          rgba[dst + 2] = b;
+          rgba[dst + 3] = trnsRgb && r === trnsRgb[0] && g === trnsRgb[1] && b === trnsRgb[2] ? 0 : 255;
         } else {
           const s = rowOff + x * 6;
-          rgba[dst] = sample16To8(recon[s], recon[s + 1]);
-          rgba[dst + 1] = sample16To8(recon[s + 2], recon[s + 3]);
-          rgba[dst + 2] = sample16To8(recon[s + 4], recon[s + 5]);
-          rgba[dst + 3] = 255;
+          const r16 = (recon[s] << 8) | recon[s + 1];
+          const g16 = (recon[s + 2] << 8) | recon[s + 3];
+          const b16 = (recon[s + 4] << 8) | recon[s + 5];
+          rgba[dst] = Math.round(r16 / 257);
+          rgba[dst + 1] = Math.round(g16 / 257);
+          rgba[dst + 2] = Math.round(b16 / 257);
+          rgba[dst + 3] = trnsRgb && r16 === trnsRgb[0] && g16 === trnsRgb[1] && b16 === trnsRgb[2] ? 0 : 255;
         }
       } else if (colorType === 0) {
+        let rawVal = 0;
         let g = 0;
         if (bitDepth === 8) {
-          g = recon[rowOff + x];
+          rawVal = recon[rowOff + x];
+          g = rawVal;
         } else if (bitDepth === 16) {
           const s = rowOff + x * 2;
-          g = sample16To8(recon[s], recon[s + 1]);
+          rawVal = (recon[s] << 8) | recon[s + 1];
+          g = Math.round(rawVal / 257);
         } else {
           const ppb = 8 / bitDepth;
           const byte = recon[rowOff + Math.floor(x / ppb)];
           const shift = 8 - bitDepth - (x % ppb) * bitDepth;
           const mask = (1 << bitDepth) - 1;
-          g = Math.round((((byte >>> shift) & mask) / mask) * 255);
+          rawVal = (byte >>> shift) & mask;
+          g = Math.round((rawVal / mask) * 255);
         }
         rgba[dst] = g;
         rgba[dst + 1] = g;
         rgba[dst + 2] = g;
-        rgba[dst + 3] = 255;
+        rgba[dst + 3] = trnsGray >= 0 && rawVal === trnsGray ? 0 : 255;
       } else if (colorType === 4) {
         if (bitDepth === 8) {
           const s = rowOff + x * 2;
@@ -844,10 +920,13 @@ export function decodePng(rawBuf) {
           const shift = 8 - bitDepth - (x % ppb) * bitDepth;
           idx = (byte >>> shift) & ((1 << bitDepth) - 1);
         }
+        if (idx >= paletteEntries) {
+          throw new Error(`Indexed PNG palette index ${idx} out of bounds (PLTE has ${paletteEntries} entries)`);
+        }
         const pOff = idx * 3;
-        rgba[dst] = palette[pOff] ?? 0;
-        rgba[dst + 1] = palette[pOff + 1] ?? 0;
-        rgba[dst + 2] = palette[pOff + 2] ?? 0;
+        rgba[dst] = palette[pOff];
+        rgba[dst + 1] = palette[pOff + 1];
+        rgba[dst + 2] = palette[pOff + 2];
         rgba[dst + 3] = trns && idx < trns.length ? trns[idx] : 255;
       }
     }
@@ -917,21 +996,94 @@ export function resampleRgba(rgba, srcW, srcH, dstW, dstH) {
   return out;
 }
 
-function normalizeImageInput(img, res) {
+/** Converts sRGB/linear RGBA8 image to linear RGB Float32 BEFORE filtering/resampling (physically accurate albedo filtering). */
+function resampleRgbToLinearF32(rgba, srcW, srcH, dstW, dstH, isSrgb) {
+  const out = new Float32Array(dstW * dstH * 3);
+  const toLin = isSrgb ? (u8) => SRGB_U8_TO_LINEAR[u8] : (u8) => u8 / 255;
+
+  if (srcW === dstW && srcH === dstH) {
+    for (let i = 0; i < dstW * dstH; i++) {
+      const p = i * 4;
+      const d = i * 3;
+      out[d] = toLin(rgba[p]);
+      out[d + 1] = toLin(rgba[p + 1]);
+      out[d + 2] = toLin(rgba[p + 2]);
+    }
+    return out;
+  }
+
+  if (srcW >= dstW * 2 && srcH >= dstH * 2) {
+    const sxScale = srcW / dstW;
+    const syScale = srcH / dstH;
+    for (let y = 0; y < dstH; y++) {
+      const y0 = Math.floor(y * syScale);
+      const y1 = Math.max(y0 + 1, Math.min(srcH, Math.ceil((y + 1) * syScale)));
+      for (let x = 0; x < dstW; x++) {
+        const x0 = Math.floor(x * sxScale);
+        const x1 = Math.max(x0 + 1, Math.min(srcW, Math.ceil((x + 1) * sxScale)));
+        let r = 0, g = 0, b = 0, n = 0;
+        for (let sy = y0; sy < y1; sy++) {
+          for (let sx = x0; sx < x1; sx++) {
+            const o = (sy * srcW + sx) * 4;
+            r += toLin(rgba[o]);
+            g += toLin(rgba[o + 1]);
+            b += toLin(rgba[o + 2]);
+            n += 1;
+          }
+        }
+        const di = (y * dstW + x) * 3;
+        out[di] = r / n;
+        out[di + 1] = g / n;
+        out[di + 2] = b / n;
+      }
+    }
+    return out;
+  }
+
+  for (let y = 0; y < dstH; y++) {
+    const py = ((y + 0.5) / dstH) * srcH - 0.5;
+    const iy0 = Math.floor(py);
+    const fy = py - iy0;
+    const y0 = clamp(iy0, 0, srcH - 1);
+    const y1 = clamp(iy0 + 1, 0, srcH - 1);
+    for (let x = 0; x < dstW; x++) {
+      const px = ((x + 0.5) / dstW) * srcW - 0.5;
+      const ix0 = Math.floor(px);
+      const fx = px - ix0;
+      const x0 = clamp(ix0, 0, srcW - 1);
+      const x1 = clamp(ix0 + 1, 0, srcW - 1);
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const di = (y * dstW + x) * 3;
+      for (let c = 0; c < 3; c++) {
+        const top = toLin(rgba[i00 + c]) * (1 - fx) + toLin(rgba[i10 + c]) * fx;
+        const bot = toLin(rgba[i01 + c]) * (1 - fx) + toLin(rgba[i11 + c]) * fx;
+        out[di + c] = top * (1 - fy) + bot * fy;
+      }
+    }
+  }
+  return out;
+}
+
+function decodeImageInput(img) {
   if (!img) return null;
-  if (img instanceof Uint8Array || Buffer.isBuffer(img)) {
-    const dec = decodePng(img);
-    return resampleRgba(dec.rgba, dec.width, dec.height, res, res);
-  }
-  if (typeof img === "object" && img.rgba instanceof Uint8Array && img.width > 0 && img.height > 0) {
-    return resampleRgba(img.rgba, img.width, img.height, res, res);
-  }
+  if (img instanceof Uint8Array || Buffer.isBuffer(img)) return decodePng(img);
+  if (typeof img === "object" && img.rgba instanceof Uint8Array && img.width > 0 && img.height > 0) return img;
   return null;
+}
+
+function normalizeLinearImageInput(img, res) {
+  const dec = decodeImageInput(img);
+  if (!dec) return null;
+  return resampleRgba(dec.rgba, dec.width, dec.height, res, res);
 }
 
 /**
  * Packs PBR texture maps (or scalar fallbacks) into a `res*res*8` Float32Array in exact HNTC v1 order:
  * `[0..2]` linear albedo RGB, `[3..4]` tangent-space normal XY (`[0,1]`), `[5]` AO, `[6]` roughness, `[7]` metallic.
+ * Filters sRGB albedo in linear space to avoid gamma-darkening during resampling.
  */
 export function packPbrMapsToSlab({
   albedo = null,
@@ -947,12 +1099,13 @@ export function packPbrMapsToSlab({
   const count = res * res;
   const slab = new Float32Array(count * 8);
 
-  const albImg = normalizeImageInput(albedo, res);
-  const nrmImg = normalizeImageInput(normal, res);
-  const aoImg = normalizeImageInput(ao, res);
-  const roughImg = normalizeImageInput(roughness, res);
-  const metalImg = normalizeImageInput(metallic, res);
-  const ormImg = normalizeImageInput(orm, res);
+  const albDec = decodeImageInput(albedo);
+  const albLin = albDec ? resampleRgbToLinearF32(albDec.rgba, albDec.width, albDec.height, res, res, albedoIsSrgb) : null;
+  const nrmImg = normalizeLinearImageInput(normal, res);
+  const aoImg = normalizeLinearImageInput(ao, res);
+  const roughImg = normalizeLinearImageInput(roughness, res);
+  const metalImg = normalizeLinearImageInput(metallic, res);
+  const ormImg = normalizeLinearImageInput(orm, res);
 
   const baseColorFactor = Array.isArray(factors.baseColorFactor) ? factors.baseColorFactor : [1, 1, 1, 1];
   const roughnessFactor = typeof factors.roughnessFactor === "number" ? factors.roughnessFactor : 1.0;
@@ -972,15 +1125,11 @@ export function packPbrMapsToSlab({
     let r = albConst[0] ?? 0.5;
     let g = albConst[1] ?? 0.5;
     let b = albConst[2] ?? 0.5;
-    if (albImg) {
-      r = albImg[p] / 255;
-      g = albImg[p + 1] / 255;
-      b = albImg[p + 2] / 255;
-      if (albedoIsSrgb) {
-        r = srgbToLinear(r);
-        g = srgbToLinear(g);
-        b = srgbToLinear(b);
-      }
+    if (albLin) {
+      const a3 = i * 3;
+      r = albLin[a3];
+      g = albLin[a3 + 1];
+      b = albLin[a3 + 2];
     }
     slab[o + 0] = clamp(r * (baseColorFactor[0] ?? 1), 0, 1);
     slab[o + 1] = clamp(g * (baseColorFactor[1] ?? 1), 0, 1);
@@ -1069,6 +1218,25 @@ function isPngBytes(u8) {
   return true;
 }
 
+function assertNoNonIdentityTextureTransform(texInfo, role) {
+  const xform = texInfo?.extensions?.KHR_texture_transform;
+  if (!xform) return;
+  const off = xform.offset ?? [0, 0];
+  const scale = xform.scale ?? [1, 1];
+  const rot = xform.rotation ?? 0;
+  const isIdentity =
+    (off[0] ?? 0) === 0 &&
+    (off[1] ?? 0) === 0 &&
+    (scale[0] ?? 1) === 1 &&
+    (scale[1] ?? 1) === 1 &&
+    rot === 0;
+  if (!isIdentity) {
+    throw new Error(
+      `GLB texture (${role}) uses non-identity KHR_texture_transform (offset=${JSON.stringify(off)}, scale=${JSON.stringify(scale)}, rotation=${rot}), which cannot be baked without UV remapping`,
+    );
+  }
+}
+
 /**
  * Extracts all PBR materials and their embedded PNG textures + factors from a GLB 2.0 binary buffer.
  */
@@ -1100,7 +1268,12 @@ export function extractGlbPbrMaterials(rawGlb) {
   }
   if (!jsonChunk) throw new Error("GLB missing JSON chunk");
 
-  const gltf = JSON.parse(new TextDecoder("utf-8").decode(jsonChunk));
+  let gltf;
+  try {
+    gltf = JSON.parse(new TextDecoder("utf-8").decode(jsonChunk));
+  } catch (err) {
+    throw new Error(`Invalid GLB JSON chunk: ${err.message}`);
+  }
   const materials = Array.isArray(gltf.materials) ? gltf.materials : [];
   const textures = Array.isArray(gltf.textures) ? gltf.textures : [];
   const images = Array.isArray(gltf.images) ? gltf.images : [];
@@ -1109,34 +1282,48 @@ export function extractGlbPbrMaterials(rawGlb) {
   const decodedImageCache = new Map();
 
   function resolveTextureImage(texInfo, role) {
-    if (!texInfo || typeof texInfo.index !== "number") return null;
+    if (texInfo == null) return null;
+    if (typeof texInfo !== "object" || !Number.isInteger(texInfo.index) || texInfo.index < 0 || texInfo.index >= textures.length) {
+      throw new Error(`GLB texture reference (${role}) has invalid index ${String(texInfo?.index)}`);
+    }
+    assertNoNonIdentityTextureTransform(texInfo, role);
     const tex = textures[texInfo.index];
-    if (!tex || typeof tex.source !== "number") return null;
+    if (!tex || !Number.isInteger(tex.source) || tex.source < 0 || tex.source >= images.length) {
+      throw new Error(`GLB texture[${texInfo.index}] (${role}) references invalid image source ${String(tex?.source)}`);
+    }
     const imgIdx = tex.source;
     if (decodedImageCache.has(imgIdx)) return decodedImageCache.get(imgIdx);
     const img = images[imgIdx];
-    if (!img) return null;
+    if (!img || typeof img !== "object") {
+      throw new Error(`GLB image[${imgIdx}] (${role}) is missing`);
+    }
 
     let imgBytes = null;
-    if (typeof img.bufferView === "number") {
+    if (img.bufferView !== undefined) {
+      if (!Number.isInteger(img.bufferView) || img.bufferView < 0 || img.bufferView >= bufferViews.length) {
+        throw new Error(`GLB image[${imgIdx}] (${role}) references invalid bufferView ${String(img.bufferView)}`);
+      }
       const bv = bufferViews[img.bufferView];
       if (!bv || !binChunk) throw new Error(`GLB image[${imgIdx}] (${role}) references missing bufferView/BIN`);
+      if (bv.buffer !== undefined && bv.buffer !== 0) {
+        throw new Error(`GLB image[${imgIdx}] (${role}) bufferView targets non-embedded buffer[${bv.buffer}]`);
+      }
       const off = bv.byteOffset ?? 0;
-      const len = bv.byteLength ?? 0;
-      if (off + len > binChunk.byteLength) {
-        throw new Error(`GLB image[${imgIdx}] (${role}) bufferView out of bounds`);
+      const len = bv.byteLength;
+      if (!Number.isInteger(off) || off < 0 || !Number.isInteger(len) || len <= 0 || off + len > binChunk.byteLength) {
+        throw new Error(`GLB image[${imgIdx}] (${role}) bufferView bounds [${off}, ${off + len}] out of BIN range (${binChunk.byteLength})`);
       }
       imgBytes = binChunk.subarray(off, off + len);
     } else if (typeof img.uri === "string" && img.uri.startsWith("data:")) {
       const comma = img.uri.indexOf(",");
-      if (comma < 0) throw new Error(`Invalid data URI on GLB image[${imgIdx}]`);
+      if (comma < 0) throw new Error(`Invalid data URI on GLB image[${imgIdx}] (${role})`);
       const header = img.uri.slice(0, comma);
       const payload = img.uri.slice(comma + 1);
       imgBytes = header.includes(";base64")
         ? new Uint8Array(Buffer.from(payload, "base64"))
         : new Uint8Array(Buffer.from(decodeURIComponent(payload), "binary"));
     } else {
-      throw new Error(`GLB image[${imgIdx}] (${role}) uses external URI "${img.uri}" which is not embedded`);
+      throw new Error(`GLB image[${imgIdx}] (${role}) uses external or missing URI "${String(img.uri)}" (not embedded)`);
     }
 
     if (!isPngBytes(imgBytes)) {
@@ -1150,12 +1337,16 @@ export function extractGlbPbrMaterials(rawGlb) {
     return decoded;
   }
 
-  const usedNames = new Map();
+  const emittedNames = new Set();
   return materials.map((mat, index) => {
     const baseName = sanitizeSlug(mat?.name, `material_${index}`);
-    const seen = usedNames.get(baseName) ?? 0;
-    usedNames.set(baseName, seen + 1);
-    const name = seen === 0 ? baseName : `${baseName}_${seen + 1}`;
+    let name = baseName;
+    if (emittedNames.has(name)) {
+      let suffix = 2;
+      while (emittedNames.has(`${baseName}_${suffix}`)) suffix += 1;
+      name = `${baseName}_${suffix}`;
+    }
+    emittedNames.add(name);
 
     const pbr = mat?.pbrMetallicRoughness ?? {};
     const albedo = resolveTextureImage(pbr.baseColorTexture, `${name}.baseColor`);
