@@ -447,10 +447,14 @@ try {
       const listRes = await rpc("tools/list", {});
       const toolNames = listRes.result.tools.map((t) => t.name).sort();
       assert.deepEqual(toolNames, [
+        "eval",
+        "export",
         "hull3d_blueprint",
         "hull3d_eval_inspect",
         "hull3d_export",
         "hull3d_list_scenes",
+        "inspect",
+        "tx",
       ]);
 
       // 3. hull3d_list_scenes
@@ -677,6 +681,241 @@ try {
       assert.equal(existsSync(sentinelStl), true, "refused export must not delete pre-existing .stl sentinel");
       assert.equal(readFileSync(sentinelGlb, "utf8"), "SENTINEL_GLB_DO_NOT_DELETE");
       assert.equal(readFileSync(sentinelStl, "utf8"), "SENTINEL_STL_DO_NOT_DELETE");
+    } finally {
+      rl.close();
+      child.stdin.end();
+      child.kill();
+    }
+  });
+
+  await test("hull-3d v2 new watertight primitives (wedge, gable_roof, gear_wheel) pass all 3 Wasm32 gates", () => {
+    const prog = createProgram();
+    const a = prog.actions;
+    const ks = prog.tables.KernelState;
+
+    assert.equal(a.build_unit_wedge(), 1);
+    assert.equal(ks.open_edges[0], 0);
+    assert.equal(ks.non_manifold_edges[0], 0);
+    assert.equal(ks.euler_characteristic[0], 2);
+    assert.ok(Math.abs(ks.total_volume[0] - 1.6 * 1.0 * 0.8 * 0.5) < 1e-4, `wedge vol=${ks.total_volume[0]}`);
+
+    assert.equal(a.build_unit_gable_roof(), 1);
+    assert.equal(ks.open_edges[0], 0);
+    assert.equal(ks.non_manifold_edges[0], 0);
+    assert.equal(ks.euler_characteristic[0], 2);
+    assert.ok(Math.abs(ks.total_volume[0] - 2.0 * 1.6 * 0.9 * 0.5) < 1e-4, `gable_roof vol=${ks.total_volume[0]}`);
+
+    assert.equal(a.build_unit_gear_wheel(), 1);
+    assert.equal(ks.open_edges[0], 0);
+    assert.equal(ks.non_manifold_edges[0], 0);
+    assert.equal(ks.euler_characteristic[0], 2);
+    assert.ok(ks.total_volume[0] > 0.4, `gear_wheel vol=${ks.total_volume[0]}`);
+  });
+
+  await test("Sculta-Pipe DSL, @param overrides, tx checkpoints, strict rollback, and game GLB/MegaBuf export", async () => {
+    const { readdirSync } = await import("node:fs");
+    const { createHull3dSession } = await import("./tx.mjs");
+    const { exportGameGlbBuffer, exportMegaBufAsset } = await import("./game_export.mjs");
+
+    const prog = createProgram();
+    const session = createHull3dSession(prog);
+
+    const recipesDir = join(ROOT, "recipes");
+    const files = readdirSync(recipesDir).filter((f) => f.endsWith(".h3d")).sort();
+    assert.ok(files.length >= 7, `expected >= 7 parametric .h3d recipes, found ${files.length}`);
+
+    const decodeGlb = (buf) => {
+      assert.equal(buf.readUInt32LE(0), 0x46546c67);
+      assert.equal(buf.readUInt32LE(4), 2);
+      assert.equal(buf.readUInt32LE(8), buf.byteLength);
+      const jsonLen = buf.readUInt32LE(12);
+      assert.equal(buf.readUInt32LE(16), 0x4e4f534a);
+      const json = JSON.parse(buf.subarray(20, 20 + jsonLen).toString("utf8"));
+      const binHdr = 20 + jsonLen;
+      const binLen = buf.readUInt32LE(binHdr);
+      assert.equal(buf.readUInt32LE(binHdr + 4), 0x004e4942);
+      assert.equal(binLen, json.buffers[0].byteLength);
+      return { json, bin: buf.subarray(binHdr + 8, binHdr + 8 + binLen) };
+    };
+
+    for (const file of files) {
+      const src = readFileSync(join(recipesDir, file), "utf8");
+      const ev = session.evalRecipe(src);
+      assert.equal(ev.ok, true, `${file} failed gates: ${JSON.stringify(ev.result.report.error_receipts)}`);
+      const mb = exportMegaBufAsset(prog, ev.result, { groundToY0: true });
+      assert.ok(mb.vertexCount > 0 && mb.triangleCount > 0);
+      assert.ok(Math.abs(mb.aabbEngine.min[1]) < 1e-4, `${file} minY not grounded: ${mb.aabbEngine.min[1]}`);
+      assert.ok(mb.sockets.length >= 1, `${file} must declare at least 1 socket`);
+      assert.ok(mb.colliders.length >= 1, `${file} must emit at least 1 collider`);
+      const glb = exportGameGlbBuffer(prog, ev.result, { groundToY0: true });
+      const { json } = decodeGlb(glb);
+      assert.equal(json.asset.version, "2.0");
+      assert.ok(json.meshes[0].primitives.length >= 1);
+      assert.ok(json.nodes[0].children.length === mb.sockets.length + mb.colliders.length);
+      for (const prim of json.meshes[0].primitives) {
+        assert.ok(prim.material >= 0 && prim.material < json.materials.length);
+      }
+    }
+
+    // Preset GLB with zero sockets/colliders MUST omit empty `children` array (glTF 2.0 minItems: 1)
+    const presetEv = session.evalPreset("bracket_clean");
+    assert.equal(presetEv.ok, true);
+    const { json: presetGltf } = decodeGlb(exportGameGlbBuffer(prog, presetEv.result));
+    assert.equal("children" in presetGltf.nodes[0], false, "preset root node must omit empty children array");
+
+    // Sphere and capsule colliders emit true non-box convex hulls (>8 vertices), not 8-vertex boxes
+    const colliderSrc = `
+      @model collider_shapes
+      body = box(1, 1, 3) | material(stone_slate) | grounded
+      collider sphere auto orb
+      collider capsule auto pill
+    `;
+    const colEv = session.evalRecipe(colliderSrc);
+    assert.equal(colEv.ok, true);
+    const { json: colGltf } = decodeGlb(exportGameGlbBuffer(prog, colEv.result));
+    const ucxOrb = colGltf.meshes.find((m) => m.name === "UCX_orb");
+    const ucxPill = colGltf.meshes.find((m) => m.name === "UCX_pill");
+    assert.ok(ucxOrb && colGltf.accessors[ucxOrb.primitives[0].attributes.POSITION].count > 8, "sphere UCX must not be an 8-vert box");
+    assert.ok(ucxPill && colGltf.accessors[ucxPill.primitives[0].attributes.POSITION].count > 8, "capsule UCX must not be an 8-vert box");
+
+    // Unknown or duplicate named arguments in pipe.mjs MUST fail closed
+    assert.throws(
+      () => session.evalRecipe(`
+        @model typo_arg
+        a = box(1, 1, 1) | grounded
+        b = box(0.5, 0.5, 0.5) | mate(a.top -> bottom, offest=(0, 0, 1))
+      `),
+      /unknown named argument 'offest'/
+    );
+    assert.throws(
+      () => session.evalRecipe(`
+        @model empty_val
+        a = box(1, 1, 1) | grounded
+        b = box(0.5, 0.5, 0.5) | mate(a.top -> bottom, offset=)
+      `),
+      /empty value for named argument 'offset'/
+    );
+    assert.throws(
+      () => session.evalRecipe(`
+        @model dup_arg
+        a = box(1, 1, 1) | grounded
+        b = box(0.5, 0.5, 0.5) | mate(a.top -> bottom, offset=(0,0,0), offset=(0,0,1))
+      `),
+      /duplicate named argument 'offset'/
+    );
+
+    // Verify tx checkpoint + strict rollback restores exact Wasm32 slab SHA-256
+    const goodSrc = readFileSync(join(recipesDir, "watchtower.h3d"), "utf8");
+    const goodEv = session.evalRecipe(goodSrc, { params: { shaft_h: 3.0 } });
+    assert.equal(goodEv.ok, true);
+    const cp = session.checkpoint("tall-watchtower");
+    const shaBefore = goodEv.result.report.sha256_mesh;
+
+    // Broken floating part recipe with strict: true MUST auto-rollback AND fail export if passed directly
+    const brokenSrc = `
+      @model broken_tower
+      base = box(1, 1, 1) | material(stone_slate) | grounded
+      floater = box(0.5, 0.5, 0.5) | material(timber_oak) | mate(base.top -> bottom, offset=(0, 0, 0.5))
+    `;
+    const badEv = session.evalRecipe(brokenSrc, { strict: true });
+    assert.equal(badEv.ok, false);
+    assert.equal(badEv.rolled_back, true);
+    assert.equal(computeMeshSha256(prog), shaBefore, "strict rollback must restore exact Wasm32 memory");
+    assert.throws(() => exportGameGlbBuffer(prog, badEv.result), /VerificationGateBlocked/);
+
+    // Non-strict eval followed by invalid rollback targets (must reject without mutating) then valid rollback(cp.id)
+    const diffSrc = goodSrc.replace("shaft_h = 2.4", "shaft_h = 2.8");
+    const diffEv = session.evalRecipe(diffSrc);
+    const shaDiff = diffEv.result.report.sha256_mesh;
+    assert.throws(() => session.rollback(0), /Invalid rollback target/);
+    assert.throws(() => session.rollback(-1), /Invalid rollback target/);
+    assert.throws(() => session.rollback(1.5), /Invalid rollback target/);
+    assert.throws(() => session.rollback(null), /Invalid rollback target/);
+    assert.equal(computeMeshSha256(prog), shaDiff, "invalid rollback target must not mutate slab");
+    const diff = session.diffCheckpoints(cp.id);
+    assert.equal(diff.same_mesh, false);
+    const rb = session.rollback(cp.id);
+    assert.equal(rb.sha256, shaBefore);
+    assert.equal(computeMeshSha256(prog), shaBefore);
+  });
+
+  await test("Upgraded stdio MCP 4-tool agent workflow (eval, inspect, tx, export)", async () => {
+    const mcpRoot = join(OUT_DIR, "mcp-v2-root");
+    mkdirSync(mcpRoot, { recursive: true });
+
+    const child = spawn(process.execPath, [join(ROOT, "mcp.mjs")], {
+      cwd: ROOT,
+      env: { ...process.env, HULL3D_MCP_ROOT: mcpRoot },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const rl = createInterface({ input: child.stdout });
+    const pending = new Map();
+    let nextId = 1;
+    rl.on("line", (line) => {
+      const msg = JSON.parse(line);
+      const resolve = pending.get(msg.id);
+      if (resolve) {
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    });
+    const rpc = (method, params) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => reject(new Error(`MCP v2 timeout on ${method}`)), 8000);
+        pending.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+
+    try {
+      await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-v2", version: "2.0" } });
+      const listRes = await rpc("tools/list", {});
+      const names = listRes.result.tools.map((t) => t.name);
+      for (const reqTool of ["eval", "inspect", "tx", "export"]) {
+        assert.ok(names.includes(reqTool), `missing v2 MCP tool '${reqTool}'`);
+      }
+
+      const recipe = readFileSync(join(ROOT, "recipes/waterwheel_mill.h3d"), "utf8");
+      const evalRes = await rpc("tools/call", {
+        name: "eval",
+        arguments: {
+          source: recipe,
+          params: { wheel_r: 1.2 },
+          strict: true,
+          autoCheckpoint: true,
+          label: "mill-v1",
+          blueprintOutPath: join(mcpRoot, "mill.blueprint.svg"),
+          contactSheetOutPath: join(mcpRoot, "mill.contact.png"),
+        },
+      });
+      assert.equal(evalRes.result.isError, false);
+      const evalBody = JSON.parse(evalRes.result.content[0].text);
+      assert.equal(evalBody.ok, true);
+      assert.equal(evalBody.checkpoint.id, "cp_1");
+      assert.equal(existsSync(join(mcpRoot, "mill.blueprint.svg")), true);
+      assert.equal(existsSync(join(mcpRoot, "mill.contact.png")), true);
+
+      const inspectRes = await rpc("tools/call", { name: "inspect", arguments: { lint: true } });
+      assert.equal(inspectRes.result.isError, false);
+      const inspectBody = JSON.parse(inspectRes.result.content[0].text);
+      assert.equal(inspectBody.model, "waterwheel_mill");
+      assert.ok(inspectBody.sockets.length === 3);
+
+      const txListRes = await rpc("tools/call", { name: "tx", arguments: { action: "list" } });
+      assert.equal(JSON.parse(txListRes.result.content[0].text).checkpoints.length, 1);
+
+      const expRes = await rpc("tools/call", {
+        name: "export",
+        arguments: { outDir: join(mcpRoot, "out"), formats: ["glb", "manifest"] },
+      });
+      assert.equal(expRes.result.isError, false);
+      const expBody = JSON.parse(expRes.result.content[0].text);
+      assert.equal(expBody.files.length, 2);
+      assert.equal(existsSync(join(mcpRoot, "out/waterwheel_mill.glb")), true);
+      assert.equal(existsSync(join(mcpRoot, "out/waterwheel_mill.manifest.json")), true);
     } finally {
       rl.close();
       child.stdin.end();

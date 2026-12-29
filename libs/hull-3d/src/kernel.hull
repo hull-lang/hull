@@ -113,6 +113,7 @@ hull Parts[32] {
   non_manifold_edges: [32]u32
   euler: [32]i32
   volume: [32]f32
+  bulk_mat_id: [32]u32
 }
 
 // Right-handed orthonormal MateFrames attached to semantic topological features.
@@ -441,8 +442,23 @@ action material_density(mat_id: u32) -> f32 effects pure {
   if mat_id == u32(6) {
     return 2700.0
   }
-  if mat_id == u32(7) or mat_id == u32(9) {
+  if mat_id == u32(7) or mat_id == u32(9) or mat_id == u32(20) {
     return 8800.0
+  }
+  if mat_id == u32(11) or mat_id == u32(12) or mat_id == u32(18) {
+    return 720.0
+  }
+  if mat_id == u32(13) or mat_id == u32(14) {
+    return 2600.0
+  }
+  if mat_id == u32(15) {
+    return 8960.0
+  }
+  if mat_id == u32(17) or mat_id == u32(19) {
+    return 1800.0
+  }
+  if mat_id == u32(21) {
+    return 1000.0
   }
   return 7850.0
 }
@@ -610,6 +626,7 @@ action begin_part(name_id: u32, grounded: u32) -> u32 effects pure {
   Parts.non_manifold_edges[pid] = u32(0)
   Parts.euler[pid] = 0
   Parts.volume[pid] = 0.0
+  Parts.bulk_mat_id[pid] = u32(4294967295)
   KernelState.part_count = u32(pid + 1)
   Parts.len = pid + 1
   return u32(pid)
@@ -655,6 +672,10 @@ action add_tri(pid: u32, a: u32, b: u32, c: u32, tag: u32, role: u32, mat_id: u3
   Triangles.face_role[idx] = role
   Triangles.mat_id[idx] = mat_id
   Triangles.part_id[idx] = pid
+  let pi = i32(pid)
+  if pi >= 0 and pi < 32 and Parts.bulk_mat_id[pi] == u32(4294967295) {
+    Parts.bulk_mat_id[pi] = mat_id
+  }
   KernelState.tri_count = u32(idx + 1)
 }
 
@@ -3222,6 +3243,9 @@ action verify_manifold() -> u32 effects pure {
     let mut p_vol6 = 0.0
     let mut p_area = 0.0
     let mut p_mass = 0.0
+    let ref_x = Vertices.px[vs]
+    let ref_y = Vertices.py[vs]
+    let ref_z = Vertices.pz[vs]
 
     for k in 0..tc {
       let ti = ts + k
@@ -3257,15 +3281,23 @@ action verify_manifold() -> u32 effects pure {
       }
       p_area += 0.5 * area2
 
-      let bcx = by * cz - bz * cy
-      let bcy = bz * cx - bx * cz
-      let bcz = bx * cy - by * cx
-      let dv6 = ax * bcx + ay * bcy + az * bcz
+      let rax = ax - ref_x
+      let ray = ay - ref_y
+      let raz = az - ref_z
+      let rbx = bx - ref_x
+      let rby = by - ref_y
+      let rbz = bz - ref_z
+      let rcx = cx - ref_x
+      let rcy = cy - ref_y
+      let rcz = cz - ref_z
+      let bcx = rby * rcz - rbz * rcy
+      let bcy = rbz * rcx - rbx * rcz
+      let bcz = rbx * rcy - rby * rcx
+      let dv6 = rax * bcx + ray * bcy + raz * bcz
       p_vol6 += dv6
-      p_mass += (dv6 * 0.16666667) * material_density(Triangles.mat_id[ti])
-      cent_x += (ax + bx + cx) * dv6 * 0.25
-      cent_y += (ay + by + cy) * dv6 * 0.25
-      cent_z += (az + bz + cz) * dv6 * 0.25
+      cent_x += (ax + bx + cx + ref_x) * dv6 * 0.25
+      cent_y += (ay + by + cy + ref_y) * dv6 * 0.25
+      cent_z += (az + bz + cz + ref_z) * dv6 * 0.25
 
       he_insert(a, b, c)
       he_insert(b, c, a)
@@ -3337,6 +3369,9 @@ action verify_manifold() -> u32 effects pure {
     }
 
     let p_vol = p_vol6 * 0.16666667
+    if Parts.bulk_mat_id[p] != u32(4294967295) {
+      p_mass = p_vol * material_density(Parts.bulk_mat_id[p])
+    }
     let p_euler = vc - unique_undir + tc
     Parts.open_edges[p] = p_open
     Parts.non_manifold_edges[p] = p_nm_e
@@ -3951,9 +3986,222 @@ action build_unit_extruded_profile() -> u32 effects pure {
   return verify_all_gates()
 }
 
+action make_wedge_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let v0 = add_vert(-hx, -hy, -hz)
+  let v1 = add_vert(hx, -hy, -hz)
+  let v2 = add_vert(hx, hy, -hz)
+  let v3 = add_vert(-hx, hy, -hz)
+  let v4 = add_vert(-hx, -hy, hz)
+  let v5 = add_vert(-hx, hy, hz)
+  add_quad(pid, v0, v3, v2, v1, u32(1), u32(0), mat_id)
+  add_quad(pid, v3, v0, v4, v5, u32(5), u32(0), mat_id)
+  add_quad(pid, v4, v1, v2, v5, u32(0), u32(0), mat_id)
+  add_tri(pid, v0, v1, v4, u32(2), u32(0), mat_id)
+  add_tri(pid, v2, v3, v5, u32(3), u32(0), mat_id)
+  add_frame(pid, u32(1), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(5), -hx, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  let sl_len = max(det_sqrt(dx * dx + dz * dz), 0.000001)
+  let sl_nx = dz / sl_len
+  let sl_nz = dx / sl_len
+  add_frame(pid, u32(0), 0.0, 0.0, 0.0, sl_nx, 0.0, sl_nz, 0.0, 1.0, 0.0)
+  add_frame(pid, u32(4), hx, 0.0, -hz, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(2), 0.0, -hy, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(3), 0.0, hy, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_gable_roof_part(
+  name_id: u32,
+  grounded: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let hx = dx * 0.5
+  let hy = dy * 0.5
+  let hz = dz * 0.5
+  let v0 = add_vert(-hx, -hy, -hz)
+  let v1 = add_vert(hx, -hy, -hz)
+  let v2 = add_vert(hx, hy, -hz)
+  let v3 = add_vert(-hx, hy, -hz)
+  let v4 = add_vert(-hx, 0.0, hz)
+  let v5 = add_vert(hx, 0.0, hz)
+  add_quad(pid, v0, v3, v2, v1, u32(1), u32(0), mat_id)
+  add_quad(pid, v0, v1, v5, v4, u32(2), u32(0), mat_id)
+  add_quad(pid, v2, v3, v4, v5, u32(3), u32(0), mat_id)
+  add_tri(pid, v1, v2, v5, u32(4), u32(0), mat_id)
+  add_tri(pid, v3, v0, v4, u32(5), u32(0), mat_id)
+  add_frame(pid, u32(1), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(0), 0.0, 0.0, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(4), hx, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(5), -hx, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  let gr_len = max(det_sqrt(hy * hy + dz * dz), 0.000001)
+  let gr_ny = dz / gr_len
+  let gr_nz = hy / gr_len
+  add_frame(pid, u32(2), 0.0, -hy * 0.5, 0.0, 0.0, -gr_ny, gr_nz, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(3), 0.0, hy * 0.5, 0.0, 0.0, gr_ny, gr_nz, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action make_gear_wheel_part(
+  name_id: u32,
+  grounded: u32,
+  r_outer: f32,
+  r_root: f32,
+  thickness: f32,
+  teeth: i32,
+  mat_id: u32,
+) -> u32 effects pure {
+  let pid = begin_part(name_id, grounded)
+  let t = clamp(teeth, 4, 32)
+  let n = t * 4
+  let hz = thickness * 0.5
+  let r0 = min(r_root, r_outer * 0.96)
+  let two_pi = 6.28318530
+  let step = two_pi / f32(t)
+  for k in 0..t {
+    let base_th = step * f32(k)
+    let th0 = base_th
+    let th1 = base_th + step * 0.18
+    let th2 = base_th + step * 0.46
+    let th3 = base_th + step * 0.64
+    let idx = k * 4
+    RingBuf.idx[idx + 0] = add_vert(r0 * cos(th0), r0 * sin(th0), -hz)
+    RingBuf.idx[idx + 1] = add_vert(r_outer * cos(th1), r_outer * sin(th1), -hz)
+    RingBuf.idx[idx + 2] = add_vert(r_outer * cos(th2), r_outer * sin(th2), -hz)
+    RingBuf.idx[idx + 3] = add_vert(r0 * cos(th3), r0 * sin(th3), -hz)
+    RingBuf.idx[256 + idx + 0] = add_vert(r0 * cos(th0), r0 * sin(th0), hz)
+    RingBuf.idx[256 + idx + 1] = add_vert(r_outer * cos(th1), r_outer * sin(th1), hz)
+    RingBuf.idx[256 + idx + 2] = add_vert(r_outer * cos(th2), r_outer * sin(th2), hz)
+    RingBuf.idx[256 + idx + 3] = add_vert(r0 * cos(th3), r0 * sin(th3), hz)
+  }
+  let c_bot = add_vert(0.0, 0.0, -hz)
+  let c_top = add_vert(0.0, 0.0, hz)
+  cap_fan(pid, c_bot, 0, n, u32(1), u32(0), mat_id, 1)
+  stitch_rings(pid, 0, 256, n, u32(6), u32(1), mat_id, 0)
+  cap_fan(pid, c_top, 256, n, u32(0), u32(0), mat_id, 0)
+  add_frame(pid, u32(0), 0.0, 0.0, hz, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(1), 0.0, 0.0, -hz, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)
+  let tip_mid = step * 0.32
+  let tmc = cos(tip_mid)
+  let tms = sin(tip_mid)
+  let tip_r = r_outer * cos(step * 0.14)
+  add_frame(pid, u32(6), tip_r * tmc, tip_r * tms, 0.0, tmc, tms, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(4), r0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(5), -r0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+  add_frame(pid, u32(2), 0.0, -r0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
+  add_frame(pid, u32(3), 0.0, r0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0)
+  finish_part(pid)
+  return pid
+}
+
+action transform_part_local(
+  pid: u32,
+  dx: f32,
+  dy: f32,
+  dz: f32,
+  rx_deg: f32,
+  ry_deg: f32,
+  rz_deg: f32,
+) effects pure {
+  let p = i32(pid)
+  if p < 0 or p >= i32(KernelState.part_count) {
+    return
+  }
+  mat_load_offset_euler_to_b(dx, dy, dz, rx_deg, ry_deg, rz_deg)
+  Parts.m00[p] = Scratch.b00
+  Parts.m01[p] = Scratch.b01
+  Parts.m02[p] = Scratch.b02
+  Parts.m03[p] = Scratch.b03
+  Parts.m10[p] = Scratch.b10
+  Parts.m11[p] = Scratch.b11
+  Parts.m12[p] = Scratch.b12
+  Parts.m13[p] = Scratch.b13
+  Parts.m20[p] = Scratch.b20
+  Parts.m21[p] = Scratch.b21
+  Parts.m22[p] = Scratch.b22
+  Parts.m23[p] = Scratch.b23
+  transform_part_to_world(p)
+  Parts.m00[p] = 1.0
+  Parts.m01[p] = 0.0
+  Parts.m02[p] = 0.0
+  Parts.m03[p] = 0.0
+  Parts.m10[p] = 0.0
+  Parts.m11[p] = 1.0
+  Parts.m12[p] = 0.0
+  Parts.m13[p] = 0.0
+  Parts.m20[p] = 0.0
+  Parts.m21[p] = 0.0
+  Parts.m22[p] = 1.0
+  Parts.m23[p] = 0.0
+}
+
+action retag_part_material(pid: u32, mat_id: u32) effects pure {
+  let p = i32(pid)
+  if p < 0 or p >= i32(KernelState.part_count) {
+    return
+  }
+  Parts.bulk_mat_id[p] = mat_id
+  let ts = i32(Parts.t_start[p])
+  let te = ts + i32(Parts.t_count[p])
+  for ti in ts..te {
+    Triangles.mat_id[ti] = mat_id
+  }
+}
+
+action retag_face_material(pid: u32, face_tag: u32, mat_id: u32) effects pure {
+  let p = i32(pid)
+  if p < 0 or p >= i32(KernelState.part_count) {
+    return
+  }
+  let ts = i32(Parts.t_start[p])
+  let te = ts + i32(Parts.t_count[p])
+  for ti in ts..te {
+    if Triangles.face_tag[ti] == face_tag {
+      Triangles.mat_id[ti] = mat_id
+    }
+  }
+}
+
 action build_unit_pocketed_block() -> u32 effects pure {
   init_kernel(u32(112), 0.0001, 0.001, 0.0001, 0.0005)
   make_pocketed_block_part(u32(48), u32(1), 0.100, 0.080, 0.040, 0.004, 0.012, 0.020, 0.014, 64, u32(9))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_wedge() -> u32 effects pure {
+  init_kernel(u32(113), 0.001, 0.001, 0.001, 0.002)
+  make_wedge_part(u32(49), u32(1), 1.6, 1.0, 0.8, u32(11))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_gable_roof() -> u32 effects pure {
+  init_kernel(u32(114), 0.001, 0.001, 0.001, 0.002)
+  make_gable_roof_part(u32(50), u32(1), 2.0, 1.6, 0.9, u32(18))
+  solve_mates()
+  return verify_all_gates()
+}
+
+action build_unit_gear_wheel() -> u32 effects pure {
+  init_kernel(u32(115), 0.001, 0.001, 0.001, 0.002)
+  make_gear_wheel_part(u32(51), u32(1), 0.95, 0.72, 0.28, 12, u32(20))
   solve_mates()
   return verify_all_gates()
 }

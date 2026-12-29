@@ -1,0 +1,35 @@
+# Parametric crate, coopered keg, and supply satchel prop cluster
+@model timber_crate_kit
+@unit m
+@look toon
+@budget max_tris=1024 max_verts=2048 max_extent=3.0
+
+@param crate_size = 0.92 [0.6..1.4]
+
+let s = crate_size
+pallet = chamfered_prism(2.04 * s, 1.24 * s, 0.12 * s, 0.04 * s) | material(stone_slate) | grounded
+foot = box(1.08 * s, 1.08 * s, 0.09 * s) | material(timber_dark) | mate(pallet.top -> bottom, offset=(-0.40 * s, 0, 0))
+crate_body = beveled_box(s, s, 0.72 * s, 0.035 * s) | material(timber_oak) | mate(foot.top -> bottom)
+for i in 0..2 {
+  let side = (2 * i - 1) * 0.45 * s
+  front_{i} = box(0.10 * s, 0.04 * s, 0.72 * s) | material(timber_dark) | mate(crate_body.port -> starboard, offset=(side, 0, 0))
+  rear_{i} = box(0.10 * s, 0.04 * s, 0.72 * s) | material(timber_dark) | mate(crate_body.starboard -> port, offset=(side, 0, 0))
+  right_{i} = box(0.04 * s, 0.10 * s, 0.72 * s) | material(timber_dark) | mate(crate_body.bow -> stern, offset=(0, side, 0))
+  left_{i} = box(0.04 * s, 0.10 * s, 0.72 * s) | material(timber_dark) | mate(crate_body.stern -> bow, offset=(0, side, 0))
+}
+rim = chamfered_prism(1.08 * s, 1.08 * s, 0.10 * s, 0.02 * s) | material(timber_dark) | mate(crate_body.top -> bottom)
+lid = box(0.86 * s, 0.86 * s, 0.025 * s) | material(deck_teak) | mate(rim.top -> bottom)
+clasp = box(0.15 * s, 0.04 * s, 0.10 * s) | material(brass_gear) | mate(rim.port -> starboard)
+
+lower_band = cylinder(0.33 * s, 0.07 * s, 12) | material(iron_forged) | mate(pallet.top -> bottom, offset=(0.58 * s, 0.19 * s, 0))
+keg = frustum(0.31 * s, 0.36 * s, 0.26 * s, 12) | material(timber_oak) | mate(lower_band.top -> bottom)
+hoop = cylinder(0.375 * s, 0.055 * s, 12) | material(iron_forged) | mate(keg.top -> bottom)
+staves = frustum(0.36 * s, 0.31 * s, 0.26 * s, 12) | material(timber_oak) | mate(hoop.top -> bottom)
+upper_band = cylinder(0.33 * s, 0.07 * s, 12) | material(iron_forged) | mate(staves.top -> bottom)
+bung_lid = cylinder(0.28 * s, 0.02 * s, 12) | material(deck_teak) | mate(upper_band.top -> bottom)
+pack = beveled_box(0.60 * s, 0.32 * s, 0.33 * s, 0.06 * s) | material(stone_moss) | mate(pallet.top -> bottom, offset=(0.55 * s, -0.39 * s, 0))
+flap = beveled_box(0.62 * s, 0.36 * s, 0.09 * s, 0.025 * s) | material(deck_teak) | mate(pack.top -> bottom)
+buckle = box(0.09 * s, 0.04 * s, 0.14 * s) | material(brass_gear) | mate(pack.port -> starboard, offset=(0, 0.07 * s, 0))
+
+socket top_mount on lid.top offset=(0, 0, 0.05)
+collider box auto

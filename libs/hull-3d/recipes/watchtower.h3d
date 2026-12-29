@@ -1,0 +1,49 @@
+# Parametric timber watchtower with rotatable turret barrel & lantern socket
+@model watchtower
+@unit m
+@look toon
+@budget max_tris=2048 max_verts=4096 max_extent=6.0
+
+@param base_w = 1.9 [1.4..2.8]
+@param shaft_h = 2.4 [1.6..3.6]
+@param deck_w = 2.2 [1.6..3.0]
+
+let span = min(base_w, deck_w)
+let corner = span * 0.31
+let edge = deck_w / 2 - 0.12
+plinth = chamfered_prism(base_w, base_w, 0.26, 0.08) | material(stone_slate) | paint(bottom, stone_moss) | grounded
+foundation = chamfered_prism(base_w * 0.87, base_w * 0.87, 0.22, 0.05) | material(stone_slate) | mate(plinth.top -> bottom)
+for i in 0..4 {
+  let x = corner * (2 * (i % 2) - 1)
+  let y = corner * (2 * floor(i / 2) - 1)
+  shoe_{i} = chamfered_prism(0.31, 0.31, 0.18, 0.03) | material(iron_forged) | mate(foundation.top -> bottom, offset=(x, y, 0))
+  post_{i} = beveled_box(0.23, 0.23, shaft_h - 0.18, 0.02) | material(timber_dark) | mate(shoe_{i}.top -> bottom)
+}
+tie_front = box(corner * 2 - 0.23, 0.15, 0.16) | material(timber_oak) | mate(post_0.bow -> stern, offset=(0.33 - shaft_h / 2, 0, 0))
+tie_back = box(corner * 2 - 0.23, 0.15, 0.16) | material(timber_oak) | mate(post_2.bow -> stern, offset=(0.33 - shaft_h / 2, 0, 0))
+for j in 0..2 {
+  side_tie_{j} = box(0.15, corner * 2 - 0.23, 0.16) | material(timber_oak) | mate(post_{j}.starboard -> port, offset=(0, shaft_h / 2 - 0.33, 0))
+  joist_{j} = box(0.30, deck_w, 0.17) | material(timber_oak) | mate(post_{j}.top -> bottom, offset=(0, corner, 0))
+}
+deck = chamfered_prism(deck_w, deck_w, 0.20, 0.04) | material(timber_dark) | paint(top, deck_teak) | mate(joist_0.top -> bottom, offset=(corner, 0, 0))
+for k in 0..2 {
+  let side = k * 2 - 1
+  rail_{k} = beveled_box(edge * 2 + 0.14, 0.14, 0.32, 0.02) | material(timber_oak) | paint(top, timber_dark) | mate(deck.top -> bottom, offset=(0, side * edge, 0))
+  end_{k} = beveled_box(0.14, edge * 2 - 0.14, 0.32, 0.02) | material(timber_oak) | paint(top, timber_dark) | mate(deck.top -> bottom, offset=(side * edge, 0, 0))
+}
+lantern_post = box(0.14, 0.14, 0.52) | material(timber_dark) | mate(rail_1.top -> bottom, offset=(-edge, 0, 0))
+lantern_orb = frustum(0.14, 0.16, 0.26, 8) | material(lantern_amber) | mate(lantern_post.top -> bottom)
+lantern_cap = frustum(0.22, 0.045, 0.15, 8) | material(copper_verdigris) | mate(lantern_orb.top -> bottom)
+
+turret_base = frustum(0.47, 0.39, 0.32, 16) | material(iron_forged) | mate(deck.top -> bottom)
+turret_housing = beveled_box(0.62, 0.40, 0.38, 0.045) | material(brass_gear) | mate(turret_base.top -> bottom)
+for b in 0..2 {
+  fork_{b} = beveled_box(0.28, 0.12, 0.48, 0.025) | material(iron_forged) | mate(turret_base.top -> bottom, offset=(0, (2 * b - 1) * 0.26, 0))
+}
+collar = cylinder(0.17, 0.26, 12) | material(iron_forged) | mate(turret_housing.bow -> bottom)
+turret_barrel = cylinder(0.105, deck_w * 0.40, 12) | material(cast_steel) | mate(collar.top -> bottom)
+muzzle_ring = cylinder(0.14, 0.13, 12) | material(brass_gear) | paint(top, iron_forged) | mate(turret_barrel.top -> bottom)
+
+socket turret_muzzle on muzzle_ring.top offset=(0, 0, 0.05)
+socket lantern_light on lantern_orb.top offset=(0, 0, -0.13)
+collider box auto

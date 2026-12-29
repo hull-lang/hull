@@ -1,0 +1,48 @@
+# Parametric riverside waterwheel sawmill with timber paddle wheel
+@model waterwheel_mill
+@unit m
+@look toon
+@budget max_tris=2048 max_verts=4096 max_extent=6.0
+
+@param base_w = 2.4 [1.6..3.4]
+@param body_h = 1.6 [1.1..2.4]
+@param wheel_r = 1.05 [0.7..1.4]
+@param roof_h = 0.95 [0.55..1.4]
+
+# Keep a full paddle radius plus 14 cm beneath the axle.
+let rise = max(0.45, wheel_r + 0.14 - body_h / 2)
+let face = base_w * 0.82
+let jamb = base_w * 0.19
+plinth = chamfered_prism(base_w, base_w * 0.85, rise, 0.06) | material(stone_slate) | paint(bottom, stone_moss) | grounded
+millhouse = beveled_box(face, base_w * 0.72, body_h, 0.05) | material(timber_oak) | paint(port, timber_dark) | mate(plinth.top -> bottom)
+roof = gable_roof(base_w * 0.96, base_w * 0.86, roof_h) | material(roof_shingle) | paint(bow, timber_dark) | paint(stern, timber_dark) | mate(millhouse.top -> bottom)
+chimney = chamfered_prism(0.36, 0.36, 0.58, 0.04) | material(stone_slate) | mate(roof.top -> bottom, offset=(-base_w * 0.21, 0, 0))
+chimney_cap = beveled_box(0.46, 0.46, 0.12, 0.03) | material(iron_forged) | mate(chimney.top -> bottom)
+
+axle_hub = cylinder(0.17, 0.44, 16) | material(iron_forged) | mate(millhouse.port -> bottom)
+waterwheel = gear_wheel(wheel_r, wheel_r * 0.79, 0.38, 12) | material(timber_oak) | paint(outer_rim, brass_gear) | mate(axle_hub.top -> bottom)
+rim = cylinder(wheel_r * 0.78, 0.055, 32) | material(brass_gear) | mate(waterwheel.top -> bottom)
+wheel_face = cylinder(wheel_r * 0.69, 0.04, 32) | material(timber_dark) | mate(rim.top -> bottom)
+for i in 0..8 {
+  let a = i * 45
+  spoke_{i} = box(wheel_r * 0.47, wheel_r * 0.10, 0.065) | material(timber_oak) | mate(wheel_face.top -> bottom, offset=(wheel_r * 0.45 * cosd(a), wheel_r * 0.45 * sind(a), 0), rot=(0, 0, a))
+}
+hub_cap = frustum(wheel_r * 0.21, wheel_r * 0.16, 0.15, 16) | material(brass_gear) | mate(wheel_face.top -> bottom)
+axle_pin = cylinder(wheel_r * 0.09, 0.055, 8) | material(iron_forged) | mate(hub_cap.top -> bottom)
+
+step = beveled_box(0.34, 0.72, 0.19, 0.025) | material(stone_slate) | mate(plinth.bow -> stern, offset=(rise / 2 - 0.095, -jamb, 0))
+door_frame = box(0.085, 0.46, 0.88) | material(timber_dark) | mate(millhouse.bow -> stern, offset=(0.44 - body_h / 2, -jamb, 0))
+for j in 0..2 {
+  post_{j} = box(0.12, 0.075, 0.88) | material(deck_teak) | mate(millhouse.bow -> stern, offset=(0.44 - body_h / 2, -jamb + (2 * j - 1) * 0.2675, 0))
+}
+lintel = beveled_box(0.17, 0.69, 0.11, 0.015) | material(timber_dark) | mate(door_frame.top -> bottom, offset=(0.043, 0, 0))
+latch = cylinder(0.046, 0.05, 8) | material(brass_gear) | mate(door_frame.bow -> bottom, offset=(0, 0.14, 0))
+window_frame = box(0.075, 0.46, 0.49) | material(timber_dark) | mate(millhouse.bow -> stern, offset=(0.07, jamb, 0))
+window = box(0.035, 0.37, 0.40) | material(lantern_amber) | mate(window_frame.bow -> stern)
+mullion = box(0.035, 0.04, 0.40) | material(timber_dark) | mate(window.bow -> stern)
+sill = box(0.17, 0.50, 0.065) | material(timber_dark) | mate(window_frame.bottom -> top, offset=(0.05, 0, 0))
+
+socket wheel_axle on waterwheel.top
+socket chimney_smoke on chimney_cap.top offset=(0, 0, 0.1)
+socket interact on door_frame.bow offset=(0, 0, 0.2)
+collider box auto
