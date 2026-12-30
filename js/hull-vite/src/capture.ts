@@ -147,6 +147,11 @@ export interface HeadlessDeviceLike
   > {
   readonly queue: HeadlessQueueLike;
   readonly features?: ReadonlySet<string>;
+  readonly limits?: {
+    readonly maxStorageBufferBindingSize?: number;
+    readonly maxBufferSize?: number;
+    readonly maxComputeWorkgroupsPerDimension?: number;
+  };
   createCommandEncoder(descriptor?: GPUCommandEncoderDescriptor): HeadlessCommandEncoderLike;
   createShaderModule(descriptor: GPUShaderModuleDescriptor): GPUShaderModule;
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline;
@@ -830,7 +835,7 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
   const { device, ownsDevice } = opts.device
     ? { device: opts.device, ownsDevice: false }
     : await acquireHeadlessDevice(root);
-  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device);
+  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device, width, height, "rgba8");
   const accum = useAccum && !useGpuAccum ? new Float32Array(width * height * 4) : null;
   const rgbaOut = useAccum && !useGpuAccum ? new Uint8Array(width * height * 4) : null;
   const guard = installGpuLeakGuard(device, { exposeGlobal: false });

@@ -242,7 +242,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
   const { device, ownsDevice } = opts.device
     ? { device: opts.device, ownsDevice: false }
     : await acquireHeadlessDevice(root);
-  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device);
+  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device, width, height, tenBit ? "rgb48le" : "rgba8");
   const accum = useAccum && !useGpuAccum ? new Float32Array(width * height * 4) : null;
   const pipeOut = useAccum && !useGpuAccum ? new Uint8Array(width * height * (tenBit ? 6 : 4)) : null;
   const guard = installGpuLeakGuard(device, { exposeGlobal: false });

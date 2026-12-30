@@ -81,7 +81,7 @@ function mapDisplayRgb(
     return agxTonemapSrgb(r, g, b, exposure);
   }
   if (tonemap === "srgb") {
-    const e = Math.max(exposure, 0.0001);
+    const e = Number.isFinite(exposure) ? Math.max(exposure, 0.0001) : 1.0;
     return [linearToSrgb(r * e), linearToSrgb(g * e), linearToSrgb(b * e)];
   }
   const c = (v: number): number => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));

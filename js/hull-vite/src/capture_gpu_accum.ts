@@ -1,6 +1,6 @@
 // GPU-side scene-linear HDR/SDR sub-frame accumulation and display-referred AgX / sRGB / RGB48LE resolve.
 // Eliminates per-subframe GPU->CPU readbacks and CPU float16/AgX loops on real WebGPU (Dawn/Metal/Vulkan)
-// devices while preserving bit-accurate parity with `capture_hdr.ts`.
+// devices while preserving <= 1 LSB color parity and exact RGB48LE binary packing with `capture_hdr.ts`.
 
 import type {
   HeadlessCommandEncoderLike,
@@ -13,6 +13,10 @@ const BUF_COPY_SRC = 0x0004;
 const BUF_COPY_DST = 0x0008;
 const BUF_UNIFORM = 0x0040;
 const BUF_STORAGE = 0x0080;
+
+const DEFAULT_MAX_STORAGE_BINDING = 134_217_728; // Core WebGPU 128 MiB
+const DEFAULT_MAX_BUFFER_SIZE = 268_435_456; // Core WebGPU 256 MiB
+const DEFAULT_MAX_WORKGROUPS_PER_DIM = 65_535; // Core WebGPU limit
 
 export const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
 
@@ -111,7 +115,7 @@ fn accumulate_subframe(@builtin(global_invocation_id) gid: vec3<u32>) {
     sanitize_f32(raw.x, 0.0),
     sanitize_f32(raw.y, 0.0),
     sanitize_f32(raw.z, 0.0),
-    sanitize_f32(raw.w, 1.0),
+    sanitize_f32(raw.w, 0.0),
   );
   if (params.is_hdr == 0u) {
     val = vec4<f32>(srgb_to_linear_ch(val.x), srgb_to_linear_ch(val.y), srgb_to_linear_ch(val.z), clamp(val.w, 0.0, 1.0));
@@ -124,17 +128,16 @@ fn accumulate_subframe(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(8, 8, 1)
 fn resolve_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pixel_count = params.width * params.height;
-  let i = gid.x;
-  if (i >= pixel_count) {
+  if (gid.x >= params.width || gid.y >= params.height) {
     return;
   }
+  let i = gid.y * params.width + gid.x;
   let inv = 1.0 / f32(max(params.subframe_count, 1u));
   let avg = accum_buf[i] * inv;
   let rgb = map_display_rgb(avg.xyz);
-  let a = clamp(sanitize_f32(avg.w, 1.0), 0.0, 1.0);
+  let a = clamp(sanitize_f32(avg.w, 0.0), 0.0, 1.0);
   let r8 = u32(clamp(floor(rgb.x * 255.0 + 0.5), 0.0, 255.0));
   let g8 = u32(clamp(floor(rgb.y * 255.0 + 0.5), 0.0, 255.0));
   let b8 = u32(clamp(floor(rgb.z * 255.0 + 0.5), 0.0, 255.0));
@@ -143,9 +146,13 @@ fn resolve_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64, 1, 1)
-fn resolve_rgb48le(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn resolve_rgb48le(
+  @builtin(workgroup_id) wgid: vec3<u32>,
+  @builtin(num_workgroups) num_wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
   let pair_count = (params.width * params.height) / 2u;
-  let pair = gid.x;
+  let pair = (wgid.y * num_wg.x + wgid.x) * 64u + lid.x;
   if (pair >= pair_count) {
     return;
   }
@@ -169,19 +176,76 @@ fn resolve_rgb48le(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 export interface GpuFrameAccumulator {
   readonly outByteLength: number;
+  readonly resolveDispatch: readonly [number, number];
   writeSubframeParams(subframeIndex: number): void;
   encodeAccumulate(encoder: HeadlessCommandEncoderLike): void;
-  writeResolveParams(): void;
   encodeResolveTo(encoder: HeadlessCommandEncoderLike, dstReadback: HeadlessReadbackBufferLike): void;
   dispose(): void;
 }
 
-export function supportsGpuFrameAccumulator(device: HeadlessDeviceLike): boolean {
-  return (
-    typeof device.createComputePipeline === "function" &&
-    typeof device.createShaderModule === "function" &&
-    typeof device.createBindGroup === "function"
-  );
+/** Computes a 2D dispatch grid strictly within WebGPU's `maxWorkgroupsPerDim` limit. */
+export function computeResolveDispatch2D(
+  width: number,
+  height: number,
+  outputFormat: GpuResolveFormat,
+  maxWorkgroupsPerDim = DEFAULT_MAX_WORKGROUPS_PER_DIM,
+): readonly [number, number] {
+  const cap = Math.max(1, Math.floor(maxWorkgroupsPerDim));
+  if (outputFormat === "rgba8") {
+    return [Math.ceil(width / 8), Math.ceil(height / 8)];
+  }
+  const totalPairs = Math.floor((width * height) / 2);
+  const totalWg = Math.max(1, Math.ceil(totalPairs / 64));
+  const wgX = Math.min(totalWg, cap);
+  const wgY = Math.ceil(totalWg / wgX);
+  return [wgX, wgY];
+}
+
+export function supportsGpuFrameAccumulator(
+  device: HeadlessDeviceLike,
+  width: number,
+  height: number,
+  outputFormat: GpuResolveFormat,
+): boolean {
+  if (
+    typeof device.createComputePipeline !== "function" ||
+    typeof device.createShaderModule !== "function" ||
+    typeof device.createBindGroup !== "function"
+  ) {
+    return false;
+  }
+  const pixelCount = width * height;
+  if (pixelCount <= 0 || (outputFormat === "rgb48le" && pixelCount % 2 !== 0)) {
+    return false;
+  }
+  const accumBytes = Math.max(16, pixelCount * 16);
+  const outBytes = outputFormat === "rgb48le" ? pixelCount * 6 : pixelCount * 4;
+  const maxStorageBinding = device.limits?.maxStorageBufferBindingSize ?? DEFAULT_MAX_STORAGE_BINDING;
+  const maxBufferSize = device.limits?.maxBufferSize ?? DEFAULT_MAX_BUFFER_SIZE;
+  const maxWgPerDim = device.limits?.maxComputeWorkgroupsPerDimension ?? DEFAULT_MAX_WORKGROUPS_PER_DIM;
+  if (
+    accumBytes > maxStorageBinding ||
+    accumBytes > maxBufferSize ||
+    outBytes > maxStorageBinding ||
+    outBytes > maxBufferSize
+  ) {
+    return false;
+  }
+  const [rwgX, rwgY] = computeResolveDispatch2D(width, height, outputFormat, maxWgPerDim);
+  if (
+    Math.ceil(width / 8) > maxWgPerDim ||
+    Math.ceil(height / 8) > maxWgPerDim ||
+    rwgX > maxWgPerDim ||
+    rwgY > maxWgPerDim
+  ) {
+    return false;
+  }
+  // Probe command encoder capability before enabling GPU path so partial mock devices fall back cleanly.
+  const probeEnc = device.createCommandEncoder();
+  const hasEncoderOps =
+    typeof probeEnc.beginComputePass === "function" && typeof probeEnc.copyBufferToBuffer === "function";
+  probeEnc.finish();
+  return hasEncoderOps;
 }
 
 function tonemapToU32(tonemap: HdrTonemapMode): number {
@@ -210,6 +274,8 @@ export function createGpuFrameAccumulator(opts: {
     throw new RangeError(`GpuFrameAccumulator rgb48le requires even pixel count (got ${width}x${height})`);
   }
   const outByteLength = outputFormat === "rgb48le" ? pixelCount * 6 : pixelCount * 4;
+  const maxWgPerDim = device.limits?.maxComputeWorkgroupsPerDimension ?? DEFAULT_MAX_WORKGROUPS_PER_DIM;
+  const resolveDispatch = computeResolveDispatch2D(width, height, outputFormat, maxWgPerDim);
   const owned: HeadlessReadbackBufferLike[] = [];
 
   let paramsBuf: HeadlessReadbackBufferLike;
@@ -291,11 +357,10 @@ export function createGpuFrameAccumulator(opts: {
   let disposed = false;
   const wgX = Math.ceil(width / 8);
   const wgY = Math.ceil(height / 8);
-  const resolveWorkgroups =
-    outputFormat === "rgb48le" ? Math.ceil(pixelCount / 2 / 64) : Math.ceil(pixelCount / 64);
 
   return {
     outByteLength,
+    resolveDispatch,
     writeSubframeParams(subframeIndex: number): void {
       if (disposed) return;
       paramsU32[2] = subframeIndex >>> 0;
@@ -311,11 +376,6 @@ export function createGpuFrameAccumulator(opts: {
       pass.dispatchWorkgroups(wgX, wgY, 1);
       pass.end();
     },
-    writeResolveParams(): void {
-      if (disposed) return;
-      paramsU32[2] = Math.max(0, subframes - 1) >>> 0;
-      device.queue.writeBuffer(paramsBuf, 0, paramsBytes);
-    },
     encodeResolveTo(encoder: HeadlessCommandEncoderLike, dstReadback: HeadlessReadbackBufferLike): void {
       if (
         disposed ||
@@ -327,7 +387,7 @@ export function createGpuFrameAccumulator(opts: {
       const pass = encoder.beginComputePass({ label: `hull-resolve-${outputFormat}` });
       pass.setPipeline(resolvePipeline);
       pass.setBindGroup(0, resolveBg);
-      pass.dispatchWorkgroups(resolveWorkgroups, 1, 1);
+      pass.dispatchWorkgroups(resolveDispatch[0], resolveDispatch[1], 1);
       pass.end();
       encoder.copyBufferToBuffer(outBuf, 0, dstReadback, 0, outByteLength);
     },

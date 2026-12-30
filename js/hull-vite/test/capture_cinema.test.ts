@@ -2,11 +2,17 @@ import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
 import { agxTonemapSrgb } from "@hull-lang/sdk";
-import { createGpuFrameAccumulator, GPU_FRAME_ACCUM_WGSL } from "../src/capture_gpu_accum";
+import {
+  computeResolveDispatch2D,
+  createGpuFrameAccumulator,
+  GPU_FRAME_ACCUM_WGSL,
+  supportsGpuFrameAccumulator,
+} from "../src/capture_gpu_accum";
 import {
   alignBytesPerRow,
   captureHeadlessFrames,
@@ -561,7 +567,43 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
     }
   }, 20_000);
 
-  it("validates GPU_FRAME_ACCUM_WGSL with hull check --wgsl --json and rolls back cleanly on partial-init fault", () => {
+  it("enforces 2D 4K dispatch bounds, storage buffer limits, incomplete-device fallback, WGSL checks, and fault rollback", () => {
+    // 1. 2D dispatch stays strictly <= 65535 per dimension at 4K UHD, DCI 4K, and 8K for both rgba8 & rgb48le
+    for (const [w, h] of [[2048, 2048], [3840, 2160], [4096, 2160], [7680, 4320]] as const) {
+      const [rx, ry] = computeResolveDispatch2D(w, h, "rgba8");
+      expect(rx).toBeLessThanOrEqual(65535);
+      expect(ry).toBeLessThanOrEqual(65535);
+      expect(rx * 8).toBeGreaterThanOrEqual(w);
+      expect(ry * 8).toBeGreaterThanOrEqual(h);
+      const [px, py] = computeResolveDispatch2D(w, h, "rgb48le");
+      expect(px).toBeLessThanOrEqual(65535);
+      expect(py).toBeLessThanOrEqual(65535);
+      expect(px * py * 64).toBeGreaterThanOrEqual((w * h) / 2);
+    }
+
+    // 2. Storage buffer binding limit check: DCI 4K (141.5 MB) rejected at 128 MiB default, accepted at 256 MiB
+    const base = createCinemaMockDevice(() => {}).device;
+    const makeComputeDev = (maxStorage: number, hasComputePass: boolean, hasCopyBuf: boolean): HeadlessDeviceLike => ({
+      ...base,
+      limits: { maxStorageBufferBindingSize: maxStorage, maxBufferSize: Math.max(maxStorage, 268_435_456) },
+      createComputePipeline() { throw new Error("not called"); },
+      createCommandEncoder() {
+        const enc = base.createCommandEncoder();
+        return {
+          ...enc,
+          ...(hasComputePass ? { beginComputePass() { throw new Error("not called"); } } : {}),
+          ...(hasCopyBuf ? { copyBufferToBuffer() {} } : {}),
+        };
+      },
+    });
+    expect(supportsGpuFrameAccumulator(makeComputeDev(134_217_728, true, true), 3840, 2160, "rgba8")).toBe(true);
+    expect(supportsGpuFrameAccumulator(makeComputeDev(134_217_728, true, true), 4096, 2160, "rgb48le")).toBe(false);
+    expect(supportsGpuFrameAccumulator(makeComputeDev(268_435_456, true, true), 4096, 2160, "rgb48le")).toBe(true);
+    // Partial mock devices missing beginComputePass or copyBufferToBuffer fall back cleanly to CPU
+    expect(supportsGpuFrameAccumulator(makeComputeDev(134_217_728, false, true), 64, 64, "rgba8")).toBe(false);
+    expect(supportsGpuFrameAccumulator(makeComputeDev(134_217_728, true, false), 64, 64, "rgba8")).toBe(false);
+
+    // 3. Offline WGSL verification
     const hullBin = resolve(import.meta.dir, "../../../zig-out/bin/hull");
     if (existsSync(hullBin)) {
       const dir = mkdtempSync(join(tmpdir(), "hull-vite-gpu-accum-wgsl-"));
@@ -579,10 +621,9 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
       }
     }
 
-    // Transactional rollback: fail on 3rd createBuffer -> first 2 buffers MUST be destroyed!
+    // 4. Transactional rollback: fail on 3rd createBuffer -> first 2 buffers MUST be destroyed!
     let liveBufs = 0;
     let createCount = 0;
-    const base = createCinemaMockDevice(() => {}).device;
     const dummyTex = base.createTexture({ size: { width: 16, height: 16 }, format: "rgba16float", usage: 0x15 });
     const dummyView = dummyTex.createView();
     const faultDev: HeadlessDeviceLike = {
@@ -622,13 +663,17 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
     }
   });
 
-  it("matches CPU HDR->AgX and 10-bit RGB48LE encode on real Dawn/Metal GPU with 0/0/0 leaks", async () => {
-    const dawnCandidates = [
-      resolve(import.meta.dir, "../../../../examples/cosmos/node_modules/webgpu/index.js"),
-      resolve(import.meta.dir, "../node_modules/webgpu/index.js"),
-    ];
-    const dawnPath = dawnCandidates.find((p) => existsSync(p));
-    if (!dawnPath) return;
+  it("matches CPU HDR->AgX and 10-bit RGB48LE encode on real Dawn/Metal GPU when webgpu is installed", async () => {
+    const req = createRequire(import.meta.url);
+    let dawnPath: string | null = process.env["HULL_DAWN_WEBGPU_PATH"] ?? null;
+    if (!dawnPath) {
+      try {
+        dawnPath = req.resolve("webgpu");
+      } catch {
+        dawnPath = null;
+      }
+    }
+    if (!dawnPath || !existsSync(dawnPath)) return;
 
     const isHeadlessDev = (v: unknown): v is HeadlessDeviceLike =>
       typeof v === "object" &&
