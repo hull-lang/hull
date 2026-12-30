@@ -90,6 +90,8 @@ pub fn parseBarrier(low: *Lowerer, tok: usize, name: []const u8) CompileError!Ex
         return low.unsupported(tok, "barrier builtins (`workgroup_barrier`, `storage_barrier`) require `@compute`", "Call barriers only inside `@compute fn` or compute-only `@gpu_fn` helpers.");
     }
     try closeCall(low, false);
+    low.loop_has_sync = true;
+    low.fn_has_sync = true;
     const wgsl_name = if (std.mem.eql(u8, name, "workgroup_barrier")) "workgroupBarrier" else "storageBarrier";
     return finish(low, tok, wgsl_name, .void_t, &.{}, false);
 }
@@ -103,6 +105,8 @@ fn requireSubgroupStage(low: *Lowerer, tok: usize) CompileError!void {
 pub fn parseSubgroupUnary(low: *Lowerer, tok: usize, name: []const u8) CompileError!Expr {
     try requireSubgroupStage(low, tok);
     low.uses_subgroups = true;
+    low.loop_has_sync = true;
+    low.fn_has_sync = true;
     const a = try parseArg(low, null);
     try closeCall(low, true);
     if (a.ty == .bool_t or a.ty == .mat4_t or a.ty == .struct_t or a.ty == .void_t) {
@@ -120,6 +124,8 @@ pub fn parseSubgroupUnary(low: *Lowerer, tok: usize, name: []const u8) CompileEr
 pub fn parseSubgroupElect(low: *Lowerer, tok: usize) CompileError!Expr {
     try requireSubgroupStage(low, tok);
     low.uses_subgroups = true;
+    low.loop_has_sync = true;
+    low.fn_has_sync = true;
     try closeCall(low, false);
     return finish(low, tok, "subgroupElect", .bool_t, &.{}, false);
 }
@@ -127,6 +133,8 @@ pub fn parseSubgroupElect(low: *Lowerer, tok: usize) CompileError!Expr {
 pub fn parseSubgroupBroadcast(low: *Lowerer, tok: usize) CompileError!Expr {
     try requireSubgroupStage(low, tok);
     low.uses_subgroups = true;
+    low.loop_has_sync = true;
+    low.fn_has_sync = true;
     const v = try parseArg(low, null);
     if (!low.accept(.comma)) return low.fail(low.pos, error.ArityMismatch, arity_message);
     if (low.peek() == .r_paren) return low.fail(low.pos, error.ArityMismatch, arity_message);

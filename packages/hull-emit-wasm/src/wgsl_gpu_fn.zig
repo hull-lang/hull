@@ -335,10 +335,7 @@ fn parseGpuFn(
     };
 }
 
-pub const ExtFlags = struct {
-    uses_f16: bool = false,
-    uses_subgroups: bool = false,
-};
+pub const ExtFlags = low_mod.ExtFlags;
 
 /// Emits all reachable `@gpu_fn` definitions into `out` in callee-first order,
 /// stripping table parameters from each WGSL function signature.
@@ -372,6 +369,7 @@ pub fn emitGpuFns(
         }
         reachable.all_sigs[info.sig_idx].inlined_bytes = low.inlined_bytes +| (out.items.len - start);
         if (low.atomic_add_count > 0) reachable.all_sigs[info.sig_idx].has_side_effects = true;
+        if (low.fn_has_sync) reachable.all_sigs[info.sig_idx].has_sync = true;
     }
 }
 

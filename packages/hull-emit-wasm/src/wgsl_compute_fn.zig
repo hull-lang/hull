@@ -111,6 +111,7 @@ pub fn emitComputeWgsl(
     try gpu_fn.checkReferencedTablesReservedCols(source, unit, all_ref_tables, diag_out);
 
     const bound_tables = all_ref_tables[0..bindings.items.len];
+    var ext_flags: gpu_fn.ExtFlags = .{};
     const emitted_shared = try wgsl_structs.appendFilteredStructsWithShared(
         gpa,
         arena,
@@ -119,16 +120,10 @@ pub fn emitComputeWgsl(
         bound_tables,
         source,
         unit,
+        &ext_flags,
         diag_out,
     );
     @memcpy(reachable.all_sigs[0..emitted_shared.len], emitted_shared);
-
-    var ext_flags: gpu_fn.ExtFlags = .{};
-    for (bound_tables) |tbl| {
-        for (tbl.columns.items) |*c| if (c.elem_type.isHalf()) {
-            ext_flags.uses_f16 = true;
-        };
-    }
 
     try body.append(gpa, '\n');
     for (bindings.items, 0..) |b, i| {
@@ -374,7 +369,7 @@ fn emitKernel(low: *Lowerer, layout: *const pir.SlabLayout, unit: *const syntax.
             }
         }
     }
-    low.unroll_loops = k.builtins.len == 0;
+    low.unroll_mode = if (k.builtins.len == 0) .full else .builtin_inner;
     try stmt_mod.emitBody(low);
     try low.write("}}\n", .{});
 }

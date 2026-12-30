@@ -10,6 +10,7 @@ const pir = @import("wasm_prog_ir.zig");
 const val = @import("wgsl_value.zig");
 const low_mod = @import("wgsl_lower.zig");
 const expr_mod = @import("wgsl_expr.zig");
+const loop_u32 = @import("wgsl_loop_u32.zig");
 const unroll_mod = @import("wgsl_unroll.zig");
 
 const lexer = syntax.lexer;
@@ -177,30 +178,50 @@ fn emitIf(low: *Lowerer, depth: usize) CompileError!bool {
 
 fn emitWhile(low: *Lowerer, depth: usize) CompileError!void {
     low.pos += 1;
+    low.loop_has_inner_loop = true;
     const cond = try parseCondition(low);
     try low.writeIndent(depth);
     try low.write("while ({s}) ", .{cond.text});
     _ = try emitLoopBody(low, depth);
 }
 
-/// Returns true if every pass runs to the end of the body: no `break`, `continue`, or final `return`.
-fn emitLoopBody(low: *Lowerer, depth: usize) CompileError!bool {
-    const outer = low.has_loop_exit;
-    defer low.has_loop_exit = outer;
+const LoopBodyResult = struct {
+    is_straight: bool,
+    has_sync: bool,
+    has_inner_loop: bool,
+};
+
+/// Returns straight-line status (no `break`, `continue`, or final `return`), whether any
+/// barrier or subgroup op occurred inside the body, and whether any nested loop appeared inside.
+fn emitLoopBody(low: *Lowerer, depth: usize) CompileError!LoopBodyResult {
+    const outer_exit = low.has_loop_exit;
+    const outer_sync = low.loop_has_sync;
+    const outer_inner = low.loop_has_inner_loop;
+    defer low.has_loop_exit = outer_exit;
     low.has_loop_exit = false;
+    low.loop_has_sync = false;
+    low.loop_has_inner_loop = false;
     low.loop_depth += 1;
     const falls_through = try emitBlock(low, depth);
     low.loop_depth -= 1;
+    const body_sync = low.loop_has_sync;
+    const body_inner = low.loop_has_inner_loop;
+    low.loop_has_sync = outer_sync or body_sync;
+    low.loop_has_inner_loop = outer_inner or true;
     try low.write("\n", .{});
-    return falls_through and !low.has_loop_exit;
+    return .{ .is_straight = falls_through and !low.has_loop_exit, .has_sync = body_sync, .has_inner_loop = body_inner };
 }
 
-/// `for i in a..b`. The loop variable is i32 and Wasm evaluates `b` once, before the first pass.
+/// `for i in a..b`. Uses `u32` via `wgsl_loop_u32.selectForLoopTy`; otherwise `i32`.
+/// Evaluates `b` once before the first pass.
 fn emitFor(low: *Lowerer, depth: usize) CompileError!void {
     low.pos += 1;
     const name_tok = try low.expectWord("expected a loop variable after `for`");
+    const name = low.sliceAt(name_tok);
     try low.expect(.kw_in, "expected `in` after the loop variable");
-    const first = try expr_mod.parseExprAs(low, .i32_t);
+    low.skipComments();
+    const first_tok = low.pos;
+    const first_raw = try expr_mod.parseExpr(low, null);
 
     low.skipComments();
     const range_tok = low.pos;
@@ -208,34 +229,42 @@ fn emitFor(low: *Lowerer, depth: usize) CompileError!void {
     const is_inclusive = low.pos < low.limit and low.tags[low.pos] == .eq and low.starts[range_tok] + 2 == low.starts[low.pos];
     if (is_inclusive) low.pos += 1;
 
-    const last = try expr_mod.parseExprAs(low, .i32_t);
+    low.skipComments();
+    const last_tok = low.pos;
+    const last_raw = try expr_mod.parseExpr(low, null);
+
+    const loop_ty = loop_u32.selectForLoopTy(low, name, first_raw, last_raw, is_inclusive);
+
+    const first = try low.coerce(first_tok, first_raw, loop_ty);
+    const last = try low.coerce(last_tok, last_raw, loop_ty);
     // The body can change an unstable bound, so evaluate that bound before the loop.
     const bound = if (last.stable) try low.operand(last, 9) else blk: {
         const hoisted = try low.text("_hull_end_{d}", .{low.loop_bound_count});
         low.loop_bound_count += 1;
         try low.writeIndent(depth);
-        try low.write("let {s}: i32 = {s};\n", .{ hoisted, last.text });
+        try low.write("let {s}: {s} = {s};\n", .{ hoisted, loop_ty.wgsl(), last.text });
         break :blk hoisted;
     };
 
     low.pushScope();
     defer low.popScope();
-    try low.declareLocal(name_tok, .i32_t, true);
-    const name = low.sliceAt(name_tok);
+    try low.declareLocal(name_tok, loop_ty, true);
     const header = low.out.items.len;
+    const step: []const u8 = if (loop_ty == .u32_t) "1u" else "1";
     try low.writeIndent(depth);
-    try low.write("for (var {s}: i32 = {s}; {s} {s} {s}; {s} += 1) ", .{
-        name, first.text, name, if (is_inclusive) "<=" else "<", bound, name,
+    try low.write("for (var {s}: {s} = {s}; {s} {s} {s}; {s} += {s}) ", .{
+        name, loop_ty.wgsl(), first.text, name, if (is_inclusive) "<=" else "<", bound, name, step,
     });
     const body = low.out.items.len + "{\n".len;
     const outer_inlined = low.inlined_bytes;
     low.inlined_bytes = 0;
-    const is_straight = try emitLoopBody(low, depth);
+    const loop_res = try emitLoopBody(low, depth);
     const inlined = low.inlined_bytes;
     low.inlined_bytes = outer_inlined +| inlined;
 
     const is_assigned = low.locals.items[low.locals.items.len - 1].is_assigned;
-    if (!low.unroll_loops or !is_straight or is_assigned) return;
+    if (low.unroll_mode == .none or !loop_res.is_straight or is_assigned) return;
+    if (low.unroll_mode == .builtin_inner and (loop_res.has_sync or loop_res.has_inner_loop or inlined > 0)) return;
     const range = unroll_mod.Range.of(first, last, is_inclusive) orelse return;
     const copies = try unroll_mod.unroll(low, .{
         .name = name,
@@ -244,6 +273,9 @@ fn emitFor(low: *Lowerer, depth: usize) CompileError!void {
         .body = body,
         .inlined_bytes = inlined,
         .depth = depth,
+        .is_u32 = loop_ty == .u32_t,
+        .max_trips = if (low.unroll_mode == .builtin_inner) unroll_mod.MAX_BUILTIN_INNER_TRIPS else unroll_mod.MAX_FULL_TRIPS,
+        .forbid_nested_loops = low.unroll_mode == .builtin_inner,
     });
     low.inlined_bytes = outer_inlined +| inlined *| copies;
 }

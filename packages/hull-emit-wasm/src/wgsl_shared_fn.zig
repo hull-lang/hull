@@ -153,6 +153,7 @@ pub fn appendSharedFnsWgsl(
     out: *std.ArrayList(u8),
     source: []const u8,
     unit: *const syntax.ParsedUnit,
+    ext_flags: ?*low_mod.ExtFlags,
     diag_out: ?*CompileDiag,
 ) CompileError![]const FnSig {
     const sigs = try collectSigs(arena, source, unit, diag_out);
@@ -170,7 +171,12 @@ pub fn appendSharedFnsWgsl(
     for (order.sorted.items) |i| {
         const start = out.items.len;
         var low = lowererFor(gpa, arena, out, source, unit, decl_idxs[i], sigs);
+        if (sigs[i].ret.isHalf()) low.uses_f16 = true;
         emitFn(&low, unit, decl_idxs[i], sigs[i]) catch |err| return low.report(diag_out, err, sigs[i].name);
+        if (ext_flags) |ef| {
+            if (low.uses_f16) ef.uses_f16 = true;
+            if (low.uses_subgroups) ef.uses_subgroups = true;
+        }
         sigs[i].inlined_bytes = low.inlined_bytes +| (out.items.len - start);
     }
     return sigs;

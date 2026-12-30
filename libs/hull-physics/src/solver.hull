@@ -426,8 +426,22 @@ action init_world() effects pure {
   ClothEdges.len = 0
   ClothBends.len = 0
   ClothTris.len = 0
+  BroadPairs.len = 0
+  Contacts.len = 0
 
-  for i in 0..128 {
+  let mut i = 0
+  while i < Planes.cap {
+    Planes.nx[i] = 0.0
+    Planes.ny[i] = 0.0
+    Planes.nz[i] = 0.0
+    Planes.dist[i] = 0.0
+    Planes.friction[i] = 0.0
+    Planes.restitution[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < RigidBodies.cap {
     RigidBodies.px[i] = 0.0
     RigidBodies.py[i] = 0.0
     RigidBodies.pz[i] = 0.0
@@ -451,8 +465,30 @@ action init_world() effects pure {
     RigidBodies.restitution[i] = 0.2
     RigidBodies.shape[i] = u32(0)
     RigidBodies.active[i] = u32(0)
-    RigidScratch.pair_stamp[i] = u32(0)
+    i += 1
+  }
 
+  i = 0
+  while i < RigidScratch.cap {
+    RigidScratch.pred_x[i] = 0.0
+    RigidScratch.pred_y[i] = 0.0
+    RigidScratch.pred_z[i] = 0.0
+    RigidScratch.pred_qx[i] = 0.0
+    RigidScratch.pred_qy[i] = 0.0
+    RigidScratch.pred_qz[i] = 0.0
+    RigidScratch.pred_qw[i] = 0.0
+    RigidScratch.min_x[i] = 0.0
+    RigidScratch.min_y[i] = 0.0
+    RigidScratch.min_z[i] = 0.0
+    RigidScratch.max_x[i] = 0.0
+    RigidScratch.max_y[i] = 0.0
+    RigidScratch.max_z[i] = 0.0
+    RigidScratch.pair_stamp[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < ClothParticles.cap {
     ClothParticles.px[i] = 0.0
     ClothParticles.py[i] = 0.0
     ClothParticles.pz[i] = 0.0
@@ -460,20 +496,143 @@ action init_world() effects pure {
     ClothParticles.vy[i] = 0.0
     ClothParticles.vz[i] = 0.0
     ClothParticles.inv_mass[i] = 0.0
+    i += 1
   }
 
-  for s in 0..16 {
-    RollbackMeta.valid[s] = u32(0)
-    RollbackMeta.tick[s] = u32(0)
+  i = 0
+  while i < ClothScratch.cap {
+    ClothScratch.pred_x[i] = 0.0
+    ClothScratch.pred_y[i] = 0.0
+    ClothScratch.pred_z[i] = 0.0
+    i += 1
   }
 
-  SpatialScratch.grid_epoch += u32(1)
-  if SpatialScratch.grid_epoch == u32(0) {
-    for b in 0..4096 {
-      SpatialGrid.bucket_stamp[b] = u32(0)
-    }
-    SpatialScratch.grid_epoch = u32(1)
+  i = 0
+  while i < ClothBends.cap {
+    ClothBends.p0[i] = u32(0)
+    ClothBends.p1[i] = u32(0)
+    ClothBends.rest_len[i] = 0.0
+    ClothBends.compliance[i] = 0.0
+    i += 1
   }
+
+  i = 0
+  while i < ClothTris.cap {
+    ClothTris.p0[i] = u32(0)
+    ClothTris.p1[i] = u32(0)
+    ClothTris.p2[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < PlaneContacts.cap {
+    PlaneContacts.body_idx[i] = u32(0)
+    PlaneContacts.plane_idx[i] = u32(0)
+    PlaneContacts.pre_vn[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < ClothEdges.cap {
+    ClothEdges.p0[i] = u32(0)
+    ClothEdges.p1[i] = u32(0)
+    ClothEdges.rest_len[i] = 0.0
+    ClothEdges.compliance[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < BroadPairs.cap {
+    BroadPairs.body_a[i] = u32(0)
+    BroadPairs.body_b[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < Contacts.cap {
+    Contacts.body_a[i] = u32(0)
+    Contacts.body_b[i] = u32(0)
+    Contacts.nx[i] = 0.0
+    Contacts.ny[i] = 0.0
+    Contacts.nz[i] = 0.0
+    Contacts.penetration[i] = 0.0
+    Contacts.cp_x[i] = 0.0
+    Contacts.cp_y[i] = 0.0
+    Contacts.cp_z[i] = 0.0
+    Contacts.pre_vn[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < RollbackMeta.cap {
+    RollbackMeta.valid[i] = u32(0)
+    RollbackMeta.tick[i] = u32(0)
+    RollbackMeta.body_count[i] = u32(0)
+    RollbackMeta.particle_count[i] = u32(0)
+    RollbackMeta.last_contact_count[i] = u32(0)
+    RollbackMeta.max_penetration[i] = 0.0
+    RollbackMeta.kinetic_energy[i] = 0.0
+    RollbackMeta.gate_mask[i] = u32(0)
+    RollbackMeta.wind_x[i] = 0.0
+    RollbackMeta.wind_y[i] = 0.0
+    RollbackMeta.wind_z[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < RollbackRigid.cap {
+    RollbackRigid.px[i] = 0.0
+    RollbackRigid.py[i] = 0.0
+    RollbackRigid.pz[i] = 0.0
+    RollbackRigid.vx[i] = 0.0
+    RollbackRigid.vy[i] = 0.0
+    RollbackRigid.vz[i] = 0.0
+    RollbackRigid.qx[i] = 0.0
+    RollbackRigid.qy[i] = 0.0
+    RollbackRigid.qz[i] = 0.0
+    RollbackRigid.qw[i] = 0.0
+    RollbackRigid.wx[i] = 0.0
+    RollbackRigid.wy[i] = 0.0
+    RollbackRigid.wz[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < RollbackCloth.cap {
+    RollbackCloth.px[i] = 0.0
+    RollbackCloth.py[i] = 0.0
+    RollbackCloth.pz[i] = 0.0
+    RollbackCloth.vx[i] = 0.0
+    RollbackCloth.vy[i] = 0.0
+    RollbackCloth.vz[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < SpatialGrid.cap {
+    SpatialGrid.bucket_head[i] = u32(0)
+    SpatialGrid.bucket_stamp[i] = u32(0)
+    SpatialGrid.entry_body[i] = u32(0)
+    SpatialGrid.entry_next[i] = u32(0)
+    SpatialGrid.entry_cx[i] = 0
+    SpatialGrid.entry_cy[i] = 0
+    SpatialGrid.entry_cz[i] = 0
+    i += 1
+  }
+
+  NarrowHit.hit = u32(0)
+  NarrowHit.nx = 0.0
+  NarrowHit.ny = 0.0
+  NarrowHit.nz = 0.0
+  NarrowHit.depth = 0.0
+  NarrowHit.cp_x = 0.0
+  NarrowHit.cp_y = 0.0
+  NarrowHit.cp_z = 0.0
+  NarrowHit.fx = 0.0
+  NarrowHit.fy = 0.0
+  NarrowHit.fz = 0.0
+
+  SpatialScratch.grid_epoch = u32(1)
   SpatialScratch.dedup_epoch = u32(1)
   SpatialScratch.entry_count = u32(0)
   SpatialScratch.pair_count = u32(0)

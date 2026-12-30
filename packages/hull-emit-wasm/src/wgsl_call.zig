@@ -186,6 +186,10 @@ fn parseUserCall(low: *Lowerer, name_tok: usize, f: low_mod.FnSig) CompileError!
     }
     try closeCall(low, f.params.len > 0);
     if (f.has_side_effects) low.atomic_add_count += 1;
+    if (f.has_sync) {
+        low.loop_has_sync = true;
+        low.fn_has_sync = true;
+    }
     low.inlined_bytes +|= f.inlined_bytes;
     var call = try finish(low, name_tok, f.name, f.ret, args.items);
     call.struct_idx = f.ret_struct;

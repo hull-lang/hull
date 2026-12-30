@@ -249,3 +249,64 @@ test "regression: f16 folding deferred, Vec3u scalar mul, odd [3]f16 struct pad,
     defer vf_prog.deinit(gpa);
     try std.testing.expect(std.mem.startsWith(u8, vf_prog.render_wgsl.?, "enable f16;\n"));
 }
+
+test "standalone structs.wgsl auto-emits enable f16; for half table columns, and omits it for workgroup-only f16" {
+    const gpa = std.testing.allocator;
+
+    // 1. Storage table with f16 / Vec2h / Vec3h / Vec4h columns -> standalone structs.wgsl starts with `enable f16;`
+    const half_table =
+        \\gpu hull Weights[16] {
+        \\  s: [16]f16
+        \\  v2: [16]Vec2h
+        \\  v3: [16]Vec3h
+        \\  w: [16]Vec4h
+        \\}
+        \\@shared fn scale_f32(x: f32) -> f32 {
+        \\  return x * 2.0
+        \\}
+        \\@compute(16) fn noop(@builtin(local_invocation_index) lid: u32, wt: Weights) {
+        \\  let _v = wt.w[lid]
+        \\  let _s = scale_f32(f32(wt.s[lid]))
+        \\}
+    ;
+    var p1 = try tcf.compileSrc(gpa, half_table);
+    defer p1.deinit(gpa);
+    try std.testing.expect(std.mem.startsWith(u8, p1.wgsl_structs, "enable f16;\n\n"));
+    try std.testing.expect(std.mem.indexOf(u8, p1.wgsl_structs, "array<vec4<f16>, 16>") != null);
+
+    // 2. Direct `emitWgslStructs` (no actions/shared fns) with Vec4h column also emits `enable f16;`
+    const half_only = "gpu hull HalfOnly[8] {\n  w: [8]Vec4h\n}\n";
+    var unit_h = try syntax.parseUnit(gpa, half_only);
+    defer unit_h.deinit(gpa);
+    var ir_h = try ir_mod.lower(gpa, half_only, &unit_h);
+    defer ir_h.deinit(gpa);
+    var funcs_h = try root.wasm_prog_ir.collectFunctions(gpa, half_only, &unit_h, &ir_h);
+    defer {
+        for (funcs_h.items) |*f| f.deinit(gpa);
+        funcs_h.deinit(gpa);
+    }
+    var lay_h = try root.wasm_prog_ir.buildSlabLayout(gpa, half_only, &unit_h, &ir_h, funcs_h.items);
+    defer lay_h.deinit(gpa);
+    const structs_only = try root.emitWgslStructs(gpa, &lay_h);
+    defer gpa.free(structs_only);
+    try std.testing.expect(std.mem.startsWith(u8, structs_only, "enable f16;\n\n"));
+
+    // 3. f16 only in `@workgroup hull` (omitted from structs.wgsl) -> structs.wgsl has NO `enable f16;`
+    const wg_only_half =
+        \\gpu hull Out[16] {
+        \\  y: [16]f32
+        \\}
+        \\@workgroup hull Scratch {
+        \\  tmp: [16]Vec4h
+        \\}
+        \\@compute(16) fn k(@builtin(local_invocation_index) lid: u32, o: mut Out, s: mut Scratch) {
+        \\  s.tmp[lid] = Vec4h(f16(o.y[lid]))
+        \\  workgroup_barrier()
+        \\  o.y[lid] = f32(s.tmp[lid].x)
+        \\}
+    ;
+    var p3 = try tcf.compileSrc(gpa, wg_only_half);
+    defer p3.deinit(gpa);
+    try std.testing.expect(std.mem.indexOf(u8, p3.wgsl_structs, "enable f16;") == null);
+    try std.testing.expect(std.mem.startsWith(u8, p3.compute_wgsl.?, "enable f16;\n"));
+}

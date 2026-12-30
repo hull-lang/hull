@@ -223,4 +223,5 @@ test {
     _ = @import("tests_tune_cli.zig");
     _ = @import("tests_aosoa_cli.zig");
     _ = @import("tests_wgsl_expand_cli.zig");
+    _ = @import("tests_wgsl_expand_enables.zig");
 }
