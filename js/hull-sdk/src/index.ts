@@ -317,3 +317,37 @@ export {
   type AudioWorkletWasmSource,
   type ResolvedAudioWorkletLayout,
 } from "./audio_worklet";
+
+export {
+  decodeWav,
+  encodeWavFloat32,
+  encodeWavPcm16,
+  encodeWavPcm24,
+  type DecodedWav,
+  type WavEncodeOptions,
+  type WavEncodingFormat,
+} from "./audio_wav";
+
+export {
+  measureLoudnessBs1770,
+  normalizeAudioLoudness,
+  type LoudnessMetrics,
+  type LoudnessNormalizeOptions,
+  type LoudnessNormalizeResult,
+} from "./audio_loudness";
+
+export {
+  concentricDiskSample,
+  halton,
+  hashSeed32,
+  r2Sequence,
+  stratifiedShutterOffset,
+} from "./sample_seq";
+
+export {
+  agxTonemapLinear,
+  agxTonemapSrgb,
+  float16ToFloat32,
+  linearToSrgb,
+  srgbToLinear,
+} from "./color_hdr";
