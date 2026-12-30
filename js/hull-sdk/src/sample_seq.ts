@@ -12,12 +12,15 @@ export function hashSeed32(x: number): number {
   return h >>> 0;
 }
 
-/** Radical inverse (Halton sequence) in the given prime base for 1-based sample index >= 0. */
+/** Radical inverse (Halton sequence) in the given prime base for finite non-negative sample index. */
 export function halton(index: number, base: number): number {
+  if (!Number.isFinite(index) || index < 0) {
+    throw new RangeError(`Invalid Halton index: ${index} (expected finite number >= 0)`);
+  }
   if (!Number.isInteger(base) || base < 2) {
     throw new RangeError(`Invalid Halton base: ${base} (expected integer >= 2)`);
   }
-  let i = Math.max(0, Math.floor(index));
+  let i = Math.floor(index);
   let f = 1;
   let r = 0;
   while (i > 0) {
@@ -32,9 +35,12 @@ export function halton(index: number, base: number): number {
 const R2_A1 = 0.7548776662466927;
 const R2_A2 = 0.5698402909980532;
 
-/** Returns a deterministic Roberts R2 quasi-random 2D point in [0, 1)^2 for sample `index`. */
+/** Returns a deterministic Roberts R2 quasi-random 2D point in [0, 1)^2 for finite sample `index`. */
 export function r2Sequence(index: number, seed = 0): readonly [number, number] {
-  const n = Math.max(0, Math.floor(index)) + 1;
+  if (!Number.isFinite(index) || index < 0) {
+    throw new RangeError(`Invalid R2 sample index: ${index} (expected finite number >= 0)`);
+  }
+  const n = Math.floor(index) + 1;
   const s1 = (hashSeed32(seed ^ 0x9e3779b9) >>> 8) / 16777216;
   const s2 = (hashSeed32(seed ^ 0x85ebca6b) >>> 8) / 16777216;
   const x = (s1 + n * R2_A1) % 1;
@@ -44,8 +50,10 @@ export function r2Sequence(index: number, seed = 0): readonly [number, number] {
 
 /** Shirley-Chiu concentric mapping from [0, 1]^2 to the unit disk for physical thin-lens DoF sampling. */
 export function concentricDiskSample(u1: number, u2: number): readonly [number, number] {
-  const sx = 2 * u1 - 1;
-  const sy = 2 * u2 - 1;
+  const c1 = Number.isFinite(u1) ? Math.max(0, Math.min(1, u1)) : 0.5;
+  const c2 = Number.isFinite(u2) ? Math.max(0, Math.min(1, u2)) : 0.5;
+  const sx = 2 * c1 - 1;
+  const sy = 2 * c2 - 1;
   if (sx === 0 && sy === 0) return [0, 0];
   let r: number;
   let theta: number;
@@ -70,6 +78,12 @@ export function stratifiedShutterOffset(
   shutter = 0.5,
   jitter = true,
 ): number {
+  if (!Number.isFinite(frameIndex) || !Number.isFinite(subframeIndex) || !Number.isFinite(subframeCount)) {
+    throw new RangeError("stratifiedShutterOffset requires finite frame/subframe indices");
+  }
+  if (!Number.isFinite(shutter)) {
+    throw new RangeError(`Invalid shutter value: ${shutter}`);
+  }
   const count = Math.max(1, Math.floor(subframeCount));
   const idx = Math.max(0, Math.min(count - 1, Math.floor(subframeIndex)));
   const s = Math.max(0, Math.min(1, shutter));

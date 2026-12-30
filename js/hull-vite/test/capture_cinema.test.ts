@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
@@ -7,6 +8,7 @@ import {
   alignBytesPerRow,
   captureHeadlessFrames,
   encodeWavPcm24,
+  FrameContinuityTracker,
   linearToSrgb,
   parseAtFrame,
   parseCaptureArgs,
@@ -16,6 +18,7 @@ import {
   parseSetOverride,
   recordHeadlessVideo,
   requestDawnDevice,
+  verifyEncodedContainer,
   type DawnAdapterLike,
   type HeadlessCommandEncoderLike,
   type HeadlessDeviceLike,
@@ -180,6 +183,14 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
 
     expect(() => parseCaptureArgs(["stage.ts", "--shutter=1.5"])).toThrow();
     expect(() => parseSetOverride("badflag")).toThrow();
+    expect(() => parseAtFrame("f", 24)).toThrow();
+    expect(() => parseAtFrame("s", 24)).toThrow();
+    expect(() => parseFrameRange(":5")).toThrow();
+    expect(() => parseRecordArgs(["stage.ts", "--audio="])).toThrow();
+    expect(() => parseRecordArgs(["stage.ts", "--shutter="])).toThrow();
+    expect(() => parseRecordArgs(["stage.ts", "--set", "--fps=24"])).toThrow();
+    expect(parseRecordArgs(["stage.ts", "--codec=prores"]).out).toBe("out.mov");
+    expect(parseRecordArgs(["stage.ts", "--max-true-peak=-1.0"]).maxTruePeakDb).toBe(-1.0);
   });
 
   it("supports --at seek, --set params, and linear HDR sub-frame accumulation without stepping physics per sample", async () => {
@@ -286,6 +297,56 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
       expect(rangeReport.ok).toBe(true);
       expect(renderedFrames).toEqual([10, 11, 12]);
       expect(steppedFrames).toEqual([11, 12]);
+
+      // --at=0 MUST still invoke seek(0, 0) and --range=10:15 --step-every=2 MUST stay inside [10, 15) + reset on cut 11
+      const atZeroEvents: string[] = [];
+      await captureHeadlessFrames({
+        entry: "virtual.ts",
+        root: dir,
+        width: 16,
+        height: 16,
+        fps: 24,
+        at: 0,
+        out: join(dir, "at0.png"),
+        device: rangeDev.device,
+        sceneFactory: () => ({
+          seek(f) {
+            atZeroEvents.push(`seek:${f}`);
+          },
+          step(_dt, f) {
+            atZeroEvents.push(`step:${f}`);
+          },
+          render(_enc, _view, _w, _h, f) {
+            atZeroEvents.push(`render:${f}`);
+          },
+        }),
+      });
+      expect(atZeroEvents).toEqual(["seek:0", "render:0"]);
+
+      const sparseFrames: number[] = [];
+      const sparseResets: boolean[] = [];
+      await captureHeadlessFrames({
+        entry: "virtual.ts",
+        root: dir,
+        width: 16,
+        height: 16,
+        fps: 24,
+        range: [10, 15],
+        stepEvery: 2,
+        cuts: [11],
+        out: join(dir, "sparse"),
+        device: rangeDev.device,
+        sceneFactory: () => ({
+          seek() {},
+          step() {},
+          render(_enc, _view, _w, _h, f, info) {
+            sparseFrames.push(f);
+            sparseResets.push(Boolean(info?.resetHistory));
+          },
+        }),
+      });
+      expect(sparseFrames).toEqual([10, 12, 14]);
+      expect(sparseResets).toEqual([true, true, false]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -388,6 +449,110 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
       expect(badReport.ok).toBe(false);
       expect(badReport.delivery?.ok).toBe(false);
       expect(badReport.delivery?.video.duplicateFrames).toEqual([7]);
+
+      // Exact repeating-decimal cut keyframe test (10/24 = 0.416666...) must land on exact frame 10
+      const cutOut = join(dir, "cuts24.mp4");
+      const cutDev = makeDevice(null);
+      await recordHeadlessVideo({
+        entry: "virtual.ts",
+        root: dir,
+        width: 64,
+        height: 48,
+        frames: 24,
+        fps: 24,
+        cuts: [10, 20],
+        verifyDelivery: true,
+        out: cutOut,
+        device: cutDev.device,
+        sceneFactory: () => ({ step() {}, render() {} }),
+      });
+      const kfOut = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=key_frame", "-of", "csv=p=0", cutOut],
+        { encoding: "utf8" },
+      );
+      const keyIndices = kfOut
+        .trim()
+        .split("\n")
+        .map((l, idx) => (l.split(",")[0]?.trim() === "1" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      expect(keyIndices).toEqual([0, 10, 20]);
+
+      // Truncated MP4 MUST fail verifyEncodedContainer via -count_frames / atom bounds
+      truncateSync(cutOut, statSync(cutOut).size - 80);
+      const truncCheck = verifyEncodedContainer(cutOut, {
+        expectedWidth: 64,
+        expectedHeight: 48,
+        expectedFrames: 24,
+        expectedFps: 24,
+        expectedCodec: "h264",
+        expectAudio: false,
+        expect10Bit: false,
+      });
+      expect(truncCheck.ok).toBe(false);
+
+      // Full-precision duplicate detector: 10-bit +64 step and chroma-only swap are NOT duplicates
+      const tracker16 = new FrameContinuityTracker(2, 2);
+      for (const v of [32768, 32832, 32896]) {
+        const buf = new Uint8Array(2 * 2 * 6);
+        const dv = new DataView(buf.buffer);
+        for (let p = 0; p < 4; p += 1) {
+          dv.setUint16(p * 6, v, true);
+          dv.setUint16(p * 6 + 2, v, true);
+          dv.setUint16(p * 6 + 4, v, true);
+        }
+        tracker16.pushRgb48Le(buf, v);
+      }
+      expect(tracker16.finish().duplicateFrames).toEqual([]);
+
+      const tracker8 = new FrameContinuityTracker(1, 1);
+      tracker8.pushRgba8(new Uint8Array([255, 0, 0, 255]), 0);
+      tracker8.pushRgba8(new Uint8Array([0, 75, 0, 255]), 1);
+      expect(tracker8.finish().duplicateFrames).toEqual([]);
+
+      // ProRes rejects .mp4 before spawn and passes .mov with +faststart
+      await expect(
+        recordHeadlessVideo({
+          entry: "virtual.ts",
+          root: dir,
+          width: 64,
+          height: 48,
+          frames: 4,
+          fps: 24,
+          codec: "prores",
+          out: join(dir, "bad.mp4"),
+          device: makeDevice(null).device,
+          sceneFactory: () => ({ step() {}, render() {} }),
+        }),
+      ).rejects.toThrow("QuickTime container (.mov)");
+
+      // Thrown seek cleans up leak-guard instrumentation and error listeners
+      let listeners = 0;
+      const errMock = makeDevice(null);
+      const instrumentedDev: HeadlessDeviceLike = {
+        ...errMock.device,
+        addEventListener: () => { listeners += 1; },
+        removeEventListener: () => { listeners -= 1; },
+      };
+      const origCreateBuffer = instrumentedDev.createBuffer;
+      await expect(
+        recordHeadlessVideo({
+          entry: "virtual.ts",
+          root: dir,
+          width: 64,
+          height: 48,
+          frames: 2,
+          at: 2,
+          out: join(dir, "fail.mp4"),
+          device: instrumentedDev,
+          sceneFactory: () => ({
+            seek() { throw new Error("seek boom"); },
+            render() {},
+          }),
+        }),
+      ).rejects.toThrow("seek boom");
+      expect(listeners).toBe(0);
+      expect(instrumentedDev.createBuffer).toBe(origCreateBuffer);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -23,8 +23,17 @@ export interface ParsedRecordCli extends RecordOptions {
   readonly help: boolean;
 }
 
+function requireNonEmpty(raw: string, flagName: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return trimmed;
+}
+
 function parsePositiveIntFlag(raw: string, flagName: string): number {
-  const n = Number(raw);
+  const clean = requireNonEmpty(raw, flagName);
+  const n = Number(clean);
   if (!Number.isInteger(n) || n <= 0) {
     throw new Error(`Invalid ${flagName} value: "${raw}" (expected positive integer)`);
   }
@@ -32,7 +41,8 @@ function parsePositiveIntFlag(raw: string, flagName: string): number {
 }
 
 function parseNonNegativeIntFlag(raw: string, flagName: string): number {
-  const n = Number(raw);
+  const clean = requireNonEmpty(raw, flagName);
+  const n = Number(clean);
   if (!Number.isInteger(n) || n < 0) {
     throw new Error(`Invalid ${flagName} value: "${raw}" (expected non-negative integer)`);
   }
@@ -40,15 +50,26 @@ function parseNonNegativeIntFlag(raw: string, flagName: string): number {
 }
 
 function parsePositiveFloatFlag(raw: string, flagName: string): number {
-  const n = Number(raw);
+  const clean = requireNonEmpty(raw, flagName);
+  const n = Number(clean);
   if (!Number.isFinite(n) || n <= 0) {
     throw new Error(`Invalid ${flagName} value: "${raw}" (expected positive number)`);
   }
   return n;
 }
 
+function parseFiniteFloatFlag(raw: string, flagName: string): number {
+  const clean = requireNonEmpty(raw, flagName);
+  const n = Number(clean);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Invalid ${flagName} value: "${raw}" (expected finite number)`);
+  }
+  return n;
+}
+
 function parseUnitFloatFlag(raw: string, flagName: string): number {
-  const n = Number(raw);
+  const clean = requireNonEmpty(raw, flagName);
+  const n = Number(clean);
   if (!Number.isFinite(n) || n < 0 || n > 1) {
     throw new Error(`Invalid ${flagName} value: "${raw}" (expected number in [0, 1])`);
   }
@@ -77,7 +98,7 @@ Options:
   --frames=<n>              Number of frames to capture (default: 1)
   --at=<frame|fN|Ns>        Seek directly to frame or timestamp before capturing (e.g. f57, 2.5s)
   --range=<start:end>       Capture half-open frame range [start, end)
-  --warmup=<n>              Warmup frames before capture (default: 0)
+  --warmup=<n>              Warmup frames before capture (default: 0; mutually exclusive with --at/--range)
   --step-every=<n>          Simulation ticks between captured frames (default: 1)
   --fps=<n>                 Fixed simulation framerate (default: 60)
   --subframes=<n>           Temporal sub-frames accumulated per output frame (default: 1)
@@ -101,17 +122,17 @@ export function formatRecordHelp(): string {
   return `hull-vite record — Headless Dawn/Metal WebGPU video recorder via locked ffmpeg pipe (zero Chrome)
 
 Usage:
-  hull-vite record <stage.mjs|stage.ts|shader.wgsl> --out=<video.mp4> [options]
+  hull-vite record <stage.mjs|stage.ts|shader.wgsl> --out=<video.mp4|video.mov> [options]
 
 Options:
-  --out=<file.mp4>          Output video path (default: out.mp4)
+  --out=<file>              Output video path (default: out.mp4, or out.mov for --codec=prores)
   --width=<px>              Even video width (default: 1920)
   --height=<px>             Even video height (default: 1080)
   --duration=<sec>          Duration in seconds (default: 5)
   --frames=<n>              Explicit frame count (overrides --duration)
   --at=<frame|fN|Ns>        Start recording at frame or timestamp
   --range=<start:end>       Record half-open frame range [start, end)
-  --warmup=<n>              Warmup frames before recording (default: 0)
+  --warmup=<n>              Warmup frames before recording (default: 0; mutually exclusive with --at/--range)
   --fps=<n>                 Video & simulation framerate (default: 60)
   --subframes=<n>           Temporal sub-frames accumulated per output frame (default: 1)
   --shutter=<0..1>          Shutter angle fraction for sub-frame offsets (default: 0.5 = 180 deg)
@@ -119,16 +140,17 @@ Options:
   --tonemap=agx|srgb|none   HDR display transform when --hdr is enabled (default: agx)
   --exposure=<f>            Linear exposure multiplier before tonemap (default: 1.0)
   --10bit                   Pipe 16-bit RGB48LE into 10-bit BT.709 (yuv420p10le) encoding
-  --codec=h264|hevc|prores  Output video codec (default: h264)
+  --codec=h264|hevc|prores  Output video codec (default: h264; prores requires .mov)
   --preset=<name>           x264/x265 encoder preset (e.g. medium, slow)
   --crf=<n>                 Encoder CRF quality (default: 18)
   --audio=<file.wav>        Mux WAV audio track with BS.1770-4 loudness & clipping analysis
-  --cuts=<f1,f2,...>        Comma-separated cut frame indices (forces keyframes + cut-aware MAD)
+  --cuts=<f1,f2,...>        Comma-separated cut frame indices (forces exact IDR keyframes + cut-aware MAD)
   --set <k=v>               Repeatable runtime parameter override passed to ctx.params
-  --verify-delivery         Fail closed on container (BT.709/CFR/+faststart), duplicates, MAD spikes, or audio clipping
+  --verify-delivery         Fail closed on container (BT.709/CFR/+faststart/frame-count), duplicates, MAD spikes, or audio issues
   --max-duplicates=<n>      Maximum allowed duplicate frames (default: 0 with --verify-delivery)
   --max-mad-outliers=<n>    Maximum allowed non-cut MAD jolt spikes (default: 0 with --verify-delivery)
   --max-black-frames=<n>    Maximum allowed unintended black frames
+  --max-true-peak=<db>      Maximum allowed audio true peak in dBTP (default: -0.1)
   --ffmpeg=<path>           Custom ffmpeg binary path
   --ffprobe=<path>          Custom ffprobe binary path
   --json                    Print structured JSON report
@@ -169,7 +191,7 @@ export function parseCaptureArgs(args: readonly string[]): ParsedCaptureCli {
     if (arg.startsWith("--width=")) width = parsePositiveIntFlag(arg.slice(8), "--width");
     else if (arg.startsWith("--height=")) height = parsePositiveIntFlag(arg.slice(9), "--height");
     else if (arg.startsWith("--frames=")) frames = parsePositiveIntFlag(arg.slice(9), "--frames");
-    else if (arg.startsWith("--at=")) at = arg.slice(5);
+    else if (arg.startsWith("--at=")) at = requireNonEmpty(arg.slice(5), "--at");
     else if (arg.startsWith("--range=")) range = parseFrameRange(arg.slice(8));
     else if (arg.startsWith("--warmup=")) warmupFrames = parseNonNegativeIntFlag(arg.slice(9), "--warmup");
     else if (arg.startsWith("--step-every=")) stepEvery = parsePositiveIntFlag(arg.slice(13), "--step-every");
@@ -186,15 +208,15 @@ export function parseCaptureArgs(args: readonly string[]): ParsedCaptureCli {
       hasParams = true;
     } else if (arg === "--set") {
       const next = args[i + 1];
-      if (!next) throw new Error("Missing key=value after --set");
+      if (!next || next.startsWith("-")) throw new Error("Missing key=value after --set");
       const [k, v] = parseSetOverride(next);
       params[k] = v;
       hasParams = true;
       i += 1;
-    } else if (arg.startsWith("--out=")) out = arg.slice(6);
+    } else if (arg.startsWith("--out=")) out = requireNonEmpty(arg.slice(6), "--out");
     else if (arg === "--vqa") vqa = true;
-    else if (arg.startsWith("--contact-sheet=")) contactSheet = arg.slice(16);
-    else if (arg.startsWith("--heatmap=")) heatmap = arg.slice(10);
+    else if (arg.startsWith("--contact-sheet=")) contactSheet = requireNonEmpty(arg.slice(16), "--contact-sheet");
+    else if (arg.startsWith("--heatmap=")) heatmap = requireNonEmpty(arg.slice(10), "--heatmap");
     else if (arg.startsWith("--min-ssim=")) minSsim = parsePositiveFloatFlag(arg.slice(11), "--min-ssim");
     else if (arg === "--no-expect-motion") expectMotion = false;
     else if (arg === "--expect-motion") expectMotion = true;
@@ -239,7 +261,7 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
     return { entry: "", out: "out.mp4", help: true };
   }
   let entry = "";
-  let out = "out.mp4";
+  let explicitOut: string | undefined;
   let width: number | undefined;
   let height: number | undefined;
   let duration: number | undefined;
@@ -263,6 +285,7 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
   let maxDuplicates: number | undefined;
   let maxMadOutliers: number | undefined;
   let maxBlackFrames: number | undefined;
+  let maxTruePeakDb: number | undefined;
   let ffmpegBin: string | undefined;
   let ffprobeBin: string | undefined;
   let json = false;
@@ -271,12 +294,12 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
-    if (arg.startsWith("--out=")) out = arg.slice(6);
+    if (arg.startsWith("--out=")) explicitOut = requireNonEmpty(arg.slice(6), "--out");
     else if (arg.startsWith("--width=")) width = parsePositiveIntFlag(arg.slice(8), "--width");
     else if (arg.startsWith("--height=")) height = parsePositiveIntFlag(arg.slice(9), "--height");
     else if (arg.startsWith("--duration=")) duration = parsePositiveFloatFlag(arg.slice(11), "--duration");
     else if (arg.startsWith("--frames=")) frames = parsePositiveIntFlag(arg.slice(9), "--frames");
-    else if (arg.startsWith("--at=")) at = arg.slice(5);
+    else if (arg.startsWith("--at=")) at = requireNonEmpty(arg.slice(5), "--at");
     else if (arg.startsWith("--range=")) range = parseFrameRange(arg.slice(8));
     else if (arg.startsWith("--warmup=")) warmupFrames = parseNonNegativeIntFlag(arg.slice(9), "--warmup");
     else if (arg.startsWith("--fps=")) fps = parsePositiveIntFlag(arg.slice(6), "--fps");
@@ -287,9 +310,9 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
     else if (arg.startsWith("--exposure=")) exposure = parsePositiveFloatFlag(arg.slice(11), "--exposure");
     else if (arg === "--10bit") tenBit = true;
     else if (arg.startsWith("--codec=")) codec = parseCodecFlag(arg.slice(8));
-    else if (arg.startsWith("--preset=")) preset = arg.slice(9);
+    else if (arg.startsWith("--preset=")) preset = requireNonEmpty(arg.slice(9), "--preset");
     else if (arg.startsWith("--crf=")) crf = parseNonNegativeIntFlag(arg.slice(6), "--crf");
-    else if (arg.startsWith("--audio=")) audio = arg.slice(8);
+    else if (arg.startsWith("--audio=")) audio = requireNonEmpty(arg.slice(8), "--audio");
     else if (arg.startsWith("--cuts=")) cuts = parseCutFrames(arg.slice(7));
     else if (arg.startsWith("--set=")) {
       const [k, v] = parseSetOverride(arg.slice(6));
@@ -297,7 +320,7 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
       hasParams = true;
     } else if (arg === "--set") {
       const next = args[i + 1];
-      if (!next) throw new Error("Missing key=value after --set");
+      if (!next || next.startsWith("-")) throw new Error("Missing key=value after --set");
       const [k, v] = parseSetOverride(next);
       params[k] = v;
       hasParams = true;
@@ -306,8 +329,9 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
     else if (arg.startsWith("--max-duplicates=")) maxDuplicates = parseNonNegativeIntFlag(arg.slice(17), "--max-duplicates");
     else if (arg.startsWith("--max-mad-outliers=")) maxMadOutliers = parseNonNegativeIntFlag(arg.slice(19), "--max-mad-outliers");
     else if (arg.startsWith("--max-black-frames=")) maxBlackFrames = parseNonNegativeIntFlag(arg.slice(19), "--max-black-frames");
-    else if (arg.startsWith("--ffmpeg=")) ffmpegBin = arg.slice(9);
-    else if (arg.startsWith("--ffprobe=")) ffprobeBin = arg.slice(10);
+    else if (arg.startsWith("--max-true-peak=")) maxTruePeakDb = parseFiniteFloatFlag(arg.slice(16), "--max-true-peak");
+    else if (arg.startsWith("--ffmpeg=")) ffmpegBin = requireNonEmpty(arg.slice(9), "--ffmpeg");
+    else if (arg.startsWith("--ffprobe=")) ffprobeBin = requireNonEmpty(arg.slice(10), "--ffprobe");
     else if (arg === "--json") json = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown record flag: ${arg}`);
     else if (!entry) entry = arg;
@@ -316,6 +340,7 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
   if (!entry) {
     throw new Error("Missing entry path. Usage: hull-vite record <stage.mjs|shader.wgsl> --out=out.mp4");
   }
+  const out = explicitOut ?? (codec === "prores" ? "out.mov" : "out.mp4");
   return {
     help: false,
     entry,
@@ -344,6 +369,7 @@ export function parseRecordArgs(args: readonly string[]): ParsedRecordCli {
     ...(maxDuplicates !== undefined ? { maxDuplicates } : {}),
     ...(maxMadOutliers !== undefined ? { maxMadOutliers } : {}),
     ...(maxBlackFrames !== undefined ? { maxBlackFrames } : {}),
+    ...(maxTruePeakDb !== undefined ? { maxTruePeakDb } : {}),
     ...(ffmpegBin !== undefined ? { ffmpegBin } : {}),
     ...(ffprobeBin !== undefined ? { ffprobeBin } : {}),
     ...(json ? { json } : {}),
@@ -381,7 +407,8 @@ export function formatRecordReport(report: RecordReport): string {
         `  audio: ${a.integratedLufs.toFixed(2)} LUFS, truePeak=${a.truePeakDb.toFixed(2)} dBTP, clipped=${a.clippedSamples}, avDelta=${a.durationDeltaSec}s`,
       );
     }
-    for (const f of report.delivery.failures) lines.push(`  delivery failure: ${f}`);
+    const label = report.delivery.enforced ? "delivery failure" : "delivery note";
+    for (const f of report.delivery.failures) lines.push(`  ${label}: ${f}`);
   }
   for (const e of report.gpuErrors) lines.push(`  gpu error: ${e}`);
   return lines.join("\n");

@@ -62,15 +62,36 @@ describe("WAV PCM/Float32 codec", () => {
 
     expect(() => decodeWav(new Uint8Array(10))).toThrow();
     expect(() => encodeWavPcm16(new Float32Array([0.1, 0.2, 0.3]), { sampleRate: 48000, channels: 2 })).toThrow();
+
+    // Odd-byte PCM24 payload MUST be RIFF word-aligned (44 + 3 + 1 pad = 48 bytes) and round-trip cleanly
+    const odd24 = encodeWavPcm24([0.5], { sampleRate: 48000, channels: 1 });
+    expect(odd24.byteLength).toBe(48);
+    expect(new DataView(odd24.buffer).getUint32(4, true)).toBe(40);
+    expect(new DataView(odd24.buffer).getUint32(40, true)).toBe(3);
+    expect(decodeWav(odd24).frames).toBe(1);
+
+    // Valid WAV with data chunk before fmt chunk decodes cleanly
+    const base16 = encodeWavPcm16(new Float32Array([0.25, -0.25]), { sampleRate: 48000, channels: 1 });
+    const dataFirst = new Uint8Array(base16.byteLength);
+    dataFirst.set(base16.subarray(0, 12), 0); // RIFF + size + WAVE
+    dataFirst.set(base16.subarray(36), 12);   // data chunk first
+    dataFirst.set(base16.subarray(12, 36), 12 + (base16.byteLength - 36)); // fmt chunk second
+    const df = decodeWav(dataFirst);
+    expect(df.frames).toBe(2);
+    expect(Math.abs((df.samples[0] ?? 0) - 0.25)).toBeLessThan(1e-4);
+
+    // Corrupt RIFF declared size or blockAlign fails closed
+    const badRiff = odd24.slice();
+    badRiff[4] = 4;
+    expect(() => decodeWav(badRiff)).toThrow();
   });
 });
 
 describe("ITU-R BS.1770-4 loudness & true-peak mastering", () => {
-  it("matches BS.1770-4 997 Hz calibration reference and detects inter-sample true peaks", () => {
+  it("matches BS.1770-4 997 Hz calibration reference, 5.0 vs 5.1 weights, and shift-invariant boundary true peaks", () => {
     const sr = 48000;
     const frames = sr * 2;
     const stereo = new Float32Array(frames * 2);
-    // 997 Hz full-scale (0 dBFS) sine on both L and R -> ~0.00 LUFS per ITU-R BS.1770-4
     for (let i = 0; i < frames; i += 1) {
       const s = Math.sin((2 * Math.PI * 997 * i) / sr);
       stereo[i * 2] = s;
@@ -81,6 +102,54 @@ describe("ITU-R BS.1770-4 loudness & true-peak mastering", () => {
     expect(Math.abs(m.samplePeakDb - 0.0)).toBeLessThan(0.05);
     expect(m.clippedSamples).toBe(0);
     expect(m.nonFiniteSamples).toBe(0);
+
+    // 5.0 surround channels (ch 3 and ch 4) MUST receive equal +1.5 dB weight; 5.1 ch 3 is LFE (0.0)
+    const five0Ch3 = new Float32Array(sr * 5);
+    const five0Ch4 = new Float32Array(sr * 5);
+    const five1Lfe = new Float32Array(sr * 6);
+    for (let i = 0; i < sr; i += 1) {
+      const s = Math.sin((2 * Math.PI * 997 * i) / sr);
+      five0Ch3[i * 5 + 3] = s;
+      five0Ch4[i * 5 + 4] = s;
+      five1Lfe[i * 6 + 3] = s;
+    }
+    const m50c3 = measureLoudnessBs1770(five0Ch3, 5, sr);
+    const m50c4 = measureLoudnessBs1770(five0Ch4, 5, sr);
+    const m51lfe = measureLoudnessBs1770(five1Lfe, 6, sr);
+    expect(Math.abs(m50c3.integratedLufs - m50c4.integratedLufs)).toBeLessThan(1e-6);
+    expect(Number.isFinite(m50c3.integratedLufs)).toBe(true);
+    expect(m51lfe.integratedLufs).toBe(Number.NEGATIVE_INFINITY);
+
+    // Shift-invariant boundary true peak (offsets 0, 10, and frames-2 match padded measurement)
+    for (const offset of [0, 10, 47998]) {
+      const clip = new Float32Array(48000);
+      clip[offset] = 0.9;
+      clip[offset + 1] = 0.9;
+      const norm = normalizeAudioLoudness(clip, 1, 48000, { targetLufs: -14.0, maxTruePeakDb: -1.0 });
+      const padded = new Float32Array(48024);
+      padded.set(norm.samples, 12);
+      const paddedPeak = measureLoudnessBs1770(padded, 1, 48000).truePeakDb;
+      expect(paddedPeak).toBeLessThanOrEqual(-0.98);
+    }
+
+    // LFE-only clipped / NaN-polluted audio still gets sanitized and peak-limited
+    const lfeSpike = new Float32Array(sr * 6);
+    lfeSpike[3] = 2.0;
+    lfeSpike[9] = Number.NaN;
+    const normLfe = normalizeAudioLoudness(lfeSpike, 6, sr, { targetLufs: -14.0, maxTruePeakDb: -1.0 });
+    expect(normLfe.after.clippedSamples).toBe(0);
+    expect(normLfe.after.nonFiniteSamples).toBe(0);
+    expect(normLfe.after.truePeakDb).toBeLessThanOrEqual(-0.98);
+
+    // Low sampleRate & NaN options fail closed
+    expect(() => measureLoudnessBs1770(new Float32Array(100), 1, 3000)).toThrow();
+    expect(() => normalizeAudioLoudness(stereo, 2, sr, { targetLufs: Number.NaN })).toThrow();
+    expect(() => halton(Number.POSITIVE_INFINITY, 2)).toThrow();
+    expect(() => r2Sequence(Number.NaN)).toThrow();
+    expect(() => stratifiedShutterOffset(0, 0, 4, Number.NaN)).toThrow();
+    expect(agxTonemapLinear(1, 1, 1, Number.NaN)[0]).toBeGreaterThan(0);
+    expect(srgbToLinear(Number.NaN)).toBe(0);
+    expect(linearToSrgb(Number.NaN)).toBe(0);
 
     // 44.1 kHz analytic filter derivation agrees within 0.15 LU
     const sr44 = 44100;

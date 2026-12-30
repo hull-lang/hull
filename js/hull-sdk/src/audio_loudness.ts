@@ -58,12 +58,11 @@ const K_STAGE2_48K: BiquadCoeffs = {
   a2: 0.99007225036621,
 };
 
-/** Computes BS.1770-4 K-weighting stage 1 (high-shelf) & stage 2 (RLB high-pass) biquads for any sampleRate. */
+/** Computes BS.1770-4 K-weighting stage 1 (high-shelf) & stage 2 (RLB high-pass) biquads for sampleRate >= 4000 Hz. */
 function computeKWeightingFilters(sampleRate: number): readonly [BiquadCoeffs, BiquadCoeffs] {
   if (sampleRate === 48000) {
     return [K_STAGE1_48K, K_STAGE2_48K];
   }
-  // Stage 1: high-shelf pre-filter (db = 3.999843853973347, fc = 1681.974450955533, Q = 0.7071752369554196)
   const f0Shelf = 1681.974450955533;
   const gShelf = 3.999843853973347;
   const qShelf = 0.7071752369554196;
@@ -79,7 +78,6 @@ function computeKWeightingFilters(sampleRate: number): readonly [BiquadCoeffs, B
     a2: (1 - k1 / qShelf + k1 * k1) / a01,
   };
 
-  // Stage 2: revised low-frequency B-weighting high-pass (fc = 38.13547087602444, Q = 0.5003270373238773)
   const f0Hp = 38.13547087602444;
   const qHp = 0.5003270373238773;
   const k2 = Math.tan((Math.PI * f0Hp) / sampleRate);
@@ -130,9 +128,23 @@ function linearToDb(v: number): number {
   return v > 0 ? 20 * Math.log10(v) : Number.NEGATIVE_INFINITY;
 }
 
+const SURROUND_GAIN = 1.4125375446227544; // +1.5 dB per ITU-R BS.1770-4
+
+/**
+ * Standard ITU-R BS.1770-4 channel weights:
+ * - 1..4 ch: 1.0 (mono/stereo/LCR/quad)
+ * - 5 ch (5.0: L, R, C, Ls, Rs): ch 3,4 = +1.5 dB
+ * - 6 ch (5.1: L, R, C, LFE, Ls, Rs): ch 3 = 0 (LFE), ch 4,5 = +1.5 dB
+ */
 function channelWeight(ch: number, channels: number): number {
-  if (channels >= 5 && (ch === 3)) return 0.0; // LFE excluded per BS.1770-4
-  if (channels >= 5 && (ch === 4 || ch === 5)) return 1.4125375446227544; // +1.5 dB surround
+  if (channels === 5) {
+    return ch === 3 || ch === 4 ? SURROUND_GAIN : 1.0;
+  }
+  if (channels === 6) {
+    if (ch === 3) return 0.0;
+    if (ch === 4 || ch === 5) return SURROUND_GAIN;
+    return 1.0;
+  }
   return 1.0;
 }
 
@@ -142,11 +154,11 @@ export function measureLoudnessBs1770(
   channels: number,
   sampleRate: number,
 ): LoudnessMetrics {
-  if (!Number.isInteger(channels) || channels <= 0 || channels > 8) {
-    throw new RangeError(`Invalid channels: ${channels}`);
+  if (!Number.isInteger(channels) || channels <= 0 || channels > 6) {
+    throw new RangeError(`Invalid channels: ${channels} (supported BS.1770-4 layouts: 1..6 channels)`);
   }
-  if (!Number.isInteger(sampleRate) || sampleRate <= 0) {
-    throw new RangeError(`Invalid sampleRate: ${sampleRate}`);
+  if (!Number.isInteger(sampleRate) || sampleRate < 4000) {
+    throw new RangeError(`Invalid sampleRate: ${sampleRate} (must be integer >= 4000 Hz for BS.1770-4 K-weighting)`);
   }
   if (samples.length % channels !== 0) {
     throw new RangeError(`Sample length (${samples.length}) not divisible by channels (${channels})`);
@@ -173,7 +185,6 @@ export function measureLoudnessBs1770(
   const blockFrames = Math.max(1, Math.round(sampleRate * 0.4));
   const hopFrames = Math.max(1, Math.round(sampleRate * 0.1));
 
-  // Per-channel weighted squared K-filtered samples summed per frame.
   const frameEnergy = new Float64Array(frames);
   let samplePeak = 0;
   let truePeak = 0;
@@ -200,17 +211,15 @@ export function measureLoudnessBs1770(
         if (av > truePeak) truePeak = av;
       }
 
-      // 4x BS.1770-4 Annex 2 polyphase FIR inter-sample true peak
+      // 4x polyphase FIR inter-sample true peak with zero-extended leading boundary
       tpHead = (tpHead + 1) % 12;
       tpRing[tpHead] = v;
-      if (f >= 11) {
-        const i1 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE1));
-        const i2 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE2));
-        const i3 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE3));
-        if (i1 > truePeak) truePeak = i1;
-        if (i2 > truePeak) truePeak = i2;
-        if (i3 > truePeak) truePeak = i3;
-      }
+      const i1 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE1));
+      const i2 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE2));
+      const i3 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE3));
+      if (i1 > truePeak) truePeak = i1;
+      if (i2 > truePeak) truePeak = i2;
+      if (i3 > truePeak) truePeak = i3;
 
       // Stage 1 high-shelf
       const y1 = s1.b0 * v + s1.b1 * x11 + s1.b2 * x12 - s1.a1 * y11 - s1.a2 * y12;
@@ -223,9 +232,20 @@ export function measureLoudnessBs1770(
         frameEnergy[f] = (frameEnergy[f] ?? 0) + g * y2 * y2;
       }
     }
+
+    // Flush trailing 11-sample FIR delay line with zero extension so end-of-clip transients are measured symmetrically.
+    for (let pad = 0; pad < 11; pad += 1) {
+      tpHead = (tpHead + 1) % 12;
+      tpRing[tpHead] = 0;
+      const i1 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE1));
+      const i2 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE2));
+      const i3 = Math.abs(evalPolyphase12(tpRing, tpHead, TP_PHASE3));
+      if (i1 > truePeak) truePeak = i1;
+      if (i2 > truePeak) truePeak = i2;
+      if (i3 > truePeak) truePeak = i3;
+    }
   }
 
-  // Prefix sums for O(1) 400 ms block mean energy queries.
   const prefix = new Float64Array(frames + 1);
   for (let f = 0; f < frames; f += 1) {
     prefix[f + 1] = (prefix[f] ?? 0) + (frameEnergy[f] ?? 0);
@@ -297,21 +317,22 @@ export function normalizeAudioLoudness(
 ): LoudnessNormalizeResult {
   const targetLufs = opts.targetLufs ?? -14.0;
   const maxTruePeakDb = opts.maxTruePeakDb ?? -1.0;
-  const before = measureLoudnessBs1770(samples, channels, sampleRate);
-  const out = new Float32Array(samples.length);
-
-  if (!Number.isFinite(before.integratedLufs)) {
-    out.set(samples);
-    return { samples: out, gainDb: 0, before, after: before };
+  if (!Number.isFinite(targetLufs)) {
+    throw new RangeError(`Invalid targetLufs: ${targetLufs}`);
+  }
+  if (!Number.isFinite(maxTruePeakDb)) {
+    throw new RangeError(`Invalid maxTruePeakDb: ${maxTruePeakDb}`);
   }
 
-  const desiredGainDb = targetLufs - before.integratedLufs;
-  const ceilingLin = Math.pow(10, maxTruePeakDb / 20);
-  // First apply pure linear gain capped to ceiling if peak-bound, or soft-limit peaks cleanly above knee.
+  const before = measureLoudnessBs1770(samples, channels, sampleRate);
+  const out = new Float32Array(samples.length);
+  const desiredGainDb = Number.isFinite(before.integratedLufs) ? targetLufs - before.integratedLufs : 0;
   const gainLin = Math.pow(10, desiredGainDb / 20);
+  const ceilingLin = Math.pow(10, maxTruePeakDb / 20);
   const knee = ceilingLin * 0.85;
   const headroom = Math.max(1e-6, ceilingLin - knee);
 
+  // Always sanitize non-finite values and enforce peak protection even when gated loudness is undefined.
   for (let i = 0; i < samples.length; i += 1) {
     const raw = samples[i] ?? 0;
     const x = (Number.isFinite(raw) ? raw : 0) * gainLin;
@@ -325,7 +346,6 @@ export function normalizeAudioLoudness(
     }
   }
 
-  // Final safety pass if inter-sample true peak slightly exceeded ceiling.
   let after = measureLoudnessBs1770(out, channels, sampleRate);
   let appliedGainDb = desiredGainDb;
   if (Number.isFinite(after.truePeakDb) && after.truePeakDb > maxTruePeakDb) {
