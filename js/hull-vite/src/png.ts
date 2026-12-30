@@ -42,12 +42,15 @@ function makeChunk(type: string, data: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Computes WebGPU `copyTextureToBuffer` 256-byte-aligned row stride for RGBA8. */
-export function alignBytesPerRow(width: number): number {
+/** Computes WebGPU `copyTextureToBuffer` 256-byte-aligned row stride (`bytesPerPixel`: 4 for RGBA8, 8 for RGBA16F). */
+export function alignBytesPerRow(width: number, bytesPerPixel = 4): number {
   if (!Number.isInteger(width) || width <= 0) {
     throw new Error(`Invalid capture width: ${width}`);
   }
-  const unaligned = width * 4;
+  if (!Number.isInteger(bytesPerPixel) || bytesPerPixel <= 0) {
+    throw new Error(`Invalid bytesPerPixel: ${bytesPerPixel}`);
+  }
+  const unaligned = width * bytesPerPixel;
   return Math.ceil(unaligned / 256) * 256;
 }
 
