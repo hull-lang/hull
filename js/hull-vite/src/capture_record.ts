@@ -17,6 +17,7 @@ import {
   renderAccumulatedFrame,
   resolveStartAndCount,
   seekSceneToStart,
+  submitAccumulatedFrameGpu,
   summarizeTimings,
   watchGpuErrors,
   type HeadlessColorFormat,
@@ -38,6 +39,12 @@ import {
   type HeadlessParams,
 } from "./capture_delivery";
 import { resolveAccumToRgb48Le, resolveAccumToRgba8, type HdrTonemapMode } from "./capture_hdr";
+import {
+  createGpuFrameAccumulator,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+  supportsGpuFrameAccumulator,
+  type GpuFrameAccumulator,
+} from "./capture_gpu_accum";
 import { alignBytesPerRow } from "./png";
 
 function writeChunk(stream: NodeJS.WritableStream, chunk: Uint8Array): Promise<void> {
@@ -230,13 +237,14 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
   const bytesPerRow = alignBytesPerRow(width, isHdr ? 8 : 4);
   const readbackSize = bytesPerRow * height;
   const useAccum = isHdr || subframes > 1 || tenBit;
-  const accum = useAccum ? new Float32Array(width * height * 4) : null;
-  const pipeOut = useAccum ? new Uint8Array(width * height * (tenBit ? 6 : 4)) : null;
   const continuity = new FrameContinuityTracker(width, height, cuts);
 
   const { device, ownsDevice } = opts.device
     ? { device: opts.device, ownsDevice: false }
     : await acquireHeadlessDevice(root);
+  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device);
+  const accum = useAccum && !useGpuAccum ? new Float32Array(width * height * 4) : null;
+  const pipeOut = useAccum && !useGpuAccum ? new Uint8Array(width * height * (tenBit ? 6 : 4)) : null;
   const guard = installGpuLeakGuard(device, { exposeGlobal: false });
   const errorWatch = watchGpuErrors(device);
 
@@ -267,6 +275,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
 
     let colorTex: HeadlessTextureLike | null = null;
     let readbackBufs: [HeadlessReadbackBufferLike | null, HeadlessReadbackBufferLike | null] = [null, null];
+    let gpuAccum: GpuFrameAccumulator | null = null;
     let scene: HeadlessSceneInstance | null = null;
     let disposeLoader: (() => Promise<void>) | undefined;
     const rowBytes = width * 4;
@@ -276,11 +285,19 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
       buf: HeadlessReadbackBufferLike,
       mapPromise: Promise<void>,
       absFrame: number,
+      byteLen: number,
     ): Promise<void> => {
       await mapPromise;
       try {
-        const mapped = new Uint8Array(buf.getMappedRange(0, readbackSize));
-        if (!rowScratch) {
+        const mapped = new Uint8Array(buf.getMappedRange(0, byteLen));
+        if (useGpuAccum) {
+          if (tenBit) {
+            continuity.pushRgb48Le(mapped, absFrame);
+          } else {
+            continuity.pushRgba8(mapped, absFrame);
+          }
+          await writeChunk(child.stdin, mapped);
+        } else if (!rowScratch) {
           continuity.pushRgba8(mapped, absFrame);
           await writeChunk(child.stdin, mapped);
         } else {
@@ -300,15 +317,32 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
       colorTex = device.createTexture({
         size: { width, height, depthOrArrayLayers: 1 },
         format,
-        usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
+        usage:
+          GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
+          GPU_TEXTURE_USAGE_COPY_SRC |
+          (useGpuAccum ? GPU_TEXTURE_USAGE_TEXTURE_BINDING : 0),
       });
       const colorView = colorTex.createView();
+      if (useGpuAccum) {
+        gpuAccum = createGpuFrameAccumulator({
+          device,
+          colorView,
+          width,
+          height,
+          subframes,
+          isHdr,
+          tonemap,
+          exposure,
+          outputFormat: tenBit ? "rgb48le" : "rgba8",
+        });
+      }
+      const stagingSize = gpuAccum ? gpuAccum.outByteLength : readbackSize;
       readbackBufs[0] = device.createBuffer({
-        size: readbackSize,
+        size: stagingSize,
         usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
       });
       readbackBufs[1] = device.createBuffer({
-        size: readbackSize,
+        size: stagingSize,
         usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
       });
 
@@ -335,7 +369,48 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
         }
       }
 
-      if (useAccum && accum && pipeOut && readbackBufs[0]) {
+      if (gpuAccum) {
+        let pending: { buf: HeadlessReadbackBufferLike; mapPromise: Promise<void>; startMs: number; absFrame: number } | null = null;
+        for (let i = 0; i < totalFrames; i += 1) {
+          const slot = i & 1;
+          const buf = readbackBufs[slot];
+          if (!buf) throw new Error("Staging buffer unexpectedly uninitialized");
+          const t0 = performance.now();
+          const isCutFrame = i === 0 || cutSet.has(simFrame);
+          if (scene.step && !(i === 0 && hasSeekTarget && scene.seek)) {
+            await scene.step(dt, simFrame);
+          }
+          await submitAccumulatedFrameGpu(
+            device,
+            scene,
+            colorView,
+            gpuAccum,
+            buf,
+            width,
+            height,
+            simFrame,
+            dt,
+            subframes,
+            shutter,
+            isCutFrame,
+          );
+          const mapPromise = buf.mapAsync(GPU_MAP_MODE_READ, 0, gpuAccum.outByteLength);
+          mapPromise.catch(() => {});
+
+          if (pending) {
+            await flushStaging(pending.buf, pending.mapPromise, pending.absFrame, gpuAccum.outByteLength);
+            timingsMs.push(performance.now() - pending.startMs);
+            pending = null;
+          }
+          pending = { buf, mapPromise, startMs: t0, absFrame: simFrame };
+          simFrame += 1;
+        }
+        if (pending) {
+          await flushStaging(pending.buf, pending.mapPromise, pending.absFrame, gpuAccum.outByteLength);
+          timingsMs.push(performance.now() - pending.startMs);
+          pending = null;
+        }
+      } else if (useAccum && accum && pipeOut && readbackBufs[0]) {
         const buf = readbackBufs[0];
         for (let i = 0; i < totalFrames; i += 1) {
           const t0 = performance.now();
@@ -402,7 +477,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
           mapPromise.catch(() => {});
 
           if (pending) {
-            await flushStaging(pending.buf, pending.mapPromise, pending.absFrame);
+            await flushStaging(pending.buf, pending.mapPromise, pending.absFrame, readbackSize);
             timingsMs.push(performance.now() - pending.startMs);
             pending = null;
           }
@@ -410,7 +485,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
           simFrame += 1;
         }
         if (pending) {
-          await flushStaging(pending.buf, pending.mapPromise, pending.absFrame);
+          await flushStaging(pending.buf, pending.mapPromise, pending.absFrame, readbackSize);
           timingsMs.push(performance.now() - pending.startMs);
           pending = null;
         }
@@ -431,6 +506,7 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
       try {
         await scene?.dispose?.();
       } finally {
+        gpuAccum?.dispose();
         readbackBufs[0]?.destroy();
         readbackBufs[1]?.destroy();
         colorTex?.destroy();

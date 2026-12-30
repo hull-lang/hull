@@ -2,8 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { inflateSync } from "node:zlib";
+import { agxTonemapSrgb } from "@hull-lang/sdk";
+import { createGpuFrameAccumulator, GPU_FRAME_ACCUM_WGSL } from "../src/capture_gpu_accum";
 import {
   alignBytesPerRow,
   captureHeadlessFrames,
@@ -557,4 +560,183 @@ describe("cinema capture & record primitives (--at, --range, --set, --hdr, --sub
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it("validates GPU_FRAME_ACCUM_WGSL with hull check --wgsl --json and rolls back cleanly on partial-init fault", () => {
+    const hullBin = resolve(import.meta.dir, "../../../zig-out/bin/hull");
+    if (existsSync(hullBin)) {
+      const dir = mkdtempSync(join(tmpdir(), "hull-vite-gpu-accum-wgsl-"));
+      try {
+        const wgslPath = join(dir, "gpu_accum.wgsl");
+        writeFileSync(wgslPath, GPU_FRAME_ACCUM_WGSL, "utf8");
+        const out = execFileSync(hullBin, ["check", "--wgsl", "--json", wgslPath], { encoding: "utf8" });
+        const parsed: unknown = JSON.parse(out);
+        expect(typeof parsed === "object" && parsed !== null && "ok" in parsed && parsed.ok === true).toBe(true);
+        if (typeof parsed === "object" && parsed !== null && "diagnostics" in parsed && Array.isArray(parsed.diagnostics)) {
+          expect(parsed.diagnostics).toEqual([]);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // Transactional rollback: fail on 3rd createBuffer -> first 2 buffers MUST be destroyed!
+    let liveBufs = 0;
+    let createCount = 0;
+    const base = createCinemaMockDevice(() => {}).device;
+    const dummyTex = base.createTexture({ size: { width: 16, height: 16 }, format: "rgba16float", usage: 0x15 });
+    const dummyView = dummyTex.createView();
+    const faultDev: HeadlessDeviceLike = {
+      ...base,
+      createBuffer() {
+        createCount += 1;
+        if (createCount === 3) throw new Error("OOM on outBuf");
+        liveBufs += 1;
+        return {
+          destroy() { liveBufs -= 1; },
+          async mapAsync() {},
+          getMappedRange() { return new ArrayBuffer(0); },
+          unmap() {},
+        };
+      },
+      createComputePipeline() {
+        throw new Error("should not reach pipeline");
+      },
+    };
+    try {
+      expect(() =>
+        createGpuFrameAccumulator({
+          device: faultDev,
+          colorView: dummyView,
+          width: 16,
+          height: 16,
+          subframes: 4,
+          isHdr: true,
+          tonemap: "agx",
+          exposure: 1.0,
+          outputFormat: "rgb48le",
+        }),
+      ).toThrow("OOM on outBuf");
+      expect(liveBufs).toBe(0);
+    } finally {
+      dummyTex.destroy();
+    }
+  });
+
+  it("matches CPU HDR->AgX and 10-bit RGB48LE encode on real Dawn/Metal GPU with 0/0/0 leaks", async () => {
+    const dawnCandidates = [
+      resolve(import.meta.dir, "../../../../examples/cosmos/node_modules/webgpu/index.js"),
+      resolve(import.meta.dir, "../node_modules/webgpu/index.js"),
+    ];
+    const dawnPath = dawnCandidates.find((p) => existsSync(p));
+    if (!dawnPath) return;
+
+    const isHeadlessDev = (v: unknown): v is HeadlessDeviceLike =>
+      typeof v === "object" &&
+      v !== null &&
+      "createBuffer" in v &&
+      "createTexture" in v &&
+      "createCommandEncoder" in v &&
+      "queue" in v;
+
+    const dawnMod: unknown = await import(pathToFileURL(dawnPath).href);
+    if (typeof dawnMod !== "object" || dawnMod === null || !("create" in dawnMod) || typeof dawnMod.create !== "function") return;
+    const gpuObj: unknown = dawnMod.create([]);
+    if (typeof gpuObj !== "object" || gpuObj === null || !("requestAdapter" in gpuObj) || typeof gpuObj.requestAdapter !== "function") return;
+    const adapter: unknown = await gpuObj.requestAdapter();
+    if (typeof adapter !== "object" || adapter === null || !("requestDevice" in adapter) || typeof adapter.requestDevice !== "function") return;
+    const rawDev: unknown = await adapter.requestDevice({});
+    if (!isHeadlessDev(rawDev)) return;
+    const device = rawDev;
+
+    const dir = mkdtempSync(join(tmpdir(), "hull-vite-gpu-accum-dawn-"));
+    try {
+      const outPng = join(dir, "hdr-agx.png");
+      // Clear 4 subframes to linear (2.0, 0.4, 0.1) & (0.2, 0.8, 0.5) alternating -> mean (1.1, 0.6, 0.3)
+      const capReport = await captureHeadlessFrames({
+        entry: "virtual.ts",
+        root: dir,
+        width: 16,
+        height: 16,
+        fps: 24,
+        frames: 1,
+        subframes: 4,
+        shutter: 0.5,
+        hdr: true,
+        tonemap: "agx",
+        exposure: 1.25,
+        out: outPng,
+        device,
+        sceneFactory: () => ({
+          render(enc, view, _w, _h, _f, info) {
+            const odd = ((info?.subframeIndex ?? 0) & 1) === 1;
+            const pass = enc.beginRenderPass({
+              colorAttachments: [{
+                view,
+                loadOp: "clear",
+                storeOp: "store",
+                clearValue: odd ? { r: 0.2, g: 0.8, b: 0.5, a: 1 } : { r: 2.0, g: 0.4, b: 0.1, a: 1 },
+              }],
+            });
+            pass.end();
+          },
+        }),
+      });
+      expect(capReport.ok).toBe(true);
+      expect(capReport.gpuErrors).toEqual([]);
+      expect(capReport.gpuResources).toMatchObject({ liveBuffers: 0, liveTextures: 0, msaaStoreViolations: 0 });
+
+      const [r, g, b, a] = decodePngFirstPixel(new Uint8Array(readFileSync(outPng)));
+      const [er, eg, eb] = agxTonemapSrgb(1.1, 0.6, 0.3, 1.25);
+      expect(Math.abs(r - Math.round(er * 255))).toBeLessThanOrEqual(1);
+      expect(Math.abs(g - Math.round(eg * 255))).toBeLessThanOrEqual(1);
+      expect(Math.abs(b - Math.round(eb * 255))).toBeLessThanOrEqual(1);
+      expect(a).toBe(255);
+
+      // End-to-end 10-bit HEVC recording via GPU RGB48LE accumulator + double-buffered staging + --verify-delivery
+      const outMp4 = join(dir, "gpu-accum-10bit.mp4");
+      const recReport = await recordHeadlessVideo({
+        entry: "virtual.ts",
+        root: dir,
+        width: 32,
+        height: 32,
+        fps: 24,
+        frames: 6,
+        subframes: 4,
+        shutter: 0.5,
+        hdr: true,
+        tonemap: "agx",
+        tenBit: true,
+        codec: "hevc",
+        verifyDelivery: true,
+        out: outMp4,
+        device,
+        sceneFactory: () => ({
+          step() {},
+          render(enc, view, _w, _h, frameIdx, info) {
+            const v = 0.2 + frameIdx * 0.25 + (info?.subframeIndex ?? 0) * 0.05;
+            const pass = enc.beginRenderPass({
+              colorAttachments: [{
+                view,
+                loadOp: "clear",
+                storeOp: "store",
+                clearValue: { r: v, g: v * 0.6, b: v * 0.3, a: 1 },
+              }],
+            });
+            pass.end();
+          },
+        }),
+      });
+      expect(recReport.ok).toBe(true);
+      expect(recReport.gpuErrors).toEqual([]);
+      expect(recReport.gpuResources).toMatchObject({ liveBuffers: 0, liveTextures: 0, msaaStoreViolations: 0 });
+      expect(recReport.delivery?.ok).toBe(true);
+      expect(recReport.delivery?.container?.pixFmt).toBe("yuv420p10le");
+      expect(recReport.delivery?.container?.frames).toBe(6);
+      expect(recReport.delivery?.container?.moovBeforeMdat).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      device.destroy?.();
+    }
+    void gpuObj;
+  }, 30_000);
 });

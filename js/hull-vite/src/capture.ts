@@ -18,6 +18,12 @@ import {
 import { resolveHullBin } from "./compiler";
 import { parseAtFrame, type DeliveryReport, type HeadlessParams } from "./capture_delivery";
 import { accumulateAlignedSubframe, resolveAccumToRgba8, type HdrTonemapMode } from "./capture_hdr";
+import {
+  createGpuFrameAccumulator,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+  supportsGpuFrameAccumulator,
+  type GpuFrameAccumulator,
+} from "./capture_gpu_accum";
 import { hull } from "./plugin";
 import { alignBytesPerRow, encodeRgbaPng, unpackAlignedRgbaRows } from "./png";
 import { processWgslFile } from "./wgsl";
@@ -118,6 +124,7 @@ export interface HeadlessBindGroupEntryLike {
 }
 
 export interface HeadlessBindGroupDescriptorLike {
+  readonly label?: string;
   readonly layout: GPUBindGroupLayout;
   readonly entries: Iterable<HeadlessBindGroupEntryLike>;
 }
@@ -670,6 +677,45 @@ export async function renderAccumulatedFrame(
   }
 }
 
+/**
+ * Renders all `subframes` of one output frame completely on GPU using `GpuFrameAccumulator`,
+ * resolving linear HDR/SDR accumulation + AgX/sRGB into `dstReadback` with ONE GPU->CPU copy per output frame.
+ */
+export async function submitAccumulatedFrameGpu(
+  device: HeadlessDeviceLike,
+  scene: HeadlessSceneInstance,
+  colorView: GPUTextureView,
+  gpuAccum: GpuFrameAccumulator,
+  dstReadback: HeadlessReadbackBufferLike,
+  width: number,
+  height: number,
+  frameIndex: number,
+  dt: number,
+  subframes: number,
+  shutter: number,
+  isCutFrame: boolean,
+): Promise<void> {
+  for (let s = 0; s < subframes; s += 1) {
+    const shutterOffset = stratifiedShutterOffset(frameIndex, s, subframes, shutter);
+    const info: HeadlessSubframeInfo = {
+      subframeIndex: s,
+      subframeCount: subframes,
+      shutterOffset,
+      timeSec: (frameIndex + shutterOffset) * dt,
+      isCutFrame,
+      resetHistory: isCutFrame && s === 0,
+    };
+    const enc = device.createCommandEncoder();
+    await scene.render(enc, colorView, width, height, frameIndex, info);
+    gpuAccum.writeSubframeParams(s);
+    gpuAccum.encodeAccumulate(enc);
+    if (s === subframes - 1) {
+      gpuAccum.encodeResolveTo(enc, dstReadback);
+    }
+    device.queue.submit([enc.finish()]);
+  }
+}
+
 async function renderAndReadRaw(
   device: HeadlessDeviceLike,
   colorTex: HeadlessTextureLike,
@@ -780,17 +826,19 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
   const bytesPerRow = alignBytesPerRow(width, isHdr ? 8 : 4);
   const readbackSize = bytesPerRow * height;
   const useAccum = isHdr || subframes > 1;
-  const accum = useAccum ? new Float32Array(width * height * 4) : null;
-  const rgbaOut = useAccum ? new Uint8Array(width * height * 4) : null;
 
   const { device, ownsDevice } = opts.device
     ? { device: opts.device, ownsDevice: false }
     : await acquireHeadlessDevice(root);
+  const useGpuAccum = useAccum && supportsGpuFrameAccumulator(device);
+  const accum = useAccum && !useGpuAccum ? new Float32Array(width * height * 4) : null;
+  const rgbaOut = useAccum && !useGpuAccum ? new Uint8Array(width * height * 4) : null;
   const guard = installGpuLeakGuard(device, { exposeGlobal: false });
   const errorWatch = watchGpuErrors(device);
 
   let colorTex: HeadlessTextureLike | null = null;
   let readbackBuf: HeadlessReadbackBufferLike | null = null;
+  let gpuAccum: GpuFrameAccumulator | null = null;
   let scene: HeadlessSceneInstance | null = null;
   let disposeLoader: (() => Promise<void>) | undefined;
   const framePaths: string[] = [];
@@ -803,11 +851,28 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
       colorTex = device.createTexture({
         size: { width, height, depthOrArrayLayers: 1 },
         format,
-        usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC,
+        usage:
+          GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
+          GPU_TEXTURE_USAGE_COPY_SRC |
+          (useGpuAccum ? GPU_TEXTURE_USAGE_TEXTURE_BINDING : 0),
       });
       const colorView = colorTex.createView();
+      if (useGpuAccum) {
+        gpuAccum = createGpuFrameAccumulator({
+          device,
+          colorView,
+          width,
+          height,
+          subframes,
+          isHdr,
+          tonemap,
+          exposure,
+          outputFormat: "rgba8",
+        });
+      }
+      const stagingSize = gpuAccum ? gpuAccum.outByteLength : readbackSize;
       readbackBuf = device.createBuffer({
-        size: readbackSize,
+        size: stagingSize,
         usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST,
       });
 
@@ -850,7 +915,28 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
         prevRenderedIdx = renderIdx;
 
         let rgba: Uint8Array;
-        if (useAccum && accum && rgbaOut) {
+        if (gpuAccum) {
+          await submitAccumulatedFrameGpu(
+            device,
+            scene,
+            colorView,
+            gpuAccum,
+            readbackBuf,
+            width,
+            height,
+            renderIdx,
+            dt,
+            subframes,
+            shutter,
+            isCutFrame,
+          );
+          await readbackBuf.mapAsync(GPU_MAP_MODE_READ, 0, gpuAccum.outByteLength);
+          try {
+            rgba = new Uint8Array(readbackBuf.getMappedRange(0, gpuAccum.outByteLength)).slice();
+          } finally {
+            readbackBuf.unmap();
+          }
+        } else if (useAccum && accum && rgbaOut) {
           await renderAccumulatedFrame(
             device,
             scene,
@@ -897,6 +983,7 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
       try {
         await scene?.dispose?.();
       } finally {
+        gpuAccum?.dispose();
         readbackBuf?.destroy();
         colorTex?.destroy();
         if (disposeLoader) await disposeLoader();
