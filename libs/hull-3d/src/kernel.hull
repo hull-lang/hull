@@ -543,8 +543,8 @@ action he_find_opp(u: u32, v: u32) -> u32 effects pure {
 // 3. Kernel Reset & Core SoA Builders
 // ============================================================================
 
-action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, contact_tol: f32) effects pure {
-  KernelState.scene_id = scene_id
+action reset_kernel() effects pure {
+  KernelState.scene_id = u32(0)
   KernelState.part_count = u32(0)
   KernelState.mate_count = u32(0)
   KernelState.bore_check_count = u32(0)
@@ -552,10 +552,10 @@ action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, 
   KernelState.vert_count = u32(0)
   KernelState.tri_count = u32(0)
   KernelState.receipt_count = u32(0)
-  KernelState.pos_tol = pos_tol
-  KernelState.ang_tol_rad = ang_tol
-  KernelState.overlap_tol = overlap_tol
-  KernelState.contact_tol = contact_tol
+  KernelState.pos_tol = 0.0
+  KernelState.ang_tol_rad = 0.0
+  KernelState.overlap_tol = 0.0
+  KernelState.contact_tol = 0.0
   KernelState.manifold_passed = u32(0)
   KernelState.open_edges = u32(0)
   KernelState.non_manifold_edges = u32(0)
@@ -569,7 +569,7 @@ action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, 
   KernelState.max_mate_pos_err = 0.0
   KernelState.max_mate_ang_err = 0.0
   KernelState.max_penetration = 0.0
-  KernelState.min_bore_clearance = -1.0
+  KernelState.min_bore_clearance = 0.0
   KernelState.connectivity_passed = u32(0)
   KernelState.connected_components = u32(0)
   KernelState.export_allowed = u32(0)
@@ -585,7 +585,7 @@ action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, 
   KernelState.centroid_z = 0.0
   KernelState.hash_lo = u32(0)
   KernelState.hash_hi = u32(0)
-  KernelState.len = 1
+  KernelState.len = 0
 
   Vertices.len = 0
   Triangles.len = 0
@@ -594,6 +594,274 @@ action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, 
   Mates.len = 0
   BoreChecks.len = 0
   Receipts.len = 0
+  HullStations.len = 0
+  HullSchedule.len = 0
+
+  Scratch.he_epoch = u32(0)
+  Scratch.used_he_count = u32(0)
+  Scratch.a00 = 0.0
+  Scratch.a01 = 0.0
+  Scratch.a02 = 0.0
+  Scratch.a03 = 0.0
+  Scratch.a10 = 0.0
+  Scratch.a11 = 0.0
+  Scratch.a12 = 0.0
+  Scratch.a13 = 0.0
+  Scratch.a20 = 0.0
+  Scratch.a21 = 0.0
+  Scratch.a22 = 0.0
+  Scratch.a23 = 0.0
+  Scratch.b00 = 0.0
+  Scratch.b01 = 0.0
+  Scratch.b02 = 0.0
+  Scratch.b03 = 0.0
+  Scratch.b10 = 0.0
+  Scratch.b11 = 0.0
+  Scratch.b12 = 0.0
+  Scratch.b13 = 0.0
+  Scratch.b20 = 0.0
+  Scratch.b21 = 0.0
+  Scratch.b22 = 0.0
+  Scratch.b23 = 0.0
+  Scratch.c00 = 0.0
+  Scratch.c01 = 0.0
+  Scratch.c02 = 0.0
+  Scratch.c03 = 0.0
+  Scratch.c10 = 0.0
+  Scratch.c11 = 0.0
+  Scratch.c12 = 0.0
+  Scratch.c13 = 0.0
+  Scratch.c20 = 0.0
+  Scratch.c21 = 0.0
+  Scratch.c22 = 0.0
+  Scratch.c23 = 0.0
+  Scratch.w_dist = 0.0
+  Scratch.w_ax = 0.0
+  Scratch.w_ay = 0.0
+  Scratch.w_az = 0.0
+  Scratch.w_bx = 0.0
+  Scratch.w_by = 0.0
+  Scratch.w_bz = 0.0
+  Scratch.cp_d = 0.0
+  Scratch.cp_qx = 0.0
+  Scratch.cp_qy = 0.0
+  Scratch.cp_qz = 0.0
+  Scratch.st_x = 0.0
+  Scratch.st_deck_hb = 0.0
+  Scratch.st_wl_hb = 0.0
+  Scratch.st_deck_z = 0.0
+  Scratch.st_bot_z = 0.0
+
+  let mut i = 0
+  while i < BoreChecks.cap {
+    BoreChecks.outer_part[i] = u32(0)
+    BoreChecks.inner_part[i] = u32(0)
+    BoreChecks.outer_tag[i] = u32(0)
+    BoreChecks.inner_tag[i] = u32(0)
+    BoreChecks.bore_radius[i] = 0.0
+    BoreChecks.shaft_radius[i] = 0.0
+    BoreChecks.min_clearance[i] = 0.0
+    BoreChecks.tess_segs[i] = u32(0)
+    BoreChecks.measured_clearance[i] = 0.0
+    BoreChecks.passed[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < HullStations.cap {
+    HullStations.x_norm[i] = 0.0
+    HullStations.deck_hb[i] = 0.0
+    HullStations.wl_hb[i] = 0.0
+    HullStations.deck_z[i] = 0.0
+    HullStations.bot_z[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < Parts.cap {
+    Parts.v_start[i] = u32(0)
+    Parts.v_count[i] = u32(0)
+    Parts.t_start[i] = u32(0)
+    Parts.t_count[i] = u32(0)
+    Parts.f_start[i] = u32(0)
+    Parts.f_count[i] = u32(0)
+    Parts.grounded[i] = u32(0)
+    Parts.solved[i] = u32(0)
+    Parts.name_id[i] = u32(0)
+    Parts.m00[i] = 0.0
+    Parts.m01[i] = 0.0
+    Parts.m02[i] = 0.0
+    Parts.m03[i] = 0.0
+    Parts.m10[i] = 0.0
+    Parts.m11[i] = 0.0
+    Parts.m12[i] = 0.0
+    Parts.m13[i] = 0.0
+    Parts.m20[i] = 0.0
+    Parts.m21[i] = 0.0
+    Parts.m22[i] = 0.0
+    Parts.m23[i] = 0.0
+    Parts.min_x[i] = 0.0
+    Parts.min_y[i] = 0.0
+    Parts.min_z[i] = 0.0
+    Parts.max_x[i] = 0.0
+    Parts.max_y[i] = 0.0
+    Parts.max_z[i] = 0.0
+    Parts.open_edges[i] = u32(0)
+    Parts.non_manifold_edges[i] = u32(0)
+    Parts.euler[i] = 0
+    Parts.volume[i] = 0.0
+    Parts.bulk_mat_id[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < BfsScratch.cap {
+    BfsScratch.visited[i] = u32(0)
+    BfsScratch.grounded_mask[i] = u32(0)
+    BfsScratch.queue[i] = u32(0)
+    BfsScratch.comp_q[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < Mates.cap {
+    Mates.parent_part[i] = u32(0)
+    Mates.parent_tag[i] = u32(0)
+    Mates.child_part[i] = u32(0)
+    Mates.child_tag[i] = u32(0)
+    Mates.kind[i] = u32(0)
+    Mates.off_x[i] = 0.0
+    Mates.off_y[i] = 0.0
+    Mates.off_z[i] = 0.0
+    Mates.rot_x[i] = 0.0
+    Mates.rot_y[i] = 0.0
+    Mates.rot_z[i] = 0.0
+    Mates.solved[i] = u32(0)
+    Mates.pos_err[i] = 0.0
+    Mates.normal_err_rad[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < Receipts.cap {
+    Receipts.gate_id[i] = u32(0)
+    Receipts.code_id[i] = u32(0)
+    Receipts.part_a[i] = u32(0)
+    Receipts.part_b[i] = u32(0)
+    Receipts.metric[i] = 0.0
+    Receipts.aux_a[i] = 0.0
+    Receipts.aux_b[i] = 0.0
+    Receipts.gap_x[i] = 0.0
+    Receipts.gap_y[i] = 0.0
+    Receipts.gap_z[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < HullSchedule.cap {
+    HullSchedule.x_norm[i] = 0.0
+    HullSchedule.cp_fac[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < Frames.cap {
+    Frames.part_id[i] = u32(0)
+    Frames.tag[i] = u32(0)
+    Frames.ox[i] = 0.0
+    Frames.oy[i] = 0.0
+    Frames.oz[i] = 0.0
+    Frames.xx[i] = 0.0
+    Frames.xy[i] = 0.0
+    Frames.xz[i] = 0.0
+    Frames.yx[i] = 0.0
+    Frames.yy[i] = 0.0
+    Frames.yz[i] = 0.0
+    Frames.zx[i] = 0.0
+    Frames.zy[i] = 0.0
+    Frames.zz[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < AdjMatrix.cap {
+    AdjMatrix.edge[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < TriBlocks.cap {
+    TriBlocks.min_x[i] = 0.0
+    TriBlocks.min_y[i] = 0.0
+    TriBlocks.min_z[i] = 0.0
+    TriBlocks.max_x[i] = 0.0
+    TriBlocks.max_y[i] = 0.0
+    TriBlocks.max_z[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < RingBuf.cap {
+    RingBuf.idx[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < Vertices.cap {
+    Vertices.px[i] = 0.0
+    Vertices.py[i] = 0.0
+    Vertices.pz[i] = 0.0
+    Vertices.nx[i] = 0.0
+    Vertices.ny[i] = 0.0
+    Vertices.nz[i] = 0.0
+    i += 1
+  }
+
+  i = 0
+  while i < VertLink.cap {
+    VertLink.out_deg[i] = u32(0)
+    VertLink.first_nb[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < Triangles.cap {
+    Triangles.v0[i] = u32(0)
+    Triangles.v1[i] = u32(0)
+    Triangles.v2[i] = u32(0)
+    Triangles.face_tag[i] = u32(0)
+    Triangles.face_role[i] = u32(0)
+    Triangles.mat_id[i] = u32(0)
+    Triangles.part_id[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < UsedHalfEdges.cap {
+    UsedHalfEdges.slot[i] = u32(0)
+    i += 1
+  }
+
+  i = 0
+  while i < HalfEdgeMap.cap {
+    HalfEdgeMap.key_u[i] = u32(0)
+    HalfEdgeMap.key_v[i] = u32(0)
+    HalfEdgeMap.edge_cnt[i] = u32(0)
+    HalfEdgeMap.opp_val[i] = u32(0)
+    HalfEdgeMap.stamp[i] = u32(0)
+    i += 1
+  }
+}
+
+action init_kernel(scene_id: u32, pos_tol: f32, ang_tol: f32, overlap_tol: f32, contact_tol: f32) effects pure {
+  reset_kernel()
+  KernelState.scene_id = scene_id
+  KernelState.pos_tol = pos_tol
+  KernelState.ang_tol_rad = ang_tol
+  KernelState.overlap_tol = overlap_tol
+  KernelState.contact_tol = contact_tol
+  KernelState.min_bore_clearance = -1.0
+  KernelState.len = 1
 }
 
 action begin_part(name_id: u32, grounded: u32) -> u32 effects pure {

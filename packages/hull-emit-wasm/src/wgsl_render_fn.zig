@@ -132,6 +132,7 @@ pub fn emitRenderWgsl(
         return error.UnsupportedWgsl;
     }
 
+    var ext_flags: gpu_fn.ExtFlags = .{};
     const emitted_shared = try wgsl_structs.appendFilteredStructsWithShared(
         gpa,
         arena,
@@ -140,16 +141,11 @@ pub fn emitRenderWgsl(
         bindings.items,
         source,
         unit,
+        &ext_flags,
         diag_out,
     );
     @memcpy(reachable.all_sigs[0..emitted_shared.len], emitted_shared);
 
-    var ext_flags: gpu_fn.ExtFlags = .{};
-    for (bindings.items) |tbl| {
-        for (tbl.columns.items) |*c| if (c.elem_type.isHalf()) {
-            ext_flags.uses_f16 = true;
-        };
-    }
     for (varyings.items) |v| {
         for (v.fields) |f| if (f.ty.isHalf()) {
             ext_flags.uses_f16 = true;

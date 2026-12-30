@@ -307,3 +307,140 @@ test "the helper charge saturates for a chain that doubles at each level" {
     try expectCount(text, "for (", 2);
     try expectCount(text, "h79(", 1);
 }
+
+test "for loops emit u32 counters for explicit u32 bounds or u32-only non-negative constant ranges without breaking i32 loops" {
+    const src =
+        \\gpu hull Buf[64] { a: [64]u32, s: [64]i32 }
+        \\@compute(64)
+        \\fn k(@builtin(local_invocation_index) lid: u32, b: mut Buf) {
+        \\  let mut acc: u32 = 0u
+        \\  for idx in 0..32 {
+        \\    acc += b.a[u32(idx)] + u32(idx)
+        \\  }
+        \\  for k2 in 0u..16u {
+        \\    acc += b.a[k2]
+        \\  }
+        \\  let mut signed_acc: i32 = 0
+        \\  for m in -2..16 {
+        \\    signed_acc += m
+        \\  }
+        \\  for mixed in 0..16 {
+        \\    signed_acc += mixed - 1
+        \\  }
+        \\  b.a[lid] = acc
+        \\  b.s[lid] = signed_acc
+        \\}
+    ;
+    var prog = try harness.compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+    const cw = prog.compute_wgsl.?;
+    try expectCount(cw, "for (var idx: u32 = 0u; idx < 32u; idx += 1u) {", 1);
+    try expectCount(cw, "for (var k2: u32 = 0u; k2 < 16u; k2 += 1u) {", 1);
+    try expectCount(cw, "u32(idx)", 0);
+    try expectCount(cw, "for (var m: i32 = -2; m < 16; m += 1) {", 1);
+    try expectCount(cw, "for (var mixed: i32 = 0; mixed < 16; mixed += 1) {", 1);
+}
+
+test "@builtin compute kernels unroll barrier-free, subgroup-free inner loops <= 8 trips and never unroll sync or >8-trip loops" {
+    const src =
+        \\gpu hull Data[64] { v: [64]Vec4h, out: [64]f32 }
+        \\@workgroup hull Scratch { buf: [64]f32 }
+        \\@shared fn pure_fn(x: f32) -> f32 { return x * 2.0 + 1.0 }
+        \\@gpu_fn fn sync_helper() { workgroup_barrier() }
+        \\@gpu_fn fn sg_helper(x: f32) -> f32 { return subgroup_add(x) }
+        \\@compute(64)
+        \\fn k(@builtin(local_invocation_index) lid: u32, d: mut Data, wg: mut Scratch) {
+        \\  let mut acc: Vec4h
+        \\  let v = d.v[lid]
+        \\  // 1. Safe leaf barrier-free, subgroup-free, call-free inner loop (4 <= 8 trips) -> unrolls with u32!
+        \\  for c in 0..4 {
+        \\    acc[u32(c)] = v[u32(c)]
+        \\  }
+        \\  // 2. Direct workgroup_barrier inside 4-trip loop -> MUST NOT unroll!
+        \\  for b1 in 0..4 {
+        \\    wg.buf[lid] = f32(acc[u32(b1)])
+        \\    workgroup_barrier()
+        \\  }
+        \\  // 3. Direct storage_barrier inside 2-trip loop -> MUST NOT unroll!
+        \\  for b2 in 0..2 {
+        \\    d.out[lid] = wg.buf[lid] + f32(u32(b2))
+        \\    storage_barrier()
+        \\  }
+        \\  // 4. Direct subgroup_add inside 4-trip loop -> MUST NOT unroll!
+        \\  let mut sg_tot: f32 = 0.0
+        \\  for b3 in 0..4 {
+        \\    sg_tot += subgroup_add(f32(acc[u32(b3)]))
+        \\  }
+        \\  // 5. Transitive @gpu_fn barrier & subgroup ops -> MUST NOT unroll!
+        \\  for b4 in 0..2 {
+        \\    sync_helper()
+        \\    sg_tot += f32(u32(b4))
+        \\  }
+        \\  for b5 in 0..2 {
+        \\    sg_tot += sg_helper(f32(u32(b5)))
+        \\  }
+        \\  // 6. > 8 trips -> MUST NOT unroll in @builtin kernel!
+        \\  for long_i in 0..16 {
+        \\    sg_tot += wg.buf[u32(long_i)]
+        \\  }
+        \\  // 7. Nested short loops: ONLY innermost leaf loop unrolls; outer loop does NOT cascade-unroll!
+        \\  for outer in 0u..4u {
+        \\    for inner in 0u..4u {
+        \\      sg_tot += wg.buf[outer * 4u + inner]
+        \\    }
+        \\  }
+        \\  // 8. Loop calling a helper function -> MUST NOT unroll in @builtin kernel (avoids code bloat)!
+        \\  for call_i in 0u..4u {
+        \\    sg_tot += pure_fn(wg.buf[call_i])
+        \\  }
+        \\  d.out[lid] = sg_tot
+        \\}
+    ;
+    var prog = try harness.compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+    const cw = prog.compute_wgsl.?;
+
+    // Safe leaf inner loops `c` and `inner` unrolled into 4 u32 blocks, no `for (var c:` or `for (var inner:` left!
+    try expectCount(cw, "for (var c:", 0);
+    try expectCount(cw, "{ var c: u32 = 0u; {", 1);
+    try expectCount(cw, "{ var c: u32 = 3u; {", 1);
+    try expectCount(cw, "u32(c)", 0);
+    try expectCount(cw, "for (var inner:", 0);
+    try expectCount(cw, "{ var inner: u32 = 0u; {", 1);
+    try expectCount(cw, "{ var inner: u32 = 3u; {", 1);
+
+    // Every unsafe / >8-trip / non-leaf / helper-calling loop stays a `for` loop!
+    try expectCount(cw, "for (var b1: u32 = 0u; b1 < 4u; b1 += 1u) {", 1);
+    try expectCount(cw, "for (var b2: u32 = 0u; b2 < 2u; b2 += 1u) {", 1);
+    try expectCount(cw, "for (var b3: u32 = 0u; b3 < 4u; b3 += 1u) {", 1);
+    try expectCount(cw, "for (var b4: u32 = 0u; b4 < 2u; b4 += 1u) {", 1);
+    try expectCount(cw, "for (var b5: u32 = 0u; b5 < 2u; b5 += 1u) {", 1);
+    try expectCount(cw, "for (var long_i: u32 = 0u; long_i < 16u; long_i += 1u) {", 1);
+    try expectCount(cw, "for (var outer: u32 = 0u; outer < 4u; outer += 1u) {", 1);
+    try expectCount(cw, "for (var call_i: u32 = 0u; call_i < 4u; call_i += 1u) {", 1);
+}
+
+test "@shared fn u32-bounded loops keep i32 for Wasm parity and @compute accepts folded 0u..(2 + 2) bounds" {
+    const src =
+        \\hull Cells[64] { a: [64]u32, s: [64]i32 }
+        \\@shared fn neg_check(lo: u32, hi: u32) -> i32 {
+        \\  for j in lo..hi { if j - 1 < 0 { return 1 } }
+        \\  return 0
+        \\}
+        \\@compute(64)
+        \\fn k(@builtin(local_invocation_index) lid: u32, c: mut Cells) {
+        \\  let mut acc: u32 = 0u
+        \\  for q in 0u..(2 + 2) { acc += c.a[q + 1u] }
+        \\  for r in 0u..(8 + 8) { acc += c.a[r] }
+        \\  c.a[lid] = acc
+        \\  c.s[lid] = neg_check(0u, 4u)
+        \\}
+    ;
+    var prog = try harness.compileSrc(gpa, src);
+    defer prog.deinit(gpa);
+    const cw = prog.compute_wgsl.?;
+    try expectCount(cw, "for (var j: i32 = i32(lo); j < i32(hi); j += 1) {", 1);
+    try expectCount(cw, "{ var q: u32 = 0u; {", 1);
+    try expectCount(cw, "{ var q: u32 = 3u; {", 1);
+    try expectCount(cw, "for (var r: u32 = 0u; r < 16u; r += 1u) {", 1);
+}

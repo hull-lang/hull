@@ -15,6 +15,7 @@ const embed_loader = @import("embed_loader.zig");
 const module_loader = @import("module_loader.zig");
 const mt = @import("module_types.zig");
 const json_out = @import("json_out.zig");
+const enables = @import("wgsl_expand_enables.zig");
 
 pub const StructsDirective = struct {
     spec: []const u8,
@@ -112,10 +113,12 @@ pub fn parseDirective(raw_line: []const u8, line_no: u32) ?StructsDirective {
 pub fn hasDirective(raw_wgsl: []const u8) bool {
     var pos: usize = 0;
     var line_no: u32 = 1;
+    var block_depth: usize = 0;
     while (pos < raw_wgsl.len) : (line_no += 1) {
         const nl = std.mem.indexOfScalarPos(u8, raw_wgsl, pos, '\n');
         const line = raw_wgsl[pos..(nl orelse raw_wgsl.len)];
-        if (parseDirective(line, line_no) != null) return true;
+        if (block_depth == 0 and parseDirective(line, line_no) != null) return true;
+        block_depth = enables.advanceBlockCommentDepth(line, block_depth);
         pos = if (nl) |n| n + 1 else raw_wgsl.len;
     }
     return false;
@@ -282,10 +285,23 @@ pub fn expandWgsl(
         specs.deinit(gpa);
     }
 
+    var existing_enables: std.StringHashMapUnmanaged(void) = .empty;
+    defer existing_enables.deinit(gpa);
+    try enables.collectExistingEnables(gpa, raw_wgsl, &existing_enables);
+
+    var hoisted_enables: std.ArrayList([]u8) = .empty;
+    defer {
+        for (hoisted_enables.items) |h| gpa.free(h);
+        hoisted_enables.deinit(gpa);
+    }
+    var first_hoist_orig_line: u32 = 1;
+    var first_hoist_spec: ?[]const u8 = null;
+
     var failed = false;
     var pos: usize = 0;
     var orig_line: u32 = 1;
     var exp_line: u32 = 1;
+    var block_depth: usize = 0;
     var user_exp_start: ?u32 = null;
     var user_orig_start: u32 = 1;
 
@@ -295,7 +311,8 @@ pub fn expandWgsl(
         const raw_line = raw_wgsl[pos..line_end];
         const next_pos = if (nl) |n| n + 1 else raw_wgsl.len;
 
-        if (parseDirective(raw_line, orig_line)) |ref| {
+        const dir_opt = if (block_depth == 0) parseDirective(raw_line, orig_line) else null;
+        if (dir_opt) |ref| {
             if (user_exp_start) |us| {
                 try segments.append(gpa, .{
                     .exp_start = us,
@@ -321,17 +338,27 @@ pub fn expandWgsl(
                 out_diags,
             );
             if (structs_opt) |structs_text| {
+                try specs.ensureUnusedCapacity(gpa, 1);
                 const spec_owned = try gpa.dupe(u8, ref.spec);
-                errdefer gpa.free(spec_owned);
-                try specs.append(gpa, spec_owned);
+                specs.appendAssumeCapacity(spec_owned);
+
+                var stripped: std.ArrayList(u8) = .empty;
+                defer stripped.deinit(gpa);
+                if (try enables.stripEnablesFromStructs(gpa, structs_text, &existing_enables, &hoisted_enables, &stripped)) {
+                    if (first_hoist_spec == null) {
+                        first_hoist_orig_line = orig_line;
+                        first_hoist_spec = spec_owned;
+                    }
+                }
+                const inlined_text = std.mem.trimEnd(u8, stripped.items, "\r\n");
 
                 const seg_start = exp_line;
                 try out.print(gpa, "// --- begin @hull-structs \"{s}\" ---\n", .{ref.spec});
                 exp_line += 1;
-                if (structs_text.len > 0) {
-                    try out.appendSlice(gpa, structs_text);
+                if (inlined_text.len > 0) {
+                    try out.appendSlice(gpa, inlined_text);
                     try out.append(gpa, '\n');
-                    exp_line += countNewlines(structs_text) + 1;
+                    exp_line += countNewlines(inlined_text) + 1;
                 }
                 try out.print(gpa, "// --- end @hull-structs \"{s}\" ---", .{ref.spec});
                 if (nl != null) try out.append(gpa, '\n');
@@ -348,6 +375,7 @@ pub fn expandWgsl(
                 failed = true;
             }
         } else {
+            block_depth = enables.advanceBlockCommentDepth(raw_line, block_depth);
             if (user_exp_start == null) {
                 user_exp_start = exp_line;
                 user_orig_start = orig_line;
@@ -373,6 +401,32 @@ pub fn expandWgsl(
         for (specs.items) |s| gpa.free(s);
         specs.deinit(gpa);
         return null;
+    }
+
+    if (hoisted_enables.items.len > 0) {
+        var prefixed: std.ArrayList(u8) = .empty;
+        errdefer prefixed.deinit(gpa);
+        for (hoisted_enables.items) |ext| {
+            try prefixed.print(gpa, "enable {s};\n", .{ext});
+        }
+        try prefixed.appendSlice(gpa, out.items);
+
+        const shift: u32 = @intCast(hoisted_enables.items.len);
+        try segments.ensureUnusedCapacity(gpa, 1);
+        for (segments.items) |*seg| {
+            seg.exp_start += shift;
+            seg.exp_end += shift;
+        }
+        segments.insertAssumeCapacity(0, .{
+            .exp_start = 1,
+            .exp_end = shift,
+            .orig_line = first_hoist_orig_line,
+            .injected_spec = first_hoist_spec,
+        });
+
+        out.deinit(gpa);
+        out = prefixed;
+        prefixed = .empty;
     }
 
     const specs_slice = try specs.toOwnedSlice(gpa);

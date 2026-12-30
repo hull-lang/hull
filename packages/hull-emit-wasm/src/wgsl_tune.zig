@@ -75,7 +75,7 @@ fn emitLoweredBody(
     var low = shared_fn.lowererFor(gpa, arena, out, source, unit, decl_idx, all_sigs);
     low.stage = .compute;
     low.tables = aliases;
-    low.unroll_loops = true;
+    low.unroll_mode = .full;
     low.declareLocal(gid_param.name_tok, val.Ty.fromHull(low.sliceAt(gid_param.type_tok)).?, false) catch |err|
         return low.report(diag_out, err, fn_name);
     _ = stmt_mod.emitBodyAt(&low, 1) catch |err| return low.report(diag_out, err, fn_name);

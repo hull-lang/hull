@@ -438,6 +438,7 @@ test {
     _ = @import("tests_gpu_fn.zig");
     _ = @import("tests_simd_reduce.zig");
     _ = @import("tests_wgsl_unroll.zig");
+    _ = @import("tests_wgsl_loop_u32.zig");
     _ = @import("wasm_diag_text.zig");
     _ = @import("wgsl_value.zig");
     _ = @import("tests_prog_shake.zig");

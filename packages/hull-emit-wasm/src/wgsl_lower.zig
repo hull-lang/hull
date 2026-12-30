@@ -20,6 +20,13 @@ pub const CompileError = ctx_mod.CompileError;
 
 pub const ShaderStage = enum { shared, compute, vertex, fragment, gpu_fn_compute, gpu_fn_vertex, gpu_fn_fragment };
 
+pub const UnrollMode = enum { none, full, builtin_inner };
+
+pub const ExtFlags = struct {
+    uses_f16: bool = false,
+    uses_subgroups: bool = false,
+};
+
 pub const VaryingField = struct {
     name: []const u8,
     ty: Ty,
@@ -59,6 +66,8 @@ pub const FnSig = struct {
     is_gpu_fn: bool = false,
     /// True when a `@gpu_fn` takes a `mut` table parameter or transitively performs atomic/table writes.
     has_side_effects: bool = false,
+    /// True when this function or a callee executes a workgroup/storage barrier or subgroup op.
+    has_sync: bool = false,
     /// WGSL text that one call adds after inlining: this function and, for each call, its callees.
     inlined_bytes: u64 = 0,
 };
@@ -100,8 +109,14 @@ pub const Lowerer = struct {
     loop_depth: u32 = 0,
     /// True after a `break` or `continue` that targets the innermost open loop.
     has_loop_exit: bool = false,
-    /// Replaces constant-range `for` loops with copies of the body (see `wgsl_unroll.zig`).
-    unroll_loops: bool = false,
+    /// True after a barrier or subgroup op inside the innermost open loop (propagated outward).
+    loop_has_sync: bool = false,
+    /// True after any nested `for`/`while` loop inside the innermost open loop (even if unrolled).
+    loop_has_inner_loop: bool = false,
+    /// True after any barrier or subgroup op anywhere in the current function body.
+    fn_has_sync: bool = false,
+    /// Controls unrolling of constant-range `for` loops (see `wgsl_unroll.zig`).
+    unroll_mode: UnrollMode = .none,
     /// Helper text that the calls lowered so far add after inlining (sum of `FnSig.inlined_bytes`).
     inlined_bytes: u64 = 0,
     loop_bound_count: u32 = 0,
