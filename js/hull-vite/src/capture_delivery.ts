@@ -294,7 +294,9 @@ export class FrameContinuityTracker {
     }
     this.frameIndices.push(absoluteFrameIndex);
     this.prevLuma16 = luma16;
-    this.prevRgb48 = rgb48.slice(0, n * 6);
+    const copy = new Uint8Array(n * 6);
+    copy.set(rgb48.subarray(0, n * 6));
+    this.prevRgb48 = copy;
   }
 
   finish(): VideoContinuityMetrics {
@@ -385,16 +387,18 @@ export function checkMp4Faststart(filePath: string): { readonly moovBeforeMdat: 
       }
       let size = hdr.readUInt32BE(0);
       const tag = hdr.toString("ascii", 4, 8);
+      let minHeader = 8;
       if (size === 1) {
         if (bytesRead < 16) {
           intactAtoms = false;
           break;
         }
+        minHeader = 16;
         size = hdr.readUInt32BE(8) * 4294967296 + hdr.readUInt32BE(12);
       } else if (size === 0) {
         size = fileSize - pos;
       }
-      if (size < 8 || pos + size > fileSize) {
+      if (size < minHeader || pos + size > fileSize) {
         intactAtoms = false;
         break;
       }

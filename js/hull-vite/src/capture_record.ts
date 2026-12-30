@@ -227,17 +227,18 @@ export async function recordHeadlessVideo(opts: RecordOptions): Promise<RecordRe
     outPath,
   });
 
-  const { device, ownsDevice } = opts.device
-    ? { device: opts.device, ownsDevice: false }
-    : await acquireHeadlessDevice(root);
-  const guard = installGpuLeakGuard(device, { exposeGlobal: false });
-  const errorWatch = watchGpuErrors(device);
   const bytesPerRow = alignBytesPerRow(width, isHdr ? 8 : 4);
   const readbackSize = bytesPerRow * height;
   const useAccum = isHdr || subframes > 1 || tenBit;
   const accum = useAccum ? new Float32Array(width * height * 4) : null;
   const pipeOut = useAccum ? new Uint8Array(width * height * (tenBit ? 6 : 4)) : null;
   const continuity = new FrameContinuityTracker(width, height, cuts);
+
+  const { device, ownsDevice } = opts.device
+    ? { device: opts.device, ownsDevice: false }
+    : await acquireHeadlessDevice(root);
+  const guard = installGpuLeakGuard(device, { exposeGlobal: false });
+  const errorWatch = watchGpuErrors(device);
 
   const timingsMs: number[] = [];
   let gpuResources: GpuResourceStats;

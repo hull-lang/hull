@@ -777,16 +777,17 @@ export async function captureHeadlessFrames(opts: CaptureOptions): Promise<Captu
   const outDir = singlePngOut ? dirname(outSpec) : outSpec;
   mkdirSync(outDir, { recursive: true });
 
-  const { device, ownsDevice } = opts.device
-    ? { device: opts.device, ownsDevice: false }
-    : await acquireHeadlessDevice(root);
-  const guard = installGpuLeakGuard(device, { exposeGlobal: false });
-  const errorWatch = watchGpuErrors(device);
   const bytesPerRow = alignBytesPerRow(width, isHdr ? 8 : 4);
   const readbackSize = bytesPerRow * height;
   const useAccum = isHdr || subframes > 1;
   const accum = useAccum ? new Float32Array(width * height * 4) : null;
   const rgbaOut = useAccum ? new Uint8Array(width * height * 4) : null;
+
+  const { device, ownsDevice } = opts.device
+    ? { device: opts.device, ownsDevice: false }
+    : await acquireHeadlessDevice(root);
+  const guard = installGpuLeakGuard(device, { exposeGlobal: false });
+  const errorWatch = watchGpuErrors(device);
 
   let colorTex: HeadlessTextureLike | null = null;
   let readbackBuf: HeadlessReadbackBufferLike | null = null;
